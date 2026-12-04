@@ -1,4 +1,5 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ResolvedScope } from "@coop/config";
 import type { ClassificationResult } from "./types.ts";
 
@@ -181,6 +182,31 @@ export function requiresLineageTarget(filePath: string, p: path.PlatformPath = p
   return LINEAGE_EXTENSIONS.has(p.extname(name).toLowerCase());
 }
 
+/**
+ * The first word of a simple command that names a secret file, judged like the file tools' path
+ * argument: as written, without a leading `@`, decoded from a `file:` URL, and also the value after
+ * `=` (`--file=.env`), after a short option (`-f.env`) or after a `:` (`git show HEAD:.env`). Only literal names are seen: globs,
+ * `grep -r`, and a symlink to a secret remain the known limits of an unsandboxed shell.
+ */
+function secretWord(words: readonly string[]): string | undefined {
+  return words.find((w) => {
+    const names = [w, w.replace(/^@/, "")];
+    if (w.includes("=")) names.push(w.slice(w.indexOf("=") + 1));
+    if (/^-[A-Za-z]./.test(w)) names.push(w.slice(2));
+    if (w.includes(":")) names.push(w.slice(w.lastIndexOf(":") + 1));
+    for (const n of [...names]) {
+      if (/^file:/i.test(n)) {
+        try {
+          names.push(fileURLToPath(n));
+        } catch {
+          // A malformed URL stays an ordinary word.
+        }
+      }
+    }
+    return names.some((n) => isSecretFile(n));
+  });
+}
+
 export function matchesProductionTarget(text: string, scope: ResolvedScope): string | undefined {
   const lower = text.toLowerCase();
   for (const target of scope.guardrails.productionTargets) {
@@ -331,7 +357,9 @@ export function classifyShellCommand(
   }
 
   const words = simpleWords(command);
-  if (words && isPbiReloadCommand(command)) {
+  // A secret file named on an otherwise-read command needs approval, as the `read` tool's does.
+  const secret = words && secretWord(words);
+  if (words && !secret && isPbiReloadCommand(command)) {
     if (prodMatch) {
       return {
         effectiveCapability: "prod_mutation",
@@ -351,7 +379,7 @@ export function classifyShellCommand(
     };
   }
 
-  if (words && isReadOnlyCommand(words)) {
+  if (words && !secret && isReadOnlyCommand(words)) {
     return {
       effectiveCapability: "read",
       reason: "Shell command classified as read-only.",
@@ -372,6 +400,8 @@ export function classifyShellCommand(
   return {
     effectiveCapability: prodMatch ? "prod_mutation" : "destructive",
     environment: prodMatch ? "production" : "nonprod",
-    reason: `Shell command is not a simple allowlisted read; it needs approval as written: ${command}`,
+    reason: secret
+      ? `Shell command names a secret file (${secret}); it needs approval as written: ${command}`
+      : `Shell command is not a simple allowlisted read; it needs approval as written: ${command}`,
   };
 }

@@ -835,3 +835,42 @@ test("git reads stay in this repository and never run an external diff, textconv
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("a shell read that names a secret file needs approval, like the read tool (secret words)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-shell-secret-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope);
+    for (const cmd of [
+      "cat .env",
+      "cat ./config/.env.local",
+      "head certs/prod-signing.pem",
+      "tail /home/user/.ssh/id_rsa",
+      "grep TOKEN .npmrc",
+      "grep -f.env x",
+      "grep --file=secrets.json x",
+      "cat @.env",
+      "cat file:///repo/%2eenv",
+      "wc -c server.key",
+      "git show HEAD:.env",
+      "git diff -- .env",
+      'cat "credentials"',
+    ]) {
+      const res = cls(cmd);
+      assert.notEqual(res.effectiveCapability, "read", cmd);
+      assert.match(res.reason, /secret file/, cmd);
+    }
+    // Not secrets: ordinary files and the documented example file stay reads.
+    for (const cmd of ["cat .env.example", "cat docs/readme.md", "grep -rn env docs", "ls -la"]) {
+      assert.equal(cls(cmd).effectiveCapability, "read", cmd);
+    }
+
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const d = await kernel.evaluate("bash", { command: "cat .env" }, { sessionId: "s", turnId: "t", scope, workflow: baseWorkflow() });
+    assert.equal(d.action, "require_approval", d.reason);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
