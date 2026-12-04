@@ -57,7 +57,8 @@ workflows map directly to existing prompts. First pass, to confirm one by one:
 
 - Keep as client or domain skills: dax-patterns, sql-formatting, tabular-editor-bpa, power-bi-report-authoring, power-bi-report-review, power-bi-impact-analysis, report-themes, data-doc-analysis, fabric-workspace-review, azure-devops, fabric-apps, custom-visuals, add-silver-columns, git-helper, coop-workflow.
 - Retired (unused by the team): team-knowledge skill, share-learning prompt, team-knowledge sync in `coop sync`.
-- Decide with usage evidence: daily-logger, the Microsoft catalog (`_microsoft`).
+- Keep, always current: the Microsoft skills catalog (`_microsoft`). Refreshed automatically through the pinned lockfile; see CHANGE-CHAIN.md.
+- Decide with usage evidence: daily-logger.
 - Prompts to fold into the 6-phase flow: spec-first, new-fact, new-dimension, new-load, dax-measure, model-table, slice-next, handoff, pr-description.
 - Prompts that become built-in durable workflows: schema-compare, deploy-brief, runbook.
 - Prompts to keep as slash commands: discovery, explain, annotate, blindspots, devil, quiz, fabric-architecture-review, clean-model, clean-unused.
@@ -67,9 +68,10 @@ workflows map directly to existing prompts. First pass, to confirm one by one:
 - TeamAI / team-knowledge (`dev teamai`, the `team-knowledge` skill, `/share-learning`, shared-knowledge sync). Reviewed client learnings still flow through coop-next's own approved-corrections file in the client pack.
 - Fleet digest and fleet publishing from `doctor` (`fleet-digest`, `doctor --publish`).
 - coop-powerline footer and splash.
-- Window panes: git diff, history, team share. (The per-session Changes pane and change history with restore stay; they are a different feature.)
+- Window panes: git diff, history, team share.
+- Change history (shadow-git action history with restore). Power BI work is protected by git; live DEV SQL is protected by a definition capture before each write (see CHANGE-CHAIN.md). The out-of-repo backups in the policy kernel stay: they are a guardrail, not the history feature.
 
-Linux is not "retired": coop-next supports Linux and macOS (see DESKTOP.md), which
+Platforms: Windows is primary; Linux and macOS are supported where practical (see DESKTOP.md). Linux is not "retired": coop-next supports Linux and macOS, which
 supersedes the earlier decision to keep Linux off coop-agent's main. coop-agent
 itself is unchanged by any of this.
 
