@@ -20,7 +20,8 @@ and a local daemon. The window therefore cannot launch coop-next unchanged.
 | `@coop/daemon` | ~430 lines. HTTP + **SSE** (not WebSocket as `DESIGN.md` 10 says), loopback, bearer token. Routes: health, snapshot, stream, turns, approvals, questions. |
 | Session creation | **Missing.** There is no `POST /v1/sessions`; sessions are attached in-process via `SessionHub.attachRuntime`. |
 | `submitTurn` | **Records the user message only.** No model turn runs. |
-| `@coop/runtime` | `CoopSessionRuntime` gates `invokeTool` through the policy kernel, but nothing imports `pi-durable` or `pi-ai`. There is no agent loop. |
+| `@coop/runtime` on `main` | `CoopSessionRuntime` gates `invokeTool` through the policy kernel, but nothing imports `pi-durable` or `pi-ai`. There is no agent loop. |
+| Durable harness (branch `feat/pi-durable-harness`, not merged) | Built and under review: `durable-adapter.ts` runs the kernel as a `beforeTool` hook on a real pi-durable `Harness`, with a guarded env, SQLite storage and crash-recovery tests. Exposes `prompt()`, `resume()`, `waitForIdle()`. Not yet connected to the daemon. |
 | `apps/desktop` | Does not exist (`apps/` has `cli`, `tui`). |
 
 So the blocker for any GUI is not the GUI. It is the agent loop.
@@ -39,18 +40,24 @@ Build the window as a **daemon client**, not an RPC shim:
 
 ## Slices (each ships and tests on its own)
 
-1. **Agent loop** (coop-next). `CoopSessionRuntime.runTurn(text)` opens a
-   `pi-durable` Harness, drives a model turn through `pi-ai`, routes every tool
-   call through the policy kernel, and emits transcript, workflow, approval and
-   question deltas. `SessionHub.submitTurn` calls it. Acceptance: a scripted
-   fake model produces assistant text and one gated tool call; an approval
-   pauses the turn and resuming after a daemon restart completes it.
+1. **Agent loop** (coop-next), in two parts.
+   - 1a. Policy kernel on a real durable harness: built on
+     `feat/pi-durable-harness`, in review-fix round. Merge before 1b.
+   - 1b. Wire the daemon to it: `SessionHub.submitTurn` calls the harness's
+     `prompt()`, and harness events become transcript, workflow, approval and
+     question deltas. Acceptance: a scripted fake model produces assistant text
+     and one gated tool call; an approval pauses the turn and resuming after a
+     daemon restart completes it. Note the harness currently handles approval
+     as block-then-retry with a one-shot grant, not a durable pause; the
+     daemon's `approval_requested` frame has to be driven from that ledger.
 2. **Daemon API gaps** (coop-next). `POST /v1/sessions` (resolve scope from a
    repo path, create/resume), streamed assistant text deltas (not only whole
    messages), `POST .../abort`, protocol version in `hello`. Decide SSE vs
    WebSocket once and update `DESIGN.md` to match. Acceptance: contract tests
    on frames; reconnect starts from a fresh snapshot with no lost state.
-3. **Window daemon mode** (coop-agent/desktop). A `DaemonSession` that exposes
+3. **Window daemon mode** (coop-agent/desktop). 3a (the adapter, tested
+   against a fake SSE daemon, unwired and off by default) can proceed in
+   parallel with 1b because it depends only on the frame format. A `DaemonSession` that exposes
    the same events as `PiSession` (`message_*`, `tool_execution_*`,
    `extension_ui_request`) so `timeline.mjs` and `view.mjs` need no change.
    Approvals map to the existing dialog cards; typed prod permits keep their
