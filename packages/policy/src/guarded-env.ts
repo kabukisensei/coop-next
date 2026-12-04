@@ -47,19 +47,67 @@ export function backupRelativePath(
   return p.join(head, resolved.slice(fsRoot.length));
 }
 
-/** `realpath` of the nearest existing ancestor of absolute `p`, with the missing tail re-appended. */
-async function realPathOfNearestAncestor(p: string): Promise<string> {
-  let existing = p;
+const MAX_SYMLINK_HOPS = 40;
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/** Only "this component does not exist (yet)" lets resolution walk up; anything else fails closed. */
+function isMissing(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function unresolvable(p: string, error: unknown): GuardedEnvError {
+  return new GuardedEnvError(`Cannot resolve the real path of ${p} (${errorCode(error) ?? String(error)}); refusing the write.`);
+}
+
+/**
+ * The path the OS will really touch for `p`: `realpath` of the nearest existing ancestor with the
+ * missing tail re-appended. A dangling symlink is followed with `readlink` (relative targets resolve
+ * against the link's real directory), so a link to a not-yet-existing file outside the repository
+ * is judged by where it points, not where it sits. More than 40 hops (a loop) or any error other
+ * than ENOENT/ENOTDIR (EACCES, ELOOP, …) throws GuardedEnvError instead of guessing.
+ */
+export async function realPathOfNearestAncestor(p: string): Promise<string> {
+  let existing = path.resolve(p);
   const tail: string[] = [];
+  let hops = 0;
   for (;;) {
     try {
       return path.join(await fs.realpath(existing), ...tail);
-    } catch {
-      const parent = path.dirname(existing);
-      if (parent === existing) return p;
-      tail.unshift(path.basename(existing));
-      existing = parent;
+    } catch (error) {
+      if (!isMissing(error)) throw unresolvable(existing, error);
     }
+    let stat: Awaited<ReturnType<typeof fs.lstat>> | undefined;
+    try {
+      stat = await fs.lstat(existing);
+    } catch (error) {
+      if (!isMissing(error)) throw unresolvable(existing, error);
+    }
+    if (stat?.isSymbolicLink()) {
+      // A dangling link: follow it to where a write through it would land.
+      if (++hops > MAX_SYMLINK_HOPS) {
+        throw new GuardedEnvError(`Too many symbolic links resolving ${p} (loop?); refusing the write.`);
+      }
+      let target: string;
+      let dir: string;
+      try {
+        target = await fs.readlink(existing);
+        dir = await fs.realpath(path.dirname(existing));
+      } catch (error) {
+        throw unresolvable(existing, error);
+      }
+      existing = path.resolve(dir, target);
+      continue;
+    }
+    // lstat sees it but realpath does not (a race, or something odd): do not guess.
+    if (stat) throw unresolvable(existing, new Error("realpath failed on an existing entry"));
+    const parent = path.dirname(existing);
+    if (parent === existing) throw unresolvable(p, new Error("no existing ancestor"));
+    tail.unshift(path.basename(existing));
+    existing = parent;
   }
 }
 

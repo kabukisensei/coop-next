@@ -802,3 +802,50 @@ test("GuardedDurableEnv: subprocesses never see credential-looking variables, in
     await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test("GuardedDurableEnv: a dangling symlink cannot carry a write or append outside the jail (N1)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-n1-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  const outside = path.join(tmpRoot, "outside");
+  await fs.mkdir(path.join(repoRoot, "docs"), { recursive: true });
+  await fs.mkdir(outside, { recursive: true });
+  const { models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_n1", scope, cwd: repoRoot, models, model, storage: "memory" });
+  const env = coop.env();
+  const c = coop.context;
+  try {
+    try {
+      // Relative and absolute targets, a dangling directory link, and a chain of two links.
+      await fs.symlink(path.join("..", "outside", "pwned.md"), path.join(repoRoot, "link.md"), "file");
+      await fs.symlink(path.join(outside, "pwned-abs.md"), path.join(repoRoot, "abs.md"), "file");
+      await fs.symlink(path.join(outside, "newdir"), path.join(repoRoot, "dirlink"), "dir");
+      await fs.symlink("hop2.md", path.join(repoRoot, "hop1.md"), "file");
+      await fs.symlink(path.join(outside, "pwned-chain.md"), path.join(repoRoot, "hop2.md"), "file");
+      await fs.symlink("loop-b.md", path.join(repoRoot, "loop-a.md"), "file");
+      await fs.symlink("loop-a.md", path.join(repoRoot, "loop-b.md"), "file");
+      await fs.symlink(path.join("..", "inside-new.md"), path.join(repoRoot, "docs", "inside-link.md"), "file");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    for (const p of ["link.md", "abs.md", "dirlink/x.md", "hop1.md", "loop-a.md"]) {
+      const written = await env.writeFile(p, "pwned\n", c);
+      assert.equal(written.ok, false, `writeFile(${p}) must be refused`);
+      assert.equal(!written.ok && written.error.code, "permission_denied", p);
+      const appended = await env.appendFile(p, "pwned\n", c);
+      assert.equal(appended.ok, false, `appendFile(${p}) must be refused`);
+      assert.equal(!appended.ok && appended.error.code, "permission_denied", p);
+    }
+    assert.deepEqual(await fs.readdir(outside), [], "nothing may be created outside the repository");
+
+    // A dangling link whose target is inside the repository, and a plain new file, still work.
+    assert.equal((await env.writeFile("docs/inside-link.md", "ok\n", c)).ok, true);
+    assert.equal(await fs.readFile(path.join(repoRoot, "inside-new.md"), "utf8"), "ok\n");
+    assert.equal((await env.writeFile("docs/new/fresh.md", "fresh\n", c)).ok, true);
+    assert.equal(await fs.readFile(path.join(repoRoot, "docs", "new", "fresh.md"), "utf8"), "fresh\n");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
