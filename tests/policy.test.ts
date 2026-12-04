@@ -965,3 +965,37 @@ test("property: no appended tail lowers a dangerous command's classification or 
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("a Power BI Desktop with unsaved changes never relaxes a production reload or an external preview (round 4 review)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-pbi-unsaved-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string, isAtDeskSession: boolean, hasUnsavedChanges: boolean) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p", isAtDeskSession }),
+        probes: { getPowerBiDesktopStatus: async () => ({ verified: true, headless: false, hasUnsavedChanges }) },
+      });
+    for (const isAtDeskSession of [true, false]) {
+      for (const hasUnsavedChanges of [false, true]) {
+        const d = await evaluate("powerbi-desktop reload Acme-Prod", isAtDeskSession, hasUnsavedChanges);
+        assert.equal(d.action, isAtDeskSession ? "require_prod_permit" : "deny", `desk ${isAtDeskSession}, unsaved ${hasUnsavedChanges}: ${d.reason}`);
+        assert.equal(d.environment, "production");
+      }
+    }
+    // The ordinary local reload keeps its unsaved-changes confirmation, and a service preview keeps its capability.
+    const local = await evaluate("powerbi-desktop reload", true, true);
+    assert.equal(local.action, "require_approval");
+    assert.match(local.reason ?? "", /unsaved changes/);
+    const service = await evaluate("powerbi-report-author preview reports/sales --host service", true, true);
+    assert.equal(service.action, "require_approval");
+    assert.equal(service.effectiveCapability, "write_external");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

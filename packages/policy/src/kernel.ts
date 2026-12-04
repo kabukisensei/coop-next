@@ -156,7 +156,13 @@ export class PolicyKernel {
               reason: "Power BI Desktop reload blocked: instance is headless or unverified.",
             });
           }
-          if (status.hasUnsavedChanges) {
+          // Like the docs-only commit above: a production / external / destructive classification is never
+          // relaxed to the ordinary unsaved-changes confirmation; it goes on to steps 6-7.
+          if (
+            status.hasUnsavedChanges &&
+            effectiveCapability === "write_local" &&
+            environment !== "production"
+          ) {
             return await this.finalize(toolName, ctx, {
               action: "require_approval",
               effectiveCapability: "write_local",
