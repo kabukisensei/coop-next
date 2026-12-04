@@ -124,7 +124,7 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs = [args.subcommand];
+      const cliArgs: string[] = [args.subcommand];
       if (args.target) cliArgs.push(args.target);
       if (args.outputDir) cliArgs.push("--output", args.outputDir);
       const { stdout } = await runCli(ctx.env, "coop-data-doc", cliArgs, ctx.cwd);

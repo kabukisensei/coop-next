@@ -135,6 +135,9 @@ test("Daemon streams hello->snapshot->deltas, deduplicates requestId, enforces p
       true,
     );
 
+    for (let i = 0; i < 100 && !viewState.snapshot?.pendingQuestions.length; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const qId = viewState.snapshot?.pendingQuestions[0]?.questionId;
     assert.ok(qId);
 

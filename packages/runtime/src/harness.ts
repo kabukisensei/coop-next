@@ -72,10 +72,10 @@ export class CoopSessionRuntime {
   private readonly modelCandidates: ModelCandidate[];
   private readonly routerConfig: RouterConfig;
   private readonly resolvedSkills: SkillEntry[];
-  private readonly requestUserDecision?: (
-    req: UserDecisionRequest,
-  ) => Promise<UserDecisionResponse>;
-  private readonly probes?: CoopRuntimeOptions["probes"];
+  private readonly requestUserDecision:
+    | ((req: UserDecisionRequest) => Promise<UserDecisionResponse>)
+    | undefined;
+  private readonly probes: CoopRuntimeOptions["probes"] | undefined;
   private workflow: WorkflowState;
 
   constructor(opts: CoopRuntimeOptions) {

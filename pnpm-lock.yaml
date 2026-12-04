@@ -35,6 +35,9 @@ importers:
       '@coop/daemon':
         specifier: workspace:*
         version: link:../../packages/daemon
+      '@coop/tools-coop':
+        specifier: workspace:*
+        version: link:../../packages/tools-coop
       '@earendil-works/pi-tui':
         specifier: ~1.5.2
         version: 1.5.2

@@ -26,14 +26,15 @@ export function applyStreamFrame(
   if (!state.snapshot) return state;
 
   const snap = state.snapshot;
-  switch (frame.op.kind) {
+  const op = frame.op;
+  switch (op.kind) {
     case "message_added":
       return {
         ...state,
         snapshot: {
           ...snap,
           seq: frame.seq,
-          messages: [...snap.messages, frame.op.message],
+          messages: [...snap.messages, op.message],
         },
       };
     case "workflow_updated":
@@ -42,7 +43,7 @@ export function applyStreamFrame(
         snapshot: {
           ...snap,
           seq: frame.seq,
-          workflow: frame.op.workflow,
+          workflow: op.workflow,
         },
       };
     case "approval_requested":
@@ -51,7 +52,7 @@ export function applyStreamFrame(
         snapshot: {
           ...snap,
           seq: frame.seq,
-          pendingApprovals: [...snap.pendingApprovals, frame.op.approval],
+          pendingApprovals: [...snap.pendingApprovals, op.approval],
         },
       };
     case "approval_resolved":
@@ -61,7 +62,7 @@ export function applyStreamFrame(
           ...snap,
           seq: frame.seq,
           pendingApprovals: snap.pendingApprovals.filter(
-            (a) => a.approvalId !== frame.op.approvalId,
+            (a) => a.approvalId !== op.approvalId,
           ),
         },
       };
@@ -71,7 +72,7 @@ export function applyStreamFrame(
         snapshot: {
           ...snap,
           seq: frame.seq,
-          pendingQuestions: [...snap.pendingQuestions, frame.op.question],
+          pendingQuestions: [...snap.pendingQuestions, op.question],
         },
       };
     case "question_resolved":
@@ -81,7 +82,7 @@ export function applyStreamFrame(
           ...snap,
           seq: frame.seq,
           pendingQuestions: snap.pendingQuestions.filter(
-            (q) => q.questionId !== frame.op.response.questionId,
+            (q) => q.questionId !== op.response.questionId,
           ),
         },
       };

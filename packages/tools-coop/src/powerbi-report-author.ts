@@ -33,7 +33,7 @@ export function createPbiReportReadTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs = [args.subcommand];
+      const cliArgs: string[] = [args.subcommand];
       if (args.reportPath) cliArgs.push(args.reportPath);
       const { stdout } = await runCli(ctx.env, "powerbi-report-author", cliArgs, ctx.cwd);
       return { stdout };

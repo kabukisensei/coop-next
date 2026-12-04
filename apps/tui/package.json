@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@coop/daemon": "workspace:*",
+    "@coop/tools-coop": "workspace:*",
     "@earendil-works/pi-tui": "~1.5.2"
   },
   "scripts": {
