@@ -1,0 +1,329 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxToolCall,
+  type FauxProviderHandle,
+  type ToolResultMessage,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
+
+import { resolveScope } from "../packages/config/src/index.ts";
+import type { ExecutionEnv } from "../packages/policy/src/types.ts";
+import {
+  CoopSessionRuntime,
+  openCoopHarness,
+  type ModelCandidate,
+} from "../packages/runtime/src/index.ts";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+function makeScope(tmpRoot: string) {
+  const repoRoot = path.join(tmpRoot, "acme-repo");
+  return resolveScope({
+    repoRoot,
+    clientBaseDir: path.join(tmpRoot, "clients"),
+    project: {
+      schema_version: 1,
+      client_id: "acme",
+      repositories: [{ name: "warehouse", path: "./sql", role: "tsql" }],
+    },
+  });
+}
+
+function makeFaux(): { faux: FauxProviderHandle; models: ReturnType<typeof createModels>; model: { provider: string; modelId: string } } {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const m = faux.getModel();
+  return { faux, models, model: { provider: m.provider, modelId: m.id } };
+}
+
+function toolResults(context: TranscriptContext): ToolResultMessage[] {
+  return context.messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
+}
+
+function textOf(message: ToolResultMessage | undefined): string {
+  return (message?.content ?? [])
+    .map((c) => (c.type === "text" ? c.text : ""))
+    .join("");
+}
+
+/** Scripts one tool call, then records the tool result the model received and answers. */
+function scriptOneCall(
+  faux: FauxProviderHandle,
+  name: string,
+  args: Parameters<typeof fauxToolCall>[1],
+  seen: ToolResultMessage[],
+): void {
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" }),
+    (context) => {
+      const last = toolResults(context).at(-1);
+      if (last) seen.push(last);
+      return fauxAssistantMessage(fauxText("ok"));
+    },
+  ]);
+}
+
+async function exists(p: string): Promise<boolean> {
+  try {
+    await fs.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("durable harness: write without an approved PLAN is blocked by the policy hook and the model sees why", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-a-"));
+  const scope = makeScope(tmpRoot);
+  const target = path.join(scope.allowedWriteRoots[0]!, "docs", "notes.md");
+  await fs.mkdir(path.dirname(target), { recursive: true });
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({
+    sessionId: "s_a",
+    scope,
+    cwd: scope.allowedWriteRoots[0]!,
+    models,
+    model,
+    storage: "memory",
+  });
+  try {
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(faux, "write", { path: target, content: "hello" }, seen);
+    const settled = await coop.prompt("write the notes");
+    assert.equal(settled.status, "done");
+
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.isError, true);
+    assert.match(textOf(seen[0]), /Plan-before-edit rule/);
+    assert.equal(await exists(target), false, "blocked write must not touch disk");
+
+    const audit = await fs.readFile(scope.paths.auditLogPath, "utf8");
+    assert.match(audit, /"tool":"write".*"decision":"deny"/);
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+async function makeGitRepo(repoRoot: string): Promise<void> {
+  await fs.mkdir(path.join(repoRoot, "sql", "silver"), { recursive: true });
+  await fs.mkdir(path.join(repoRoot, "docs"), { recursive: true });
+  await fs.writeFile(path.join(repoRoot, "sql", "silver", "orders.sql"), "SELECT 1;\n", "utf8");
+  await fs.writeFile(path.join(repoRoot, "docs", "readme.md"), "# Orders\n", "utf8");
+  git(repoRoot, "init", "-q");
+  git(repoRoot, "config", "user.email", "agent@example.invalid");
+  git(repoRoot, "config", "user.name", "Coop Test");
+  git(repoRoot, "config", "commit.gpgsign", "false");
+  git(repoRoot, "config", "core.hooksPath", path.join(repoRoot, ".no-hooks"));
+}
+
+test("durable harness: git commit staging a .sql file is blocked; a .md docs commit runs only after approval", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-b-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await makeGitRepo(repoRoot);
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({
+    sessionId: "s_b",
+    scope,
+    cwd: repoRoot,
+    models,
+    model,
+    storage: "memory",
+    probes: {
+      // Real probe: what git has staged right now.
+      getStagedFiles: async () =>
+        git(repoRoot, "diff", "--cached", "--name-only")
+          .split(/\r?\n/)
+          .filter(Boolean),
+    },
+  });
+  const commit = { command: 'git commit -q -m "docs: update"' };
+  try {
+    // 1. Source file staged: never committed.
+    git(repoRoot, "add", "sql/silver/orders.sql", "docs/readme.md");
+    const seenSql: ToolResultMessage[] = [];
+    scriptOneCall(faux, "bash", commit, seenSql);
+    await coop.prompt("commit the change");
+    assert.equal(seenSql[0]?.isError, true);
+    assert.match(textOf(seenSql[0]), /\[coop-policy:deny\].*Never commit source.*orders\.sql/);
+    assert.throws(() => git(repoRoot, "rev-parse", "--verify", "-q", "HEAD"), "no commit may exist");
+
+    // 2. Docs only, no approval yet: blocked pending approval.
+    git(repoRoot, "rm", "-q", "--cached", "sql/silver/orders.sql");
+    const seenUnapproved: ToolResultMessage[] = [];
+    scriptOneCall(faux, "bash", commit, seenUnapproved);
+    await coop.prompt("commit the docs");
+    assert.equal(seenUnapproved[0]?.isError, true);
+    assert.match(textOf(seenUnapproved[0]), /\[coop-policy:require_approval\].*Docs-only git commit/);
+    assert.throws(() => git(repoRoot, "rev-parse", "--verify", "-q", "HEAD"), "no commit before approval");
+
+    // 3. A person approves this exact call: it runs and commits only the doc.
+    coop.approvals.grant("bash", commit);
+    const seenApproved: ToolResultMessage[] = [];
+    scriptOneCall(faux, "bash", commit, seenApproved);
+    await coop.prompt("commit the docs (approved)");
+    assert.equal(seenApproved[0]?.isError, false, textOf(seenApproved[0]));
+    const committed = git(repoRoot, "show", "--name-only", "--format=", "HEAD")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.deepEqual(committed, ["docs/readme.md"]);
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("durable harness: edit snapshots the original file to <client>/backups/<timestamp>/ before modifying it", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-c-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  const target = path.join(repoRoot, "docs", "notes.md");
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, "status: old line\n", "utf8");
+
+  const unusedEnv: ExecutionEnv = {
+    readFile: () => Promise.reject(new Error("unused")),
+    writeFile: () => Promise.reject(new Error("unused")),
+    exec: () => Promise.reject(new Error("unused")),
+  };
+  const candidates: ModelCandidate[] = [{ provider: "openai-codex", modelId: "sol-1", available: true }];
+  const rt = new CoopSessionRuntime({
+    sessionId: "s_c",
+    scope,
+    rawEnv: unusedEnv,
+    cwd: repoRoot,
+    modelCandidates: candidates,
+  });
+
+  const { faux, models, model } = makeFaux();
+  const coop = await rt.openDurableHarness({ models, model, storage: "memory" });
+  try {
+    rt.approvePlan("plan_docs_01"); // the runtime's workflow governs the durable hook
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(
+      faux,
+      "edit",
+      { path: target, edits: [{ oldText: "old line", newText: "new line" }] },
+      seen,
+    );
+    await coop.prompt("update the notes");
+    assert.equal(seen[0]?.isError, false, textOf(seen[0]));
+    assert.equal(await fs.readFile(target, "utf8"), "status: new line\n");
+
+    const stamps = await fs.readdir(scope.paths.backupsDir);
+    assert.equal(stamps.length, 1);
+    assert.match(stamps[0]!, /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/);
+    const backup = path.join(scope.paths.backupsDir, stamps[0]!, "docs", "notes.md");
+    assert.equal(await fs.readFile(backup, "utf8"), "status: old line\n");
+    assert.ok(
+      path.relative(repoRoot, backup).startsWith(".."),
+      "backups must live outside the repository",
+    );
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+const CHILD = path.join(HERE, "fixtures", "durable-crash-child.ts");
+
+function runChild(mode: "start" | "recover", workDir: string) {
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", CHILD, mode, workDir], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    child.on("exit", (code, signal) => resolve({ code, signal })),
+  );
+  return { child, exited, stderr: () => stderr };
+}
+
+async function countLines(file: string): Promise<number> {
+  try {
+    return (await fs.readFile(file, "utf8")).split("\n").filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+async function waitFor(cond: () => Promise<boolean>, timeoutMs: number, what: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await cond())) {
+    if (Date.now() > deadline) throw new Error(`Timed out after ${timeoutMs} ms waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    p.finally(() => clearTimeout(timer)),
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out after ${ms} ms waiting for ${what}`)), ms);
+    }),
+  ]);
+}
+
+// child.kill("SIGKILL") is portable: on win32 Node maps it to TerminateProcess (also a hard kill).
+test("durable harness: SIGKILL mid-call, reopen: replay-safe tool reruns, replay-unsafe tool is interrupted and ran exactly once", async () => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-d-"));
+  const safeCount = path.join(workDir, "probe_safe.count");
+  const unsafeCount = path.join(workDir, "probe_unsafe.count");
+  try {
+    // Process 1: both tools are mid-call (their side effects happened), then a hard kill.
+    const first = runChild("start", workDir);
+    await waitFor(
+      async () => (await countLines(safeCount)) === 1 && (await countLines(unsafeCount)) === 1,
+      20_000,
+      `both probes to start (child stderr: ${first.stderr()})`,
+    );
+    first.child.kill("SIGKILL");
+    const killed = await withTimeout(first.exited, 10_000, "killed child to exit");
+    assert.ok(killed.signal === "SIGKILL" || process.platform === "win32", `child exit: ${JSON.stringify(killed)}`);
+
+    // Process 2: reopen the same SQLite storage and resume.
+    const second = runChild("recover", workDir);
+    const recovered = await withTimeout(second.exited, 30_000, "recovering child to finish");
+    assert.equal(recovered.code, 0, `recover child failed: ${second.stderr()}`);
+
+    const results = JSON.parse(await fs.readFile(path.join(workDir, "result.json"), "utf8")) as Array<{
+      toolName: string;
+      isError: boolean;
+      text: string;
+    }>;
+    const safe = results.find((r) => r.toolName === "probe_safe");
+    const unsafe = results.find((r) => r.toolName === "probe_unsafe");
+
+    // replay: "safe" reran after the crash and completed.
+    assert.equal(safe?.isError, false, JSON.stringify(safe));
+    assert.equal(safe?.text, "probe_safe completed");
+    assert.equal(await countLines(safeCount), 2, "safe probe: started once per process");
+
+    // replay: "unsafe" was NOT rerun; the model sees an interrupted error result instead.
+    assert.equal(unsafe?.isError, true, JSON.stringify(unsafe));
+    assert.match(unsafe?.text ?? "", /interrupt/i);
+    assert.equal(await countLines(unsafeCount), 1, "unsafe side effect must happen exactly once");
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true });
+  }
+});
