@@ -686,3 +686,119 @@ test("durable harness: only plain read tools are callable from other tools; nest
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+// --- Hardened child-process helpers (added alongside the originals, which tests may not edit) ---
+
+/** Like runChild, but stdout is ignored (never fills a pipe) and stderr is read lazily. */
+function runChildHardened(mode: "start" | "recover", workDir: string) {
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", CHILD, mode, workDir], {
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+  let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    child.on("exit", (code, signal) => {
+      exitInfo = { code, signal };
+      resolve(exitInfo);
+    }),
+  );
+  return { child, exited, stderr: () => stderr, exitInfo: () => exitInfo };
+}
+
+/** Polls `cond`; fails fast if `child` exits first; the message is built only on failure. */
+async function waitForOrExit(
+  cond: () => Promise<boolean>,
+  child: ReturnType<typeof runChildHardened>,
+  timeoutMs: number,
+  what: () => string,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await cond())) {
+    const exit = child.exitInfo();
+    if (exit) throw new Error(`Child exited (${JSON.stringify(exit)}) before ${what()}`);
+    if (Date.now() > deadline) throw new Error(`Timed out after ${timeoutMs} ms waiting for ${what()}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+function killIfRunning(c: ReturnType<typeof runChildHardened> | undefined): void {
+  if (c && c.exitInfo() === undefined && c.child.exitCode === null) c.child.kill("SIGKILL");
+}
+
+test("durable harness (hardened): SIGKILL mid-call, reopen: safe tool reruns, unsafe tool interrupted, ran once", async () => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-d2-"));
+  const safeCount = path.join(workDir, "probe_safe.count");
+  const unsafeCount = path.join(workDir, "probe_unsafe.count");
+  let first: ReturnType<typeof runChildHardened> | undefined;
+  let second: ReturnType<typeof runChildHardened> | undefined;
+  try {
+    first = runChildHardened("start", workDir);
+    const started = first;
+    await waitForOrExit(
+      async () => (await countLines(safeCount)) === 1 && (await countLines(unsafeCount)) === 1,
+      started,
+      20_000,
+      () => `both probes to start (child stderr: ${started.stderr()})`,
+    );
+    started.child.kill("SIGKILL");
+    const killed = await withTimeout(started.exited, 10_000, "killed child to exit");
+    assert.ok(killed.signal === "SIGKILL" || process.platform === "win32", `child exit: ${JSON.stringify(killed)}`);
+
+    second = runChildHardened("recover", workDir);
+    const recovered = await withTimeout(second.exited, 30_000, "recovering child to finish");
+    assert.equal(recovered.code, 0, `recover child failed: ${second.stderr()}`);
+
+    const results = JSON.parse(await fs.readFile(path.join(workDir, "result.json"), "utf8")) as Array<{
+      toolName: string;
+      isError: boolean;
+      text: string;
+    }>;
+    const safe = results.find((r) => r.toolName === "probe_safe");
+    const unsafe = results.find((r) => r.toolName === "probe_unsafe");
+    assert.equal(safe?.isError, false, JSON.stringify(safe));
+    assert.equal(safe?.text, "probe_safe completed");
+    assert.equal(await countLines(safeCount), 2);
+    assert.equal(unsafe?.isError, true, JSON.stringify(unsafe));
+    assert.match(unsafe?.text ?? "", /interrupt/i);
+    assert.equal(await countLines(unsafeCount), 1, "unsafe side effect must happen exactly once");
+  } finally {
+    // Never leave a child holding agent.sqlite open (Windows would refuse the rm with EBUSY).
+    killIfRunning(first);
+    killIfRunning(second);
+    await Promise.all([first?.exited, second?.exited].filter(Boolean));
+    await fs.rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("GuardedDurableEnv: subprocesses never see credential-looking variables, inherited or passed", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-env-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await fs.mkdir(repoRoot, { recursive: true });
+  const { models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_env", scope, cwd: repoRoot, models, model, storage: "memory" });
+  const before = process.env.COOP_FAKE_API_TOKEN;
+  process.env.COOP_FAKE_API_TOKEN = "fake-inherited";
+  try {
+    const env = coop.env();
+    let out = "";
+    const res = await env.exec(
+      'echo "inherited=${COOP_FAKE_API_TOKEN:-absent} passed=${COOP_FAKE_PASSWORD:-absent} plain=${COOP_FAKE_PLAIN:-absent}"',
+      {
+        env: { COOP_FAKE_PASSWORD: "fake-passed", COOP_FAKE_PLAIN: "kept" },
+        onOutput: (text) => {
+          out += text;
+        },
+      },
+      coop.context,
+    );
+    assert.equal(res.ok, true);
+    assert.equal(out.trim(), "inherited=absent passed=absent plain=kept");
+  } finally {
+    if (before === undefined) delete process.env.COOP_FAKE_API_TOKEN;
+    else process.env.COOP_FAKE_API_TOKEN = before;
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
