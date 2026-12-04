@@ -85,6 +85,9 @@ importers:
       '@earendil-works/pi-durable':
         specifier: ~1.5.2
         version: 1.5.2(@aws-sdk/credential-provider-node@3.972.100)(@smithy/signature-v4@5.7.5)
+      '@earendil-works/pi-schema':
+        specifier: ~1.5.2
+        version: 1.5.2
 
   packages/tools-coop:
     dependencies:
