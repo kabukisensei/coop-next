@@ -12,14 +12,7 @@ Starter monorepo for rebuilding `coop-agent` on `@earendil-works/pi-durable`. Re
 
 Node 22.19+, pnpm 10+ (CI pins pnpm 10; pnpm 12 also works).
 
-```bash
-pnpm install --frozen-lockfile
-pnpm build        # must run before typecheck: workspace packages resolve via dist/
-pnpm typecheck
-pnpm test         # node --experimental-strip-types --test tests/*.test.ts
-```
-
-All four must pass before a commit. CI runs the same sequence on Ubuntu, macOS and Windows.
+Run `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck`, `pnpm test` in that order. Build comes before typecheck because workspace packages resolve through `dist/`. All four are green before a commit; CI repeats them on Ubuntu, macOS and Windows.
 
 ## Conventions
 
@@ -41,3 +34,7 @@ All four must pass before a commit. CI runs the same sequence on Ubuntu, macOS a
 
 - `git pull --ff-only` before work. No force-push, stash or reset.
 - Releases and tags need the owner's explicit word naming the version.
+
+## Agent compatibility
+
+This file is the single source of truth. Codex, Cursor, Copilot, Pi and agy read `AGENTS.md` natively. `CLAUDE.md` and `GEMINI.md` are one-line `@AGENTS.md` imports; edit only this file. Plain files rather than symlinks, so Windows checkouts work.
