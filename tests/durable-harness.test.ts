@@ -584,7 +584,7 @@ test("ApprovalLedger: grants expire, bind to conversation and cwd, never serve n
   assert.equal(ledger.consume("t", { list: [null] }, rootCall), true);
 });
 
-test("GuardedDurableEnv: rename, flush, temp names and symlinked directories cannot reach outside the jail", async () => {
+test("GuardedDurableEnv: rename, flush, temp names and symlinked directories cannot reach outside the jail", async (t) => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f6-"));
   const scope = makeScope(tmpRoot);
   const repoRoot = scope.allowedWriteRoots[0]!;
@@ -632,7 +632,8 @@ test("GuardedDurableEnv: rename, flush, temp names and symlinked directories can
     try {
       await fs.symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
     } catch {
-      return; // no symlink support on this machine; the checks above still ran
+      t.skip("no symlink support on this machine; the checks above still ran");
+      return;
     }
     const written = await env.writeFile("linked/planted.md", "planted\n", c);
     assert.equal(written.ok, false);
@@ -671,6 +672,8 @@ test("durable harness: only plain read tools are callable from other tools; nest
     for (const name of ["read", "sqlsc_read", "lineage_impact", "schema_compare"]) {
       assert.ok(callable.includes(name), `${name} stays callable by tools`);
     }
+    assert.ok(offered.includes("web_fetch"), "model offered web_fetch");
+    assert.ok(!callable.includes("web_fetch"), "web_fetch must not be callable by tools (network is model-only)");
 
     // The hook's own rule for a call with `parent` set.
     const parent = { taskId: 1, callId: "call_1" };
@@ -697,12 +700,19 @@ function runChildHardened(mode: "start" | "recover", workDir: string) {
   let stderr = "";
   child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
   let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
-  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-    child.on("exit", (code, signal) => {
-      exitInfo = { code, signal };
+  // "close" (not "exit"): it fires after stderr is drained, so failure messages are complete.
+  // "error" (spawn failed): no "close" may follow, so settle here or `finally` would wait forever.
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.on("close", (code, signal) => {
+      exitInfo ??= { code, signal };
       resolve(exitInfo);
-    }),
-  );
+    });
+    child.on("error", (error) => {
+      stderr += `spawn error: ${error.message}\n`;
+      exitInfo ??= { code: null, signal: null };
+      resolve(exitInfo);
+    });
+  });
   return { child, exited, stderr: () => stderr, exitInfo: () => exitInfo };
 }
 
