@@ -4,6 +4,37 @@ Status: proposal. Requirement from Aaron (2026-12-04): coop-next shows every
 piece of code it is about to change, in the app window, and nothing is applied
 until he has reviewed it there. Some stored procedures are very long.
 
+## Update 2026-12-04 (later): review happens in the chat, after internal review
+
+Aaron's decision: when the plan is ready, coop-next shows what it wants to
+write, in the chat, before anything is applied. It runs standards checks and
+reviews internally first, so the proposal is its best offer, and feedback comes
+after that. This replaces the idea of a separate review pane; the staged change
+set below is unchanged, only the surface moves.
+
+### Proposal flow
+
+1. **Draft** the change set into the overlay (nothing on disk, nothing in the database).
+2. **Deterministic checks first** (no model, no false positives): `coop-standards` and `.coop/modeling-rules.md` check, Tabular Editor BPA on staged TMDL, SQL parse, data-doc lineage diff against the plan, secret scan.
+3. **Independent critique pass** in a fresh context (a different reviewer prompt, ideally a different model), told to find defects and to cite file and line. Findings that hold up are fixed; the draft is re-checked. Loop at most twice, then stop and report what is still open.
+4. **Post the proposal in the chat:** a short summary per hop (what, why, downstream impact), the checks that ran with their result, findings fixed, findings left open (never hidden), then the annotated code in chunks (below).
+5. **Feedback in the chat.** Reply in plain language, or quote a chunk. The agent revises the staged edit, re-runs steps 2 and 3, and posts only what changed.
+6. **Apply** only on an explicit approve action, hop by hop or all, then verify on real files.
+
+### Chunking rule, from evidence
+
+- Reviewer effectiveness falls as the amount of code per review grows. In the Cisco study (2,500 reviews, 3.2M lines), reviews under about 200 lines found several times the average defect density; none over 250 lines exceeded 37 defects per 1,000 lines; the authors advise 200 lines and an absolute maximum of 400, at 300 to 500 lines per hour, under 60 minutes per sitting. Source: SmartBear, "Best Kept Secrets of Peer Code Review" (Cisco case study, 2006), https://smartbear.com/learn/code-review/best-practices-for-peer-code-review/ . Caveat: 2006, human-written code; what carries over is the human attention limit.
+- The same study found authors who annotated their changes had far fewer defects, presumably because annotating forces a self-review. So every chunk carries a short "why" note.
+- Rule: post at most about 200 changed lines per chunk (hard cap 400). Larger hops are split at structural boundaries (statement, CTE, measure) and posted one chunk at a time; the user can say "next" or ask for the whole object. Unchanged lines fold.
+
+### Why an internal critic first, and its limits
+
+- LLM critics caught more inserted bugs than paid human reviewers, and critiques were preferred over human critiques in 63% of cases; human plus critic teams hallucinated less than the critic alone. Source: McAleese et al., OpenAI, "LLM Critics Help Catch LLM Bugs", https://arxiv.org/abs/2407.00215 . Caveats from the paper: short Python snippets, no multi-file repos, and critics still produce nitpicks and hallucinated bugs. So deterministic checks run first, the critic's claims must cite lines, and unverifiable claims are labeled as such rather than silently applied.
+
+### What the evidence does not settle
+
+No source I found compares reviewing in a chat against a dedicated diff pane. Chat-first is chosen because it matches the daemon's transcript model and costs least; we measure it (time to approve, defects caught after apply, revisions per proposal) and revisit a separate pane if long procs prove awkward.
+
 ## How the harness has to change
 
 Today (branch `feat/pi-durable-harness`) an approval is a block-then-retry on a
