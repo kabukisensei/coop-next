@@ -109,8 +109,8 @@ export class PolicyKernel {
           });
         }
 
-        // Special probe: git commit staged-file allowlist
-        if (isGitCommitCommand(args.command)) {
+        // Special probe: git commit staged-file allowlist (a read cannot commit)
+        if (effectiveCapability !== "read" && isGitCommitCommand(args.command)) {
           const staged = ctx.probes?.getStagedFiles ? await ctx.probes.getStagedFiles() : null;
           if (!staged || staged.length === 0) {
             return await this.finalize(toolName, ctx, {
@@ -135,7 +135,7 @@ export class PolicyKernel {
             effectiveCapability: "write_local",
             replay: "unsafe",
             targets: staged,
-            reason: "Docs-only git commit requires explicit approval.",
+            reason: `Docs-only git commit requires explicit approval: ${args.command}`,
           });
         }
 

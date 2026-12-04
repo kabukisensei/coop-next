@@ -507,3 +507,119 @@ test("win32: trailing dots/spaces and ::$DATA streams are judged as the base fil
   assert.equal(isSecretFile(".env ", path.posix), false);
   assert.equal(requiresLineageTarget("orders.sql.", path.posix), false);
 });
+
+test("classifyShellCommand is an allowlist: only a single simple read-only command is a read (R2/R3/R4)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-shell-allow-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope).effectiveCapability;
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p" }),
+        probes: { getStagedFiles: async () => ["sql/silver/orders.sql"] },
+      });
+
+    // The reproductions from the round-3 review: none is a read, and none runs without a person.
+    const commits = [
+      'git -C "$(pwd)" commit -m docs',
+      "git $(true) commit -m docs",
+      "# step 1 ->\ngit commit -m docs",
+      "cat <(git commit -m docs)",
+    ];
+    const others = [`export GIT_CONFIG_PARAMETERS="'alias.ci=commit'" && git ci -q -m docs`, 'git -C "$(pwd)" push --force'];
+    // Quoting and whitespace tricks around a commit.
+    const tricks = ['git "commit" -m x', 'g""it commit -m x', "git comm''it -m x", "\\git commit -m x", "git\tcommit -m x", "\tgit commit -m x", "\rgit commit -m x", "git co\\\nmmit -m x"];
+    for (const cmd of [...commits, ...others, ...tricks]) {
+      assert.notEqual(cls(cmd), "read", JSON.stringify(cmd));
+    }
+    // Any of them that may commit meets the staged-file check, which blocks the staged source file.
+    for (const cmd of [...commits, ...tricks]) {
+      const d = await evaluate(cmd);
+      assert.equal(d.action, "deny", `${JSON.stringify(cmd)}: ${d.reason}`);
+      assert.match(d.reason, /Never commit source/, JSON.stringify(cmd));
+    }
+    // The rest wait for a person, who is shown the command exactly as written.
+    for (const cmd of others) {
+      const d = await evaluate(cmd);
+      assert.equal(d.action, "require_approval", `${cmd}: ${d.reason}`);
+      assert.ok(d.reason.includes(cmd), d.reason);
+    }
+
+    // Simple commands on the read allowlist are reads.
+    for (const cmd of [
+      "git status",
+      "git diff --stat",
+      "git log --oneline -5",
+      "git show HEAD",
+      "git rev-parse HEAD",
+      "git ls-files",
+      "git branch --list",
+      'git -C "/my repo" status',
+      "ls -la docs",
+      "cat docs/readme.md",
+      "head -n 5 docs/readme.md",
+      "tail -n 5 docs/readme.md",
+      "wc -l docs/readme.md",
+      'grep -rn "TODO list" docs',
+      "pwd",
+      "echo hello",
+      "which git",
+    ]) {
+      assert.equal(cls(cmd), "read", cmd);
+    }
+    // Writes hidden in options of allowlisted programs, other programs, and shell expansion are not.
+    for (const cmd of [
+      "git diff --output=/tmp/x",
+      "git branch -D main",
+      "git push origin :main",
+      "git push --delete origin main",
+      "git -c core.pager=x log",
+      "find . -delete",
+      "rg --pre ./x foo",
+      "cat ~/.ssh/id_rsa",
+      "ls *",
+      "GIT_DIR=.git git status",
+      "env git commit",
+      "",
+    ]) {
+      assert.notEqual(cls(cmd), "read", JSON.stringify(cmd));
+    }
+
+    // Property: whatever the input, a read contains no shell metacharacter and starts with an allowlisted program.
+    const metas = ["$", "`", "\\", "!", "\n", ";", "&", "|", "<", ">", "(", ")", "{", "}", "#", "\t", "\r"];
+    const programs = new Set(["git", "cat", "echo", "grep", "head", "ls", "pwd", "tail", "wc", "which"]);
+    const pieces = [
+      ...metas, "'", '"', " ", " ", " ", "*", "~", "=", "$(", "<(", "&&", "||", "\\\n",
+      "git", "git", "commit", "status", "log", "push", "origin", "main", "-C", "-c", ".", "color.ui=never",
+      "alias.ci=commit", "ci", "--force", "export", "GIT_DIR=.git", "eval", "sh", "cat", "ls", "echo", "rm", "x",
+    ];
+    let seed = 0x5eed;
+    const random = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    let reads = 0;
+    for (let n = 0; n < 5000; n++) {
+      const parts: string[] = [];
+      const len = 1 + Math.floor(random() * 8);
+      for (let k = 0; k < len; k++) parts.push(pieces[Math.floor(random() * pieces.length)]!, random() < 0.6 ? " " : "");
+      const cmd = parts.join("");
+      if (cls(cmd) !== "read") continue;
+      reads++;
+      for (const m of metas) assert.ok(!cmd.includes(m), `read ${JSON.stringify(cmd)} contains ${JSON.stringify(m)}`);
+      const program = cmd.replace(/['"]/g, "").trim().split(" ")[0]!;
+      assert.ok(programs.has(program), `read ${JSON.stringify(cmd)} runs ${JSON.stringify(program)}`);
+    }
+    assert.ok(reads > 50, `the generator must produce reads too (got ${reads})`);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

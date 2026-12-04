@@ -17,221 +17,69 @@ const SECRET_PATTERNS: RegExp[] = [
 /** Source file extensions that require lineage check before edit and cannot be committed. */
 const LINEAGE_EXTENSIONS = new Set([".sql", ".tmdl", ".dax", ".bim"]);
 
+/** Characters a plain shell word may contain: nothing the shell expands, splits on or redirects. */
+const SAFE_WORD_CHAR = /^[A-Za-z0-9_.\/:=@%+,-]$/;
+
 /**
- * Splits shell text into simple commands, each a list of words with quoting removed, in one
- * linear pass (no regex backtracking). Understands '…', "…" (with \ escapes), \ outside quotes,
- * the separators ; & | && || newline ( ), and $( … ) / `…` (also inside "…"), whose contents
- * become commands of their own. Redirections (`>out`, `2>&1`, `<in`) are dropped with their
- * target. A heuristic for classification, not a full shell parser: it errs towards finding more
- * commands, never fewer.
+ * The words of `command` if it is one simple command and nothing more: plain words of
+ * SAFE_WORD_CHAR separated by spaces, plus '…' / "…" strings of the same characters and spaces.
+ * Anything else (`$`, backticks, `\\`, `!`, `#`, `; & | < > ( ) { }`, globs, `~`, tabs, newlines,
+ * an unterminated quote) gives `undefined`, and the caller must not treat the command as a read.
  */
-export function shellCommands(text: string): string[][] {
-  const commands: string[][] = [];
-  let words: string[] = [];
+export function simpleWords(command: string): string[] | undefined {
+  const words: string[] = [];
   let word: string | undefined;
-  let mode: "plain" | "single" | "double" = "plain";
-  let dropNextWord = false;
-  const suspended: Array<{ resume: "plain" | "double"; close: ")" | "`" }> = [];
-  const endWord = () => {
-    if (word === undefined) return;
-    if (dropNextWord) dropNextWord = false;
-    else words.push(word);
-    word = undefined;
-  };
-  const endCommand = () => {
-    endWord();
-    if (words.length > 0) commands.push(words);
-    words = [];
-  };
-  const open = (resume: "plain" | "double", close: ")" | "`") => {
-    suspended.push({ resume, close });
-    endCommand();
-    mode = "plain";
-  };
-  const closeIf = (close: ")" | "`"): boolean => {
-    if (suspended.at(-1)?.close !== close) return false;
-    endCommand();
-    mode = suspended.pop()!.resume;
-    return true;
-  };
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    const next = text[i + 1];
-    if (mode === "single") {
-      if (ch === "'") mode = "plain";
-      else word += ch;
-      continue;
-    }
-    if (mode === "double") {
-      if (ch === '"') mode = "plain";
-      else if (ch === "\\" && next !== undefined && '"\\$`\n'.includes(next)) word += text[++i]!;
-      else if (ch === "$" && next === "(") {
-        i++;
-        open("double", ")");
-      } else if (ch === "`") open("double", "`");
-      else word += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      mode = ch === "'" ? "single" : "double";
+  let quote: string | undefined;
+  for (const ch of command) {
+    if (quote === undefined && (ch === "'" || ch === '"')) {
+      quote = ch;
       word ??= "";
-    } else if (ch === "\\") {
-      if (next !== undefined && next !== "\n") word = (word ?? "") + next;
-      i++;
-    } else if (ch === "$" && next === "(") {
-      i++;
-      open("plain", ")");
-    } else if (ch === "`") {
-      if (!closeIf("`")) open("plain", "`");
-    } else if (ch === "(") {
-      open("plain", ")");
-    } else if (ch === ")") {
-      if (!closeIf(")")) endCommand();
-    } else if (ch === ";" || ch === "&" || ch === "|" || ch === "\n") {
-      endCommand();
-    } else if (ch === "<" || ch === ">") {
-      // A redirection: drop an fd number glued to it (`2>`) and the target word that follows.
-      if (word !== undefined && /^\d+$/.test(word)) word = undefined;
-      endWord();
-      while (text[i + 1] === ">" || text[i + 1] === "<" || text[i + 1] === "&" || text[i + 1] === "|") i++;
-      dropNextWord = true;
-    } else if (ch === " " || ch === "\t" || ch === "\r") {
-      endWord();
-    } else {
+    } else if (ch === quote) {
+      quote = undefined;
+    } else if (ch === " " && quote === undefined) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+    } else if (SAFE_WORD_CHAR.test(ch) || ch === " ") {
       word = (word ?? "") + ch;
+    } else {
+      return undefined;
     }
   }
-  endCommand();
-  return commands;
+  if (quote !== undefined) return undefined;
+  if (word !== undefined) words.push(word);
+  return words;
 }
 
-/** One `git` invocation: its subcommand (lowercase), the words after it, and the overrides used. */
-export interface GitInvocation {
-  subcommand: string | undefined;
-  rest: string[];
-  /** Config keys set with `-c k=v` / `--config-env k=v` (lowercase). */
-  configKeys: string[];
-  /** `--exec-path=<dir>` or an environment prefix that reroutes git (GIT_EXEC_PATH, GIT_CONFIG_*). */
-  reroutes: string[];
-}
+/** Programs that only read (no option of theirs runs a command or writes a file). */
+const READ_PROGRAMS = new Set(["cat", "echo", "grep", "head", "ls", "pwd", "tail", "wc", "which"]);
+const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files"]);
 
-/** Global options whose value is the next word unless joined with `=`. */
-const GIT_VALUE_OPTIONS = new Set(["--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"]);
-
-/** Environment prefixes that change what git runs or which config it reads. */
-const GIT_REROUTING_ENV = /^(GIT_EXEC_PATH|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_SSH|GIT_SSH_COMMAND|GIT_EDITOR|GIT_PAGER|GIT_ASKPASS)=/i;
-
-function isGitWord(w: string): boolean {
-  const base = w.slice(Math.max(w.lastIndexOf("/"), w.lastIndexOf("\\")) + 1).toLowerCase();
-  return base === "git" || base === "git.exe";
+/**
+ * Whether the words of a simple command are a read: a READ_PROGRAMS program, or
+ * `git [-C <dir>] [-c color.*=<v>] <read subcommand> …` (no `--output`), `git branch` listing,
+ * exactly `git push <remote> <branch>`, or a bare `git --exec-path`.
+ */
+function isReadOnlyCommand(words: readonly string[]): boolean {
+  const [program, ...args] = words;
+  if (program !== "git") return program !== undefined && READ_PROGRAMS.has(program);
+  if (args.length === 1 && args[0] === "--exec-path") return true;
+  let i = 0;
+  while (i + 1 < args.length && (args[i] === "-C" || (args[i] === "-c" && /^color\./i.test(args[i + 1]!)))) i += 2;
+  const [sub, ...rest] = args.slice(i);
+  if (sub === "push") return rest.length === 2 && rest.every((w) => /^[A-Za-z0-9][\w./-]*$/.test(w));
+  if (sub === "branch") return rest.every((w) => ["--list", "-a", "-r", "-v"].includes(w));
+  return sub !== undefined && GIT_READ_SUBCOMMANDS.has(sub) && !rest.some((w) => w.startsWith("--output"));
 }
 
 /**
- * Every `git` invocation in `command`, wherever it appears (after `&&`, `sudo`, `env X=1`, inside
- * `$( … )`, `bash -c '…'`). The subcommand is the first word that is not a global option or an option's value, so
- * `git -C "/my repo" -c user.name="Jane Doe" commit` is a commit.
+ * Whether `command` may run `git commit`. Deliberately not parsed: quotes, backslashes and line
+ * continuations are dropped and any `commit` word counts (`=commit`, a config value such as
+ * `alias.ci=commit`, does not), so no quoting or nesting hides one. False positives only send a
+ * command through the staged-file check. The kernel asks this only for commands that are not reads.
  */
-export function gitInvocations(command: string, depth = 0): GitInvocation[] {
-  const found: GitInvocation[] = [];
-  for (const words of shellCommands(command)) {
-    // A word that is itself shell text (`bash -c '…'`, `eval "…"`, `ssh host '…'`) is parsed too.
-    if (depth < 3) {
-      for (const w of words) if (/[\s;&|]/.test(w) && /git/i.test(w)) found.push(...gitInvocations(w, depth + 1));
-    }
-    for (let start = 0; start < words.length; start++) {
-      if (!isGitWord(words[start]!)) continue;
-      const inv: GitInvocation = { subcommand: undefined, rest: [], configKeys: [], reroutes: [] };
-      for (const w of words.slice(0, start)) if (GIT_REROUTING_ENV.test(w)) inv.reroutes.push(w);
-      let i = start + 1;
-      for (; i < words.length; i++) {
-        const w = words[i]!;
-        if (!w.startsWith("-") || w === "-") break;
-        let flag = w;
-        let value: string | undefined;
-        if (w.startsWith("--")) {
-          const eq = w.indexOf("=");
-          if (eq > 0) {
-            flag = w.slice(0, eq);
-            value = w.slice(eq + 1);
-          } else if (GIT_VALUE_OPTIONS.has(w)) {
-            value = words[++i] ?? "";
-          }
-        } else if (w === "-c" || w === "-C") {
-          value = words[++i] ?? "";
-        } else if (w.startsWith("-c") || w.startsWith("-C")) {
-          flag = w.slice(0, 2);
-          value = w.slice(2);
-        }
-        if (flag === "-c" || flag === "--config-env") {
-          inv.configKeys.push((value ?? "").split("=")[0]!.trim().toLowerCase());
-        } else if (flag === "--exec-path" && value !== undefined) {
-          inv.reroutes.push(`--exec-path=${value}`);
-        }
-      }
-      inv.subcommand = words[i]?.toLowerCase();
-      inv.rest = words.slice(i + 1);
-      found.push(inv);
-    }
-  }
-  return found;
-}
-
-/** Whether `command` runs `git commit` (with or without global options before `commit`). */
 export function isGitCommitCommand(command: string): boolean {
-  return gitInvocations(command).some((g) => g.subcommand === "commit");
+  return /(?<![\w=])commit(?!\w)/i.test(command.replace(/\\\r?\n|['"\\]/g, ""));
 }
-
-/**
- * Config keys whose value git runs as a command or uses to redefine a subcommand. Setting one with
- * `-c` makes the visible subcommand meaningless (`-c alias.ci=commit ci`, `-c alias.pf="push -f" pf`).
- */
-function isCommandConfigKey(key: string): boolean {
-  return (
-    key.startsWith("alias.") ||
-    key.startsWith("filter.") ||
-    key.startsWith("pager.") ||
-    [
-      "core.hookspath",
-      "core.fsmonitor",
-      "core.sshcommand",
-      "core.editor",
-      "core.pager",
-      "core.askpass",
-      "core.gitproxy",
-      "sequence.editor",
-      "diff.external",
-      "gpg.program",
-      "uploadpack.packobjectshook",
-    ].includes(key) ||
-    /^credential\.(.+\.)?helper$/.test(key) ||
-    /^diff\..+\.(textconv|command)$/.test(key) ||
-    /^merge\..+\.driver$/.test(key) ||
-    /^gpg\..+\.program$/.test(key)
-  );
-}
-
-function isForcePush(g: GitInvocation): boolean {
-  return (
-    g.subcommand === "push" &&
-    g.rest.some(
-      (w) =>
-        w === "--force" ||
-        w.startsWith("--force-with-lease") ||
-        w === "--force-if-includes" ||
-        /^-[a-zA-Z]*f[a-zA-Z]*$/.test(w) ||
-        (w.startsWith("+") && w.length > 1),
-    )
-  );
-}
-
-const GIT_DESTRUCTIVE: Array<{ test: (g: GitInvocation) => boolean; label: string }> = [
-  { test: isForcePush, label: "git push --force" },
-  { test: (g) => g.subcommand === "reset" && g.rest.includes("--hard"), label: "git reset --hard" },
-  {
-    test: (g) => g.subcommand === "clean" && g.rest.some((w) => /^-[a-zA-Z]*f/.test(w) || w === "--force"),
-    label: "git clean -f",
-  },
-];
 
 const DESTRUCTIVE_SHELL_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b/i, label: "rm -rf" },
@@ -367,11 +215,14 @@ export function classifySqlQuery(
 }
 
 /**
- * Classifies shell commands (bash/PowerShell) porting coop-guardrails rules:
+ * Classifies shell commands (bash/PowerShell). An allowlist: only a single simple command (see
+ * simpleWords) whose program is a known read is `read`. Before that, the coop-guardrails rules:
  * - destructive commands
  * - fabric-cicd deploys (prompt dev/test; block prod or unnamed targets)
  * - non-GET az rest / fab api calls
- * - Power BI Desktop reload / preview
+ * - Power BI Desktop reload / preview (as a simple command)
+ * After it, anything that may be a git commit goes to the kernel's staged-file check, and every
+ * other command is `destructive` (`prod_mutation` on a prod target), which always needs approval.
  */
 export function classifyShellCommand(
   command: string,
@@ -387,27 +238,6 @@ export function classifyShellCommand(
         reason: `Destructive command detected: ${label}.`,
       };
     }
-  }
-
-  const gits = gitInvocations(command);
-  for (const { test, label } of GIT_DESTRUCTIVE) {
-    if (gits.some(test)) {
-      return {
-        effectiveCapability: prodMatch ? "prod_mutation" : "destructive",
-        environment: prodMatch ? "production" : "nonprod",
-        reason: `Destructive command detected: ${label}.`,
-      };
-    }
-  }
-  // An alias, hook path, editor, ssh command … set on the command line (or an environment prefix
-  // that reroutes git) can turn any subcommand into a commit, a force push or arbitrary code.
-  const override = gits.flatMap((g) => [...g.configKeys.filter(isCommandConfigKey), ...g.reroutes])[0];
-  if (override !== undefined) {
-    return {
-      effectiveCapability: prodMatch ? "prod_mutation" : "destructive",
-      environment: prodMatch ? "production" : "nonprod",
-      reason: `git override that can redefine the subcommand or run commands (${override}) requires approval.`,
-    };
   }
 
   if (FABRIC_CICD_MUTATIONS.test(command)) {
@@ -442,10 +272,18 @@ export function classifyShellCommand(
     };
   }
 
-  if (PBI_DESKTOP_RELOAD.test(command)) {
+  const words = simpleWords(command);
+  if (words && PBI_DESKTOP_RELOAD.test(command)) {
     return {
       effectiveCapability: "write_local",
       reason: "Power BI Desktop reload/preview requires unsaved-changes status verification.",
+    };
+  }
+
+  if (words && isReadOnlyCommand(words)) {
+    return {
+      effectiveCapability: "read",
+      reason: "Shell command classified as read-only.",
     };
   }
 
@@ -456,8 +294,10 @@ export function classifyShellCommand(
     };
   }
 
+  // Not provably a single read-only command: a person approves the exact text.
   return {
-    effectiveCapability: "read",
-    reason: "Shell command classified as read-only.",
+    effectiveCapability: prodMatch ? "prod_mutation" : "destructive",
+    environment: prodMatch ? "production" : "nonprod",
+    reason: `Shell command is not a simple allowlisted read; it needs approval as written: ${command}`,
   };
 }
