@@ -12,6 +12,19 @@ export class GuardedEnvError extends Error {
 
 const SENSITIVE_ENV_KEY = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|COOKIE|BEARER)/i;
 
+/** Drops credential-looking variables from a subprocess environment. */
+export function sanitizeExecEnv(
+  baseEnv: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const sanitized: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (!SENSITIVE_ENV_KEY.test(k)) {
+      sanitized[k] = v;
+    }
+  }
+  return sanitized;
+}
+
 /**
  * Data-plane enforcement wrapper around pi-durable's ExecutionEnv:
  * 1. Enforces repository path boundaries on every write.
@@ -46,7 +59,8 @@ export class GuardedEnv implements ExecutionEnv {
 
   private async backupBeforeWrite(resolvedPath: string): Promise<string | undefined> {
     try {
-      await fs.access(resolvedPath);
+      const stat = await fs.stat(resolvedPath);
+      if (!stat.isFile()) return undefined; // Directories etc. are not snapshotted
     } catch {
       return undefined; // New file; nothing to back up
     }
@@ -64,13 +78,23 @@ export class GuardedEnv implements ExecutionEnv {
     return backupPath;
   }
 
+  /**
+   * Data-plane gate for any mutation of `filePath`: throws GuardedEnvError outside the
+   * declared repository roots, then snapshots an existing file to <client>/backups/<timestamp>/.
+   * Callers that write through another environment (e.g. pi-durable's) run this first.
+   */
+  async guardWrite(filePath: string): Promise<{ resolved: string; backupPath?: string }> {
+    const resolved = this.assertWithinAllowedRoots(filePath);
+    const backupPath = await this.backupBeforeWrite(resolved);
+    return backupPath ? { resolved, backupPath } : { resolved };
+  }
+
   async readFile(filePath: string): Promise<string> {
     return this.inner.readFile(filePath);
   }
 
   async writeFile(filePath: string, content: string): Promise<void> {
-    const resolved = this.assertWithinAllowedRoots(filePath);
-    await this.backupBeforeWrite(resolved);
+    const { resolved } = await this.guardWrite(filePath);
     await this.inner.writeFile(resolved, content);
   }
 
@@ -83,13 +107,7 @@ export class GuardedEnv implements ExecutionEnv {
       scopedEnv?: Record<string, string>;
     },
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-    const baseEnv = options?.env ?? process.env;
-    const sanitizedEnv: Record<string, string | undefined> = {};
-    for (const [k, v] of Object.entries(baseEnv)) {
-      if (!SENSITIVE_ENV_KEY.test(k)) {
-        sanitizedEnv[k] = v;
-      }
-    }
+    const sanitizedEnv = sanitizeExecEnv(options?.env ?? process.env);
     const finalEnv = { ...sanitizedEnv, ...(options?.scopedEnv ?? {}) };
     return this.inner.exec(command, {
       ...(options?.cwd ? { cwd: options.cwd } : {}),
