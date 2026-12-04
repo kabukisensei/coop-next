@@ -21,6 +21,11 @@ import {
   type RouterConfig,
   type RouteSelection,
 } from "./model-router.ts";
+import {
+  openCoopHarness,
+  type CoopHarness,
+  type OpenCoopHarnessOptions,
+} from "./durable-adapter.ts";
 import { buildSystemPrompt } from "./prompt-builder.ts";
 import {
   extractCandidateLearnings,
@@ -198,6 +203,39 @@ export class CoopSessionRuntime {
     });
 
     return { decision, executed: true, result };
+  }
+
+  /**
+   * Opens a real pi-durable Harness (via the durable adapter) that shares this runtime's
+   * workflow state and tool handlers: `approvePlan()` / `grantProdPermit()` on this runtime
+   * govern the durable policy hook, and `lineage_impact` results recorded there show up here.
+   */
+  async openDurableHarness(
+    opts: Omit<
+      OpenCoopHarnessOptions,
+      "sessionId" | "scope" | "cwd" | "workflow" | "coopTools" | "probes" | "requestUserDecision"
+    > & { cwd?: string },
+  ): Promise<CoopHarness> {
+    return openCoopHarness({
+      ...opts,
+      sessionId: this.sessionId,
+      scope: this.scope,
+      cwd: opts.cwd ?? this.cwd,
+      coopTools: [...this.handlers.values()],
+      workflow: {
+        get: () => this.getWorkflowState(),
+        recordLineage: (target) => {
+          if (!this.workflow.lineageCheckedTargets.includes(target)) {
+            this.workflow = {
+              ...this.workflow,
+              lineageCheckedTargets: [...this.workflow.lineageCheckedTargets, target],
+            };
+          }
+        },
+      },
+      ...(this.probes ? { probes: this.probes } : {}),
+      ...(this.requestUserDecision ? { requestUserDecision: this.requestUserDecision } : {}),
+    });
   }
 
   /** Post-session reflection hook queueing reviewable learnings into proposed-learnings.jsonl. */

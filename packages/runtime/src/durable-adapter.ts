@@ -1,0 +1,578 @@
+/**
+ * The ONLY module that imports `@earendil-works/pi-durable` (marked Experimental upstream).
+ * Everything pi-durable-shaped stays behind `openCoopHarness()` so an upstream API or storage
+ * change touches this file alone.
+ *
+ * Two independent enforcement layers (docs/DESIGN.md §4):
+ * - control plane: one extension with `hook(ToolTask, { beforeTool })` that asks
+ *   `PolicyKernel.evaluate()` and blocks on deny / require_approval / require_prod_permit;
+ * - data plane: `env: () => GuardedDurableEnv`, which routes every file mutation through the
+ *   coop `GuardedEnv` jail + out-of-repo backup and strips credentials from subprocesses.
+ */
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { Models } from "@earendil-works/pi-ai";
+import {
+  createRegistry,
+  defineExtension,
+  defineTool,
+  Harness,
+  hook,
+  MemoryStorage,
+  ToolTask,
+  type Conversation,
+  type Report,
+  type SettledSubmissionRecord,
+  type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import {
+  err,
+  ExecutionError,
+  FileError,
+  getOrThrow,
+  ok,
+  type BinaryReader,
+  type DirReader,
+  type ExecutionEnv as DurableExecutionEnv,
+  type FileChange,
+  type FileInfo,
+  type FileListing,
+  type FileWatcher,
+  type ListFilesOptions,
+  type Result,
+  type ShellExecOptions,
+  type ShellExecResult,
+  type TextLineReader,
+  type WatchTarget,
+} from "@earendil-works/pi-durable/env";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { obj } from "@earendil-works/pi-schema";
+import type { ResolvedScope } from "@coop/config";
+import {
+  CoopToolRegistry,
+  GuardedEnv,
+  GuardedEnvError,
+  PolicyKernel,
+  sanitizeExecEnv,
+  type CoopToolContract,
+  type ExecutionEnv as CoopExecutionEnv,
+  type PolicyDecision,
+  type PolicyEvaluationContext,
+  type WorkflowState,
+} from "@coop/policy";
+import {
+  registerAllCoopCliTools,
+  type RegisteredCoopTool,
+  type UserDecisionRequest,
+  type UserDecisionResponse,
+} from "@coop/tools-coop";
+
+// ---------------------------------------------------------------------------------------------
+// Workflow state (host-owned for Slice 1; Chord-document persistence is a later slice)
+// ---------------------------------------------------------------------------------------------
+
+/** Where the policy hook reads workflow state and where lineage checks are recorded. */
+export interface CoopWorkflowSource {
+  get(): WorkflowState;
+  recordLineage(target: string): void;
+}
+
+/** Default in-memory workflow state. */
+export class InMemoryWorkflow implements CoopWorkflowSource {
+  private state: WorkflowState;
+
+  constructor(isAtDeskSession = true) {
+    this.state = {
+      phase: "discover",
+      lineageCheckedTargets: [],
+      activeProdPermits: [],
+      isAtDeskSession,
+    };
+  }
+
+  get(): WorkflowState {
+    return { ...this.state };
+  }
+
+  approvePlan(planId: string): void {
+    this.state = { ...this.state, phase: "execute", approvedPlanId: planId };
+  }
+
+  recordLineage(target: string): void {
+    if (!this.state.lineageCheckedTargets.includes(target)) {
+      this.state = {
+        ...this.state,
+        lineageCheckedTargets: [...this.state.lineageCheckedTargets, target],
+      };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One-shot human approvals for `require_approval` decisions
+// ---------------------------------------------------------------------------------------------
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * Approvals a person granted for one exact call (tool name + arguments). Each grant is consumed by
+ * the first matching call. Production permits are never satisfied by a grant: the kernel only
+ * downgrades `require_prod_permit` to `require_approval` once a valid permit is in workflow state.
+ */
+export class ApprovalLedger {
+  private readonly grants = new Map<string, number>();
+
+  private key(toolName: string, args: Record<string, unknown>): string {
+    return `${toolName}\u0000${stableJson(args)}`;
+  }
+
+  grant(toolName: string, args: Record<string, unknown>): void {
+    const k = this.key(toolName, args);
+    this.grants.set(k, (this.grants.get(k) ?? 0) + 1);
+  }
+
+  consume(toolName: string, args: Record<string, unknown>): boolean {
+    const k = this.key(toolName, args);
+    const n = this.grants.get(k) ?? 0;
+    if (n <= 0) return false;
+    if (n === 1) this.grants.delete(k);
+    else this.grants.set(k, n - 1);
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data plane: pi-durable ExecutionEnv routed through coop GuardedEnv
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * pi-durable `ExecutionEnv` whose every file mutation first passes `GuardedEnv.guardWrite()`
+ * (repository jail + timestamped backup under `<client>/backups/`), and whose subprocesses never
+ * inherit credential-looking variables. Reads delegate unchanged.
+ */
+export class GuardedDurableEnv implements DurableExecutionEnv {
+  private readonly inner: DurableExecutionEnv;
+  private readonly guard: GuardedEnv;
+
+  constructor(inner: DurableExecutionEnv, guard: GuardedEnv) {
+    this.inner = inner;
+    this.guard = guard;
+  }
+
+  get id(): string {
+    return this.inner.id;
+  }
+
+  get cwd(): string {
+    return this.inner.cwd;
+  }
+
+  set cwd(value: string) {
+    this.inner.cwd = value;
+  }
+
+  private async gate(filePath: string, context: Context): Promise<Result<string, FileError>> {
+    const abs = await this.inner.absolutePath(filePath, context);
+    if (!abs.ok) return abs;
+    try {
+      const { resolved } = await this.guard.guardWrite(abs.value);
+      return ok(resolved);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = error instanceof GuardedEnvError ? "permission_denied" : "unknown";
+      return err(new FileError(code, message, abs.value, error instanceof Error ? error : undefined));
+    }
+  }
+
+  // --- mutations: gated --------------------------------------------------------------------
+  async writeFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
+    const g = await this.gate(p, c);
+    return g.ok ? this.inner.writeFile(g.value, content, c) : g;
+  }
+
+  async appendFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
+    const g = await this.gate(p, c);
+    return g.ok ? this.inner.appendFile(g.value, content, c) : g;
+  }
+
+  async truncateFile(p: string, size: number, c: Context): Promise<Result<void, FileError>> {
+    const g = await this.gate(p, c);
+    return g.ok ? this.inner.truncateFile(g.value, size, c) : g;
+  }
+
+  async renameFile(src: string, dst: string, c: Context): Promise<Result<void, FileError>> {
+    const gs = await this.gate(src, c);
+    if (!gs.ok) return gs;
+    const gd = await this.gate(dst, c);
+    return gd.ok ? this.inner.renameFile(gs.value, gd.value, c) : gd;
+  }
+
+  async remove(
+    p: string,
+    options: { recursive?: boolean; force?: boolean } | undefined,
+    c: Context,
+  ): Promise<Result<void, FileError>> {
+    const g = await this.gate(p, c);
+    return g.ok ? this.inner.remove(g.value, options, c) : g;
+  }
+
+  async createDir(
+    p: string,
+    options: { recursive?: boolean } | undefined,
+    c: Context,
+  ): Promise<Result<void, FileError>> {
+    const g = await this.gate(p, c);
+    return g.ok ? this.inner.createDir(g.value, options, c) : g;
+  }
+
+  async flushFile(p: string, c: Context): Promise<Result<void, FileError>> {
+    return this.inner.flushFile(p, c);
+  }
+
+  // --- subprocesses: credentials stripped ---------------------------------------------------
+  exec(
+    command: string | readonly string[],
+    options: ShellExecOptions | undefined,
+    c: Context,
+  ): Promise<Result<ShellExecResult, ExecutionError>> {
+    const base = options?.inheritEnv === false ? {} : process.env;
+    const merged = sanitizeExecEnv({ ...base, ...(options?.env ?? {}) });
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(merged)) if (v !== undefined) env[k] = v;
+    return this.inner.exec(command, { ...options, env, inheritEnv: false }, c);
+  }
+
+  // --- reads and the rest: delegated ------------------------------------------------------
+  absolutePath(p: string, c: Context): Promise<Result<string, FileError>> {
+    return this.inner.absolutePath(p, c);
+  }
+  joinPath(parts: string[], c: Context): Promise<Result<string, FileError>> {
+    return this.inner.joinPath(parts, c);
+  }
+  readTextFile(p: string, c: Context): Promise<Result<string, FileError>> {
+    return this.inner.readTextFile(p, c);
+  }
+  openTextLineReader(p: string, c: Context): Promise<Result<TextLineReader, FileError>> {
+    return this.inner.openTextLineReader(p, c);
+  }
+  readTextLines(
+    p: string,
+    options: { maxLines?: number } | undefined,
+    c: Context,
+  ): Promise<Result<string[], FileError>> {
+    return this.inner.readTextLines(p, options, c);
+  }
+  readBinaryFile(p: string, c: Context): Promise<Result<Uint8Array, FileError>> {
+    return this.inner.readBinaryFile(p, c);
+  }
+  openBinaryReader(
+    p: string,
+    options: { noFollow?: boolean } | undefined,
+    c: Context,
+  ): Promise<Result<BinaryReader, FileError>> {
+    return this.inner.openBinaryReader(p, options, c);
+  }
+  fileInfo(p: string, c: Context): Promise<Result<FileInfo, FileError>> {
+    return this.inner.fileInfo(p, c);
+  }
+  listDir(p: string, c: Context): Promise<Result<FileInfo[], FileError>> {
+    return this.inner.listDir(p, c);
+  }
+  listFiles(
+    p: string,
+    options: ListFilesOptions | undefined,
+    c: Context,
+  ): Promise<Result<FileListing, FileError>> {
+    if (!this.inner.listFiles) {
+      return Promise.resolve(err(new FileError("not_supported", "listFiles not supported", p)));
+    }
+    return this.inner.listFiles(p, options, c);
+  }
+  openDirReader(p: string, c: Context): Promise<Result<DirReader, FileError>> {
+    return this.inner.openDirReader(p, c);
+  }
+  watch(
+    targets: readonly WatchTarget[],
+    onChange: (change: FileChange) => void,
+    c: Context,
+  ): Promise<Result<FileWatcher, FileError>> {
+    return this.inner.watch(targets, onChange, c);
+  }
+  canonicalPath(p: string, c: Context): Promise<Result<string, FileError>> {
+    return this.inner.canonicalPath(p, c);
+  }
+  exists(p: string, c: Context): Promise<Result<boolean, FileError>> {
+    return this.inner.exists(p, c);
+  }
+  createTempDir(prefix: string | undefined, c: Context): Promise<Result<string, FileError>> {
+    return this.inner.createTempDir(prefix, c);
+  }
+  createTempFile(
+    options: { prefix?: string; suffix?: string } | undefined,
+    c: Context,
+  ): Promise<Result<string, FileError>> {
+    return this.inner.createTempFile(options, c);
+  }
+  cleanup(c: Context): Promise<void> {
+    return this.inner.cleanup(c);
+  }
+}
+
+/** Presents a pi-durable env through the minimal coop `ExecutionEnv` that coop CLI adapters use. */
+function toCoopEnv(env: DurableExecutionEnv, context: Context): CoopExecutionEnv {
+  return {
+    readFile: async (p) => getOrThrow(await env.readTextFile(p, context)),
+    writeFile: async (p, content) => {
+      getOrThrow(await env.writeFile(p, content, context));
+    },
+    exec: async (command, options) => {
+      let stdout = "";
+      let stderr = "";
+      const env2: Record<string, string> = {};
+      for (const [k, v] of Object.entries(options?.env ?? {})) if (v !== undefined) env2[k] = v;
+      const res = await env.exec(
+        command,
+        {
+          ...(options?.cwd ? { cwd: options.cwd } : {}),
+          ...(options?.env ? { env: env2, inheritEnv: false } : {}),
+          onOutput: (text, _ctx, info) => {
+            if (info.stream === "stdout") stdout += text;
+            else stderr += text;
+          },
+        },
+        context,
+      );
+      const { exitCode } = getOrThrow(res);
+      return { exitCode, stdout, stderr };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coding tools (read / write / edit / bash) and their coop contracts
+// ---------------------------------------------------------------------------------------------
+
+/** Coop contracts for pi-durable's built-in coding tools (docs/DESIGN.md §5.1). */
+export const CODING_TOOL_CONTRACTS: readonly CoopToolContract[] = [
+  { name: "read", capability: "read", replay: "safe" },
+  { name: "write", capability: "write_local", replay: "unsafe", requiresLineageCheck: true },
+  { name: "edit", capability: "write_local", replay: "unsafe", requiresLineageCheck: true },
+  // bash is classified per command by the kernel's shell/git classifiers.
+  { name: "bash", capability: "read", replay: "unsafe" },
+];
+
+const OPEN_ARGS = obj({}, { open: true });
+
+function resultText(result: unknown): string {
+  if (typeof result === "string") return result;
+  if (result === undefined) return "";
+  return JSON.stringify(result);
+}
+
+// ---------------------------------------------------------------------------------------------
+// openCoopHarness
+// ---------------------------------------------------------------------------------------------
+
+export interface OpenCoopHarnessOptions {
+  sessionId: string;
+  scope: ResolvedScope;
+  /** Working directory of the root conversation and of tool environments. */
+  cwd: string;
+  /** pi-ai model collection (tests pass one holding the faux provider). */
+  models: Models;
+  /** Model of the root conversation when it is first created. */
+  model?: { provider: string; modelId: string };
+  /** Default "sqlite" at `sqlitePath` (default `scope.paths.sqlitePath`); "memory" for unit tests. */
+  storage?: "sqlite" | "memory";
+  sqlitePath?: string;
+  /** Workflow state the policy hook reads; default a fresh `InMemoryWorkflow`. */
+  workflow?: CoopWorkflowSource;
+  isAtDeskSession?: boolean;
+  probes?: PolicyEvaluationContext["probes"];
+  /** Coop tools to install; default every tool from `registerAllCoopCliTools()`. */
+  coopTools?: RegisteredCoopTool<any, any>[];
+  /** Additional coop tools installed after `coopTools`. */
+  extraTools?: RegisteredCoopTool<any, any>[];
+  /** Install pi-durable's read/write/edit/bash under coop contracts. Default true. */
+  codingTools?: boolean;
+  /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
+  rawEnv?: (cwd: string) => DurableExecutionEnv;
+  requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
+  toolExecution?: "parallel" | "sequential";
+  onReport?: (report: Report) => void;
+}
+
+export interface CoopHarness {
+  readonly registry: CoopToolRegistry;
+  readonly kernel: PolicyKernel;
+  readonly workflow: CoopWorkflowSource;
+  readonly approvals: ApprovalLedger;
+  /** The last policy decision per tool call ID, for hosts and tests. */
+  readonly decisions: ReadonlyMap<string, PolicyDecision>;
+  /** Escape hatch to the underlying pi-durable Harness (Experimental API). */
+  readonly harness: Harness;
+  root(): Promise<Conversation>;
+  /** Submit user input to the root conversation and wait for it to settle. */
+  prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
+  /** Continue work a previous process left unfinished (crash recovery). */
+  resume(): void;
+  waitForIdle(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<CoopHarness> {
+  const context = BACKGROUND_CONTEXT;
+  const { scope } = opts;
+
+  // --- coop tool registry + kernel ---------------------------------------------------------
+  const registry = new CoopToolRegistry();
+  const coopTools = opts.coopTools ?? [...registerAllCoopCliTools(new CoopToolRegistry()).values()];
+  const allCoopTools = [...coopTools, ...(opts.extraTools ?? [])];
+  const includeCoding = opts.codingTools ?? true;
+  if (includeCoding) {
+    for (const c of CODING_TOOL_CONTRACTS) {
+      if (!allCoopTools.some((t) => t.contract.name === c.name)) registry.register(c);
+    }
+  }
+  for (const tool of allCoopTools) registry.register(tool.contract);
+  const kernel = new PolicyKernel(registry);
+  const workflow = opts.workflow ?? new InMemoryWorkflow(opts.isAtDeskSession ?? true);
+  const approvals = new ApprovalLedger();
+  const decisions = new Map<string, PolicyDecision>();
+
+  // --- data plane ---------------------------------------------------------------------------
+  const guard = new GuardedEnv(
+    // GuardedDurableEnv only calls guardWrite(); the inner minimal env is never used for I/O.
+    {
+      readFile: () => Promise.reject(new Error("unused")),
+      writeFile: () => Promise.reject(new Error("unused")),
+      exec: () => Promise.reject(new Error("unused")),
+    },
+    scope,
+  );
+  const makeRaw = opts.rawEnv ?? ((cwd: string) => new NodeExecutionEnv({ cwd }));
+  const envFor = (cwd: string | undefined): DurableExecutionEnv =>
+    new GuardedDurableEnv(makeRaw(cwd ?? opts.cwd), guard);
+
+  // --- tools ------------------------------------------------------------------------------
+  const durableTools: ToolRegistration[] = [];
+  if (includeCoding) {
+    const coding = createCodingTools();
+    for (const tool of coding.tools ?? []) {
+      const contract = registry.get(tool.name);
+      if (!contract || allCoopTools.some((t) => t.contract.name === tool.name)) continue;
+      durableTools.push({ ...tool, replay: contract.replay } as ToolRegistration);
+    }
+  }
+  for (const tool of allCoopTools) {
+    const { contract } = tool;
+    durableTools.push(
+      defineTool({
+        name: contract.name,
+        description: `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
+        parameters: OPEN_ARGS,
+        replay: contract.replay,
+        execute: async (args, api, ctx) => {
+          if (!api.env) throw new Error("No execution environment for coop tool.");
+          const result = await tool.execute(args as Record<string, unknown>, {
+            scope,
+            env: toCoopEnv(api.env, ctx),
+            cwd: api.env.cwd,
+            onLineageVerified: (target) => workflow.recordLineage(target),
+            ...(opts.requestUserDecision ? { requestUserDecision: opts.requestUserDecision } : {}),
+          });
+          return { output: [{ type: "text", text: resultText(result) }] };
+        },
+      }) as ToolRegistration,
+    );
+  }
+
+  // --- control plane: the one policy hook ---------------------------------------------------
+  const policy = defineExtension({
+    name: "coop-policy",
+    hooks: [
+      hook(ToolTask, {
+        beforeTool: async (call) => {
+          const args = (call.arguments ?? {}) as Record<string, unknown>;
+          const decision = await kernel.evaluate(call.name, args, {
+            sessionId: opts.sessionId,
+            turnId: call.id,
+            scope,
+            workflow: workflow.get(),
+            ...(opts.probes ? { probes: opts.probes } : {}),
+          });
+          decisions.set(call.id, decision);
+          if (decision.action === "allow") return undefined;
+          if (decision.action === "require_approval" && approvals.consume(call.name, args)) {
+            return undefined;
+          }
+          const suffix =
+            decision.action === "require_prod_permit" && decision.requiredPermitPhrase
+              ? ` Typed permit required: ${decision.requiredPermitPhrase}`
+              : decision.action === "require_approval"
+                ? " Waiting for a person's approval of this exact call."
+                : "";
+          return { block: `[coop-policy:${decision.action}] ${decision.reason}${suffix}` };
+        },
+      }),
+    ],
+  });
+
+  const durableRegistry = createRegistry();
+  durableRegistry.install(defineExtension({ name: "coop-tools", tools: durableTools }));
+  durableRegistry.install(policy);
+
+  // --- storage + Harness ----------------------------------------------------------------------
+  const storage =
+    opts.storage === "memory"
+      ? new MemoryStorage()
+      : await openNodeSqliteStorage(opts.sqlitePath ?? scope.paths.sqlitePath);
+
+  const harness = await Harness.open(
+    storage,
+    {
+      models: opts.models,
+      registry: durableRegistry,
+      env: ({ cwd }) => envFor(cwd),
+      ...(opts.toolExecution ? { settings: { toolExecution: opts.toolExecution } } : {}),
+      ...(opts.onReport ? { onReport: opts.onReport } : {}),
+    },
+    context,
+  );
+
+  const root = (): Promise<Conversation> =>
+    harness.root(context, {
+      agent: { cwd: opts.cwd, ...(opts.model ? { model: opts.model } : {}) },
+    });
+
+  return {
+    registry,
+    kernel,
+    workflow,
+    approvals,
+    decisions,
+    harness,
+    root,
+    async prompt(text, options) {
+      const conversation = await root();
+      const submission = await conversation.submit(
+        { type: "input", content: text, ...(options?.requestId ? { requestId: options.requestId } : {}) },
+        context,
+      );
+      return submission.wait(context);
+    },
+    resume: () => harness.resume(),
+    waitForIdle: () => harness.waitForIdle(context),
+    close: () => harness.close(context),
+  };
+}
