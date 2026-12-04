@@ -19,6 +19,8 @@ import {
   classifyShellCommand,
   classifySqlQuery,
   isSecretFile,
+  ntfsBasePath,
+  requiresLineageTarget,
 } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv, WorkflowState } from "../packages/policy/src/types.ts";
 
@@ -485,4 +487,23 @@ test("classifyShellCommand tokenises git invocations: quoted values, joined opti
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("win32: trailing dots/spaces and ::$DATA streams are judged as the base file (path.win32 on any OS) (N7)", () => {
+  const win = path.win32;
+  for (const p of [".env ", ".env.", ".npmrc.", "id_rsa.", "server.key.", "id_rsa::$DATA", "C:\\repo\\.env::$DATA", "C:\\repo\\.ENV. . ", "C:\\repo\\secrets.json:stream:$DATA"]) {
+    assert.equal(isSecretFile(p, win), true, JSON.stringify(p));
+  }
+  for (const p of ["orders.sql.", "orders.sql ", "orders.sql::$DATA", "C:\\repo\\sql\\orders.SQL::$data", "C:\\repo\\model.tmdl. "]) {
+    assert.equal(requiresLineageTarget(p, win), true, JSON.stringify(p));
+  }
+  // Still not secrets / sources once stripped, and `..` / drives survive.
+  for (const p of ["notes.md.", ".env.example.", "C:\\repo\\..\\readme.txt "]) {
+    assert.equal(isSecretFile(p, win), false, JSON.stringify(p));
+  }
+  assert.equal(requiresLineageTarget("notes.md::$DATA", win), false);
+  assert.equal(ntfsBasePath("C:\\repo\\..\\sql\\orders.sql. ::$DATA"), "C:\\repo\\..\\sql\\orders.sql");
+  // POSIX names are taken literally: ".env " is a different file there.
+  assert.equal(isSecretFile(".env ", path.posix), false);
+  assert.equal(requiresLineageTarget("orders.sql.", path.posix), false);
 });

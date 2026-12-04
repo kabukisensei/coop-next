@@ -61,7 +61,7 @@ export class PolicyKernel {
             : undefined;
       // The path as given and every alias (its symlink target) are judged alike.
       const pathNames = pathArg ? [pathArg, ...(ctx.pathAliases ?? []).filter((a) => a !== pathArg)] : [];
-      const secret = pathNames.find(isSecretFile);
+      const secret = pathNames.find((n) => isSecretFile(n));
       if (pathArg && secret) {
         return await this.finalize(toolName, ctx, {
           action: "require_approval",
@@ -194,7 +194,7 @@ export class PolicyKernel {
       if (
         ctx.scope.guardrails.requireLineageBeforePlan &&
         (contract.requiresLineageCheck || effectiveCapability === "write_local") &&
-        targets?.some(requiresLineageTarget)
+        targets?.some((t) => requiresLineageTarget(t))
       ) {
         const checked = new Set(ctx.workflow.lineageCheckedTargets.map((t) => t.toLowerCase()));
         const missing = targets.filter(

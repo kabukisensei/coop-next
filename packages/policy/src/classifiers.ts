@@ -247,13 +247,32 @@ const NON_GET_AZ_OR_FAB =
 const PBI_DESKTOP_RELOAD =
   /\b(powerbi-desktop\s+reload|powerbi-report-author\s+preview)\b/i;
 
-export function isSecretFile(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, "/");
+/**
+ * On Windows, NTFS opens `name::$DATA` (any `name:stream`) on the file `name`, and the Win32 API
+ * drops trailing dots and spaces from every name, so `.env `, `.npmrc.` and `orders.sql::$DATA`
+ * are `.env`, `.npmrc` and `orders.sql`. Strip those before judging a win32 path; `.`/`..` and a
+ * drive (`C:`) are left alone.
+ */
+export function ntfsBasePath(filePath: string): string {
+  return filePath
+    .split(/([\\/])/)
+    .map((part, i) => {
+      if (i % 2 === 1 || /^\.+$/.test(part) || /^[a-zA-Z]:$/.test(part)) return part;
+      const colon = part.indexOf(":", /^[a-zA-Z]:/.test(part) && i === 0 ? 2 : 0);
+      return (colon >= 0 ? part.slice(0, colon) : part).replace(/[. ]+$/, "");
+    })
+    .join("");
+}
+
+/** `p` is injectable so the win32 (NTFS) behaviour is testable on any OS. */
+export function isSecretFile(filePath: string, p: path.PlatformPath = path): boolean {
+  const normalized = (p.sep === "\\" ? ntfsBasePath(filePath) : filePath).replace(/\\/g, "/");
   return SECRET_PATTERNS.some((re) => re.test(normalized));
 }
 
-export function requiresLineageTarget(filePath: string): boolean {
-  return LINEAGE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+export function requiresLineageTarget(filePath: string, p: path.PlatformPath = path): boolean {
+  const name = p.sep === "\\" ? ntfsBasePath(filePath) : filePath;
+  return LINEAGE_EXTENSIONS.has(p.extname(name).toLowerCase());
 }
 
 export function matchesProductionTarget(text: string, scope: ResolvedScope): string | undefined {
