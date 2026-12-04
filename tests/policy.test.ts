@@ -466,7 +466,7 @@ test("classifyShellCommand tokenises git invocations: quoted values, joined opti
       "git -C . status",
       "git log --grep commit",
       "git -c color.ui=never diff",
-      'git -C "/my repo" log --format="%an commit"',
+      'git -C . log --format="%an commit"',
       "git --exec-path",
     ]) {
       assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "read", cmd);
@@ -569,7 +569,7 @@ test("classifyShellCommand is an allowlist: only a single simple read-only comma
       "git rev-parse HEAD",
       "git ls-files",
       "git branch --list",
-      'git -C "/my repo" status',
+      'git -C "." status',
       "ls -la docs",
       "cat docs/readme.md",
       "head -n 5 docs/readme.md",
@@ -792,6 +792,45 @@ test("git push is never a read: a plain push needs a person, a push to a product
     assert.equal((await evaluate("git push origin main", true)).action, "require_approval");
     assert.equal((await evaluate("git push Acme-Prod main", true)).action, "require_prod_permit");
     assert.equal((await evaluate("git push Acme-Prod main", false)).action, "deny");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("git reads stay in this repository and never run an external diff, textconv or output file (N4-4)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-git-c-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope).effectiveCapability;
+    // Another directory's repository config can run core.fsmonitor / diff.external / a pager.
+    for (const cmd of [
+      "git -C /tmp/untrusted status",
+      'git -C "/my repo" log --format="%an commit"',
+      "git -C .. diff",
+      "git -C ./sub status",
+      "git diff --ext-diff",
+      "git show --ext-diff HEAD",
+      "git log -p --ext-diff",
+      "git diff --no-index /dev/null docs/readme.md",
+      "git diff --textconv",
+      "git show --textconv HEAD:docs/readme.md",
+      "git log --output=/tmp/x",
+      "git diff --output-indicator-new=x --outp=/tmp/x",
+      "git diff --ext",
+      "git diff --no-i a b",
+    ]) {
+      assert.notEqual(cls(cmd), "read", cmd);
+    }
+    // Still reads: the current directory, colour overrides, and the harmless negations.
+    for (const cmd of [
+      "git -C . status",
+      "git -c color.ui=never diff",
+      "git -C . -c color.diff=always log --oneline",
+      "git diff --no-ext-diff --no-textconv --stat",
+      "git log --oneline --name-status",
+    ]) {
+      assert.equal(cls(cmd), "read", cmd);
+    }
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

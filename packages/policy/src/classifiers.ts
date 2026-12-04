@@ -55,19 +55,33 @@ const READ_PROGRAMS = new Set(["cat", "echo", "grep", "head", "ls", "pwd", "tail
 const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files"]);
 
 /**
+ * Long options of `git diff` / `log` / `show` that write a file, run an external diff or textconv
+ * program, or read paths outside the repository. git accepts any unambiguous prefix of a long
+ * option, so a word that abbreviates one of these (`--outp`, `--ext`) counts as well.
+ */
+const GIT_UNSAFE_LONG_OPTIONS = ["output", "ext-diff", "no-index", "textconv"];
+const isUnsafeGitOption = (w: string): boolean => {
+  if (!w.startsWith("--")) return false;
+  const name = w.slice(2).split("=")[0]!.toLowerCase();
+  return name.startsWith("output") || (name !== "" && GIT_UNSAFE_LONG_OPTIONS.some((o) => o.startsWith(name)));
+};
+
+/**
  * Whether the words of a simple command are a read: a READ_PROGRAMS program, or
- * `git [-C <dir>] [-c color.*=<v>] <read subcommand> …` (no `--output`), `git branch` listing,
- * or a bare `git --exec-path`. `git push` is never a read: it writes to a remote.
+ * `git [-C .] [-c color.*=<v>] <read subcommand> …` (none of GIT_UNSAFE_LONG_OPTIONS), a
+ * `git branch` listing, or a bare `git --exec-path`. `git push` is never a read: it writes to a
+ * remote. `-C` is a read only for `.`: another directory's repository config (core.fsmonitor,
+ * diff.external, a pager) can run a program.
  */
 function isReadOnlyCommand(words: readonly string[]): boolean {
   const [program, ...args] = words;
   if (program !== "git") return program !== undefined && READ_PROGRAMS.has(program);
   if (args.length === 1 && args[0] === "--exec-path") return true;
   let i = 0;
-  while (i + 1 < args.length && (args[i] === "-C" || (args[i] === "-c" && /^color\./i.test(args[i + 1]!)))) i += 2;
+  while (i + 1 < args.length && ((args[i] === "-C" && args[i + 1] === ".") || (args[i] === "-c" && /^color\./i.test(args[i + 1]!)))) i += 2;
   const [sub, ...rest] = args.slice(i);
   if (sub === "branch") return rest.every((w) => ["--list", "-a", "-r", "-v"].includes(w));
-  return sub !== undefined && GIT_READ_SUBCOMMANDS.has(sub) && !rest.some((w) => w.startsWith("--output"));
+  return sub !== undefined && GIT_READ_SUBCOMMANDS.has(sub) && !rest.some(isUnsafeGitOption);
 }
 
 const isGitWord = (w: string | undefined): boolean => w !== undefined && /^(.*[\\/])?git(\.exe)?$/i.test(w);
