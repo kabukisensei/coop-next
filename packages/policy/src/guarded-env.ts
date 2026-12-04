@@ -26,6 +26,27 @@ export function isPathInside(root: string, target: string, p: path.PlatformPath 
   return rel === "" || (!p.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${p.sep}`));
 }
 
+/**
+ * Where a backup of `resolved` goes below `<backups>/<stamp>/`: its path relative to the first
+ * allowed root that contains it. Never absolute and never `..`-relative (on Windows `relative()`
+ * across drives returns an absolute `D:\\…`, which is illegal mid-path): without a containing root
+ * the fallback is the absolute path with its root made a plain segment (`D:\\x` → `D\\x`).
+ */
+export function backupRelativePath(
+  roots: readonly string[],
+  resolved: string,
+  p: path.PlatformPath = path,
+): string {
+  const root = roots.find((r) => isPathInside(r, resolved, p));
+  if (root) {
+    const rel = p.relative(p.resolve(root), resolved);
+    if (rel && !p.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${p.sep}`)) return rel;
+  }
+  const { root: fsRoot } = p.parse(resolved);
+  const head = fsRoot.replace(/[:\\/]+/g, "_").replace(/^_+|_+$/g, "") || "root";
+  return p.join(head, resolved.slice(fsRoot.length));
+}
+
 const SENSITIVE_ENV_KEY = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|COOKIE|BEARER)/i;
 
 /** Drops credential-looking variables from a subprocess environment. */
@@ -58,13 +79,7 @@ export class GuardedEnv implements ExecutionEnv {
 
   private assertWithinAllowedRoots(filePath: string): string {
     const resolved = path.resolve(filePath);
-    const allowed = this.scope.allowedWriteRoots.some((root) => {
-      const normalizedRoot = path.resolve(root);
-      return (
-        resolved === normalizedRoot ||
-        resolved.startsWith(`${normalizedRoot}${path.sep}`)
-      );
-    });
+    const allowed = this.scope.allowedWriteRoots.some((root) => isPathInside(root, resolved));
     if (!allowed) {
       throw new GuardedEnvError(
         `Write blocked outside declared repository boundaries: ${resolved}`,
@@ -82,11 +97,7 @@ export class GuardedEnv implements ExecutionEnv {
     }
 
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const rel = path.relative(
-      this.scope.allowedWriteRoots[0] ?? path.dirname(resolvedPath),
-      resolvedPath,
-    );
-    const safeRel = rel.startsWith("..") ? path.basename(resolvedPath) : rel;
+    const safeRel = backupRelativePath(this.scope.allowedWriteRoots, resolvedPath);
     const backupPath = path.join(this.scope.paths.backupsDir, stamp, safeRel);
 
     await fs.mkdir(path.dirname(backupPath), { recursive: true });

@@ -338,3 +338,48 @@ test("classifyShellCommand sees git global options before the subcommand (-C, -c
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("GuardedEnv containment: path.relative based, case-insensitive on win32, filesystem roots work (path.win32 on any OS)", async () => {
+  const { isPathInside } = await import("../packages/policy/src/index.ts");
+  const w = path.win32;
+  assert.equal(isPathInside("C:\\Work\\repo", "c:\\work\\REPO\\docs\\notes.md", w), true, "drive/case differences");
+  assert.equal(isPathInside("C:\\Work\\repo", "C:\\Work\\repo", w), true);
+  assert.equal(isPathInside("C:\\", "C:\\Work\\repo\\x.md", w), true, "drive root as an allowed root");
+  assert.equal(isPathInside("C:\\Work\\repo", "C:\\Work\\repo2\\x.md", w), false, "sibling prefix");
+  assert.equal(isPathInside("C:\\Work\\repo", "D:\\Work\\repo\\x.md", w), false, "other drive");
+  assert.equal(isPathInside("C:\\Work\\repo", "C:\\Work\\repo\\..\\x.md", w), false);
+  assert.equal(isPathInside("/", "/tmp/x", path.posix), true, "posix filesystem root");
+  assert.equal(isPathInside("/srv/Repo", "/srv/repo/x", path.posix), false, "posix stays case-sensitive");
+});
+
+test("GuardedEnv backups: the relative path comes from the containing root and is never absolute or ..-relative", async () => {
+  const { backupRelativePath } = await import("../packages/policy/src/index.ts");
+  const w = path.win32;
+  const roots = ["C:\\Work\\repo", "D:\\Models"];
+  assert.equal(backupRelativePath(roots, "D:\\Models\\sales\\model.tmdl", w), "sales\\model.tmdl", "second repo on another drive");
+  assert.equal(backupRelativePath(roots, "c:\\work\\repo\\docs\\notes.md", w), "docs\\notes.md");
+  assert.equal(backupRelativePath(roots, "C:\\Work\\repo\\..notes.md", w), "..notes.md", "a file named ..x is not outside");
+  const fallback = backupRelativePath(roots, "E:\\elsewhere\\x.md", w);
+  assert.equal(w.isAbsolute(fallback), false);
+  assert.ok(!fallback.includes(":") && !fallback.startsWith(".."), fallback);
+  assert.equal(backupRelativePath(["/srv/repo"], "/srv/repo/docs/a.md", path.posix), "docs/a.md");
+});
+
+test("GuardedEnv: an allowed root that is the filesystem root admits its children", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-fsroot-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const fsRoot = path.parse(tmpRoot).root;
+    const inner: ExecutionEnv = {
+      readFile: async () => "",
+      writeFile: async () => {},
+      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    };
+    const guarded = new GuardedEnv(inner, { ...scope, allowedWriteRoots: [fsRoot] });
+    const target = path.join(tmpRoot, "new-file.md");
+    const { resolved } = await guarded.guardWrite(target);
+    assert.equal(resolved, path.resolve(target));
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
