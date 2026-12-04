@@ -447,6 +447,7 @@ test("classifyShellCommand tokenises git invocations: quoted values, joined opti
       'git -c user.name="Jane Doe" push --force',
       'git --work-tree="/my repo" reset --hard',
       "git push origin +main",
+      "git push origin main",
       "git -c alias.ci=commit ci -m x",
       'git -c alias.pf="push --force" pf',
       "git -calias.st=status st",
@@ -467,7 +468,6 @@ test("classifyShellCommand tokenises git invocations: quoted values, joined opti
       "git -c color.ui=never diff",
       'git -C "/my repo" log --format="%an commit"',
       "git --exec-path",
-      "git push origin main",
     ]) {
       assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "read", cmd);
     }
@@ -763,6 +763,35 @@ test("a commit word without a git program is not a commit, and a production clas
     // A non-git `commit` flag no longer meets the staged-file probe at all.
     const noGit = await evaluate("az rest --method post https://example.invalid/dev/items?x=1 --commit", true, []);
     assert.equal(noGit.action, "require_approval", noGit.reason);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("git push is never a read: a plain push needs a person, a push to a production target meets the prod gate (N4-3)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-push-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope);
+    for (const cmd of ["git push origin main", "git -C . push origin main", "git push sub/../../outside.git main"]) {
+      assert.equal(cls(cmd).effectiveCapability, "destructive", cmd);
+    }
+    assert.equal(cls("git push Acme-Prod main").effectiveCapability, "prod_mutation");
+    assert.equal(cls("git push Acme-Prod main").environment, "production");
+
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string, isAtDeskSession: boolean) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p", isAtDeskSession }),
+      });
+    assert.equal((await evaluate("git push origin main", true)).action, "require_approval");
+    assert.equal((await evaluate("git push Acme-Prod main", true)).action, "require_prod_permit");
+    assert.equal((await evaluate("git push Acme-Prod main", false)).action, "deny");
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

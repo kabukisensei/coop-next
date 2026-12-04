@@ -57,7 +57,7 @@ const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-pars
 /**
  * Whether the words of a simple command are a read: a READ_PROGRAMS program, or
  * `git [-C <dir>] [-c color.*=<v>] <read subcommand> …` (no `--output`), `git branch` listing,
- * exactly `git push <remote> <branch>`, or a bare `git --exec-path`.
+ * or a bare `git --exec-path`. `git push` is never a read: it writes to a remote.
  */
 function isReadOnlyCommand(words: readonly string[]): boolean {
   const [program, ...args] = words;
@@ -66,7 +66,6 @@ function isReadOnlyCommand(words: readonly string[]): boolean {
   let i = 0;
   while (i + 1 < args.length && (args[i] === "-C" || (args[i] === "-c" && /^color\./i.test(args[i + 1]!)))) i += 2;
   const [sub, ...rest] = args.slice(i);
-  if (sub === "push") return rest.length === 2 && rest.every((w) => /^[A-Za-z0-9][\w./-]*$/.test(w));
   if (sub === "branch") return rest.every((w) => ["--list", "-a", "-r", "-v"].includes(w));
   return sub !== undefined && GIT_READ_SUBCOMMANDS.has(sub) && !rest.some((w) => w.startsWith("--output"));
 }
