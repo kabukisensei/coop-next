@@ -24,6 +24,7 @@ import {
   ApprovalLedger,
   CoopSessionRuntime,
   InMemoryWorkflow,
+  nestedCallBlock,
   openCoopHarness,
   type ModelCandidate,
 } from "../packages/runtime/src/index.ts";
@@ -637,6 +638,49 @@ test("GuardedDurableEnv: rename, flush, temp names and symlinked directories can
     assert.equal(written.ok, false);
     assert.equal(!written.ok && written.error.code, "permission_denied");
     assert.equal(await exists(path.join(outside, "planted.md")), false);
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("durable harness: only plain read tools are callable from other tools; nested mutating calls are denied", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f7-"));
+  const scope = makeScope(tmpRoot);
+  const { models, model } = makeFaux();
+  const coop = await openCoopHarness({
+    sessionId: "s_f7",
+    scope,
+    cwd: scope.allowedWriteRoots[0]!,
+    models,
+    model,
+    storage: "memory",
+  });
+  try {
+    const agent = await (await coop.root()).agent(coop.context);
+    const offered = agent.tools.map((t) => t.name);
+    const callable = agent.callable.map((t) => t.name);
+    // The model is still offered everything ...
+    for (const name of ["read", "write", "edit", "bash", "sqlsc_read", "sqlsc_mutate", "te_mutate"]) {
+      assert.ok(offered.includes(name), `model offered ${name}`);
+    }
+    // ... but executeTool() / code mode resolve only among plain reads.
+    for (const name of ["write", "edit", "bash", "sqlsc_mutate", "te_mutate", "pbi_report_mutate", "ask_user"]) {
+      assert.ok(!callable.includes(name), `${name} must not be callable by tools`);
+    }
+    for (const name of ["read", "sqlsc_read", "lineage_impact", "schema_compare"]) {
+      assert.ok(callable.includes(name), `${name} stays callable by tools`);
+    }
+
+    // The hook's own rule for a call with `parent` set.
+    const parent = { taskId: 1, callId: "call_1" };
+    assert.match(nestedCallBlock("write", coop.registry.get("write"), parent) ?? "", /\[coop-policy:deny\].*only be called by the model/);
+    assert.match(nestedCallBlock("bash", coop.registry.get("bash"), parent) ?? "", /only be called by the model/);
+    assert.match(nestedCallBlock("unknown_tool", undefined, parent) ?? "", /only be called by the model/);
+    assert.equal(nestedCallBlock("read", coop.registry.get("read"), parent), undefined);
+    assert.equal(nestedCallBlock("write", coop.registry.get("write"), undefined), undefined, "model calls pass to the kernel");
+    const opted = { name: "x", capability: "write_local" as const, replay: "unsafe" as const, callers: ["model", "tools"] as const };
+    assert.equal(nestedCallBlock("x", opted, parent), undefined, "a contract may allow tools as callers");
   } finally {
     await coop.close();
     await fs.rm(tmpRoot, { recursive: true, force: true });

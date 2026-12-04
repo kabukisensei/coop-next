@@ -55,6 +55,7 @@ import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { ResolvedScope } from "@coop/config";
 import {
+  allowedCallers,
   appendAuditEntry,
   CoopToolRegistry,
   GuardedEnv,
@@ -570,6 +571,20 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
   return out;
 }
 
+/**
+ * The policy hook's answer to a nested call (one a running tool made, `call.parent` set): a block
+ * reason unless the tool's contract lets tools call it. Model calls (`parent` unset) pass.
+ */
+export function nestedCallBlock(
+  toolName: string,
+  contract: CoopToolContract | undefined,
+  parent: { taskId: unknown; callId: string } | undefined,
+): string | undefined {
+  if (parent === undefined) return undefined;
+  if (contract && allowedCallers(contract).includes("tools")) return undefined;
+  return `[coop-policy:deny] Tool "${toolName}" may only be called by the model, not from another tool (parent call ${parent.callId}).`;
+}
+
 function resultText(result: unknown): string {
   if (typeof result === "string") return result;
   if (result === undefined) return "";
@@ -674,7 +689,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     for (const tool of coding.tools ?? []) {
       const contract = registry.get(tool.name);
       if (!contract || allCoopTools.some((t) => t.contract.name === tool.name)) continue;
-      durableTools.push({ ...tool, replay: contract.replay } as ToolRegistration);
+      durableTools.push({ ...tool, replay: contract.replay, callers: allowedCallers(contract) } as ToolRegistration);
     }
   }
   for (const tool of allCoopTools) {
@@ -685,6 +700,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
         description: `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
         parameters: tool.parameters ?? COOP_TOOL_PARAMETERS[contract.name] ?? NO_ARGS,
         replay: contract.replay,
+        callers: allowedCallers(contract),
         execute: async (args, api, ctx) => {
           if (!api.env) throw new Error("No execution environment for coop tool.");
           const result = await tool.execute(args as Record<string, unknown>, {
@@ -719,6 +735,27 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           // Judge the paths the tool will really open, and run the tool on exactly those.
           const args = normalizePathArgs(raw, cwd);
           const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
+          const nestedBlock = nestedCallBlock(call.name, registry.get(call.name), call.parent);
+          if (nestedBlock) {
+            const denied: PolicyDecision = {
+              action: "deny",
+              effectiveCapability: registry.get(call.name)?.capability ?? "destructive",
+              replay: "unsafe",
+              reason: nestedBlock,
+            };
+            decisions.set(call.id, denied);
+            await appendAuditEntry(scope.paths.auditLogPath, {
+              ts: new Date().toISOString(),
+              sessionId: opts.sessionId,
+              turnId: call.id,
+              tool: call.name,
+              capability: denied.effectiveCapability,
+              replay: denied.replay,
+              decision: "deny",
+              reason: nestedBlock,
+            });
+            return { block: nestedBlock };
+          }
           const decision = await kernel.evaluate(call.name, args, {
             sessionId: opts.sessionId,
             turnId: call.id,

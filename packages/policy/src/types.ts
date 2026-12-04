@@ -27,7 +27,12 @@ export interface CoopToolContract<TArgs = Record<string, unknown>> {
   classifyArgs?: (args: TArgs, scope: ResolvedScope) => ClassificationResult;
   /** Whether edits through this tool require a lineage_impact check on SQL/TMDL/DAX targets. */
   requiresLineageCheck?: boolean;
+  /** Who may call the tool; default from `allowedCallers()` (only plain reads are callable by tools). */
+  callers?: readonly ToolCaller[];
 }
+
+/** `model`: the model's own tool calls. `tools`: nested calls a running tool makes (e.g. code mode). */
+export type ToolCaller = "model" | "tools";
 
 export interface ProdPermit {
   target: string;

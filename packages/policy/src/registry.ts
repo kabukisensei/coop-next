@@ -1,4 +1,4 @@
-import type { CapabilityClass, CoopToolContract } from "./types.ts";
+import type { CapabilityClass, CoopToolContract, ToolCaller } from "./types.ts";
 
 export class ToolContractError extends Error {
   constructor(message: string) {
@@ -17,6 +17,17 @@ const CAPABILITY_RANK: Record<CapabilityClass, number> = {
 
 export function maxCapability(a: CapabilityClass, b: CapabilityClass): CapabilityClass {
   return CAPABILITY_RANK[a] >= CAPABILITY_RANK[b] ? a : b;
+}
+
+/**
+ * Who may call a tool. Unless the contract says otherwise, only a plain read (capability `read`,
+ * replay `safe`, no classifier that could escalate it) may be called by other tools; everything
+ * else is model-only, so a script or tool cannot reach a mutating tool behind the model's back.
+ */
+export function allowedCallers(contract: CoopToolContract<any>): readonly ToolCaller[] {
+  if (contract.callers) return contract.callers;
+  const plainRead = contract.capability === "read" && contract.replay === "safe" && !contract.classifyArgs;
+  return plainRead ? ["model", "tools"] : ["model"];
 }
 
 export class CoopToolRegistry {
