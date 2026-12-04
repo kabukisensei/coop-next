@@ -454,3 +454,40 @@ test("durable harness: no extension selection can leave the coop tools callable 
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("durable harness: git -C . commit with a .sql file staged is denied like a plain git commit", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-git-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await makeGitRepo(repoRoot);
+  git(repoRoot, "add", "sql/silver/orders.sql", "docs/readme.md");
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({
+    sessionId: "s_git",
+    scope,
+    cwd: repoRoot,
+    models,
+    model,
+    storage: "memory",
+    probes: {
+      getStagedFiles: async () =>
+        git(repoRoot, "diff", "--cached", "--name-only")
+          .split(/\r?\n/)
+          .filter(Boolean),
+    },
+  });
+  try {
+    for (const command of ['git -C . commit -q -m "docs"', 'git -c user.name=x commit -q -m "docs"']) {
+      const seen: ToolResultMessage[] = [];
+      scriptOneCall(faux, "bash", { command }, seen);
+      await coop.prompt(command);
+      assert.equal(seen[0]?.isError, true, `${command}: ${textOf(seen[0])}`);
+      assert.match(textOf(seen[0]), /\[coop-policy:deny\].*Never commit source.*orders\.sql/, command);
+      assert.throws(() => git(repoRoot, "rev-parse", "--verify", "-q", "HEAD"), `${command}: no commit may exist`);
+    }
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -311,3 +311,30 @@ test("CoopToolRegistry rejects replay: safe on a tool whose classifyArgs can esc
     ToolContractError,
   );
 });
+
+test("classifyShellCommand sees git global options before the subcommand (-C, -c, --git-dir, --work-tree, -P)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-git-opts-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    for (const cmd of [
+      "git commit -m x",
+      "git -C . commit -m x",
+      'git -C "my repo" commit -m x',
+      "git -c user.name=x commit -m x",
+      "git --git-dir .git --work-tree . commit -m x",
+      "git --work-tree=. commit -m x",
+      "git -P commit -m x",
+    ]) {
+      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "write_local", cmd);
+    }
+    for (const cmd of ["git -C . push --force", "git -c core.x=1 reset --hard", "git --no-pager clean -fd"]) {
+      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "destructive", cmd);
+    }
+    // Options are not subcommands: these stay reads.
+    for (const cmd of ["git -C . status", "git log --grep commit", "git -c color.ui=never diff"]) {
+      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "read", cmd);
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

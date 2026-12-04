@@ -17,11 +17,29 @@ const SECRET_PATTERNS: RegExp[] = [
 /** Source file extensions that require lineage check before edit and cannot be committed. */
 const LINEAGE_EXTENSIONS = new Set([".sql", ".tmdl", ".dax", ".bim"]);
 
+/**
+ * `git` followed by any global options before the subcommand: `-C <dir>`, `-c k=v`,
+ * `--git-dir <d>` / `--git-dir=<d>`, `--work-tree`, `-P`, `--no-pager`, … A value may be quoted.
+ * Without this, `git -C . commit` would not be recognised as a commit.
+ */
+const GIT_OPT_VALUE = String.raw`(?:"[^"]*"|'[^']*'|\S+)`;
+const GIT_PREFIX = String.raw`\bgit(?:\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--exec-path)\s+${GIT_OPT_VALUE}|-\S+))*\s+`;
+
+/** Regex for `git [global options] <subcommand><rest>`. */
+export function gitSubcommandRe(subcommand: string, rest = ""): RegExp {
+  return new RegExp(`${GIT_PREFIX}${subcommand}\\b${rest}`, "i");
+}
+
+/** Whether `command` runs `git commit` (with or without global options before `commit`). */
+export function isGitCommitCommand(command: string): boolean {
+  return gitSubcommandRe("commit").test(command);
+}
+
 const DESTRUCTIVE_SHELL_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b/i, label: "rm -rf" },
-  { re: /\bgit\s+push\b[^\n]*(--force\b|-f\b|--force-with-lease\b)/i, label: "git push --force" },
-  { re: /\bgit\s+reset\s+--hard\b/i, label: "git reset --hard" },
-  { re: /\bgit\s+clean\s+-[a-zA-Z]*f/i, label: "git clean -f" },
+  { re: gitSubcommandRe("push", String.raw`[^\n]*(--force\b|-f\b|--force-with-lease\b)`), label: "git push --force" },
+  { re: gitSubcommandRe("reset", String.raw`\s+--hard\b`), label: "git reset --hard" },
+  { re: gitSubcommandRe("clean", String.raw`\s+-[a-zA-Z]*f`), label: "git clean -f" },
   { re: /\b(DROP|TRUNCATE)\s+(TABLE|VIEW|DATABASE|SCHEMA|PROCEDURE|FUNCTION)\b/i, label: "SQL DROP/TRUNCATE" },
 ];
 
@@ -196,7 +214,7 @@ export function classifyShellCommand(
     };
   }
 
-  if (/\bgit\s+commit\b/i.test(command)) {
+  if (isGitCommitCommand(command)) {
     return {
       effectiveCapability: "write_local",
       reason: "git commit requires staged-file allowlist verification.",

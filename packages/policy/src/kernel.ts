@@ -2,6 +2,7 @@ import { appendAuditEntry } from "./audit.ts";
 import {
   classifyShellCommand,
   isCommittableDocPath,
+  isGitCommitCommand,
   isSecretFile,
   matchesProductionTarget,
   requiresLineageTarget,
@@ -106,7 +107,7 @@ export class PolicyKernel {
         }
 
         // Special probe: git commit staged-file allowlist
-        if (/\bgit\s+commit\b/i.test(args.command)) {
+        if (isGitCommitCommand(args.command)) {
           const staged = ctx.probes?.getStagedFiles ? await ctx.probes.getStagedFiles() : null;
           if (!staged || staged.length === 0) {
             return await this.finalize(toolName, ctx, {
