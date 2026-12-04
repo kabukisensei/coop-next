@@ -21,6 +21,7 @@ import {
 import { resolveScope } from "../packages/config/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
 import {
+  ApprovalLedger,
   CoopSessionRuntime,
   InMemoryWorkflow,
   openCoopHarness,
@@ -490,4 +491,94 @@ test("durable harness: git -C . commit with a .sql file staged is denied like a 
     await coop.close();
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("durable harness: an approval grant is one-shot, exact-args only, and audited as approved", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f5-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await fs.mkdir(path.join(repoRoot, "scratch-a"), { recursive: true });
+  await fs.mkdir(path.join(repoRoot, "scratch-b"), { recursive: true });
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_f5", scope, cwd: repoRoot, models, model, storage: "memory" });
+  const rmA = { command: "rm -rf scratch-a" };
+  const rmB = { command: "rm -rf scratch-b" };
+  const run = async (args: { command: string }) => {
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(faux, "bash", args, seen);
+    await coop.prompt(args.command);
+    return seen[0];
+  };
+  try {
+    coop.approvals.grant("bash", rmA);
+
+    // A grant for other arguments does not cover this call.
+    const mismatched = await run(rmB);
+    assert.equal(mismatched?.isError, true);
+    assert.match(textOf(mismatched), /\[coop-policy:require_approval\]/);
+    assert.equal(await exists(path.join(repoRoot, "scratch-b")), true);
+
+    // The exact call runs once ...
+    const first = await run(rmA);
+    assert.equal(first?.isError, false, textOf(first));
+    assert.equal(await exists(path.join(repoRoot, "scratch-a")), false);
+    // ... and the grant is used up.
+    await fs.mkdir(path.join(repoRoot, "scratch-a"));
+    const second = await run(rmA);
+    assert.equal(second?.isError, true, textOf(second));
+    assert.match(textOf(second), /\[coop-policy:require_approval\]/);
+    assert.equal(await exists(path.join(repoRoot, "scratch-a")), true);
+
+    // The audit log and the host's decisions record that a person approved the call that ran.
+    const audit = (await fs.readFile(scope.paths.auditLogPath, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(audit.filter((e) => e.tool === "bash" && e.decision === "approved").length, 1);
+    const approvedDecisions = [...coop.decisions.values()].filter((d) => /Approved by a person/.test(d.reason));
+    assert.equal(approvedDecisions.length, 1);
+    assert.equal(approvedDecisions[0]!.action, "allow");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("ApprovalLedger: grants expire, bind to conversation and cwd, never serve nested calls, and can be revoked", () => {
+  let now = 1_000_000;
+  const cwd = path.resolve(os.tmpdir(), "coop-ledger-repo");
+  const ledger = new ApprovalLedger({ defaultCwd: cwd, now: () => now });
+  const args = { command: "rm -rf build" };
+  const rootCall = { conversationId: 1, cwd, isRoot: true, nested: false };
+
+  // TTL: 15 minutes by default.
+  ledger.grant("bash", args);
+  now += 15 * 60_000 + 1;
+  assert.equal(ledger.consume("bash", args, rootCall), false, "expired grant");
+
+  // Scope: another conversation, another cwd, or a nested call cannot use a root grant.
+  ledger.grant("bash", args);
+  assert.equal(ledger.consume("bash", args, { ...rootCall, conversationId: 7, isRoot: false }), false);
+  assert.equal(ledger.consume("bash", args, { ...rootCall, cwd: path.join(cwd, "other") }), false);
+  assert.equal(ledger.consume("bash", args, { ...rootCall, nested: true }), false);
+  assert.equal(ledger.consume("bash", args, rootCall), true);
+  assert.equal(ledger.consume("bash", args, rootCall), false, "one-shot");
+
+  // A grant for a child conversation is usable there only.
+  ledger.grant("bash", args, { conversationId: 7 });
+  assert.equal(ledger.consume("bash", args, rootCall), false);
+  assert.equal(ledger.consume("bash", args, { ...rootCall, conversationId: 7, isRoot: false }), true);
+
+  // revoke() and clear().
+  ledger.grant("bash", args);
+  ledger.revoke("bash", args);
+  assert.equal(ledger.consume("bash", args, rootCall), false);
+  ledger.grant("bash", args);
+  ledger.grant("read", { path: "x" });
+  ledger.clear();
+  assert.equal(ledger.consume("bash", args, rootCall), false);
+  assert.equal(ledger.consume("read", { path: "x" }, rootCall), false);
+
+  // Canonical arguments: [undefined] is not [].
+  ledger.grant("t", { list: [undefined] });
+  assert.equal(ledger.consume("t", { list: [] }, rootCall), false);
+  assert.equal(ledger.consume("t", { list: [null] }, rootCall), true);
 });

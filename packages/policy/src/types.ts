@@ -81,7 +81,8 @@ export interface AuditEntry {
   tool: string;
   capability: CapabilityClass;
   replay: ReplayPolicy;
-  decision: PolicyAction;
+  /** `approved`: a person's one-shot grant let a `require_approval` call run. */
+  decision: PolicyAction | "approved";
   reason: string;
   planId?: string;
   environment?: "nonprod" | "production";

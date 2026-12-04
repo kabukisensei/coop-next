@@ -21,6 +21,7 @@ import {
   Harness,
   hook,
   MemoryStorage,
+  ROOT_CONVERSATION_ID,
   ToolTask,
   type Conversation,
   type JsonObject,
@@ -54,6 +55,7 @@ import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { ResolvedScope } from "@coop/config";
 import {
+  appendAuditEntry,
   CoopToolRegistry,
   GuardedEnv,
   GuardedEnvError,
@@ -126,7 +128,8 @@ export class InMemoryWorkflow implements CoopWorkflowSource {
 // ---------------------------------------------------------------------------------------------
 
 function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  // JSON.stringify writes `null` for undefined array elements; so does this (else `[undefined]` == `[]`).
+  if (Array.isArray(value)) return `[${value.map((v) => (v === undefined ? "null" : stableJson(v))).join(",")}]`;
   if (value && typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>)
       .filter(([, v]) => v !== undefined)
@@ -136,30 +139,97 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/** Where a grant applies. `conversationId` unset: the root conversation. `cwd` unset: the ledger's default. */
+export interface ApprovalScope {
+  /** A pi-durable conversation ID (`Conversation.id`). */
+  conversationId?: number;
+  cwd?: string;
+}
+
+export interface ApprovalLedgerOptions {
+  /** Working directory grants bind to when none is given. */
+  defaultCwd: string;
+  /** How long an unused grant stays valid. Default 15 minutes. */
+  ttlMs?: number;
+  /** Clock, injectable for tests. Default `Date.now`. */
+  now?: () => number;
+}
+
+const ROOT_CONVERSATION = "\u0000root";
+const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
+
 /**
- * Approvals a person granted for one exact call (tool name + arguments). Each grant is consumed by
- * the first matching call. Production permits are never satisfied by a grant: the kernel only
- * downgrades `require_prod_permit` to `require_approval` once a valid permit is in workflow state.
+ * Approvals a person granted for one exact call: conversation + cwd + tool name + arguments. Each
+ * grant is consumed by the first matching call, expires after a TTL, and can be revoked. Nested
+ * calls (a tool calling a tool) never consume a grant. Production permits are never satisfied by a
+ * grant: the kernel only downgrades `require_prod_permit` to `require_approval` once a valid permit
+ * is in workflow state.
  */
 export class ApprovalLedger {
-  private readonly grants = new Map<string, number>();
+  /** key -> expiry times (ms) of the unused grants for that exact call. */
+  private readonly grants = new Map<string, number[]>();
+  private readonly defaultCwd: string;
+  private readonly ttlMs: number;
+  private readonly now: () => number;
 
-  private key(toolName: string, args: Record<string, unknown>): string {
-    return `${toolName}\u0000${stableJson(args)}`;
+  constructor(options: ApprovalLedgerOptions) {
+    this.defaultCwd = path.resolve(options.defaultCwd);
+    this.ttlMs = options.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
+    this.now = options.now ?? Date.now;
   }
 
-  grant(toolName: string, args: Record<string, unknown>): void {
-    const k = this.key(toolName, args);
-    this.grants.set(k, (this.grants.get(k) ?? 0) + 1);
+  private key(
+    toolName: string,
+    args: Record<string, unknown>,
+    conversation: number | typeof ROOT_CONVERSATION,
+    cwd: string | undefined,
+  ): string {
+    const dir = path.resolve(cwd ?? this.defaultCwd);
+    return [String(conversation), process.platform === "win32" ? dir.toLowerCase() : dir, toolName, stableJson(args)].join(
+      "\u0000",
+    );
   }
 
-  consume(toolName: string, args: Record<string, unknown>): boolean {
-    const k = this.key(toolName, args);
-    const n = this.grants.get(k) ?? 0;
-    if (n <= 0) return false;
-    if (n === 1) this.grants.delete(k);
-    else this.grants.set(k, n - 1);
-    return true;
+  grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
+    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION, scope.cwd);
+    this.grants.set(k, [...(this.grants.get(k) ?? []), this.now() + this.ttlMs]);
+  }
+
+  /** Withdraws every unused grant for this exact call. */
+  revoke(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
+    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION, scope.cwd));
+  }
+
+  /** Withdraws every unused grant. */
+  clear(): void {
+    this.grants.clear();
+  }
+
+  /**
+   * Uses up one live grant for this exact call, if there is one. `isRoot` lets a call in the root
+   * conversation use grants given without a `conversationId`. A `nested` call never consumes.
+   */
+  consume(
+    toolName: string,
+    args: Record<string, unknown>,
+    call: { conversationId: number; cwd: string; isRoot: boolean; nested: boolean },
+  ): boolean {
+    if (call.nested) return false;
+    const keys = [this.key(toolName, args, call.conversationId, call.cwd)];
+    if (call.isRoot) keys.push(this.key(toolName, args, ROOT_CONVERSATION, call.cwd));
+    const now = this.now();
+    for (const k of keys) {
+      const live = (this.grants.get(k) ?? []).filter((expiresAt) => expiresAt > now);
+      if (live.length === 0) {
+        this.grants.delete(k);
+        continue;
+      }
+      live.shift();
+      if (live.length === 0) this.grants.delete(k);
+      else this.grants.set(k, live);
+      return true;
+    }
+    return false;
   }
 }
 
@@ -515,6 +585,8 @@ export interface OpenCoopHarnessOptions {
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
   requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
+  /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
+  approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
   onReport?: (report: Report) => void;
 }
@@ -556,7 +628,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   for (const tool of allCoopTools) registry.register(tool.contract);
   const kernel = new PolicyKernel(registry);
   const workflow = opts.workflow ?? new InMemoryWorkflow(opts.isAtDeskSession ?? true);
-  const approvals = new ApprovalLedger();
+  const approvals = opts.approvals ?? new ApprovalLedger({ defaultCwd: opts.cwd });
   const decisions = new Map<string, PolicyDecision>();
 
   // --- data plane ---------------------------------------------------------------------------
@@ -634,7 +706,34 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           });
           decisions.set(call.id, decision);
           if (decision.action === "allow") return rewritten;
-          if (decision.action === "require_approval" && approvals.consume(call.name, raw)) {
+          if (
+            decision.action === "require_approval" &&
+            approvals.consume(call.name, raw, {
+              conversationId: api.conversationId,
+              cwd,
+              isRoot: api.conversationId === ROOT_CONVERSATION_ID,
+              nested: call.parent !== undefined,
+            })
+          ) {
+            const approved: PolicyDecision = {
+              ...decision,
+              action: "allow",
+              reason: `Approved by a person (one-shot grant): ${decision.reason}`,
+            };
+            decisions.set(call.id, approved);
+            await appendAuditEntry(scope.paths.auditLogPath, {
+              ts: new Date().toISOString(),
+              sessionId: opts.sessionId,
+              turnId: call.id,
+              tool: call.name,
+              capability: decision.effectiveCapability,
+              replay: decision.replay,
+              decision: "approved",
+              reason: approved.reason,
+              ...(workflow.get().approvedPlanId ? { planId: workflow.get().approvedPlanId! } : {}),
+              ...(decision.environment ? { environment: decision.environment } : {}),
+              ...(decision.targets ? { targets: decision.targets } : {}),
+            });
             return rewritten;
           }
           const suffix =
