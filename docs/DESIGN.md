@@ -136,6 +136,20 @@ Wraps `pi-durable`'s `ExecutionEnv` before passing it to `Harness.open()`:
 - **Repository boundary:** Denies writes to paths outside the repositories declared in `.coop/project.yml` (except the client's own drafts/docs directories).
 - **Launch-time credential injection:** Acquires Azure CLI (`az account get-access-token`) bearer tokens on demand into the specific child process `env` or Streamable HTTP header for Fabric/Power BI calls; strips tokens from generic `bash` environments and never persists them to disk or `argv`.
 
+### 4.4 Known limits (Slice 1)
+
+The Slice 1 kernel and `GuardedEnv` stop a model that follows its tools. They are not a sandbox. Known gaps, kept on purpose or deferred:
+
+- **TOCTOU between `guardWrite` and the write.** The jail resolves real paths, then the env opens the lexical path. A symlink swapped in between by another process is not caught. Closing it needs handle-based (`O_NOFOLLOW`) writes in the env.
+- **`getStagedFiles` probes only the default repository.** A commit pointed elsewhere (`git -C <dir>`, `--git-dir`, `GIT_DIR=`) is recognised as a commit, but the staged-file allowlist is read from the host's repository. `git commit -a` / `git commit <pathspec>` can also commit files that are not staged; the docs-only approval shows the person the exact command.
+- **`bash` is not sandboxed.** The shell classifier is an allowlist over plain words: only one simple command of plain words whose program is a known read is `read`, and everything else needs a person. It is a guard against mistakes, not a boundary against a determined model.
+- **Shell file readers can read secrets by a non-literal name.** `cat`, `head`, `tail`, `wc` and `grep` with a literal secret name (`.env`, `id_rsa`, `*.pem`, …) need approval, but a glob, `grep -r`, or a symlink to a secret is not seen.
+- **Repository config is trusted.** Allowlisted git reads in the current directory honour a persistent `diff.external`, `core.pager` or textconv driver already in `.git/config`.
+- **Backups `lstat` the target.** A write through an in-repo symlink backs up the link, not the file it points to.
+- **macOS `/var` lineage spelling fails closed.** Editing a source file through a file symlink in a `/var/…` temp directory needs lineage recorded under the `/private/var/…` spelling. Real repositories under `/Users` are unaffected.
+- **Windows and macOS CI were unverified at the time of writing.** Win32 path logic is unit-tested with `path.win32` on Linux; symlink tests skip visibly where the OS refuses links.
+- **The read allowlist will widen.** It is deliberately short (`cat`, `echo`, `grep`, `head`, `ls`, `pwd`, `tail`, `wc`, `which`, and a few `git` reads). We expect to add programs as we learn which read-only commands people actually run, each only after checking that no option of it runs a program, writes a file, or reaches the network.
+
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 
 ### 5.1 Tool Inventory & Safety Mapping
