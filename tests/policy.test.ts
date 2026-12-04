@@ -999,3 +999,12 @@ test("a Power BI Desktop with unsaved changes never relaxes a production reload 
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("a file: URL word in a shell read is decoded the same way on every OS and fails closed when malformed (Windows CI)", () => {
+  const cls = (command: string) => classifyShellCommand(command, makeTempScope(os.tmpdir())).effectiveCapability;
+  for (const word of ["file:///repo/%2eenv", "file:///C:/repo/%2eenv", "file://localhost/repo/%2Eenv", "file:///repo/.env?x=1"]) {
+    assert.notEqual(cls(`cat ${word}`), "read", word);
+  }
+  assert.notEqual(cls("cat file:///repo/%zz"), "read", "a malformed escape is not provably harmless");
+  assert.equal(cls("cat file:///repo/readme.md"), "read");
+});

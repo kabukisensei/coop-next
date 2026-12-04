@@ -1,5 +1,4 @@
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ResolvedScope } from "@coop/config";
 import type { ClassificationResult } from "./types.ts";
 
@@ -183,6 +182,20 @@ export function requiresLineageTarget(filePath: string, p: path.PlatformPath = p
 }
 
 /**
+ * The path of a `file:` URL, decoded the same way on every OS. `url.fileURLToPath` is not used: on
+ * Windows it throws for a URL without a drive letter (`file:///repo/%2eenv`), which would leave the
+ * word looking harmless. Undefined when a percent escape is malformed.
+ */
+function decodeFileUrlPath(url: string): string | undefined {
+  const rest = url.replace(/^file:/i, "").replace(/^\/\/[^/]*/, "");
+  try {
+    return decodeURIComponent(rest.split(/[?#]/)[0] ?? "");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The first word of a simple command that names a secret file, judged like the file tools' path
  * argument: as written, without a leading `@`, decoded from a `file:` URL, and also the value after
  * `=` (`--file=.env`), after a short option (`-f.env`) or after a `:` (`git show HEAD:.env`). Only literal names are seen: globs,
@@ -196,11 +209,10 @@ function secretWord(words: readonly string[]): string | undefined {
     if (w.includes(":")) names.push(w.slice(w.lastIndexOf(":") + 1));
     for (const n of [...names]) {
       if (/^file:/i.test(n)) {
-        try {
-          names.push(fileURLToPath(n));
-        } catch {
-          // A malformed URL stays an ordinary word.
-        }
+        const decoded = decodeFileUrlPath(n);
+        // A `file:` word that cannot be decoded is not provably harmless: treat it as naming a secret.
+        if (decoded === undefined) return true;
+        names.push(decoded);
       }
     }
     return names.some((n) => isSecretFile(n));
