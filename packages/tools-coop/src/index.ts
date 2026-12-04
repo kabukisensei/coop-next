@@ -4,11 +4,16 @@ import { createDataDocTool, createLineageImpactTool } from "./data-doc.ts";
 import { createPbiReportMutateTool, createPbiReportReadTool } from "./powerbi-report-author.ts";
 import { createSchemaCompareTool } from "./schema-compare.ts";
 import { createSqlscMutateTool, createSqlscReadTool } from "./sql-source-control.ts";
-import { createTabularEditorBpaTool, createTabularEditorMutateTool } from "./tabular-editor.ts";
+import {
+  createTabularEditorBpaTool,
+  createTabularEditorMutateTool,
+  type TabularEditorToolOptions,
+} from "./tabular-editor.ts";
 import type { RegisteredCoopTool } from "./types.ts";
 import { createWebFetchTool } from "./web-fetch.ts";
 
 export * from "./types.ts";
+export * from "./validate.ts";
 export * from "./subprocess.ts";
 export * from "./data-doc.ts";
 export * from "./sql-source-control.ts";
@@ -26,6 +31,7 @@ export * from "./research-guidance.ts";
  */
 export function registerAllCoopCliTools(
   registry: CoopToolRegistry,
+  options: { tabularEditor?: TabularEditorToolOptions } = {},
 ): Map<string, RegisteredCoopTool<any, any>> {
   const tools: RegisteredCoopTool<any, any>[] = [
     createDataDocTool(),
@@ -33,8 +39,8 @@ export function registerAllCoopCliTools(
     createSqlscReadTool(),
     createSqlscMutateTool(),
     createSchemaCompareTool(),
-    createTabularEditorBpaTool(),
-    createTabularEditorMutateTool(),
+    createTabularEditorBpaTool(options.tabularEditor),
+    createTabularEditorMutateTool(options.tabularEditor),
     createPbiReportReadTool(),
     createPbiReportMutateTool(),
     createWebFetchTool(),

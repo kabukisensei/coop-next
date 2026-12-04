@@ -1,23 +1,29 @@
 import { runCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
+import { cliArg, oneOf, optCliArg } from "./validate.ts";
+
+export const PBI_REPORT_READ_SUBCOMMANDS = ["doctor", "catalog", "validate", "preview-status"] as const;
+export const PBI_REPORT_MUTATE_SUBCOMMANDS = [
+  "scaffold",
+  "formatting",
+  "expr",
+  "theme",
+  "text",
+  "pack",
+  "unpack",
+  "preview",
+] as const;
+export const PBI_REPORT_HOSTS = ["desktop", "service"] as const;
 
 export interface PbiReportReadArgs {
-  subcommand: "doctor" | "catalog" | "validate" | "preview-status";
+  subcommand: (typeof PBI_REPORT_READ_SUBCOMMANDS)[number];
   reportPath?: string;
 }
 
 export interface PbiReportMutateArgs {
-  subcommand:
-    | "scaffold"
-    | "formatting"
-    | "expr"
-    | "theme"
-    | "text"
-    | "pack"
-    | "unpack"
-    | "preview";
+  subcommand: (typeof PBI_REPORT_MUTATE_SUBCOMMANDS)[number];
   reportPath: string;
-  host?: "desktop" | "service";
+  host?: (typeof PBI_REPORT_HOSTS)[number];
   extraArgs?: string[];
 }
 
@@ -33,8 +39,9 @@ export function createPbiReportReadTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs: string[] = [args.subcommand];
-      if (args.reportPath) cliArgs.push(args.reportPath);
+      const cliArgs: string[] = [oneOf(args.subcommand, PBI_REPORT_READ_SUBCOMMANDS, "subcommand")];
+      const reportPath = optCliArg(args.reportPath, "reportPath");
+      if (reportPath) cliArgs.push(reportPath);
       const { stdout } = await runCli(ctx.env, "powerbi-report-author", cliArgs, ctx.cwd);
       return { stdout };
     },
@@ -67,9 +74,17 @@ export function createPbiReportMutateTool(): RegisteredCoopTool<
       },
     },
     async execute(args, ctx) {
-      const cliArgs = [args.subcommand, args.reportPath];
-      if (args.host) cliArgs.push("--host", args.host);
-      if (args.extraArgs?.length) cliArgs.push(...args.extraArgs);
+      const cliArgs: string[] = [
+        oneOf(args.subcommand, PBI_REPORT_MUTATE_SUBCOMMANDS, "subcommand"),
+        cliArg(args.reportPath, "reportPath"),
+      ];
+      if (args.host !== undefined) cliArgs.push("--host", oneOf(args.host, PBI_REPORT_HOSTS, "host"));
+      if (args.extraArgs !== undefined) {
+        if (!Array.isArray(args.extraArgs) || args.extraArgs.some((a) => typeof a !== "string")) {
+          throw new TypeError("extraArgs must be an array of strings.");
+        }
+        cliArgs.push(...args.extraArgs);
+      }
       const { stdout } = await runCli(ctx.env, "powerbi-report-author", cliArgs, ctx.cwd);
       return { stdout };
     },

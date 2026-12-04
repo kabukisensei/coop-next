@@ -327,3 +327,55 @@ test("durable harness: SIGKILL mid-call, reopen: replay-safe tool reruns, replay
     await fs.rm(workDir, { recursive: true, force: true });
   }
 });
+
+/** Puts a fake `sqlsc` on PATH that logs its argv to `logFile` and prints `{}`. */
+async function fakeSqlscOnPath(binDir: string, logFile: string): Promise<() => void> {
+  await fs.mkdir(binDir, { recursive: true });
+  const script = path.join(binDir, "sqlsc");
+  const logPosix = logFile.replace(/\\/g, "/");
+  await fs.writeFile(script, `#!/bin/sh\necho "$@" >> "${logPosix}"\necho '{}'\n`, "utf8");
+  await fs.chmod(script, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${before ?? ""}`;
+  return () => {
+    process.env.PATH = before;
+  };
+}
+
+test("durable harness: sqlsc_read with a subcommand outside its allowlist is an error result and nothing executes", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f1-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await fs.mkdir(repoRoot, { recursive: true });
+  const log = path.join(tmpRoot, "sqlsc.log");
+  const restorePath = await fakeSqlscOnPath(path.join(tmpRoot, "bin"), log);
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_f1", scope, cwd: repoRoot, models, model, storage: "memory" });
+  try {
+    // Control: an allowed read subcommand reaches the (fake) CLI, so the log is a working recorder.
+    const seenOk: ToolResultMessage[] = [];
+    scriptOneCall(faux, "sqlsc_read", { subcommand: "status" }, seenOk);
+    await coop.prompt("status please");
+    assert.equal(seenOk[0]?.isError, false, textOf(seenOk[0]));
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "status --json");
+
+    // The model tries to smuggle a mutation through the read tool.
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(faux, "sqlsc_read", { subcommand: "deploy", target: "Acme-Prod" }, seen);
+    await coop.prompt("deploy it");
+    assert.equal(seen[0]?.isError, true, textOf(seen[0]));
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "status --json", "deploy must never reach sqlsc");
+
+    // te_bpa_check no longer takes a model-supplied binary.
+    const seenTe: ToolResultMessage[] = [];
+    scriptOneCall(faux, "te_bpa_check", { modelPath: "m.tmdl", executablePath: "sqlsc" }, seenTe);
+    await coop.prompt("bpa");
+    assert.equal(seenTe[0]?.isError, true, textOf(seenTe[0]));
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "status --json", "executablePath must not pick the binary");
+  } finally {
+    restorePath();
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

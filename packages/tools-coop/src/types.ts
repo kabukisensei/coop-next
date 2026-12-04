@@ -40,5 +40,7 @@ export interface RegisteredCoopTool<
   TResult = unknown,
 > {
   contract: CoopToolContract<TArgs>;
+  /** JSON Schema of the model-facing arguments, for tools the runtime has no schema for. */
+  parameters?: object;
   execute: (args: TArgs, ctx: ToolExecContext) => Promise<TResult>;
 }

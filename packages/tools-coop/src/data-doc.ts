@@ -2,9 +2,17 @@ import path from "node:path";
 import type { ExecutionEnv } from "@coop/policy";
 import { runCli, runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
+import { cliArg, dirWithinRoots, oneOf, optCliArg } from "./validate.ts";
+
+/**
+ * Subcommands the read-only `data_doc` tool runs. `build` writes the docs tree, so it is not one of
+ * them; `lineage_impact` refreshes docs itself, into an output directory inside the repository.
+ */
+export const DATA_DOC_READ_SUBCOMMANDS = ["scan", "check", "lineage", "impact"] as const;
+export const LINEAGE_DIRECTIONS = ["downstream", "upstream", "both"] as const;
 
 export interface DataDocArgs {
-  subcommand: "scan" | "build" | "check" | "lineage" | "impact";
+  subcommand: (typeof DATA_DOC_READ_SUBCOMMANDS)[number];
   target?: string;
   outputDir?: string;
 }
@@ -124,9 +132,12 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs: string[] = [args.subcommand];
-      if (args.target) cliArgs.push(args.target);
-      if (args.outputDir) cliArgs.push("--output", args.outputDir);
+      const cliArgs: string[] = [oneOf(args.subcommand, DATA_DOC_READ_SUBCOMMANDS, "subcommand")];
+      const target = optCliArg(args.target, "target");
+      if (target) cliArgs.push(target);
+      if (args.outputDir !== undefined) {
+        cliArgs.push("--output", dirWithinRoots(args.outputDir, ctx.cwd, ctx.scope.allowedWriteRoots, "outputDir"));
+      }
       const { stdout } = await runCli(ctx.env, "coop-data-doc", cliArgs, ctx.cwd);
       return { stdout };
     },
@@ -149,9 +160,19 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      const direction = args.direction ?? "downstream";
+      const object = cliArg(args.object, "object");
+      const direction = args.direction === undefined ? "downstream" : oneOf(args.direction, LINEAGE_DIRECTIONS, "direction");
       const maxDepth = args.maxDepth ?? 6;
-      const outputDir = args.outputDir ?? path.join(ctx.cwd, "docs", "data-doc");
+      if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 50) {
+        throw new TypeError("maxDepth must be an integer from 1 to 50.");
+      }
+      // Docs may be rebuilt into outputDir (autoRefresh), so it must be inside the repository.
+      const outputDir = dirWithinRoots(
+        args.outputDir ?? path.join(ctx.cwd, "docs", "data-doc"),
+        ctx.cwd,
+        ctx.scope.allowedWriteRoots,
+        "outputDir",
+      );
 
       const staleness = await checkDataDocStaleness(ctx.env, ctx.cwd, outputDir);
       let refreshed = false;
@@ -167,7 +188,7 @@ export function createLineageImpactTool(): RegisteredCoopTool<
         "coop-data-doc",
         [
           "impact",
-          args.object,
+          object,
           "--direction",
           direction,
           "--max-depth",
@@ -195,10 +216,10 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       }
 
       // Notify workflow state so PolicyKernel unlocks PLAN approval for this target
-      ctx.onLineageVerified?.(args.object);
+      ctx.onLineageVerified?.(object);
 
       return {
-        object: args.object,
+        object,
         direction,
         refreshed,
         staleness,

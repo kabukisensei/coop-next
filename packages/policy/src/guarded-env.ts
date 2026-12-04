@@ -10,6 +10,22 @@ export class GuardedEnvError extends Error {
   }
 }
 
+/**
+ * Whether `target` is `root` or inside it. Uses `relative()` rather than a string prefix, so a
+ * filesystem root (`/`, `C:\`) works, and compares case-insensitively for win32 paths.
+ * `p` is injectable so win32 behaviour is testable on any OS.
+ */
+export function isPathInside(root: string, target: string, p: path.PlatformPath = path): boolean {
+  let r = p.resolve(root);
+  let t = p.resolve(target);
+  if (p.sep === "\\") {
+    r = r.toLowerCase();
+    t = t.toLowerCase();
+  }
+  const rel = p.relative(r, t);
+  return rel === "" || (!p.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${p.sep}`));
+}
+
 const SENSITIVE_ENV_KEY = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|COOKIE|BEARER)/i;
 
 /** Drops credential-looking variables from a subprocess environment. */

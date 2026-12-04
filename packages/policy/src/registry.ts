@@ -32,6 +32,12 @@ export class CoopToolRegistry {
         `Tool "${contract.name}" has capability "${contract.capability}" and MUST declare replay: "unsafe".`,
       );
     }
+    // classifyArgs can escalate a call above "read", so such a tool is never replay-safe either.
+    if (contract.classifyArgs && contract.replay === "safe") {
+      throw new ToolContractError(
+        `Tool "${contract.name}" defines classifyArgs and MUST declare replay: "unsafe".`,
+      );
+    }
     this.contracts.set(contract.name, contract as CoopToolContract);
   }
 

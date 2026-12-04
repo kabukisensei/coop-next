@@ -47,7 +47,7 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
-import { obj } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { ResolvedScope } from "@coop/config";
 import {
   CoopToolRegistry,
@@ -62,7 +62,15 @@ import {
   type WorkflowState,
 } from "@coop/policy";
 import {
+  DATA_DOC_READ_SUBCOMMANDS,
+  LINEAGE_DIRECTIONS,
+  PBI_REPORT_HOSTS,
+  PBI_REPORT_MUTATE_SUBCOMMANDS,
+  PBI_REPORT_READ_SUBCOMMANDS,
   registerAllCoopCliTools,
+  SQLSC_MUTATE_SUBCOMMANDS,
+  SQLSC_READ_SUBCOMMANDS,
+  TE_MUTATE_MODES,
   type RegisteredCoopTool,
   type UserDecisionRequest,
   type UserDecisionResponse,
@@ -371,7 +379,64 @@ export const CODING_TOOL_CONTRACTS: readonly CoopToolContract[] = [
   { name: "bash", capability: "read", replay: "unsafe" },
 ];
 
-const OPEN_ARGS = obj({}, { open: true });
+/**
+ * Model-facing parameter schemas of the coop tools. The Harness validates every call against these
+ * before `beforeTool` runs (closed objects, literal unions); each handler validates again at runtime.
+ * No schema exposes a binary path: executables come from host configuration.
+ */
+export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
+  data_doc: obj({
+    subcommand: oneOf(DATA_DOC_READ_SUBCOMMANDS),
+    target: opt(str()),
+    outputDir: opt(str()),
+  }),
+  lineage_impact: obj({
+    object: str(),
+    direction: opt(oneOf(LINEAGE_DIRECTIONS)),
+    maxDepth: opt(int({ minimum: 1, maximum: 50 })),
+    outputDir: opt(str()),
+    autoRefresh: opt(bool()),
+  }),
+  sqlsc_read: obj({ subcommand: oneOf(SQLSC_READ_SUBCOMMANDS), target: opt(str()) }),
+  sqlsc_mutate: obj({
+    subcommand: oneOf(SQLSC_MUTATE_SUBCOMMANDS),
+    target: opt(str()),
+    environment: opt(str()),
+    message: opt(str()),
+  }),
+  schema_compare: obj({
+    source: str(),
+    target: str(),
+    schemas: opt(arr(str())),
+    includePromotionScript: opt(bool()),
+  }),
+  te_bpa_check: obj({ modelPath: str(), rulesPath: opt(str()) }),
+  te_mutate: obj({
+    mode: oneOf(TE_MUTATE_MODES),
+    modelPath: str(),
+    scriptPath: opt(str()),
+    targetServer: opt(str()),
+    targetDatabase: opt(str()),
+  }),
+  pbi_report_read: obj({ subcommand: oneOf(PBI_REPORT_READ_SUBCOMMANDS), reportPath: opt(str()) }),
+  pbi_report_mutate: obj({
+    subcommand: oneOf(PBI_REPORT_MUTATE_SUBCOMMANDS),
+    reportPath: str(),
+    host: opt(oneOf(PBI_REPORT_HOSTS)),
+    extraArgs: opt(arr(str())),
+  }),
+  web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
+  ask_user: obj({
+    question: str(),
+    context: str(),
+    options: arr(obj({ id: str(), label: str(), tradeoff: opt(str()) })),
+    allowFreeText: opt(bool()),
+    recommendedOptionId: opt(str()),
+  }),
+};
+
+/** Tools without a schema of their own take no arguments. */
+const NO_ARGS = obj({});
 
 function resultText(result: unknown): string {
   if (typeof result === "string") return result;
@@ -480,7 +545,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       defineTool({
         name: contract.name,
         description: `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
-        parameters: OPEN_ARGS,
+        parameters: tool.parameters ?? COOP_TOOL_PARAMETERS[contract.name] ?? NO_ARGS,
         replay: contract.replay,
         execute: async (args, api, ctx) => {
           if (!api.env) throw new Error("No execution environment for coop tool.");

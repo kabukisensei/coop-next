@@ -158,3 +158,36 @@ test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escala
   );
   assert.deepEqual(compare.destructiveChanges, ["gold.old_fact (drop)"]);
 });
+
+test("coop tool handlers re-validate model arguments at runtime and never run a disallowed command", async () => {
+  const scope = makeScope();
+  const registry = new CoopToolRegistry();
+  const handlers = registerAllCoopCliTools(registry, { tabularEditor: { executablePath: "/opt/te/te" } });
+  const executed: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => {
+      throw new Error("ENOENT");
+    },
+    writeFile: async () => {},
+    exec: async (command) => {
+      executed.push(command);
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  const ctx = { scope, env, cwd: "/tmp/acme-repo" };
+  const call = (name: string, args: Record<string, unknown>) => handlers.get(name)!.execute(args, ctx);
+
+  await assert.rejects(call("sqlsc_read", { subcommand: "deploy", target: "Acme-Prod" }), /Invalid subcommand "deploy"/);
+  await assert.rejects(call("sqlsc_read", { subcommand: "status", target: "--force" }), /Invalid target/);
+  await assert.rejects(call("pbi_report_read", { subcommand: "pack", reportPath: "r" }), /Invalid subcommand "pack"/);
+  await assert.rejects(call("data_doc", { subcommand: "build", outputDir: "/outside" }), /Invalid subcommand "build"/);
+  await assert.rejects(call("data_doc", { subcommand: "scan", outputDir: "/outside/repo" }), /inside the repository roots/);
+  await assert.rejects(call("lineage_impact", { object: "x.sql", outputDir: "/outside/repo" }), /inside the repository roots/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "drop-everything" }), /Invalid subcommand/);
+  await assert.rejects(call("te_mutate", { mode: "shell", modelPath: "m" }), /Invalid mode/);
+  assert.deepEqual(executed, [], "no rejected call may reach a subprocess");
+
+  // The binary comes from host configuration, not from the arguments.
+  await call("te_bpa_check", { modelPath: "pbi/model.tmdl", executablePath: "sh" });
+  assert.deepEqual(executed, ["/opt/te/te pbi/model.tmdl -A --json"]);
+});

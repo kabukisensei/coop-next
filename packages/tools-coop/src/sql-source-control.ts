@@ -1,14 +1,18 @@
 import { matchesProductionTarget } from "@coop/policy";
 import { runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
+import { optCliArg, oneOf } from "./validate.ts";
+
+export const SQLSC_READ_SUBCOMMANDS = ["status", "diff"] as const;
+export const SQLSC_MUTATE_SUBCOMMANDS = ["checkout", "checkin", "commit", "data-add", "deploy"] as const;
 
 export interface SqlscReadArgs {
-  subcommand: "status" | "diff";
+  subcommand: (typeof SQLSC_READ_SUBCOMMANDS)[number];
   target?: string;
 }
 
 export interface SqlscMutateArgs {
-  subcommand: "checkout" | "checkin" | "commit" | "data-add" | "deploy";
+  subcommand: (typeof SQLSC_MUTATE_SUBCOMMANDS)[number];
   target?: string;
   environment?: string;
   message?: string;
@@ -23,8 +27,9 @@ export function createSqlscReadTool(): RegisteredCoopTool<SqlscReadArgs, unknown
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs = [args.subcommand, "--json"];
-      if (args.target) cliArgs.push(args.target);
+      const cliArgs: string[] = [oneOf(args.subcommand, SQLSC_READ_SUBCOMMANDS, "subcommand"), "--json"];
+      const target = optCliArg(args.target, "target");
+      if (target) cliArgs.push(target);
       return runJsonCli(ctx.env, "sqlsc", cliArgs, ctx.cwd);
     },
   };
@@ -63,13 +68,17 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
       },
     },
     async execute(args, ctx) {
-      const cliArgs =
-        args.subcommand === "data-add"
-          ? ["data", "add", "--json"]
-          : [args.subcommand, "--json"];
-      if (args.target) cliArgs.push(args.target);
-      if (args.environment) cliArgs.push("--env", args.environment);
-      if (args.message) cliArgs.push("-m", args.message);
+      const subcommand = oneOf(args.subcommand, SQLSC_MUTATE_SUBCOMMANDS, "subcommand");
+      const cliArgs: string[] =
+        subcommand === "data-add" ? ["data", "add", "--json"] : [subcommand, "--json"];
+      const target = optCliArg(args.target, "target");
+      const environment = optCliArg(args.environment, "environment");
+      if (target) cliArgs.push(target);
+      if (environment) cliArgs.push("--env", environment);
+      if (args.message !== undefined) {
+        if (typeof args.message !== "string") throw new TypeError("message must be a string.");
+        cliArgs.push("-m", args.message);
+      }
       return runJsonCli(ctx.env, "sqlsc", cliArgs, ctx.cwd);
     },
   };

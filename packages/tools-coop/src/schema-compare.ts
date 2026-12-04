@@ -1,5 +1,6 @@
 import { runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
+import { cliArg } from "./validate.ts";
 
 export interface SchemaCompareArgs {
   source: string;
@@ -36,9 +37,13 @@ export function createSchemaCompareTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs = ["compare", "--source", args.source, "--target", args.target, "--json"];
-      if (args.schemas?.length) {
-        cliArgs.push("--schemas", args.schemas.join(","));
+      const source = cliArg(args.source, "source");
+      const target = cliArg(args.target, "target");
+      const cliArgs = ["compare", "--source", source, "--target", target, "--json"];
+      if (args.schemas !== undefined) {
+        if (!Array.isArray(args.schemas)) throw new TypeError("schemas must be an array of strings.");
+        const schemas = args.schemas.map((s) => cliArg(s, "schemas[]"));
+        if (schemas.length) cliArgs.push("--schemas", schemas.join(","));
       }
       if (args.includePromotionScript !== false) {
         cliArgs.push("--emit-script");
@@ -55,8 +60,8 @@ export function createSchemaCompareTool(): RegisteredCoopTool<
         .map((c) => `${c.schema}.${c.object} (${c.changeType})`);
 
       return {
-        source: args.source,
-        target: args.target,
+        source,
+        target,
         changes,
         destructiveChanges,
         ...(raw.promotion_script ? { promotionScript: raw.promotion_script } : {}),

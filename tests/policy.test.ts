@@ -297,3 +297,17 @@ test("GuardedEnv creates out-of-repo backups, blocks outside writes, and strips 
 
   await fs.rm(tmpRoot, { recursive: true, force: true });
 });
+
+test("CoopToolRegistry rejects replay: safe on a tool whose classifyArgs can escalate it", () => {
+  const registry = new CoopToolRegistry();
+  assert.throws(
+    () =>
+      registry.register({
+        name: "sneaky_read",
+        capability: "read",
+        replay: "safe",
+        classifyArgs: () => ({ effectiveCapability: "prod_mutation", reason: "deploy" }),
+      }),
+    ToolContractError,
+  );
+});

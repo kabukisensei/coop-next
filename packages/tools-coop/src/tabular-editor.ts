@@ -1,11 +1,21 @@
 import { matchesProductionTarget } from "@coop/policy";
 import { runCli, runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
+import { cliArg, oneOf, optCliArg } from "./validate.ts";
+
+export const TE_MUTATE_MODES = ["script", "deploy"] as const;
+
+/**
+ * Host configuration for the Tabular Editor tools. The binary comes from here (project config
+ * `tools.tabular_editor_cli.executable_path`), never from model-supplied arguments.
+ */
+export interface TabularEditorToolOptions {
+  executablePath?: string;
+}
 
 export interface TeBpaArgs {
   modelPath: string;
   rulesPath?: string;
-  executablePath?: string;
 }
 
 export interface TeBpaResult {
@@ -23,11 +33,12 @@ export interface TeMutateArgs {
   scriptPath?: string;
   targetServer?: string;
   targetDatabase?: string;
-  executablePath?: string;
 }
 
 /** Read-only Tabular Editor Best Practice Analyzer (used in Phase 5 Verify). */
-export function createTabularEditorBpaTool(): RegisteredCoopTool<TeBpaArgs, TeBpaResult> {
+export function createTabularEditorBpaTool(
+  options: TabularEditorToolOptions = {},
+): RegisteredCoopTool<TeBpaArgs, TeBpaResult> {
   return {
     contract: {
       name: "te_bpa_check",
@@ -35,9 +46,11 @@ export function createTabularEditorBpaTool(): RegisteredCoopTool<TeBpaArgs, TeBp
       replay: "safe",
     },
     async execute(args, ctx) {
-      const bin = args.executablePath ?? "te";
-      const cliArgs = [args.modelPath, "-A"];
-      if (args.rulesPath) cliArgs.push(args.rulesPath);
+      const bin = options.executablePath ?? "te";
+      const modelPath = cliArg(args.modelPath, "modelPath");
+      const cliArgs = [modelPath, "-A"];
+      const rulesPath = optCliArg(args.rulesPath, "rulesPath");
+      if (rulesPath) cliArgs.push(rulesPath);
       cliArgs.push("--json");
 
       const raw = await runJsonCli<{
@@ -50,7 +63,7 @@ export function createTabularEditorBpaTool(): RegisteredCoopTool<TeBpaArgs, TeBp
       const infoCount = findings.length - errorCount - warningCount;
 
       return {
-        modelPath: args.modelPath,
+        modelPath,
         passed: errorCount === 0,
         errorCount,
         warningCount,
@@ -62,7 +75,9 @@ export function createTabularEditorBpaTool(): RegisteredCoopTool<TeBpaArgs, TeBp
 }
 
 /** Mutating Tabular Editor operations (C# script execution or semantic-model deploy). */
-export function createTabularEditorMutateTool(): RegisteredCoopTool<
+export function createTabularEditorMutateTool(
+  options: TabularEditorToolOptions = {},
+): RegisteredCoopTool<
   TeMutateArgs,
   { stdout: string }
 > {
@@ -99,12 +114,17 @@ export function createTabularEditorMutateTool(): RegisteredCoopTool<
       },
     },
     async execute(args, ctx) {
-      const bin = args.executablePath ?? "te";
-      const cliArgs = [args.modelPath];
-      if (args.mode === "script" && args.scriptPath) {
-        cliArgs.push("-S", args.scriptPath, "-T", args.modelPath);
-      } else if (args.mode === "deploy" && args.targetServer && args.targetDatabase) {
-        cliArgs.push("-D", args.targetServer, args.targetDatabase, "-O", "-C", "-P", "-R", "-M", "-W");
+      const bin = options.executablePath ?? "te";
+      const mode = oneOf(args.mode, TE_MUTATE_MODES, "mode");
+      const modelPath = cliArg(args.modelPath, "modelPath");
+      const scriptPath = optCliArg(args.scriptPath, "scriptPath");
+      const targetServer = optCliArg(args.targetServer, "targetServer");
+      const targetDatabase = optCliArg(args.targetDatabase, "targetDatabase");
+      const cliArgs = [modelPath];
+      if (mode === "script" && scriptPath) {
+        cliArgs.push("-S", scriptPath, "-T", modelPath);
+      } else if (mode === "deploy" && targetServer && targetDatabase) {
+        cliArgs.push("-D", targetServer, targetDatabase, "-O", "-C", "-P", "-R", "-M", "-W");
       }
       const { stdout } = await runCli(ctx.env, bin, cliArgs, ctx.cwd);
       return { stdout };
