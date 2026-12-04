@@ -428,12 +428,19 @@ test("classifyShellCommand tokenises git invocations: quoted values, joined opti
       'git -C"/my repo" commit -m x',
       "git -c 'user.name=Jane Doe' commit -m x",
       "GIT_DIR=.git git commit -m x",
+    ]) {
+      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "write_local", cmd);
+    }
+    // A commit behind a wrapper or shell syntax is not a plain commit: it needs a person (and the kernel's
+    // staged-file check still sees it, below).
+    const wrappedCommits = [
       'cd "/my repo" && git -c user.name="Jane Doe" commit -m x',
       'bash -c \'git -c user.name="Jane Doe" commit -m x\'',
       'echo "$(git -c user.name="Jane Doe" commit -m x)"',
       "git 2>/dev/null commit -m x",
-    ]) {
-      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "write_local", cmd);
+    ];
+    for (const cmd of wrappedCommits) {
+      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "destructive", cmd);
     }
     // Destructive forms behind quoted globals, and overrides that can redefine the subcommand or run code.
     for (const cmd of [
@@ -468,15 +475,17 @@ test("classifyShellCommand tokenises git invocations: quoted values, joined opti
     const registry = new CoopToolRegistry();
     registry.register({ name: "bash", capability: "read", replay: "unsafe" });
     const kernel = new PolicyKernel(registry);
-    const decision = await kernel.evaluate("bash", { command: 'git -c user.name="Jane Doe" commit -m x' }, {
-      sessionId: "s",
-      turnId: "t",
-      scope,
-      workflow: { phase: "execute", approvedPlanId: "p", lineageCheckedTargets: [], activeProdPermits: [], isAtDeskSession: true },
-      probes: { getStagedFiles: async () => ["sql/silver/orders.sql"] },
-    });
-    assert.equal(decision.action, "deny");
-    assert.match(decision.reason, /Never commit source/);
+    for (const command of ['git -c user.name="Jane Doe" commit -m x', ...wrappedCommits]) {
+      const decision = await kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: { phase: "execute", approvedPlanId: "p", lineageCheckedTargets: [], activeProdPermits: [], isAtDeskSession: true },
+        probes: { getStagedFiles: async () => ["sql/silver/orders.sql"] },
+      });
+      assert.equal(decision.action, "deny", command);
+      assert.match(decision.reason, /Never commit source/, command);
+    }
 
     // Linear time: no backtracking on long runs of value-taking options.
     for (const cmd of ["git " + "-C -C ".repeat(200), "git " + "-C ".repeat(200), "git " + "-c ".repeat(400) + "x"]) {
@@ -699,6 +708,61 @@ test("Power BI reload/preview is judged by the program and subcommand words only
       assert.equal(d.action, "require_approval", `${cmd}: ${d.reason}`);
     }
     assert.equal((await evaluate('sqlsc deploy Acme-Prod -m "powerbi-desktop reload"')).action, "require_prod_permit");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("a commit word without a git program is not a commit, and a production classification is never relaxed by the commit path (N4-2)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-commit-prod-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope);
+    // The review's reproduction and variants: a flag or word `commit` on a non-git command keeps prod_mutation.
+    for (const cmd of [
+      "bash -c 'sqlsc deploy Acme-Prod --commit'",
+      "sqlsc deploy Acme-Prod --commit",
+      "deploy-script --target Acme-Prod commit",
+      "sqlsc deploy Acme-Prod ; echo commit",
+      "git push Acme-Prod main ; git commit -m x",
+      'git commit -m "release to Acme-Prod"',
+    ]) {
+      const res = cls(cmd);
+      assert.equal(res.effectiveCapability, "prod_mutation", `${cmd}: ${res.reason}`);
+      assert.equal(res.environment, "production", cmd);
+    }
+
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string, isAtDeskSession: boolean, staged: string[]) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p", isAtDeskSession }),
+        probes: { getStagedFiles: async () => staged },
+      });
+    // Docs-only staged: the prod gate still decides (typed permit at the desk, deny headless).
+    for (const cmd of [
+      "bash -c 'sqlsc deploy Acme-Prod --commit'",
+      "rm -rf Acme-Prod && git commit -m x",
+      "az rest --method delete https://example.invalid/Acme-Prod/items/1 ; git commit -m x",
+      'git commit -m "release to Acme-Prod"',
+    ]) {
+      const desk = await evaluate(cmd, true, ["docs/readme.md"]);
+      assert.equal(desk.action, "require_prod_permit", `${cmd}: ${desk.reason}`);
+      const headless = await evaluate(cmd, false, ["docs/readme.md"]);
+      assert.equal(headless.action, "deny", `${cmd}: ${headless.reason}`);
+      assert.match(headless.reason, /Production mutations are never allowed headless/, cmd);
+    }
+    // The stricter deny branches still win over the prod path.
+    const source = await evaluate("rm -rf Acme-Prod && git commit -m x", true, ["sql/silver/orders.sql"]);
+    assert.equal(source.action, "deny");
+    assert.match(source.reason, /Never commit source/);
+    // A non-git `commit` flag no longer meets the staged-file probe at all.
+    const noGit = await evaluate("az rest --method post https://example.invalid/dev/items?x=1 --commit", true, []);
+    assert.equal(noGit.action, "require_approval", noGit.reason);
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

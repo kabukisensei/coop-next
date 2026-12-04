@@ -71,14 +71,47 @@ function isReadOnlyCommand(words: readonly string[]): boolean {
   return sub !== undefined && GIT_READ_SUBCOMMANDS.has(sub) && !rest.some((w) => w.startsWith("--output"));
 }
 
+const isGitWord = (w: string | undefined): boolean => w !== undefined && /^(.*[\\/])?git(\.exe)?$/i.test(w);
+const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"]);
+
+/** The subcommand of the git invocation whose program word is `words[at]`: global options and their values skipped. */
+function gitSubcommand(words: readonly string[], at: number): string | undefined {
+  for (let j = at + 1; j < words.length; j++) {
+    if (GIT_VALUE_OPTIONS.has(words[j]!)) j++;
+    else if (!words[j]!.startsWith("-")) return words[j]!.toLowerCase();
+  }
+  return undefined;
+}
+
+/** Index of the program word of a simple command: after any leading `NAME=value` assignments. */
+const programIndex = (words: readonly string[]): number => {
+  const i = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+  return i < 0 ? words.length : i;
+};
+
 /**
- * Whether `command` may run `git commit`. Deliberately not parsed: quotes, backslashes and line
- * continuations are dropped and any `commit` word counts (`=commit`, a config value such as
- * `alias.ci=commit`, does not), so no quoting or nesting hides one. False positives only send a
- * command through the staged-file check. The kernel asks this only for commands that are not reads.
+ * Whether `command` may run `git commit`: a `git` program word whose subcommand word is `commit`.
+ * - A simple command (see simpleWords) is parsed: any `git` word (so `sudo git commit` and
+ *   `GIT_DIR=x git commit` count) whose first non-option word is `commit`; a word holding spaces
+ *   (`bash -c '…'`) is judged the same way, depth ≤ 3.
+ * - Anything with shell syntax is not parsed: quotes, backslashes and line continuations are
+ *   dropped, the text is split at blanks and shell metacharacters, and a `git` word followed
+ *   anywhere later by a whole `commit` word counts, so no quoting, nesting or substitution hides one.
+ * A bare `commit` / `--commit` / `x=commit` word without a git program is not a commit. The kernel
+ * asks this only for commands that are not reads; false positives only add the staged-file check.
  */
-export function isGitCommitCommand(command: string): boolean {
-  return /(?<![\w=])commit(?!\w)/i.test(command.replace(/\\\r?\n|['"\\]/g, ""));
+export function isGitCommitCommand(command: string, depth = 0): boolean {
+  const words = simpleWords(command);
+  if (!words) {
+    const tokens = command.replace(/\\\r?\n|['"\\]/g, "").split(/[\s;&|()<>`${}]+/);
+    const at = tokens.findIndex(isGitWord);
+    return at >= 0 && tokens.slice(at + 1).some((t) => t.toLowerCase() === "commit");
+  }
+  return words.some(
+    (w, i) =>
+      (isGitWord(w) && gitSubcommand(words, i) === "commit") ||
+      (depth < 3 && w.includes(" ") && isGitCommitCommand(w, depth + 1)),
+  );
 }
 
 const DESTRUCTIVE_SHELL_PATTERNS: Array<{ re: RegExp; label: string }> = [
@@ -312,10 +345,13 @@ export function classifyShellCommand(
     };
   }
 
-  if (isGitCommitCommand(command)) {
+  // A simple `git … commit` goes to the kernel's staged-file check. Anything else that may commit
+  // (wrappers, shell syntax) stays below: the kernel runs the same check for every non-read.
+  if (words && isGitWord(words[programIndex(words)]) && gitSubcommand(words, programIndex(words)) === "commit") {
     return {
-      effectiveCapability: "write_local",
-      reason: "git commit requires staged-file allowlist verification.",
+      effectiveCapability: prodMatch ? "prod_mutation" : "write_local",
+      ...(prodMatch ? { environment: "production" as const } : {}),
+      reason: `git commit requires staged-file allowlist verification${prodMatch ? ` and names a production target (${prodMatch})` : ""}.`,
     };
   }
 

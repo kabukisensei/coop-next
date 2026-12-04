@@ -131,13 +131,16 @@ export class PolicyKernel {
               reason: `Never commit source rule blocked staged files: ${blocked.join(", ")}`,
             });
           }
-          return await this.finalize(toolName, ctx, {
-            action: "require_approval",
-            effectiveCapability: "write_local",
-            replay: "unsafe",
-            targets: staged,
-            reason: `Docs-only git commit requires explicit approval: ${args.command}`,
-          });
+          // A production classification is never relaxed to a docs-only approval: it goes on to step 6.
+          if (effectiveCapability !== "prod_mutation" && environment !== "production") {
+            return await this.finalize(toolName, ctx, {
+              action: "require_approval",
+              effectiveCapability: "write_local",
+              replay: "unsafe",
+              targets: staged,
+              reason: `Docs-only git commit requires explicit approval: ${args.command}`,
+            });
+          }
         }
 
         // Special probe: Power BI Desktop reload/preview unsaved changes check
