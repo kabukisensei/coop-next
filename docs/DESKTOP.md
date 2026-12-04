@@ -1,6 +1,15 @@
-# Desktop window on the coop-next daemon
+# Desktop app on the coop-next daemon
 
 Status: proposal. Companion to `DESIGN.md` section 10.
+
+## Scope (decided 2026-12-04)
+
+- coop-next is pi-durable configured per client (the Three Places config and
+  the client pack), with stronger data-modeling behaviour. The "Coop 2.0" ADE
+  vision (in-app client switching, editor pane, phone web app) is dropped.
+- The app is a thin Electron client of the daemon: conversation, approvals,
+  questions, workflow status, and a Changes pane. One client per session.
+- Platform order: **Windows on the client VM first**, then Linux, then macOS.
 
 ## Why this exists
 
@@ -79,9 +88,24 @@ Build the window as a **daemon client**, not an RPC shim:
 | `delta workflow_updated` | status line (one-line live status, full log kept) |
 | none yet | text/tool streaming deltas (slice 2) |
 
+## Platforms
+
+| | Windows (first) | Linux | macOS |
+| --- | --- | --- | --- |
+| Core (config, policy, runtime, daemon) | Node + `node:path`; CI already runs Ubuntu/macOS/Windows | same | same |
+| Azure/Fabric tools | `az.cmd` / `fab.exe` shims need explicit handling; tokens minted by `az`, never stored | `az`/`fab` on PATH | same |
+| Crash-recovery test | not yet run on Windows (uses `SIGKILL`, mapped to `TerminateProcess`); must pass in Windows CI before the VM | native | native |
+| App packaging | per-user installer, no elevation (reuse the current window's pipeline) | AppImage first | `.dmg`; needs a paid Apple developer account for signing and notarization, otherwise Gatekeeper blocks it |
+| Runtime on the VM | bundle Node inside the app so nothing is installed system-wide on a client VM | bundled | bundled |
+
+Sign-in that needs a browser (WebAuthn/FIDO) does not work inside Electron on
+Linux (electron#24573). The app never does that itself: tokens come from the
+`az` CLI, which opens the system browser.
+
 ## Non-goals
 
-- No change to the shipped Pi-mode window while slices 1 to 2 are in flight.
+- No change to the shipped Pi-mode window while slices 1 to 2 are in flight. The old window stays the team's tool until the new app passes real-client acceptance on the VM.
+- No in-app client switching, editor pane or phone app (Coop 2.0 is dropped).
 - No client names, tenant or workspace ids in this repo. Client packs live in
   private repos and are loaded at runtime from `<repo>/.coop/`.
 
