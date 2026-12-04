@@ -414,3 +414,75 @@ test("GuardedEnv.guardWrite does not follow a symlink into the backups (lstat)",
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("classifyShellCommand tokenises git invocations: quoted values, joined options, overrides, linear time (N2)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-git-n2-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    for (const cmd of [
+      'git -c user.name="Jane Doe" commit -m x',
+      'git --work-tree="/my repo" commit -m x',
+      'git --git-dir="/my repo/.git" commit -m x',
+      'git -C"/my repo" commit -m x',
+      "git -c 'user.name=Jane Doe' commit -m x",
+      "GIT_DIR=.git git commit -m x",
+      'cd "/my repo" && git -c user.name="Jane Doe" commit -m x',
+      'bash -c \'git -c user.name="Jane Doe" commit -m x\'',
+      'echo "$(git -c user.name="Jane Doe" commit -m x)"',
+      "git 2>/dev/null commit -m x",
+    ]) {
+      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "write_local", cmd);
+    }
+    // Destructive forms behind quoted globals, and overrides that can redefine the subcommand or run code.
+    for (const cmd of [
+      'git -c user.name="Jane Doe" push --force',
+      'git --work-tree="/my repo" reset --hard',
+      "git push origin +main",
+      "git -c alias.ci=commit ci -m x",
+      'git -c alias.pf="push --force" pf',
+      "git -calias.st=status st",
+      "git -c core.hooksPath=/tmp/hooks status",
+      "git -c core.fsmonitor=/tmp/x status",
+      'git -c core.sshCommand="ssh -i k" fetch',
+      'git --exec-path="/my dir" status',
+      "git --config-env=alias.ci=CI_ALIAS ci",
+      "GIT_EXEC_PATH=/tmp/x git status",
+    ]) {
+      const res = classifyShellCommand(cmd, scope);
+      assert.equal(res.effectiveCapability, "destructive", `${cmd}: ${res.reason}`);
+    }
+    // Options and option values are not subcommands, and harmless overrides stay reads.
+    for (const cmd of [
+      "git -C . status",
+      "git log --grep commit",
+      "git -c color.ui=never diff",
+      'git -C "/my repo" log --format="%an commit"',
+      "git --exec-path",
+      "git push origin main",
+    ]) {
+      assert.equal(classifyShellCommand(cmd, scope).effectiveCapability, "read", cmd);
+    }
+    // The kernel's staged-file probe uses the same parser.
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const decision = await kernel.evaluate("bash", { command: 'git -c user.name="Jane Doe" commit -m x' }, {
+      sessionId: "s",
+      turnId: "t",
+      scope,
+      workflow: { phase: "execute", approvedPlanId: "p", lineageCheckedTargets: [], activeProdPermits: [], isAtDeskSession: true },
+      probes: { getStagedFiles: async () => ["sql/silver/orders.sql"] },
+    });
+    assert.equal(decision.action, "deny");
+    assert.match(decision.reason, /Never commit source/);
+
+    // Linear time: no backtracking on long runs of value-taking options.
+    for (const cmd of ["git " + "-C -C ".repeat(200), "git " + "-C ".repeat(200), "git " + "-c ".repeat(400) + "x"]) {
+      const started = performance.now();
+      classifyShellCommand(cmd, scope);
+      assert.ok(performance.now() - started < 100, `${cmd.slice(0, 20)}… took too long`);
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

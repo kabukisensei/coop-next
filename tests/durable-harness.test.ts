@@ -849,3 +849,55 @@ test("GuardedDurableEnv: a dangling symlink cannot carry a write or append outsi
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("durable harness: quoted git globals and -c alias overrides cannot slip a commit past the policy hook (N2)", async () => {
+  // A path with spaces, so the quoted forms are the ones a model has to use.
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop dh n2 "));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await makeGitRepo(repoRoot);
+  git(repoRoot, "add", "sql/silver/orders.sql", "docs/readme.md");
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({
+    sessionId: "s_n2",
+    scope,
+    cwd: repoRoot,
+    models,
+    model,
+    storage: "memory",
+    probes: {
+      getStagedFiles: async () =>
+        git(repoRoot, "diff", "--cached", "--name-only")
+          .split(/\r?\n/)
+          .filter(Boolean),
+    },
+  });
+  (coop.workflow as InMemoryWorkflow).approvePlan("plan_n2");
+  const slash = repoRoot.replace(/\\/g, "/");
+  try {
+    for (const command of [
+      'git -c user.name="Jane Doe" commit -q -m "docs"',
+      `git --work-tree="${slash}" commit -q -m "docs"`,
+      `git -C"${slash}" commit -q -m "docs"`,
+    ]) {
+      const seen: ToolResultMessage[] = [];
+      scriptOneCall(faux, "bash", { command }, seen);
+      await coop.prompt(command);
+      assert.equal(seen[0]?.isError, true, `${command}: ${textOf(seen[0])}`);
+      assert.match(textOf(seen[0]), /\[coop-policy:deny\].*Never commit source.*orders\.sql/, command);
+      assert.throws(() => git(repoRoot, "rev-parse", "--verify", "-q", "HEAD"), `${command}: no commit may exist`);
+    }
+    // An alias can hide any subcommand: it needs a person's approval even under an approved PLAN.
+    const alias = 'git -c alias.ci=commit ci -q -m "docs"';
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(faux, "bash", { command: alias }, seen);
+    await coop.prompt(alias);
+    assert.equal(seen[0]?.isError, true, textOf(seen[0]));
+    assert.match(textOf(seen[0]), /\[coop-policy:require_approval\].*alias\.ci/);
+    assert.throws(() => git(repoRoot, "rev-parse", "--verify", "-q", "HEAD"), "the aliased commit must not run");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
