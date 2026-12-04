@@ -519,7 +519,6 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     subcommand: oneOf(PBI_REPORT_MUTATE_SUBCOMMANDS),
     reportPath: str(),
     host: opt(oneOf(PBI_REPORT_HOSTS)),
-    extraArgs: opt(arr(str())),
   }),
   web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
   ask_user: obj({

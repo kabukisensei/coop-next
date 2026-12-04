@@ -952,3 +952,48 @@ test("durable harness: a symlink's target is judged too: secret read needs appro
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("durable harness: pbi_report_mutate cannot smuggle --host service past classifyArgs through extraArgs (N4)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-n4-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await fs.mkdir(repoRoot, { recursive: true });
+  const binDir = path.join(tmpRoot, "bin");
+  const log = path.join(tmpRoot, "pbi.log");
+  await fs.mkdir(binDir, { recursive: true });
+  const script = path.join(binDir, "powerbi-report-author");
+  await fs.writeFile(script, `#!/bin/sh\necho "$@" >> "${log.replace(/\\/g, "/")}"\n`, "utf8");
+  await fs.chmod(script, 0o755);
+  const before = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${before ?? ""}`;
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_n4", scope, cwd: repoRoot, models, model, storage: "memory" });
+  (coop.workflow as InMemoryWorkflow).approvePlan("plan_report");
+  try {
+    // Control: a local authoring call under the PLAN reaches the (fake) CLI.
+    const seenOk: ToolResultMessage[] = [];
+    scriptOneCall(faux, "pbi_report_mutate", { subcommand: "theme", reportPath: "reports/sales" }, seenOk);
+    await coop.prompt("theme");
+    assert.equal(seenOk[0]?.isError, false, textOf(seenOk[0]));
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "theme reports/sales");
+
+    // The smuggled flag is refused before anything runs.
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(faux, "pbi_report_mutate", { subcommand: "preview", reportPath: "reports/sales", extraArgs: ["--host", "service"] }, seen);
+    await coop.prompt("preview");
+    assert.equal(seen[0]?.isError, true, textOf(seen[0]));
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "theme reports/sales", "--host service must not reach the CLI");
+
+    // The typed host is classified as an external write and waits for a person.
+    const seenSvc: ToolResultMessage[] = [];
+    scriptOneCall(faux, "pbi_report_mutate", { subcommand: "preview", reportPath: "reports/sales", host: "service" }, seenSvc);
+    await coop.prompt("preview in the service");
+    assert.match(textOf(seenSvc[0]), /\[coop-policy:require_approval\].*live remote workspace/);
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "theme reports/sales");
+  } finally {
+    process.env.PATH = before;
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

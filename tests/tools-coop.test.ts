@@ -191,3 +191,34 @@ test("coop tool handlers re-validate model arguments at runtime and never run a 
   await call("te_bpa_check", { modelPath: "pbi/model.tmdl", executablePath: "sh" });
   assert.deepEqual(executed, ["/opt/te/te pbi/model.tmdl -A --json"]);
 });
+
+test("pbi_report_mutate takes no free-form extraArgs; the service host is only reachable through the typed, classified host (N4)", async () => {
+  const scope = makeScope();
+  const registry = new CoopToolRegistry();
+  const handlers = registerAllCoopCliTools(registry);
+  const executed: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => "",
+    writeFile: async () => {},
+    exec: async (command) => {
+      executed.push(command);
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  };
+  const tool = handlers.get("pbi_report_mutate")!;
+  const ctx = { scope, env, cwd: "/tmp/acme-repo" };
+  await assert.rejects(
+    tool.execute({ subcommand: "preview", reportPath: "reports/sales", extraArgs: ["--host", "service"] }, ctx),
+    /no extraArgs/,
+  );
+  await assert.rejects(tool.execute({ subcommand: "theme", reportPath: "reports/sales", extraArgs: [] }, ctx), /no extraArgs/);
+  assert.deepEqual(executed, [], "extraArgs must never reach the CLI");
+
+  // The typed host is what classifyArgs sees: service preview is an external write.
+  const classify = registry.get("pbi_report_mutate")!.classifyArgs!;
+  assert.equal(classify({ subcommand: "preview", reportPath: "r", host: "service" }, scope).effectiveCapability, "write_external");
+  assert.equal(classify({ subcommand: "preview", reportPath: "r", host: "desktop" }, scope).effectiveCapability, "write_local");
+  await tool.execute({ subcommand: "preview", reportPath: "reports/sales", host: "desktop" }, ctx);
+  assert.equal(executed.length, 1);
+  assert.match(executed[0]!, /preview reports\/sales --host desktop$/);
+});

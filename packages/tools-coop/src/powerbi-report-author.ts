@@ -1,6 +1,6 @@
 import { runCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { cliArg, oneOf, optCliArg } from "./validate.ts";
+import { cliArg, CoopToolArgsError, oneOf, optCliArg } from "./validate.ts";
 
 export const PBI_REPORT_READ_SUBCOMMANDS = ["doctor", "catalog", "validate", "preview-status"] as const;
 export const PBI_REPORT_MUTATE_SUBCOMMANDS = [
@@ -23,8 +23,8 @@ export interface PbiReportReadArgs {
 export interface PbiReportMutateArgs {
   subcommand: (typeof PBI_REPORT_MUTATE_SUBCOMMANDS)[number];
   reportPath: string;
+  /** Where `preview` runs; `service` is a live remote workspace (write_external). */
   host?: (typeof PBI_REPORT_HOSTS)[number];
-  extraArgs?: string[];
 }
 
 /** Read-only PBIR validation & catalog inspection via @microsoft/powerbi-report-authoring-cli. */
@@ -79,11 +79,10 @@ export function createPbiReportMutateTool(): RegisteredCoopTool<
         cliArg(args.reportPath, "reportPath"),
       ];
       if (args.host !== undefined) cliArgs.push("--host", oneOf(args.host, PBI_REPORT_HOSTS, "host"));
-      if (args.extraArgs !== undefined) {
-        if (!Array.isArray(args.extraArgs) || args.extraArgs.some((a) => typeof a !== "string")) {
-          throw new TypeError("extraArgs must be an array of strings.");
-        }
-        cliArgs.push(...args.extraArgs);
+      // No free-form flags: an extra `--host service` would reach a live workspace while
+      // classifyArgs, which only sees the typed `host`, judged a local write.
+      if ("extraArgs" in args) {
+        throw new CoopToolArgsError("pbi_report_mutate takes no extraArgs; use the typed parameters.");
       }
       const { stdout } = await runCli(ctx.env, "powerbi-report-author", cliArgs, ctx.cwd);
       return { stdout };
