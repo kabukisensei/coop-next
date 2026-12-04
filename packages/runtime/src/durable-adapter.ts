@@ -141,7 +141,7 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/** Where a grant applies. `conversationId` unset: the root conversation. `cwd` unset: the ledger's default. */
+/** Where a grant applies. `conversationId` unset: the root (`ROOT_CONVERSATION_ID`). `cwd` unset: the ledger's default. */
 export interface ApprovalScope {
   /** A pi-durable conversation ID (`Conversation.id`). */
   conversationId?: number;
@@ -157,11 +157,16 @@ export interface ApprovalLedgerOptions {
   now?: () => number;
 }
 
-const ROOT_CONVERSATION = "\u0000root";
 const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
 
 /**
- * Approvals a person granted for one exact call: conversation + cwd + tool name + arguments. Each
+ * Approvals a person granted for one exact call: conversation + cwd + tool name + arguments.
+ *
+ * Grants key on NORMALISED arguments: `path` / `file_path` go through `normalizeToolPathArg`
+ * against the grant's cwd, exactly as the policy hook normalises them before the kernel judges
+ * them. So a grant made from the raw call (`{ path: ".env" }`), from `decision.targets`
+ * (`/repo/.env`) or with `@.env` is the same grant, and `grant`, `consume` and `revoke` always
+ * agree. A conversation left unset means the root conversation, `ROOT_CONVERSATION_ID`. Each
  * grant is consumed by the first matching call, expires after a TTL, and can be revoked. Nested
  * calls (a tool calling a tool) never consume a grant. Production permits are never satisfied by a
  * grant: the kernel only downgrades `require_prod_permit` to `require_approval` once a valid permit
@@ -180,26 +185,22 @@ export class ApprovalLedger {
     this.now = options.now ?? Date.now;
   }
 
-  private key(
-    toolName: string,
-    args: Record<string, unknown>,
-    conversation: number | typeof ROOT_CONVERSATION,
-    cwd: string | undefined,
-  ): string {
+  private key(toolName: string, args: Record<string, unknown>, conversation: number, cwd: string | undefined): string {
     const dir = path.resolve(cwd ?? this.defaultCwd);
-    return [String(conversation), process.platform === "win32" ? dir.toLowerCase() : dir, toolName, stableJson(args)].join(
+    const normalized = normalizePathArgs(args, dir);
+    return [String(conversation), process.platform === "win32" ? dir.toLowerCase() : dir, toolName, stableJson(normalized)].join(
       "\u0000",
     );
   }
 
   grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
-    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION, scope.cwd);
+    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd);
     this.grants.set(k, [...(this.grants.get(k) ?? []), this.now() + this.ttlMs]);
   }
 
   /** Withdraws every unused grant for this exact call. */
   revoke(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
-    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION, scope.cwd));
+    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd));
   }
 
   /** Withdraws every unused grant. */
@@ -208,30 +209,26 @@ export class ApprovalLedger {
   }
 
   /**
-   * Uses up one live grant for this exact call, if there is one. `isRoot` lets a call in the root
-   * conversation use grants given without a `conversationId`. A `nested` call never consumes.
+   * Uses up one live grant for this exact call, if there is one. A `nested` call never consumes.
+   * `isRoot` is accepted for compatibility and no longer needed: root grants are keyed by
+   * `ROOT_CONVERSATION_ID`, the root's real conversation ID.
    */
   consume(
     toolName: string,
     args: Record<string, unknown>,
-    call: { conversationId: number; cwd: string; isRoot: boolean; nested: boolean },
+    call: { conversationId: number; cwd: string; isRoot?: boolean; nested: boolean },
   ): boolean {
     if (call.nested) return false;
-    const keys = [this.key(toolName, args, call.conversationId, call.cwd)];
-    if (call.isRoot) keys.push(this.key(toolName, args, ROOT_CONVERSATION, call.cwd));
-    const now = this.now();
-    for (const k of keys) {
-      const live = (this.grants.get(k) ?? []).filter((expiresAt) => expiresAt > now);
-      if (live.length === 0) {
-        this.grants.delete(k);
-        continue;
-      }
-      live.shift();
-      if (live.length === 0) this.grants.delete(k);
-      else this.grants.set(k, live);
-      return true;
+    const k = this.key(toolName, args, call.conversationId, call.cwd);
+    const live = (this.grants.get(k) ?? []).filter((expiresAt) => expiresAt > this.now());
+    if (live.length === 0) {
+      this.grants.delete(k);
+      return false;
     }
-    return false;
+    live.shift();
+    if (live.length === 0) this.grants.delete(k);
+    else this.grants.set(k, live);
+    return true;
   }
 }
 
@@ -795,10 +792,9 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           if (decision.action === "allow") return rewritten;
           if (
             decision.action === "require_approval" &&
-            approvals.consume(call.name, raw, {
+            approvals.consume(call.name, args, {
               conversationId: api.conversationId,
               cwd,
-              isRoot: api.conversationId === ROOT_CONVERSATION_ID,
               nested: call.parent !== undefined,
             })
           ) {

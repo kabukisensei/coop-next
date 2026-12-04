@@ -997,3 +997,51 @@ test("durable harness: pbi_report_mutate cannot smuggle --host service past clas
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("ApprovalLedger: the root default is the root's real conversation ID, and grants key on normalised paths (N6)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-n6-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await fs.mkdir(repoRoot, { recursive: true });
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_n6", scope, cwd: repoRoot, models, model, storage: "memory" });
+  try {
+    const rootId = (await coop.root()).id;
+    const ledger = new ApprovalLedger({ defaultCwd: repoRoot });
+    const rm = { command: "rm -rf build" };
+    const call = { conversationId: rootId, cwd: repoRoot, nested: false };
+
+    // revoke() with the explicit root ID withdraws a default grant, and the other way round.
+    ledger.grant("bash", rm);
+    ledger.revoke("bash", rm, { conversationId: rootId });
+    assert.equal(ledger.consume("bash", rm, call), false, "explicit-root revoke must withdraw a default grant");
+    ledger.grant("bash", rm, { conversationId: rootId });
+    ledger.revoke("bash", rm);
+    assert.equal(ledger.consume("bash", rm, call), false, "default revoke must withdraw an explicit-root grant");
+    ledger.grant("bash", rm);
+    assert.equal(ledger.consume("bash", rm, call), true, "a default grant serves the root conversation");
+
+    // Raw, @-prefixed and absolute (decision.targets) spellings of one path are one grant.
+    ledger.grant("read", { path: ".env" });
+    assert.equal(ledger.consume("read", { path: path.join(repoRoot, ".env") }, call), true);
+    ledger.grant("read", { path: path.join(repoRoot, ".env") });
+    ledger.revoke("read", { path: "@.env" });
+    assert.equal(ledger.consume("read", { path: ".env" }, call), false);
+
+    // End to end: a grant from the raw arguments still serves the hook, which judges normalised ones.
+    await fs.writeFile(path.join(repoRoot, ".env"), "API_TOKEN=fake-not-a-secret\n", "utf8");
+    coop.approvals.grant("read", { path: ".env" });
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(faux, "read", { path: "@.env" }, seen);
+    await coop.prompt("read the env file");
+    assert.equal(seen[0]?.isError, false, textOf(seen[0]));
+    assert.match(textOf(seen[0]), /fake-not-a-secret/);
+    const again: ToolResultMessage[] = [];
+    scriptOneCall(faux, "read", { path: "@.env" }, again);
+    await coop.prompt("read it again");
+    assert.match(textOf(again[0]), /\[coop-policy:require_approval\]/, "still one-shot");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
