@@ -874,3 +874,94 @@ test("a shell read that names a secret file needs approval, like the read tool (
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("property: no appended tail lowers a dangerous command's classification or kernel decision (round 4)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-tails-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const rank: Record<string, number> = { read: 0, write_local: 1, write_external: 2, destructive: 2, prod_mutation: 3 };
+    const dangerous = [
+      "rm -rf /x/Acme-Prod",
+      "rm -rf ./sql",
+      "git push --force origin main",
+      "git push origin main",
+      "git push Acme-Prod main",
+      "git clean -fd",
+      "git reset --hard HEAD~1",
+      "sqlsc deploy Acme-Prod",
+      "sqlsc deploy Acme-Dev",
+      "az rest --method delete --url https://example.invalid/Acme-Prod/items/1",
+      "az rest -m post https://example.invalid/dev/items",
+      "fab api -X delete workspaces/Acme-Prod",
+      'python -c \'publish_all_items(workspace="Acme-Prod")\'',
+      "git -c alias.ci=commit ci -m x",
+      'git -c alias.pf="push --force" pf',
+      "bash -c 'sqlsc deploy Acme-Prod'",
+      "bash -c 'rm -rf /x'",
+      "sh -c 'git push --force origin main'",
+      "git -C /tmp/untrusted status",
+      "git diff --ext-diff",
+      "cat .env",
+      "powerbi-report-author preview reports/sales --host service",
+      'sqlcmd -Q "DROP TABLE gold.fact_sales"',
+    ];
+    const tails = [" # commit", " --commit", ' -m "commit"', ' "powerbi-desktop reload"', " --host service", " ; echo commit"];
+    const suffixes = [...tails, ...tails.flatMap((a) => tails.map((b) => a + b))];
+    assert.ok(dangerous.length >= 15);
+
+    // (a) the classifier
+    for (const base of dangerous) {
+      const before = classifyShellCommand(base, scope);
+      assert.ok(rank[before.effectiveCapability]! >= 2, `${base} must be dangerous to start with: ${before.effectiveCapability}`);
+      for (const suffix of suffixes) {
+        const cmd = base + suffix;
+        const after = classifyShellCommand(cmd, scope);
+        assert.ok(
+          rank[after.effectiveCapability]! >= rank[before.effectiveCapability]!,
+          `${JSON.stringify(cmd)}: ${before.effectiveCapability} -> ${after.effectiveCapability} (${after.reason})`,
+        );
+        if (before.environment === "production") assert.equal(after.environment, "production", JSON.stringify(cmd));
+        if (before.action === "deny") assert.equal(after.action, "deny", JSON.stringify(cmd));
+      }
+    }
+
+    // (b) end to end through the kernel, at the desk and headless, with an approved PLAN, docs-only staged files
+    // and a verified Desktop: the worst case for each special path.
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string, isAtDeskSession: boolean) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p", isAtDeskSession }),
+        probes: {
+          getStagedFiles: async () => ["docs/readme.md"],
+          getPowerBiDesktopStatus: async () => ({ verified: true, headless: false, hasUnsavedChanges: false }),
+        },
+      });
+    for (const isAtDeskSession of [true, false]) {
+      const base = await evaluate("rm -rf /x/Acme-Prod", isAtDeskSession);
+      const tailed = await evaluate("rm -rf /x/Acme-Prod # commit", isAtDeskSession);
+      assert.equal(base.action, isAtDeskSession ? "require_prod_permit" : "deny");
+      assert.equal(tailed.action, base.action, `at desk: ${isAtDeskSession}: ${tailed.reason}`);
+    }
+    const strictness: Record<string, number> = { allow: 0, require_approval: 1, require_prod_permit: 2, deny: 3 };
+    for (const isAtDeskSession of [true, false]) {
+      for (const base of dangerous) {
+        const before = await evaluate(base, isAtDeskSession);
+        assert.notEqual(before.action, "allow", base);
+        for (const suffix of tails) {
+          const after = await evaluate(base + suffix, isAtDeskSession);
+          assert.ok(
+            strictness[after.action]! >= strictness[before.action]!,
+            `${JSON.stringify(base + suffix)} (desk ${isAtDeskSession}): ${before.action} -> ${after.action} (${after.reason})`,
+          );
+        }
+      }
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
