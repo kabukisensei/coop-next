@@ -63,6 +63,7 @@ import {
   PolicyKernel,
   realPathOfNearestAncestor,
   sanitizeExecEnv,
+  type CapabilityClass,
   type CoopToolContract,
   type ExecutionEnv as CoopExecutionEnv,
   type PolicyDecision,
@@ -751,25 +752,23 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           // Judge the paths the tool will really open, and run the tool on exactly those.
           const args = normalizePathArgs(raw, cwd);
           const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
-          const nestedBlock = nestedCallBlock(call.name, registry.get(call.name), call.parent);
-          if (nestedBlock) {
-            const denied: PolicyDecision = {
-              action: "deny",
-              effectiveCapability: registry.get(call.name)?.capability ?? "destructive",
-              replay: "unsafe",
-              reason: nestedBlock,
-            };
-            decisions.set(call.id, denied);
+          // A deny decided here, before the kernel: recorded and audited like one from the kernel.
+          const denyBeforeKernel = async (effectiveCapability: CapabilityClass, reason: string) => {
+            decisions.set(call.id, { action: "deny", effectiveCapability, replay: "unsafe", reason });
             await appendAuditEntry(scope.paths.auditLogPath, {
               ts: new Date().toISOString(),
               sessionId: opts.sessionId,
               turnId: call.id,
               tool: call.name,
-              capability: denied.effectiveCapability,
-              replay: denied.replay,
+              capability: effectiveCapability,
+              replay: "unsafe",
               decision: "deny",
-              reason: nestedBlock,
+              reason,
             });
+          };
+          const nestedBlock = nestedCallBlock(call.name, registry.get(call.name), call.parent);
+          if (nestedBlock) {
+            await denyBeforeKernel(registry.get(call.name)?.capability ?? "destructive", nestedBlock);
             return { block: nestedBlock };
           }
           let pathAliases: string[];
@@ -777,7 +776,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             pathAliases = await symlinkAliases(args);
           } catch (error) {
             const reason = `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
-            decisions.set(call.id, { action: "deny", effectiveCapability: "destructive", replay: "unsafe", reason });
+            await denyBeforeKernel("destructive", reason);
             return { block: `[coop-policy:deny] ${reason}` };
           }
           const decision = await kernel.evaluate(call.name, args, {

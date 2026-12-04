@@ -1096,3 +1096,35 @@ test("GuardedDurableEnv: `..` in a dangling link's target pops the resolved path
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("durable harness: a path the hook cannot resolve is denied and written to the audit log (R6)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-r6-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await fs.mkdir(repoRoot, { recursive: true });
+  try {
+    await fs.symlink("loop-b.md", path.join(repoRoot, "loop-a.md"), "file");
+    await fs.symlink("loop-a.md", path.join(repoRoot, "loop-b.md"), "file");
+  } catch {
+    t.skip("no symlink support on this machine");
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+    return;
+  }
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_r6", scope, cwd: repoRoot, models, model, storage: "memory" });
+  try {
+    const seen: ToolResultMessage[] = [];
+    scriptOneCall(faux, "read", { path: "loop-a.md" }, seen);
+    await coop.prompt("read the looping file");
+    assert.equal(seen[0]?.isError, true, textOf(seen[0]));
+    assert.match(textOf(seen[0]), /\[coop-policy:deny\] Cannot resolve the path argument/);
+    const audit = (await fs.readFile(scope.paths.auditLogPath, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    const denied = audit.filter((e) => e.tool === "read" && e.decision === "deny");
+    assert.equal(denied.length, 1, JSON.stringify(audit));
+    assert.match(denied[0].reason, /Cannot resolve the path argument \(fail-closed\)/);
+    assert.equal(denied[0].sessionId, "s_r6");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
