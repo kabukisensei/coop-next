@@ -23,7 +23,7 @@ export interface PbiReportReadArgs {
 export interface PbiReportMutateArgs {
   subcommand: (typeof PBI_REPORT_MUTATE_SUBCOMMANDS)[number];
   reportPath: string;
-  /** Where `preview` runs; `service` is a live remote workspace (write_external). */
+  /** Where the command runs; `service` is a live remote workspace (write_external, any subcommand). */
   host?: (typeof PBI_REPORT_HOSTS)[number];
 }
 
@@ -59,11 +59,12 @@ export function createPbiReportMutateTool(): RegisteredCoopTool<
       capability: "write_local",
       replay: "unsafe",
       classifyArgs(args) {
-        if (args.subcommand === "preview" && args.host === "service") {
+        // Whatever the subcommand, `--host service` reaches a live remote workspace.
+        if (args.host === "service") {
           return {
             effectiveCapability: "write_external",
             targetPaths: [args.reportPath],
-            reason: "Power BI Service preview interacts with a live remote workspace.",
+            reason: `powerbi-report-author ${args.subcommand} --host service interacts with a live remote workspace.`,
           };
         }
         return {

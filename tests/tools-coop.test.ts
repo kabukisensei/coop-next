@@ -334,3 +334,31 @@ test("data_doc and lineage_impact judge `..` in a dangling outputDir link after 
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("pbi_report_mutate: host service needs a person's approval for every subcommand, not only preview (R5)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r5-"));
+  try {
+    const scope = resolveScope({
+      repoRoot: path.join(tmpRoot, "acme-repo"),
+      clientBaseDir: path.join(tmpRoot, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const registry = new CoopToolRegistry();
+    registerAllCoopCliTools(registry);
+    const kernel = new PolicyKernel(registry);
+    const { PBI_REPORT_MUTATE_SUBCOMMANDS } = await import("../packages/tools-coop/src/index.ts");
+    const workflow: WorkflowState = { phase: "execute", approvedPlanId: "plan_r5", lineageCheckedTargets: [], activeProdPermits: [], isAtDeskSession: true };
+    for (const subcommand of PBI_REPORT_MUTATE_SUBCOMMANDS) {
+      const svc = await kernel.evaluate("pbi_report_mutate", { subcommand, reportPath: "reports/sales", host: "service" }, { sessionId: "s", turnId: subcommand, scope, workflow });
+      assert.equal(svc.effectiveCapability, "write_external", subcommand);
+      assert.equal(svc.action, "require_approval", `${subcommand}: ${svc.reason}`);
+      // Local hosts stay local writes under the approved PLAN.
+      for (const host of ["desktop", undefined]) {
+        const local = await kernel.evaluate("pbi_report_mutate", { subcommand, reportPath: "reports/sales", ...(host ? { host } : {}) }, { sessionId: "s", turnId: subcommand, scope, workflow });
+        assert.equal(local.action, "allow", `${subcommand} ${host ?? "(no host)"}: ${local.reason}`);
+      }
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
