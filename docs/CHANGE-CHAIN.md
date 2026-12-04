@@ -47,10 +47,9 @@ For a change to any object `O`:
 ## Microsoft skills catalog, always current
 
 Keep the pinned lockfile model (reproducible, drift visible) but refresh it
-automatically: a scheduled `sync-upstreams` run opens the update; `coop sync` at
+automatically: the scheduled `sync-upstreams` workflow (already Mondays and Thursdays) opens the update PR; `coop sync` at
 startup applies the latest verified lock, bounded and fail-soft; launch uses the
-local last-known-good catalog and never needs the network. Cadence to set (weekly
-suggested). Sources are the official Microsoft skills repositories already listed
+local last-known-good catalog and never needs the network. Sources are the official Microsoft skills repositories already listed
 in `config/upstreams.yml`.
 
 ## Order of work
