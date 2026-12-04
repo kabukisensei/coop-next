@@ -21,11 +21,31 @@ set below is unchanged, only the surface moves.
 5. **Feedback in the chat.** Reply in plain language, or quote a chunk. The agent revises the staged edit, re-runs steps 2 and 3, and posts only what changed.
 6. **Apply** only on an explicit approve action, hop by hop or all, then verify on real files.
 
+### What the chat shows (decided by Aaron)
+
+Not whole files. Each change is a hunk: the changed lines with 3 lines of
+context above and below, and the real line numbers from the actual file
+(old and new numbers side by side, so the reviewer can find the spot in
+SSMS, Tabular Editor or the repo). Gaps between hunks fold to one
+"... N unchanged lines (a-b) ..." row. For live DEV SQL the numbers are lines
+within the object's current definition. The full object is one request away
+("show the whole proc"), never posted by default.
+
+```
+dbo.usp_load_fact_sales   (live DEV)   hunk 2 of 3   why: rebate now net of returns
+  41   41 |   FROM stg.sales s
+  42   42 |   JOIN dim.customer c ON c.sk = s.customer_sk
+  43      | - WHERE s.is_deleted = 0
+       43 | + WHERE s.is_deleted = 0 AND s.status <> 'VOID'
+  44   44 |   GROUP BY ...
+  ... 118 unchanged lines (45-162) ...
+```
+
 ### Chunking rule, from evidence
 
 - Reviewer effectiveness falls as the amount of code per review grows. In the Cisco study (2,500 reviews, 3.2M lines), reviews under about 200 lines found several times the average defect density; none over 250 lines exceeded 37 defects per 1,000 lines; the authors advise 200 lines and an absolute maximum of 400, at 300 to 500 lines per hour, under 60 minutes per sitting. Source: SmartBear, "Best Kept Secrets of Peer Code Review" (Cisco case study, 2006), https://smartbear.com/learn/code-review/best-practices-for-peer-code-review/ . Caveat: 2006, human-written code; what carries over is the human attention limit.
 - The same study found authors who annotated their changes had far fewer defects, presumably because annotating forces a self-review. So every chunk carries a short "why" note.
-- Rule: post at most about 200 changed lines per chunk (hard cap 400). Larger hops are split at structural boundaries (statement, CTE, measure) and posted one chunk at a time; the user can say "next" or ask for the whole object. Unchanged lines fold.
+- Rule: with context-only hunks most proposals are small. As a guard, post at most about 200 changed lines per message (hard cap 400); a bigger change is split at structural boundaries (statement, CTE, measure) and posted one part at a time, and the user says "next". Unchanged lines always fold.
 
 ### Why an internal critic first, and its limits
 
