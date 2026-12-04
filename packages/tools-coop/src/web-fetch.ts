@@ -104,6 +104,8 @@ export function createWebFetchTool(): RegisteredCoopTool<WebFetchArgs, WebFetchR
       name: "web_fetch",
       capability: "read",
       replay: "safe",
+      // Model-only: a tool or script must not be able to reach the network behind the model's back.
+      callers: ["model"],
     },
     async execute(args, ctx) {
       const parsed = assertSafePublicUrl(args.url);
