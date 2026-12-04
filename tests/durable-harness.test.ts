@@ -1055,3 +1055,44 @@ test("ApprovalLedger: the root default is the root's real conversation ID, and g
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("GuardedDurableEnv: `..` in a dangling link's target pops the resolved path, not the link text (R1)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-r1-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  const outside = path.join(tmpRoot, "outside");
+  await fs.mkdir(path.join(repoRoot, "sub"), { recursive: true });
+  await fs.mkdir(path.join(outside, "sub"), { recursive: true });
+  const { models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_r1", scope, cwd: repoRoot, models, model, storage: "memory" });
+  const env = coop.env();
+  const c = coop.context;
+  try {
+    try {
+      // dirlink -> <outside>/sub, so dirlink/.. is <outside>, not the repository.
+      await fs.symlink(path.join(outside, "sub"), path.join(repoRoot, "dirlink"), process.platform === "win32" ? "junction" : "dir");
+      await fs.symlink(["dirlink", "..", "pwned.md"].join("/"), path.join(repoRoot, "evil.md"), "file");
+      // Control: the same shape through a real directory stays inside.
+      await fs.symlink(["sub", "..", "inside-new.md"].join("/"), path.join(repoRoot, "fine.md"), "file");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    const written = await env.writeFile("evil.md", "pwned\n", c);
+    assert.equal(written.ok, false, "writeFile(evil.md) must be refused");
+    assert.equal(!written.ok && written.error.code, "permission_denied");
+    const appended = await env.appendFile("evil.md", "pwned\n", c);
+    assert.equal(appended.ok, false, "appendFile(evil.md) must be refused");
+    assert.equal(!appended.ok && appended.error.code, "permission_denied");
+    assert.deepEqual(await fs.readdir(outside), ["sub"], "nothing may be created outside the repository");
+
+    // A normal a/../b inside the repository still works, as a link target and as a path argument.
+    assert.equal((await env.writeFile("fine.md", "ok\n", c)).ok, true);
+    assert.equal(await fs.readFile(path.join(repoRoot, "inside-new.md"), "utf8"), "ok\n");
+    assert.equal((await env.writeFile(path.join("sub", "..", "plain.md"), "plain\n", c)).ok, true);
+    assert.equal(await fs.readFile(path.join(repoRoot, "plain.md"), "utf8"), "plain\n");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

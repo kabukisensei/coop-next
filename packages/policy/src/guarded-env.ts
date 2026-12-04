@@ -64,51 +64,72 @@ function unresolvable(p: string, error: unknown): GuardedEnvError {
 }
 
 /**
- * The path the OS will really touch for `p`: `realpath` of the nearest existing ancestor with the
- * missing tail re-appended. A dangling symlink is followed with `readlink` (relative targets resolve
- * against the link's real directory), so a link to a not-yet-existing file outside the repository
- * is judged by where it points, not where it sits. More than 40 hops (a loop) or any error other
- * than ENOENT/ENOTDIR (EACCES, ELOOP, …) throws GuardedEnvError instead of guessing.
+ * The path the OS will really touch for `p`. An existing path is `realpath`. Otherwise the path is
+ * walked left to right the way the kernel does: each existing component goes through `realpath`
+ * (so Windows case and 8.3 names come out canonical), a dangling symlink is replaced by its target's
+ * components (from the link's real directory, or from the target's root), and `..` pops the path
+ * resolved so far, never the raw link text. Components after the first missing one are appended.
+ * More than 40 links (a loop), `..` after a missing component, or any error other than
+ * ENOENT/ENOTDIR (EACCES, ELOOP, …) throws GuardedEnvError instead of guessing.
  */
 export async function realPathOfNearestAncestor(p: string): Promise<string> {
-  let existing = path.resolve(p);
-  const tail: string[] = [];
+  const abs = path.resolve(p);
+  try {
+    return await fs.realpath(abs);
+  } catch (error) {
+    if (!isMissing(error)) throw unresolvable(abs, error);
+  }
+  const components = (s: string) => s.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter(Boolean);
+  let resolved = path.parse(abs).root;
+  const todo = components(abs.slice(resolved.length));
+  let missing = false;
   let hops = 0;
-  for (;;) {
+  for (let name = todo.shift(); name !== undefined; name = todo.shift()) {
+    if (name === ".") continue;
+    if (name === "..") {
+      if (missing) throw unresolvable(p, new Error("'..' after a missing component"));
+      resolved = path.dirname(resolved);
+      continue;
+    }
+    const next = path.join(resolved, name);
+    if (missing) {
+      resolved = next;
+      continue;
+    }
     try {
-      return path.join(await fs.realpath(existing), ...tail);
+      resolved = await fs.realpath(next);
+      continue;
     } catch (error) {
-      if (!isMissing(error)) throw unresolvable(existing, error);
+      if (!isMissing(error)) throw unresolvable(next, error);
     }
     let stat: Awaited<ReturnType<typeof fs.lstat>> | undefined;
     try {
-      stat = await fs.lstat(existing);
+      stat = await fs.lstat(next);
     } catch (error) {
-      if (!isMissing(error)) throw unresolvable(existing, error);
+      if (!isMissing(error)) throw unresolvable(next, error);
     }
-    if (stat?.isSymbolicLink()) {
-      // A dangling link: follow it to where a write through it would land.
-      if (++hops > MAX_SYMLINK_HOPS) {
-        throw new GuardedEnvError(`Too many symbolic links resolving ${p} (loop?); refusing the write.`);
-      }
-      let target: string;
-      let dir: string;
-      try {
-        target = await fs.readlink(existing);
-        dir = await fs.realpath(path.dirname(existing));
-      } catch (error) {
-        throw unresolvable(existing, error);
-      }
-      existing = path.resolve(dir, target);
+    if (!stat) {
+      missing = true;
+      resolved = next;
       continue;
     }
-    // lstat sees it but realpath does not (a race, or something odd): do not guess.
-    if (stat) throw unresolvable(existing, new Error("realpath failed on an existing entry"));
-    const parent = path.dirname(existing);
-    if (parent === existing) throw unresolvable(p, new Error("no existing ancestor"));
-    tail.unshift(path.basename(existing));
-    existing = parent;
+    // lstat sees it but realpath does not, and it is not a link (a race, or something odd): do not guess.
+    if (!stat.isSymbolicLink()) throw unresolvable(next, new Error("realpath failed on an existing entry"));
+    if (++hops > MAX_SYMLINK_HOPS) {
+      throw new GuardedEnvError(`Too many symbolic links resolving ${p} (loop?); refusing the write.`);
+    }
+    let target: string;
+    try {
+      target = await fs.readlink(next);
+    } catch (error) {
+      throw unresolvable(next, error);
+    }
+    // A dangling link: continue with its target, from the link's (real) directory or its root.
+    const targetRoot = path.parse(target).root;
+    if (targetRoot) resolved = path.parse(path.resolve(resolved, target)).root;
+    todo.unshift(...components(target.slice(targetRoot.length)));
   }
+  return resolved;
 }
 
 const SENSITIVE_ENV_KEY = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|COOKIE|BEARER)/i;

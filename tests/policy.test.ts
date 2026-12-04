@@ -623,3 +623,37 @@ test("classifyShellCommand is an allowlist: only a single simple read-only comma
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("GuardedEnv.writeFile judges `..` in a dangling link's target after following the link before it (R1)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r1-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const repoRoot = scope.allowedWriteRoots[0]!;
+    const outside = path.join(tmpRoot, "outside");
+    await fs.mkdir(path.join(repoRoot, "sub"), { recursive: true });
+    await fs.mkdir(path.join(outside, "sub"), { recursive: true });
+    try {
+      await fs.symlink(path.join(outside, "sub"), path.join(repoRoot, "dirlink"), process.platform === "win32" ? "junction" : "dir");
+      await fs.symlink("dirlink/../pwned.md", path.join(repoRoot, "evil.md"), "file");
+      await fs.symlink("sub/../inside-new.md", path.join(repoRoot, "fine.md"), "file");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    const inner: ExecutionEnv = {
+      readFile: (p) => fs.readFile(p, "utf8"),
+      writeFile: (p, c) => fs.writeFile(p, c, "utf8"),
+      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    };
+    const guarded = new GuardedEnv(inner, scope);
+    await assert.rejects(() => guarded.writeFile(path.join(repoRoot, "evil.md"), "pwned\n"), GuardedEnvError);
+    assert.deepEqual(await fs.readdir(outside), ["sub"], "nothing may be created outside the repository");
+    // a/../b inside the repository is still allowed, through a link and as a plain path.
+    await guarded.writeFile(path.join(repoRoot, "fine.md"), "ok\n");
+    assert.equal(await fs.readFile(path.join(repoRoot, "inside-new.md"), "utf8"), "ok\n");
+    await guarded.writeFile(path.join(repoRoot, "sub", "..", "plain.md"), "plain\n");
+    assert.equal(await fs.readFile(path.join(repoRoot, "plain.md"), "utf8"), "plain\n");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

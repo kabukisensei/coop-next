@@ -278,3 +278,59 @@ test("data_doc and lineage_impact refuse an outputDir that is a symlinked direct
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("data_doc and lineage_impact judge `..` in a dangling outputDir link after following the link before it (R1)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r1-out-"));
+  try {
+    const repoRoot = path.join(tmpRoot, "acme-repo");
+    const outside = path.join(tmpRoot, "outside");
+    await fs.mkdir(path.join(repoRoot, "docs", "sub"), { recursive: true });
+    await fs.mkdir(path.join(outside, "sub"), { recursive: true });
+    try {
+      await fs.symlink(path.join(outside, "sub"), path.join(repoRoot, "docs", "dirlink"), process.platform === "win32" ? "junction" : "dir");
+      await fs.symlink("dirlink/../pwned", path.join(repoRoot, "docs", "evil"), "dir");
+      await fs.symlink("sub/../fresh-out", path.join(repoRoot, "docs", "fine"), "dir");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    const scope = resolveScope({
+      repoRoot,
+      clientBaseDir: path.join(tmpRoot, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const executed: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => {
+        throw new Error("ENOENT");
+      },
+      writeFile: async () => {},
+      exec: async (command) => {
+        executed.push(command);
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    };
+    const handlers = registerAllCoopCliTools(new CoopToolRegistry());
+    const ctx = { scope, env, cwd: repoRoot };
+    for (const outputDir of ["docs/evil", "docs/evil/nested"]) {
+      await assert.rejects(
+        handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir }, ctx),
+        /inside the repository roots/,
+        `data_doc ${outputDir}`,
+      );
+      await assert.rejects(
+        handlers.get("lineage_impact")!.execute({ object: "silver.orders", outputDir }, ctx),
+        /inside the repository roots/,
+        `lineage_impact ${outputDir}`,
+      );
+    }
+    assert.deepEqual(executed, [], "nothing may run against the outside directory");
+
+    // a/../b inside the repository is still accepted, through a link and as a plain path.
+    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/fine" }, ctx);
+    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/sub/../plain-out" }, ctx);
+    assert.equal(executed.length, 2);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
