@@ -657,3 +657,49 @@ test("GuardedEnv.writeFile judges `..` in a dangling link's target after followi
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Power BI reload/preview is judged by the program and subcommand words only; arguments never relabel a command (N4-1)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-pbi-words-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope);
+    // The review's reproductions: a quoted "powerbi-desktop reload" argument must not turn these into write_local.
+    assert.equal(cls('git clean -fd "powerbi-desktop reload"').effectiveCapability, "destructive");
+    const prod = cls('sqlsc deploy Acme-Prod -m "powerbi-desktop reload"');
+    assert.equal(prod.effectiveCapability, "prod_mutation");
+    assert.equal(prod.environment, "production");
+    assert.equal(cls('git -c alias.ci=commit ci -m "powerbi-desktop reload"').effectiveCapability, "destructive");
+    assert.equal(cls('echo "powerbi-report-author preview"').effectiveCapability, "read");
+    // The real commands keep their own rule; --host service and a prod target escalate them.
+    assert.equal(cls("powerbi-desktop reload").effectiveCapability, "write_local");
+    assert.equal(cls("powerbi-report-author preview reports/sales --host desktop").effectiveCapability, "write_local");
+    assert.equal(cls("powerbi-report-author preview reports/sales --host service").effectiveCapability, "write_external");
+    assert.equal(cls("powerbi-report-author preview reports/sales --host=Service").effectiveCapability, "write_external");
+    assert.equal(cls("powerbi-desktop reload Acme-Prod").effectiveCapability, "prod_mutation");
+
+    // Through the kernel with a verified Desktop and an approved PLAN: only the real reload is allowed unasked.
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p" }),
+        probes: { getPowerBiDesktopStatus: async () => ({ verified: true, headless: false, hasUnsavedChanges: false }) },
+      });
+    assert.equal((await evaluate("powerbi-desktop reload")).action, "allow");
+    for (const cmd of [
+      'git clean -fd "powerbi-desktop reload"',
+      'sh ./script.sh "powerbi-desktop reload"',
+      "powerbi-report-author preview reports/sales --host service",
+    ]) {
+      const d = await evaluate(cmd);
+      assert.equal(d.action, "require_approval", `${cmd}: ${d.reason}`);
+    }
+    assert.equal((await evaluate('sqlsc deploy Acme-Prod -m "powerbi-desktop reload"')).action, "require_prod_permit");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

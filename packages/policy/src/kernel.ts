@@ -3,6 +3,7 @@ import {
   classifyShellCommand,
   isCommittableDocPath,
   isGitCommitCommand,
+  isPbiReloadCommand,
   isSecretFile,
   matchesProductionTarget,
   requiresLineageTarget,
@@ -140,7 +141,7 @@ export class PolicyKernel {
         }
 
         // Special probe: Power BI Desktop reload/preview unsaved changes check
-        if (/\b(powerbi-desktop\s+reload|powerbi-report-author\s+preview)\b/i.test(args.command)) {
+        if (isPbiReloadCommand(args.command)) {
           const status = ctx.probes?.getPowerBiDesktopStatus
             ? await ctx.probes.getPowerBiDesktopStatus()
             : null;

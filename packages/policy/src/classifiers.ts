@@ -92,8 +92,20 @@ const FABRIC_CICD_MUTATIONS =
 const NON_GET_AZ_OR_FAB =
   /\b(az\s+rest\b[^\n]*(-m|--method)\s+(post|put|patch|delete)\b|fab\s+api\b[^\n]*-X\s+(post|put|patch|delete)\b)/i;
 
-const PBI_DESKTOP_RELOAD =
-  /\b(powerbi-desktop\s+reload|powerbi-report-author\s+preview)\b/i;
+/**
+ * Whether `command` is a Power BI Desktop reload / preview: a simple command whose program and
+ * subcommand words are `powerbi-desktop reload` or `powerbi-report-author preview`. Arguments
+ * never count, so a quoted "powerbi-desktop reload" cannot relabel another command.
+ */
+export function isPbiReloadCommand(command: string): boolean {
+  const [program, sub] = (simpleWords(command) ?? []).map((w) => w.toLowerCase());
+  return (program === "powerbi-desktop" && sub === "reload") || (program === "powerbi-report-author" && sub === "preview");
+}
+
+/** `--host service` / `--host=service`: the command reaches the live remote workspace. */
+function targetsPbiService(words: readonly string[]): boolean {
+  return words.some((w, i) => /^--host=service$/i.test(w) || (w === "--host" && words[i + 1]?.toLowerCase() === "service"));
+}
 
 /**
  * On Windows, NTFS opens `name::$DATA` (any `name:stream`) on the file `name`, and the Win32 API
@@ -273,7 +285,20 @@ export function classifyShellCommand(
   }
 
   const words = simpleWords(command);
-  if (words && PBI_DESKTOP_RELOAD.test(command)) {
+  if (words && isPbiReloadCommand(command)) {
+    if (prodMatch) {
+      return {
+        effectiveCapability: "prod_mutation",
+        environment: "production",
+        reason: `Power BI reload/preview names a production target (${prodMatch}).`,
+      };
+    }
+    if (targetsPbiService(words)) {
+      return {
+        effectiveCapability: "write_external",
+        reason: "powerbi-report-author --host service interacts with a live remote workspace.",
+      };
+    }
     return {
       effectiveCapability: "write_local",
       reason: "Power BI Desktop reload/preview requires unsaved-changes status verification.",
