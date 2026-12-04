@@ -1,0 +1,49 @@
+import readline from "node:readline/promises";
+import type { ApprovalDecisionBody, PendingApproval, QuestionAnswerBody } from "@coop/daemon";
+import type { UserDecisionRequest } from "@coop/tools-coop";
+
+/** Renders a clear at-desk approval or production-permit prompt in the terminal. */
+export async function promptApproval(
+  approval: PendingApproval,
+  rl: readline.Interface,
+): Promise<ApprovalDecisionBody> {
+  console.log("\n--- POLICY KERNEL APPROVAL REQUIRED ---");
+  console.log(`Tool:       ${approval.toolName}`);
+  console.log(`Capability: ${approval.decision.effectiveCapability} (replay: ${approval.decision.replay})`);
+  console.log(`Reason:     ${approval.decision.reason}`);
+  if (approval.decision.targets?.length) {
+    console.log(`Targets:    ${approval.decision.targets.join(", ")}`);
+  }
+
+  if (approval.decision.action === "require_prod_permit") {
+    const phrase = approval.decision.requiredPermitPhrase ?? "PERMIT PROD";
+    const typed = await rl.question(`Type exact phrase "${phrase}" to approve (or Enter to deny): `);
+    return typed.trim() === phrase
+      ? { approved: true, typedPermit: typed.trim() }
+      : { approved: false };
+  }
+
+  const answer = await rl.question("Approve this action? [y/N]: ");
+  return { approved: /^y(es)?$/i.test(answer.trim()) };
+}
+
+/** Renders a structured ask_user decision prompt with numbered options + free-text fallback. */
+export async function promptUserQuestion(
+  q: UserDecisionRequest,
+  rl: readline.Interface,
+): Promise<QuestionAnswerBody> {
+  console.log(`\n--- DECISION NEEDED: ${q.question} ---`);
+  console.log(`Context: ${q.context}`);
+  q.options.forEach((opt, i) => {
+    const rec = opt.id === q.recommendedOptionId ? " [Recommended]" : "";
+    const trade = opt.tradeoff ? ` — ${opt.tradeoff}` : "";
+    console.log(`  ${i + 1}. ${opt.label}${rec}${trade}`);
+  });
+
+  const raw = (await rl.question("Select option number (or type custom answer): ")).trim();
+  const idx = Number.parseInt(raw, 10) - 1;
+  if (!Number.isNaN(idx) && idx >= 0 && idx < q.options.length) {
+    return { selectedOptionId: q.options[idx]!.id };
+  }
+  return { freeText: raw };
+}

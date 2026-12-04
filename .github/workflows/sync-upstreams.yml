@@ -1,0 +1,58 @@
+name: Sync Upstream Skills & Tools
+
+on:
+  schedule:
+    # Mondays and Thursdays at 13:00 UTC (~7-8 AM Central)
+    - cron: "0 13 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstreams:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.19"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Check & update upstreams.lock.json
+        id: sync
+        run: |
+          node --experimental-strip-types apps/cli/src/sync-bin.ts --lock-only > sync-report.json
+          cat sync-report.json
+
+      - name: Run typecheck & tests
+        run: |
+          pnpm typecheck
+          pnpm test
+
+      - name: Create Pull Request if upstreams changed
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "chore(sync): update upstream Microsoft & coop skill locks"
+          branch: "chore/sync-upstreams"
+          delete-branch: true
+          title: "chore(sync): update upstream skill & tool lockfile"
+          body: |
+            Automated upstream sync detected new commits in tracked Microsoft or Cooptimize repositories and updated `config/upstreams.lock.json`.
+
+            - First-party Cooptimize governance skills retain top precedence (`first_party > client_repo > upstream`).
+            - Review the commit diff in `config/upstreams.lock.json` and merge when ready; teammates will pick up the new pins on their next `coop sync`.
+          add-paths: |
+            config/upstreams.lock.json

@@ -1,0 +1,209 @@
+import type { ResolvedScope, SkillEntry } from "@coop/config";
+import {
+  CoopToolRegistry,
+  GuardedEnv,
+  PolicyKernel,
+  type ExecutionEnv,
+  type PolicyDecision,
+  type ProdPermit,
+  type WorkflowState,
+} from "@coop/policy";
+import {
+  registerAllCoopCliTools,
+  type RegisteredCoopTool,
+  type UserDecisionRequest,
+  type UserDecisionResponse,
+} from "@coop/tools-coop";
+import {
+  selectModelForRole,
+  type AgentRole,
+  type ModelCandidate,
+  type RouterConfig,
+  type RouteSelection,
+} from "./model-router.ts";
+import { buildSystemPrompt } from "./prompt-builder.ts";
+import {
+  extractCandidateLearnings,
+  queueProposedLearnings,
+  type ProposedLearning,
+  type ReflectionTurn,
+} from "./reflection.ts";
+
+export interface CoopRuntimeOptions {
+  sessionId: string;
+  scope: ResolvedScope;
+  rawEnv: ExecutionEnv;
+  cwd: string;
+  modelCandidates: ModelCandidate[];
+  routerConfig?: RouterConfig;
+  resolvedSkills?: SkillEntry[];
+  isAtDeskSession?: boolean;
+  requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
+  probes?: {
+    getStagedFiles?: () => Promise<string[]>;
+    getPowerBiDesktopStatus?: () => Promise<{
+      verified: boolean;
+      headless: boolean;
+      hasUnsavedChanges: boolean;
+    }>;
+  };
+}
+
+export interface ToolInvocationOutcome {
+  decision: PolicyDecision;
+  executed: boolean;
+  result?: unknown;
+}
+
+/**
+ * Core Coop Next session runtime isolating pi-durable / pi-ai integration behind
+ * a single testable boundary. Every tool invocation passes through PolicyKernel
+ * and executes inside GuardedEnv.
+ */
+export class CoopSessionRuntime {
+  readonly sessionId: string;
+  readonly scope: ResolvedScope;
+  readonly cwd: string;
+  readonly registry: CoopToolRegistry;
+  readonly kernel: PolicyKernel;
+  readonly guardedEnv: GuardedEnv;
+  readonly handlers: Map<string, RegisteredCoopTool<any, any>>;
+
+  private readonly modelCandidates: ModelCandidate[];
+  private readonly routerConfig: RouterConfig;
+  private readonly resolvedSkills: SkillEntry[];
+  private readonly requestUserDecision?: (
+    req: UserDecisionRequest,
+  ) => Promise<UserDecisionResponse>;
+  private readonly probes?: CoopRuntimeOptions["probes"];
+  private workflow: WorkflowState;
+
+  constructor(opts: CoopRuntimeOptions) {
+    this.sessionId = opts.sessionId;
+    this.scope = opts.scope;
+    this.cwd = opts.cwd;
+    this.modelCandidates = opts.modelCandidates;
+    this.routerConfig = opts.routerConfig ?? {};
+    this.resolvedSkills = opts.resolvedSkills ?? [];
+    this.requestUserDecision = opts.requestUserDecision;
+    this.probes = opts.probes;
+
+    this.registry = new CoopToolRegistry();
+    this.handlers = registerAllCoopCliTools(this.registry);
+    this.kernel = new PolicyKernel(this.registry);
+    this.guardedEnv = new GuardedEnv(opts.rawEnv, opts.scope);
+
+    this.workflow = {
+      phase: "discover",
+      lineageCheckedTargets: [],
+      activeProdPermits: [],
+      isAtDeskSession: opts.isAtDeskSession ?? true,
+    };
+  }
+
+  /** Registers an additional tool (e.g., native CodingTools or bridged Microsoft MCP tools). */
+  registerTool<TArgs = Record<string, unknown>, TResult = unknown>(
+    tool: RegisteredCoopTool<TArgs, TResult>,
+  ): void {
+    this.registry.register(tool.contract);
+    this.handlers.set(tool.contract.name, tool);
+  }
+
+  getWorkflowState(): WorkflowState {
+    return { ...this.workflow };
+  }
+
+  approvePlan(planId: string): void {
+    this.workflow = {
+      ...this.workflow,
+      phase: "execute",
+      approvedPlanId: planId,
+    };
+  }
+
+  grantProdPermit(target: string, ttlMs = 15 * 60 * 1000, nowMs = Date.now()): ProdPermit {
+    if (!this.workflow.isAtDeskSession) {
+      throw new Error("Cannot grant production permit in a non-at-desk/headless session.");
+    }
+    const permit: ProdPermit = {
+      target,
+      issuedAtMs: nowMs,
+      expiresAtMs: nowMs + ttlMs,
+      confirmedAtDesk: true,
+    };
+    this.workflow = {
+      ...this.workflow,
+      activeProdPermits: [...this.workflow.activeProdPermits, permit],
+    };
+    return permit;
+  }
+
+  routeModel(role: AgentRole): RouteSelection {
+    return selectModelForRole(role, this.modelCandidates, this.routerConfig);
+  }
+
+  async assembleSystemPrompt(activeFiles: string[] = []): Promise<string> {
+    return buildSystemPrompt({
+      scope: this.scope,
+      activeFiles,
+      resolvedSkills: this.resolvedSkills,
+    });
+  }
+
+  /**
+   * PolicyKernel-gated tool execution entrypoint wired to pi-durable's tool hook.
+   * Returns decision without executing if denied or paused for approval/permit.
+   */
+  async invokeTool(
+    turnId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    approvedByHuman = false,
+  ): Promise<ToolInvocationOutcome> {
+    const decision = await this.kernel.evaluate(toolName, args, {
+      sessionId: this.sessionId,
+      turnId,
+      scope: this.scope,
+      workflow: this.workflow,
+      ...(this.probes ? { probes: this.probes } : {}),
+    });
+
+    const canRun =
+      decision.action === "allow" ||
+      (approvedByHuman &&
+        (decision.action === "require_approval" || decision.action === "require_prod_permit"));
+
+    if (!canRun) {
+      return { decision, executed: false };
+    }
+
+    const handler = this.handlers.get(toolName);
+    if (!handler) {
+      throw new Error(`No executable handler registered for tool "${toolName}".`);
+    }
+
+    const result = await handler.execute(args, {
+      scope: this.scope,
+      env: this.guardedEnv,
+      cwd: this.cwd,
+      onLineageVerified: (target) => {
+        if (!this.workflow.lineageCheckedTargets.includes(target)) {
+          this.workflow = {
+            ...this.workflow,
+            lineageCheckedTargets: [...this.workflow.lineageCheckedTargets, target],
+          };
+        }
+      },
+      ...(this.requestUserDecision ? { requestUserDecision: this.requestUserDecision } : {}),
+    });
+
+    return { decision, executed: true, result };
+  }
+
+  /** Post-session reflection hook queueing reviewable learnings into proposed-learnings.jsonl. */
+  async runPostSessionReflection(turns: ReflectionTurn[]): Promise<ProposedLearning[]> {
+    const candidates = extractCandidateLearnings(this.sessionId, turns);
+    await queueProposedLearnings(this.scope.paths.proposedLearningsPath, candidates);
+    return candidates;
+  }
+}

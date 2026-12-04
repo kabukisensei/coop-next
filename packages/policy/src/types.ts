@@ -1,0 +1,100 @@
+import type { ResolvedScope } from "@coop/config";
+
+export type CapabilityClass =
+  | "read"
+  | "write_local"
+  | "write_external"
+  | "destructive"
+  | "prod_mutation";
+
+export type ReplayPolicy = "safe" | "unsafe";
+
+export type PolicyAction = "allow" | "require_approval" | "require_prod_permit" | "deny";
+
+export interface ClassificationResult {
+  effectiveCapability: CapabilityClass;
+  action?: PolicyAction;
+  targetPaths?: string[];
+  environment?: "nonprod" | "production";
+  reason: string;
+}
+
+export interface CoopToolContract<TArgs = Record<string, unknown>> {
+  name: string;
+  capability: CapabilityClass;
+  replay: ReplayPolicy;
+  /** Optional deterministic classifier to inspect args (e.g., SQL, bash, MCP). */
+  classifyArgs?: (args: TArgs, scope: ResolvedScope) => ClassificationResult;
+  /** Whether edits through this tool require a lineage_impact check on SQL/TMDL/DAX targets. */
+  requiresLineageCheck?: boolean;
+}
+
+export interface ProdPermit {
+  target: string;
+  issuedAtMs: number;
+  expiresAtMs: number;
+  confirmedAtDesk: boolean;
+}
+
+export interface WorkflowState {
+  phase: "discover" | "plan" | "awaiting_approval" | "execute" | "verify" | "handoff";
+  approvedPlanId?: string;
+  editModeEnabled?: boolean;
+  /** Normalized object/file keys verified by lineage_impact in the current turn. */
+  lineageCheckedTargets: string[];
+  /** Time-limited, at-desk production permits. */
+  activeProdPermits: ProdPermit[];
+  /** Whether the client is an interactive at-desk session (false for headless/phone/CI). */
+  isAtDeskSession: boolean;
+}
+
+export interface PolicyEvaluationContext {
+  sessionId: string;
+  turnId: string;
+  scope: ResolvedScope;
+  workflow: WorkflowState;
+  /** Optional callback to check git staged files or Power BI Desktop status. */
+  probes?: {
+    getStagedFiles?: () => Promise<string[]>;
+    getPowerBiDesktopStatus?: () => Promise<{
+      verified: boolean;
+      headless: boolean;
+      hasUnsavedChanges: boolean;
+    }>;
+  };
+}
+
+export interface PolicyDecision {
+  action: PolicyAction;
+  effectiveCapability: CapabilityClass;
+  replay: ReplayPolicy;
+  reason: string;
+  targets?: string[];
+  environment?: "nonprod" | "production";
+  requiredPermitPhrase?: string;
+}
+
+export interface AuditEntry {
+  ts: string;
+  sessionId: string;
+  turnId: string;
+  tool: string;
+  capability: CapabilityClass;
+  replay: ReplayPolicy;
+  decision: PolicyAction;
+  reason: string;
+  planId?: string;
+  environment?: "nonprod" | "production";
+  targets?: string[];
+  backupPath?: string;
+}
+
+/** Minimal ExecutionEnv surface matching pi-durable's environment boundary. */
+export interface ExecutionEnv {
+  readFile(filePath: string): Promise<string>;
+  writeFile(filePath: string, content: string): Promise<void>;
+  exec(
+    command: string,
+    options?: { cwd?: string; env?: Record<string, string | undefined> },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@coop/tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "coop-tui": "./dist/index.js"
+  },
+  "dependencies": {
+    "@coop/daemon": "workspace:*",
+    "@earendil-works/pi-tui": "~1.5.2"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

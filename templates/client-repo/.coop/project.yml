@@ -1,0 +1,61 @@
+# Client project configuration for Coop Next.
+# NOTE: This file is intentionally non-committable by the agent (Policy Kernel rule).
+schema_version: 1
+client_id: "[client-slug]"
+
+repositories:
+  - name: warehouse
+    path: "./[sql-repo-folder]"
+    role: tsql
+  - name: semantic-model
+    path: "./[powerbi-repo-folder]"
+    role: tmdl
+  - name: docs
+    path: "./docs"
+    role: docs
+
+fabric:
+  tenant_id: "[azure-tenant-guid]"
+  environments:
+    dev:
+      workspace: "[Client]-Dev"
+      tier: nonprod
+    test:
+      workspace: "[Client]-Test"
+      tier: nonprod
+    prod:
+      workspace: "[Client]-Prod"
+      tier: production
+
+tools:
+  tabular_editor_cli:
+    executable_path: "te"
+    bpa_rules_path: "./docs/bpa-rules.json"
+  data_doc:
+    output_dir: "./docs/data-doc"
+    require_lineage_before_plan: true
+
+mcp:
+  powerbi_authoring:
+    enabled: true
+    mode: "auto" # remote hosted on macOS; local or remote on Windows
+  fabric:
+    enabled: true
+  fabric_sqlendpoint:
+    enabled: true
+  azure_devops:
+    enabled: false
+    organization: "[ado-org-name]"
+  microsoft_learn:
+    enabled: true
+
+guardrails:
+  # Repo config may only tighten guardrails (never disable backups or source-commit blocks).
+  committable_doc_paths:
+    - "docs/"
+    - "data-docs/"
+    - "data-docs-site/"
+    - "*.md"
+  production_targets:
+    - "[Client]-Prod"
+    - "[prod-warehouse-name]"

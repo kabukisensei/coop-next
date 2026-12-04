@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
+sync-report.json

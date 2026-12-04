@@ -1,0 +1,20 @@
+{
+  "name": "@coop/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "coop": "./dist/index.js",
+    "coop-sync": "./dist/sync-bin.js"
+  },
+  "dependencies": {
+    "@coop/config": "workspace:*",
+    "@coop/policy": "workspace:*",
+    "@coop/tools-coop": "workspace:*",
+    "yaml": "^2.7.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

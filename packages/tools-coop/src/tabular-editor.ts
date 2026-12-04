@@ -1,0 +1,113 @@
+import { matchesProductionTarget } from "@coop/policy";
+import { runCli, runJsonCli } from "./subprocess.ts";
+import type { RegisteredCoopTool } from "./types.ts";
+
+export interface TeBpaArgs {
+  modelPath: string;
+  rulesPath?: string;
+  executablePath?: string;
+}
+
+export interface TeBpaResult {
+  modelPath: string;
+  passed: boolean;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  findings: Array<{ rule: string; severity: string; object: string; message: string }>;
+}
+
+export interface TeMutateArgs {
+  mode: "script" | "deploy";
+  modelPath: string;
+  scriptPath?: string;
+  targetServer?: string;
+  targetDatabase?: string;
+  executablePath?: string;
+}
+
+/** Read-only Tabular Editor Best Practice Analyzer (used in Phase 5 Verify). */
+export function createTabularEditorBpaTool(): RegisteredCoopTool<TeBpaArgs, TeBpaResult> {
+  return {
+    contract: {
+      name: "te_bpa_check",
+      capability: "read",
+      replay: "safe",
+    },
+    async execute(args, ctx) {
+      const bin = args.executablePath ?? "te";
+      const cliArgs = [args.modelPath, "-A"];
+      if (args.rulesPath) cliArgs.push(args.rulesPath);
+      cliArgs.push("--json");
+
+      const raw = await runJsonCli<{
+        findings?: TeBpaResult["findings"];
+      }>(ctx.env, bin, cliArgs, ctx.cwd);
+
+      const findings = raw.findings ?? [];
+      const errorCount = findings.filter((f) => f.severity.toLowerCase() === "error").length;
+      const warningCount = findings.filter((f) => f.severity.toLowerCase() === "warning").length;
+      const infoCount = findings.length - errorCount - warningCount;
+
+      return {
+        modelPath: args.modelPath,
+        passed: errorCount === 0,
+        errorCount,
+        warningCount,
+        infoCount,
+        findings,
+      };
+    },
+  };
+}
+
+/** Mutating Tabular Editor operations (C# script execution or semantic-model deploy). */
+export function createTabularEditorMutateTool(): RegisteredCoopTool<
+  TeMutateArgs,
+  { stdout: string }
+> {
+  return {
+    contract: {
+      name: "te_mutate",
+      capability: "write_local",
+      replay: "unsafe",
+      requiresLineageCheck: true,
+      classifyArgs(args, scope) {
+        if (args.mode === "deploy") {
+          const targetDesc = `${args.targetServer ?? ""} ${args.targetDatabase ?? ""}`.trim();
+          const prodMatch = matchesProductionTarget(targetDesc, scope);
+          if (prodMatch) {
+            return {
+              effectiveCapability: "prod_mutation",
+              environment: "production",
+              targetPaths: [args.modelPath],
+              reason: `Tabular Editor deploy targeting production (${prodMatch}) requires typed permit.`,
+            };
+          }
+          return {
+            effectiveCapability: "destructive",
+            environment: "nonprod",
+            targetPaths: [args.modelPath],
+            reason: "Tabular Editor deploy requires explicit per-call confirmation.",
+          };
+        }
+        return {
+          effectiveCapability: "write_local",
+          targetPaths: [args.modelPath],
+          reason: "Tabular Editor script mutates local TMDL/semantic model files.",
+        };
+      },
+    },
+    async execute(args, ctx) {
+      const bin = args.executablePath ?? "te";
+      const cliArgs = [args.modelPath];
+      if (args.mode === "script" && args.scriptPath) {
+        cliArgs.push("-S", args.scriptPath, "-T", args.modelPath);
+      } else if (args.mode === "deploy" && args.targetServer && args.targetDatabase) {
+        cliArgs.push("-D", args.targetServer, args.targetDatabase, "-O", "-C", "-P", "-R", "-M", "-W");
+      }
+      const { stdout } = await runCli(ctx.env, bin, cliArgs, ctx.cwd);
+      return { stdout };
+    },
+  };
+}

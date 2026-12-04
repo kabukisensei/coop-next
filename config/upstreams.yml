@@ -1,0 +1,63 @@
+schema_version: 1
+# Precedence when skill names collide:
+# 1. Cooptimize first-party skills (standards/skills)
+# 2. Client repo skills (.coop/skills)
+# 3. Upstream Microsoft / external skills (synced below)
+skill_repos:
+  - id: microsoft-skills-for-fabric
+    repo: "https://github.com/microsoft/skills-for-fabric.git"
+    ref: "main"
+    paths: ["skills/"]
+    trust_tier: "upstream"
+    auto_check: true
+  - id: coop-standards
+    repo: "https://github.com/cooptimize/coop-standards.git"
+    ref: "main"
+    paths: ["/"]
+    trust_tier: "first_party"
+    auto_check: true
+
+cli_packages:
+  - id: powerbi-report-author
+    manager: "npm"
+    package: "@microsoft/powerbi-report-authoring-cli"
+    channel: "latest"
+    verify_cmd: "powerbi-report-author doctor"
+  - id: ms-fabric-cli
+    manager: "pipx"
+    package: "ms-fabric-cli"
+    channel: "latest"
+    verify_cmd: "fab --version"
+  - id: coop-data-doc
+    manager: "pipx"
+    package: "coop-data-doc"
+    channel: "latest"
+    verify_cmd: "coop-data-doc --version"
+  - id: coop-sql-source-control
+    manager: "pipx"
+    package: "coop-sql-source-control"
+    channel: "latest"
+    verify_cmd: "sqlsc --version"
+  - id: coop-schema-compare
+    manager: "pipx"
+    package: "coop-schema-compare"
+    channel: "latest"
+    verify_cmd: "coop-schema-compare --version"
+
+mcp_servers:
+  - id: powerbi-authoring
+    # Remote hosted server works on both macOS and Windows and auto-updates via Microsoft;
+    # local stdio binary (microsoft/powerbi-modeling-mcp) is Windows-only.
+    mode: "auto" # "remote" on macOS, "local" or "remote" on Windows
+    repo: "https://github.com/microsoft/powerbi-modeling-mcp"
+  - id: fabric
+    mode: "managed"
+  - id: fabric-sqlendpoint
+    mode: "streamable_http"
+    auth: "az_bearer_launch_time"
+  - id: azure-devops
+    mode: "managed"
+    optional: true
+  - id: microsoft-learn
+    mode: "streamable_http"
+    url: "https://learn.microsoft.com/api/mcp"

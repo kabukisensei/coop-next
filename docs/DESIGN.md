@@ -1,0 +1,268 @@
+# Coop Next — Coding Agent Architecture & Engineering Design
+
+**Status:** Draft v1.0  
+**Target Runtime:** TypeScript (Node 22.19+ / `pnpm` workspaces) on [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md)  
+**Predecessor Suite:** [`kabukisensei/coop-agent`](https://github.com/kabukisensei/coop-agent), [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc), [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control), and [`coop-schema-compare`](https://pypi.org/user/kabukisensei/)
+
+## 1. Purpose & Design Goals
+
+Coop Next replaces the thin CLI-wrapper architecture of [`coop-agent`](https://github.com/kabukisensei/coop-agent) (which wraps `@earendil-works/pi-coding-agent` via `PI_CODING_AGENT_DIR`, PowerShell shims, and `pi --mode rpc`) with an owned, durable, analytics-engineering coding agent built directly on [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md), [`@earendil-works/pi-ai`](https://www.npmjs.com/org/earendil-works?page=1), and [`@earendil-works/chord`](https://github.com/earendil-works/pi).
+
+### Core Principles
+
+1. **Preserve what works:** Keep the "Three Places" isolation model, the 8 non-negotiable guardrails + `guardrails-audit.jsonl`, prompt-injected `coop-standards`, and standalone deterministic Python CLIs (`coop-data-doc`, `coop-sql-source-control`, `coop-schema-compare`).
+2. **Defense-in-depth policy enforcement:** Guardrails live inside a custom **Policy Kernel** that wraps both `pi-durable` hooks (control plane) and `ExecutionEnv` (data plane). External MCP servers are never trusted to honor `--readonly` flags on their own.
+3. **Durable by default:** Conversations, plans, tool calls, subagents, and pending approvals survive process crashes, terminal closes, and machine restarts via per-client SQLite storage.
+4. **Lineage-first editing:** Modifying a SQL object, TMDL column, or DAX measure requires a verified downstream impact check against `coop-data-doc` before a `PLAN` can be approved.
+5. **Local + cloud hybrid routing:** Route cheap/read-only exploration, classification, and post-session reflection to local Apple Silicon MLX endpoints while reserving frontier cloud models for planning, complex edits, and standards review.
+6. **Human-gated learning:** The agent proposes client-specific memory and modeling-rule updates as reviewable diffs; it never silently mutates its own permanent rules.
+
+## 2. Monorepo & Package Architecture
+
+Isolate all experimental `pi-durable` imports inside `@coop/runtime` so upstream API or storage-format changes (pinned to `~1.5.2`, following the pattern in [Hatchet's `pi-durable` cookbook](https://docs.hatchet.run/cookbooks/pi-durable-coding-agent)) never ripple into policy or tool packages.
+
+| Package / App | Responsibility | Key Dependencies |
+| :--- | :--- | :--- |
+| `packages/config` | Three Places config resolver, Zod schemas, fail-closed validation, path resolution | `zod`, `yaml` |
+| `packages/policy` | Policy Kernel: `CoopToolContract`, capability & replay registry, SQL/Git classifiers, `PolicyHook`, `GuardedEnv`, `guardrails-audit.jsonl` writer | `@coop/config` |
+| `packages/tools-coop` | Typed subprocess adapters (`coop-data-doc`, `sqlsc`, `coop-schema-compare`, `fab`, `te`), `lineage_impact` query engine, code-mode registration, policy-wrapped MCP bridge | `@coop/policy`, [`@earendil-works/pi-mcp`](https://www.npmjs.com/org/earendil-works?page=1) |
+| `packages/runtime` | `Harness.open()` bootstrap, per-client SQLite storage, `@earendil-works/pi-ai` role-based model router, progressive skill/standards loader, workflow state machine, reflection hook | [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md), `@earendil-works/pi-ai`, `@earendil-works/chord` |
+| `packages/daemon` | Local authenticated HTTP/WebSocket daemon exposing `Conversation.watch()` (`hello -> snapshot -> deltas`), idempotent `requestId` handling, and approval endpoints | `@coop/runtime` |
+| `apps/tui` | Primary terminal client built with [`@earendil-works/pi-tui`](https://www.npmjs.com/org/earendil-works?page=1) | `@coop/daemon` protocol |
+| `apps/desktop` | Thin Electron/Tauri window speaking the same daemon WebSocket protocol | `@coop/daemon` protocol |
+| `apps/cli` | Entrypoint binary (`coop`, `coop doctor`, `coop onboard`, `coop run --headless`, `coop learnings review`) | `@coop/daemon`, `@coop/config` |
+
+## 3. Three Places State & Config (`@coop/config`)
+
+Every session resolves configuration deterministically into an immutable `ResolvedScope` before `Harness.open()` runs.
+
+| Tier | macOS / Linux Path | Windows Path | Owns | Precedence |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Machine** | `/etc/coop/` | `%ProgramData%\coop\` | Org defaults, model routing profiles, baseline `coop-standards`, global non-negotiable guardrails | Lowest (baseline) |
+| **2. Client** | `~/.coop/clients/<id>/` | `%USERPROFILE%\.coop\clients\<id>\` | `agent.sqlite`, `backups/`, `guardrails-audit.jsonl`, `proposed-learnings.jsonl`, `memory.md`, `client.json`, default Azure tenant | Overrides Machine |
+| **3. Repo** | `<repo>/.coop/` | `<repo>\.coop\` | `project.yml`, `architecture.md`, `modeling-rules.md`, `skills/*/SKILL.md`, `runbooks/*.md` | Overrides Client |
+
+### Guardrail Monotonicity Rule
+
+Configuration merges downward, **except** for safety constraints:
+- A repo's `.coop/project.yml` may **tighten** policy (e.g., marking a workspace or branch as `production`, adding blocked paths, or requiring typed permits for specific schemas).
+- A repo config may **never** disable out-of-repo backups, relax source-commit blocks, downgrade a `"prod_mutation"` tool, or allow writing secrets to disk. Any attempt fails closed at startup.
+
+### Starter `.coop/project.yml` Schema
+
+```yaml
+schema_version: 1
+client_id: acme-analytics
+repositories:
+  - name: warehouse
+    path: ./sql-warehouse
+    role: tsql
+  - name: semantic-model
+    path: ./powerbi-model
+    role: tmdl
+fabric:
+  tenant_id: "00000000-0000-0000-0000-000000000000"
+  environments:
+    dev: { workspace: "Acme-Dev", tier: "nonprod" }
+    prod: { workspace: "Acme-Prod", tier: "production" }
+tools:
+  tabular_editor_cli:
+    executable_path: "te"
+  data_doc:
+    output_dir: "./docs/data-doc"
+    require_lineage_before_plan: true
+mcp:
+  fabric: { enabled: true }
+  fabric_sqlendpoint: { enabled: true }
+  powerbi_modeling: { enabled: true }
+  azure_devops: { enabled: false, organization: "" }
+  microsoft_learn: { enabled: true }
+```
+
+## 4. Custom Policy Kernel (`@coop/policy`)
+
+Because tools in `pi-durable` execute as durable `pi.tool` tasks and reach files/processes strictly through the environment `Harness` constructs per call ([`16-coding-tools.ts`](https://github.com/earendil-works/pi/blob/main/packages/durable/test/examples/16-coding-tools.ts)), policy is enforced at **two independent layers**.
+
+### 4.1 Tool Contract & Capability Metadata
+
+Every tool—built-in, CLI adapter, or MCP-bridged—must register through `registerCoopTool()` with explicit safety metadata:
+
+```typescript
+export type CapabilityClass =
+  | "read"            // No side effects; runs freely even in prod
+  | "write_local"     // Modifies local repo files; requires approved PLAN + backup
+  | "write_external"  // Mutates non-prod external services (Fabric Dev, ADO, PBI)
+  | "destructive"     // Deletes, drops, imports, deploys; always asks per call
+  | "prod_mutation";  // Any write targeting a production workspace/DB; requires typed permit
+
+export type ReplayPolicy = "safe" | "unsafe";
+
+export interface CoopToolContract<TArgs = unknown> {
+  name: string;
+  capability: CapabilityClass;
+  replay: ReplayPolicy;
+  classifyArgs?: (args: TArgs, scope: ResolvedScope) => {
+    effectiveCapability: CapabilityClass;
+    targetPaths?: string[];
+    environment?: "nonprod" | "production";
+    reason: string;
+  };
+  requiresLineageCheck?: boolean;
+}
+```
+
+**Replay safety invariant:** Only `"read"` tools may declare `replay: "safe"`. Every mutating tool (`write`, `edit`, `bash`, `sqlsc deploy`, Fabric/PBI/ADO writes) MUST declare `replay: "unsafe"` so crash recovery surfaces an interrupted mutation to the user instead of double-executing it.
+
+### 4.2 Control Plane: Pre-Execution `PolicyHook`
+
+Installed via `registry.install(PolicyHook)`:
+
+1. **Workflow phase check:** Rejects any tool above `"read"` unless Chord state holds an approved `PLAN` for the current task (or the user explicitly enabled session edit mode).
+2. **Lineage pre-plan gate:** If the `PLAN` targets SQL, TMDL, or DAX artifacts and `data_doc.require_lineage_before_plan` is true, blocks plan approval until a fresh `lineage_impact` check has been recorded for the target objects in the current turn.
+3. **Deterministic argument classifiers:**
+   - **SQL classifier:** Inspects queries passed to `fabric-sqlendpoint` or `bash` SQL CLIs. Pure `SELECT` / `EXPLAIN` / metadata queries stay `"read"`; `INSERT`/`UPDATE`/`MERGE`/`ALTER`/`DROP`/`EXEC` or unparseable SQL escalate to `"write_external"` or `"prod_mutation"`.
+   - **Git classifier:** Blocks `git commit` / `git add` when staged paths include source extensions (`.sql`, `.dax`, `.tmdl`, `.bim`, `.py`, `.ipynb`). Allows docs/diagrams/glossary/site commits only after explicit approval.
+4. **Durable approval pause:** For calls requiring approval, writes a `PendingApproval` record into Chord state and suspends the task. Production mutations require a typed permit string (e.g., `PERMIT PROD <workspace>`). Because state lives in SQLite/Chord, approvals survive client disconnects and daemon restarts.
+5. **Audit logging:** Appends one JSONL record per decision to `<client>/guardrails-audit.jsonl`:
+
+```json
+{"ts":"2026-12-04T18:10:00Z","sessionId":"s_01","tool":"edit","capability":"write_local","decision":"approved","planId":"p_03","targets":["sql-warehouse/silver/orders.sql"],"backupPath":"~/.coop/clients/acme/backups/20261204-181000/orders.sql"}
+```
+
+### 4.3 Data Plane: `GuardedEnv`
+
+Wraps `pi-durable`'s `ExecutionEnv` before passing it to `Harness.open()`:
+- **Automatic out-of-repo backups:** Before any file write/edit completes on disk, copies the existing file to `<client>/backups/<timestamp>/<relpath>`. Never writes backups inside the Git repo.
+- **Repository boundary:** Denies writes to paths outside the repositories declared in `.coop/project.yml` (except the client's own drafts/docs directories).
+- **Launch-time credential injection:** Acquires Azure CLI (`az account get-access-token`) bearer tokens on demand into the specific child process `env` or Streamable HTTP header for Fabric/Power BI calls; strips tokens from generic `bash` environments and never persists them to disk or `argv`.
+
+## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
+
+### 5.1 Tool Inventory & Safety Mapping
+
+| Tool / Integration | Transport | Capability Split | Replay | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Core CodingTools** (`read`, `write`, `edit`, `bash`) | Built-in `pi-durable` | `read` = read; `write`/`edit` = `write_local`; `bash` = classified per command | `read`: safe; others: unsafe | Routed through `GuardedEnv` |
+| [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc) | Python CLI (`--json` / Markdown) | `lineage_impact`, `data_doc_generate` = `read` (or `write_local` to docs dir) | safe | Powers mandatory pre-plan impact checks |
+| [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control) (`sqlsc`) | Python CLI (`--json`) | `status`/`diff` = `read`; `checkout`/`checkin`/`commit` = `write_local`; `deploy` = `write_external`/`prod_mutation` | read: safe; mutations: unsafe | Parses deterministic `--json` output |
+| [`coop-schema-compare`](https://pypi.org/user/kabukisensei/) | Python CLI | `compare` / promotion script generation = `read` (reads only; applies nothing) | safe | Feeds `/schema-compare` and `/deploy-brief` |
+| **Tabular Editor CLI (`te`)** | Local CLI | `te_bpa_check` = `read`; `te_script` = `write_local`; `te_deploy` = `destructive`/`prod_mutation` | BPA: safe; mutations: unsafe | Auto-runs BPA in Verification phase |
+| **Microsoft Fabric CLI (`fab`)** | Local CLI | Metadata/list/get = `read`; create/import/deploy = `write_external`/`destructive` | read: safe; mutations: unsafe | Uses active `az` login |
+| **Microsoft Learn MCP** | `@earendil-works/pi-mcp` | All tools = `read` | safe | Up-to-date Fabric/Power BI/Azure docs |
+| **Fabric / Fabric SQL Endpoint MCP** | `@earendil-works/pi-mcp` | Classified by tool + SQL parser; writes ask; prod needs permit | read: safe; writes: unsafe | Launch-time `az` bearer token |
+| **Power BI Modeling MCP** | `@earendil-works/pi-mcp` | Reads run; edits ask; deletes/imports/deploys always ask; prod needs permit | read: safe; mutations: unsafe | Policy Kernel overrides any server flag |
+| **Azure DevOps MCP** | `@earendil-works/pi-mcp` | Scoped to one org; reads run; PR/work-item mutations ask | read: safe; mutations: unsafe | Optional per `.coop/project.yml` |
+| **Code-Mode** | `@earendil-works/pi-durable/codemode` | Sandboxed JS calling only injected read-only tools | safe | Collapses multi-step lineage/metadata queries into one turn |
+
+### 5.2 Teaching Lineage & Impact Analysis via `coop-data-doc`
+
+Expose a dedicated `lineage_impact` tool over [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc)'s machine-readable output:
+
+```typescript
+interface LineageImpactInput {
+  object: string;          // e.g. "silver.sales_order" or "Sales[Total Revenue]"
+  direction: "downstream" | "upstream" | "both";
+  maxDepth?: number;       // default 6 (silver -> proc -> gold -> view -> model -> measure -> report)
+}
+```
+
+1. **Staleness detection:** Compares the Git HEAD + dirty SQL/TMDL/PBIR file mtimes against the last `coop-data-doc` build timestamp. If stale, automatically runs `coop-data-doc` in read-only/docs-only mode before answering.
+2. **Compact graph return:** Returns structured JSON listing impacted objects grouped by layer (`stored_procs`, `gold_tables`, `views`, `semantic_tables`, `measures`, `report_pages`) plus file paths—so the model gets complete blast-radius visibility in under 1,000 tokens.
+3. **Policy coupling:** The Policy Kernel checks that every SQL/TMDL/DAX target in an edit `PLAN` has a corresponding `lineage_impact` call in the active turn before unlocking edit approval.
+
+## 6. Enforced 6-Phase Analytics Workflow
+
+Encode the delivery workflow in Chord session state so the harness—not prompt memory—enforces phase transitions:
+
+1. **Discover & Impact (`phase: "discover"`):** Read-only tools unlocked. Agent reads relevant code, loads matching `.coop/skills/`, and runs `lineage_impact` (plus `coop-schema-compare` for promotions).
+2. **Plan (`phase: "plan"`):** Agent emits a structured `PLAN` object to Chord state: goal, target files/objects, downstream lineage impact, applicable `coop-standards` rules, and destructive-change flags.
+3. **Approve (`phase: "awaiting_approval"`):** Durable pause until the user approves in TUI/Desktop (or provides a typed permit for production).
+4. **Backup & Execute (`phase: "execute"`):** `GuardedEnv` snapshots targets to `<client>/backups/`, then executes approved edits and CLI mutations.
+5. **Verify (`phase: "verify"`):** Deterministic checks run automatically before handoff:
+   - `te` Best Practice Analyzer on touched TMDL/semantic models
+   - `coop-data-doc` regeneration + lineage diff check
+   - `sqlsc status` / `diff` verification
+   - Self-check of the diff against injected `coop-standards` and `.coop/modeling-rules.md`
+6. **Handoff (`phase: "handoff"`):** Outputs a concise summary (or `/deploy-brief`: changes by schema, standards check, downstream impact from docs, git authorship, destructive list). Source code stays uncommitted per guardrails.
+
+### Built-In Durable Workflows
+
+- `/schema-compare`: Runs `coop-schema-compare`, attaches `lineage_impact` for changed objects, and walks promotion review.
+- `/deploy-brief`: Compiles a reviewer-ready deployment brief from git diff, `coop-schema-compare`, `coop-data-doc`, and standards checks.
+- `/runbook <name>`: Parses `.coop/runbooks/<name>.md` into checkpointed durable phases with human approval gates between risky steps.
+
+## 7. Client-Specific Knowledge Pack & Progressive Disclosure
+
+To make default behavior match Cooptimize's and each client's modeling conventions without bloating every prompt, organize `<repo>/.coop/` into four small, predictable files/folders:
+
+- **`.coop/architecture.md`** *(always loaded, target under 800 tokens):* Medallion layer map, Fabric Warehouse vs. Lakehouse split, D365 F&O ingestion conventions, environment names.
+- **`.coop/modeling-rules.md`** *(always loaded, target under 1,200 tokens):* Star schema grain rules, surrogate key naming, SCD Type 2 conventions, T-SQL formatting, DAX measure patterns, and explicit anti-patterns.
+- **`.coop/skills/<domain>/SKILL.md`** *(loaded on demand):* Domain playbooks (e.g., `tmdl-semantic-model`, `fabric-warehouse-proc`, `d365-bronze-to-silver`) matched by file extension or task intent.
+- **`.coop/runbooks/<name>.md`** *(loaded only on `/runbook <name>`):* Client operational checklists.
+
+Baseline org rules from `coop-standards` load from the Machine tier and merge beneath `.coop/modeling-rules.md`, with explicit annotations showing which rules are org-wide vs. client-specific.
+
+## 8. Model Routing & Read-Only Subagents (`@coop/runtime`)
+
+Configure `@earendil-works/pi-ai` (`createModels()`) with cloud providers and a local OpenAI-compatible Apple Silicon MLX provider, routing by **task role**:
+
+| Role | Default Model Class | Used For |
+| :--- | :--- | :--- |
+| `planner` | Frontier cloud (high reasoning) | Multi-file `PLAN` synthesis, complex T-SQL/DAX refactoring, `/deploy-brief` |
+| `coder` | Frontier cloud (coding-tuned) | Targeted file edits, TMDL/DAX authoring, standards diff self-checks |
+| `explorer` | Local MLX (fast) or lightweight cloud | Read-only child subagents scanning large repos, summarizing `coop-data-doc` lineage, searching pre-compaction history |
+| `reflector` | Local MLX (fast) | Post-session extraction of candidate user corrections into `proposed-learnings.jsonl` |
+
+**Subagent isolation:** Explorer subagents spawn as `pi-durable` child conversations with `tools` locked to `"read"` only and a capped token budget, returning only a distilled finding to the parent conversation so noisy file reads never pollute main context.
+
+## 9. 3-Tier Memory & Safe Self-Improvement Loop
+
+Memory is strictly partitioned by client and never silently modifies permanent rules:
+
+1. **Tier 1 — Session & Operational Memory (Automatic, Client SQLite/Chord):** `pi-durable` persists full transcripts, background compaction summaries, `search_history` over pre-compaction turns, and shared Chord state (verified schemas, open blockers, active plan).
+2. **Tier 2 — Client Correction Memory (Proposed, Human-Approved):** At session end (or on `/learn`), the `reflector` role scans the turn log for explicit user corrections or newly discovered client quirks (e.g., *"this client prefixes views with `vw_`"* or *"external Data Factory pipeline reads `gold.fact_orders`"*). It writes structured candidates to `<client>/proposed-learnings.jsonl`:
+   - Target file (`<client>/memory.md` or `<repo>/.coop/modeling-rules.md`)
+   - Proposed diff + one-sentence rationale + source session/turn ID
+   - Reviewed via `coop learnings review` (Approve / Edit / Reject) before anything is written.
+3. **Tier 3 — Cross-Client Standards Promotion (Manual / Periodic):** Patterns that recur across two or more clients (Fabric T-SQL quirks, TMDL BPA lessons) are manually promoted to the shared `coop-standards` repo, preserving strict client confidentiality.
+
+## 10. Local Daemon & Client Protocol (`@coop/daemon`)
+
+Adopt the local-daemon architecture demonstrated in [`disler/durable-pi`](https://github.com/disler/durable-pi):
+
+- **Process model:** One local `coop-daemon` process owns the active client's `Harness` and `agent.sqlite`. Closing a terminal or desktop window never kills an in-flight turn.
+- **API surface:**
+  - `POST /v1/sessions` — open/resolve a client workspace (`ResolvedScope`) and create/resume a session.
+  - `POST /v1/sessions/:id/turns` — submit input with an idempotent `requestId`.
+  - `WS /v1/sessions/:id/stream` — wraps `Conversation.watch()`, sending `hello -> snapshot -> Chord deltas`. Reconnecting starts from a fresh snapshot with zero lost state.
+  - `POST /v1/sessions/:id/approvals/:approvalId` — approve, reject, or supply a typed production permit for a paused Policy Kernel task.
+- **Clients:** Build `apps/tui` (`@earendil-works/pi-tui`) first, then point `apps/desktop` and `apps/cli --headless` at the exact same daemon endpoints.
+
+## 11. Phased Implementation Plan & Acceptance Criteria
+
+### Phase 1: Core Runtime, Config & Policy Kernel (Weeks 1–2)
+- Scaffold the `pnpm` monorepo and pin `@earendil-works/pi-durable` behind `@coop/runtime`.
+- Implement `@coop/config` Three Places resolver + downward-only guardrail validation.
+- Implement `@coop/policy` (`registerCoopTool`, `PolicyHook`, SQL/Git classifiers, `GuardedEnv` backups + path jail, `guardrails-audit.jsonl`).
+- **Acceptance tests:**
+  - Write tool blocked when no approved `PLAN` exists.
+  - `git commit` on `.sql`/`.tmdl` blocked; `.md` docs allowed after approval.
+  - Every `edit` creates a timestamped backup under `<client>/backups/` before modifying disk.
+  - `SIGKILL` mid-tool-call recovery test: `"safe"` reads resume cleanly; `"unsafe"` writes halt for human confirmation instead of double-running.
+
+### Phase 2: `coop` CLI Adapters, Lineage Gate & Client Profiles (Weeks 3–4)
+- Wrap `coop-data-doc` (`lineage_impact` + staleness check), `coop-sql-source-control`, `coop-schema-compare`, and Tabular Editor CLI (`te` BPA).
+- Enforce the mandatory `lineage_impact` pre-plan check in the Policy Kernel.
+- Implement `.coop/` progressive loader (`architecture.md`, `modeling-rules.md`, `skills/*/SKILL.md`, `runbooks/*.md`).
+- **Acceptance tests:** Editing a silver table column without running `lineage_impact` is blocked; running `lineage_impact` populates downstream gold/model/measure impact into the `PLAN`; post-edit `te` BPA runs automatically.
+
+### Phase 3: Microsoft MCP Bridge, Model Routing & Self-Learning (Weeks 5–6)
+- Build the policy-wrapped `@earendil-works/pi-mcp` bridge (`fabric`, `fabric-sqlendpoint`, `powerbi-modeling-mcp`, `azure-devops`, `microsoft-learn`) with launch-time `az` token injection.
+- Wire `@earendil-works/pi-ai` role-based routing (local MLX + cloud) and read-only explorer subagents.
+- Implement the post-session `reflector` hook and `coop learnings review` approval CLI.
+- **Acceptance tests:** A mock MCP server exposing a write tool under a read-only flag is still intercepted by the Policy Kernel; explorer subagent runs on local MLX with zero write tools; a user correction produces a reviewable diff in `proposed-learnings.jsonl` without auto-editing `.coop/modeling-rules.md`.
+
+### Phase 4: Daemon, TUI, Desktop & Packaging (Weeks 7–8)
+- Expose `@coop/daemon` over HTTP/WebSocket using `Conversation.watch()`.
+- Build `apps/tui` (`@earendil-works/pi-tui`) with live plan/approval/lineage views, then connect `apps/desktop` to the same protocol.
+- Package a clean cross-platform installer (`coop install` / `coop doctor`) with zero PowerShell execution-policy shims.

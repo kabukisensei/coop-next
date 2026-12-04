@@ -1,0 +1,128 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import type { SessionHub } from "./session-hub.ts";
+import type {
+  ApprovalDecisionBody,
+  QuestionAnswerBody,
+  SubmitTurnRequest,
+} from "./protocol.ts";
+
+export interface DaemonServerOptions {
+  hub: SessionHub;
+  bearerToken: string;
+  host?: string;
+  port?: number;
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return (raw ? JSON.parse(raw) : {}) as T;
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload));
+}
+
+/**
+ * Localhost-only authenticated HTTP + SSE daemon server.
+ * Streams hello -> snapshot -> deltas so TUI, Desktop, and CI clients share one live state.
+ */
+export class CoopDaemonServer {
+  private readonly server: http.Server;
+  private readonly host: string;
+  private readonly port: number;
+
+  constructor(opts: DaemonServerOptions) {
+    this.host = opts.host ?? "127.0.0.1";
+    this.port = opts.port ?? 0;
+
+    this.server = http.createServer(async (req, res) => {
+      try {
+        const url = new URL(req.url ?? "/", `http://${this.host}`);
+        const auth = req.headers.authorization;
+        if (auth !== `Bearer ${opts.bearerToken}`) {
+          return sendJson(res, 401, { error: "Unauthorized" });
+        }
+
+        if (req.method === "GET" && url.pathname === "/v1/health") {
+          return sendJson(res, 200, { ok: true, service: "coop-daemon" });
+        }
+
+        const snapMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshot$/);
+        if (req.method === "GET" && snapMatch) {
+          const snap = opts.hub.getSnapshot(decodeURIComponent(snapMatch[1]!));
+          return snap ? sendJson(res, 200, snap) : sendJson(res, 404, { error: "Not found" });
+        }
+
+        const streamMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/stream$/);
+        if (req.method === "GET" && streamMatch) {
+          const sessionId = decodeURIComponent(streamMatch[1]!);
+          if (!opts.hub.getSnapshot(sessionId)) {
+            return sendJson(res, 404, { error: "Session not found" });
+          }
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
+          });
+          const unsub = opts.hub.watch(sessionId, (frame) => {
+            res.write(`data: ${JSON.stringify(frame)}\n\n`);
+          });
+          req.on("close", () => unsub());
+          return;
+        }
+
+        const turnMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/turns$/);
+        if (req.method === "POST" && turnMatch) {
+          const sessionId = decodeURIComponent(turnMatch[1]!);
+          const body = await readJsonBody<SubmitTurnRequest>(req);
+          const result = opts.hub.submitTurn(sessionId, body);
+          return sendJson(res, 200, result);
+        }
+
+        const apprMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/approvals\/([^/]+)$/);
+        if (req.method === "POST" && apprMatch) {
+          const sessionId = decodeURIComponent(apprMatch[1]!);
+          const approvalId = decodeURIComponent(apprMatch[2]!);
+          const body = await readJsonBody<ApprovalDecisionBody>(req);
+          const result = await opts.hub.resolveApproval(sessionId, approvalId, body);
+          return sendJson(res, result.ok ? 200 : 403, result);
+        }
+
+        const qMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/questions\/([^/]+)$/);
+        if (req.method === "POST" && qMatch) {
+          const sessionId = decodeURIComponent(qMatch[1]!);
+          const questionId = decodeURIComponent(qMatch[2]!);
+          const body = await readJsonBody<QuestionAnswerBody>(req);
+          const result = opts.hub.answerQuestion(sessionId, questionId, body);
+          return sendJson(res, result.ok ? 200 : 404, result);
+        }
+
+        return sendJson(res, 404, { error: "Route not found" });
+      } catch (err) {
+        return sendJson(res, 500, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  }
+
+  async start(): Promise<{ url: string; port: number }> {
+    await new Promise<void>((resolve) => {
+      this.server.listen(this.port, this.host, () => resolve());
+    });
+    const addr = this.server.address() as AddressInfo;
+    return { url: `http://${this.host}:${addr.port}`, port: addr.port };
+  }
+
+  async stop(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      this.server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+}
