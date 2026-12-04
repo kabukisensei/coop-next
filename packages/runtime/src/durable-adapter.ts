@@ -4,7 +4,7 @@
  * change touches this file alone.
  *
  * Two independent enforcement layers (docs/DESIGN.md §4):
- * - control plane: one extension with `hook(ToolTask, { beforeTool })` that asks
+ * - control plane: one extension, holding the tools and `hook(ToolTask, { beforeTool })`, that asks
  *   `PolicyKernel.evaluate()` and blocks on deny / require_approval / require_prod_permit;
  * - data plane: `env: () => GuardedDurableEnv`, which routes every file mutation through the
  *   coop `GuardedEnv` jail + out-of-repo backup and strips credentials from subprocesses.
@@ -528,6 +528,8 @@ export interface CoopHarness {
   readonly decisions: ReadonlyMap<string, PolicyDecision>;
   /** Escape hatch to the underlying pi-durable Harness (Experimental API). */
   readonly harness: Harness;
+  /** The Chord context the adapter passes to the Harness, for calls through `harness` / `root()`. */
+  readonly context: Context;
   root(): Promise<Conversation>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
@@ -609,8 +611,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   }
 
   // --- control plane: the one policy hook ---------------------------------------------------
-  const policy = defineExtension({
-    name: "coop-policy",
+  // Tools and hook live in ONE extension: no selection (configure, child conversation) can enable
+  // the tools without also enabling the hook that guards them.
+  const coopExtension = defineExtension({
+    name: "coop",
+    tools: durableTools,
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api) => {
@@ -645,8 +650,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   });
 
   const durableRegistry = createRegistry();
-  durableRegistry.install(defineExtension({ name: "coop-tools", tools: durableTools }));
-  durableRegistry.install(policy);
+  durableRegistry.install(coopExtension);
 
   // --- storage + Harness ----------------------------------------------------------------------
   const storage =
@@ -678,6 +682,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     approvals,
     decisions,
     harness,
+    context,
     root,
     async prompt(text, options) {
       const conversation = await root();

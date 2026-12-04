@@ -425,3 +425,32 @@ test("durable harness: @-prefixed and percent-encoded file:// paths are judged a
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("durable harness: no extension selection can leave the coop tools callable without the policy hook", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f3-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  await fs.mkdir(repoRoot, { recursive: true });
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_f3", scope, cwd: repoRoot, models, model, storage: "memory" });
+  try {
+    const conv = await coop.root();
+    const installed = (await conv.agent(coop.context)).extensions;
+    assert.ok(installed.length >= 1);
+    // Deselect each installed extension in turn; a write without a PLAN must never land.
+    for (const ext of installed) {
+      await conv.configure({ extensions: { remove: [ext] } }, coop.context);
+      const target = path.join(repoRoot, `without-${ext.name}.md`);
+      const seen: ToolResultMessage[] = [];
+      scriptOneCall(faux, "write", { path: target, content: "unguarded" }, seen);
+      await coop.prompt(`write without ${ext.name}`);
+      assert.equal(seen[0]?.isError, true, `${ext.name} removed: ${textOf(seen[0])}`);
+      assert.equal(await exists(target), false, `${ext.name} removed: the write must not land`);
+      await conv.configure({ extensions: null }, coop.context);
+    }
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
