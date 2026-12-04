@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isPathInside } from "@coop/policy";
+import { isPathInside, realPathOfNearestAncestor } from "@coop/policy";
 
 /**
  * Runtime argument checks for coop tool handlers. TypeScript unions are compile-time only and the
@@ -31,10 +31,22 @@ export function optCliArg(value: unknown, field: string): string | undefined {
   return value === undefined ? undefined : cliArg(value, field);
 }
 
-/** Resolves `dir` against `cwd` and requires it inside one of `roots` (the repository write jail). */
-export function dirWithinRoots(dir: unknown, cwd: string, roots: readonly string[], field: string): string {
+/**
+ * Resolves `dir` against `cwd` and requires it inside one of `roots` (the repository write jail),
+ * judged on real paths like GuardedEnv: a symlinked directory inside the repository that points
+ * outside it is rejected, and so is a path that cannot be resolved.
+ */
+export async function dirWithinRoots(dir: unknown, cwd: string, roots: readonly string[], field: string): Promise<string> {
   const resolved = path.resolve(cwd, cliArg(dir, field));
-  if (!roots.some((root) => isPathInside(root, resolved))) {
+  let real: string;
+  let realRoots: string[];
+  try {
+    real = await realPathOfNearestAncestor(resolved);
+    realRoots = await Promise.all(roots.map((root) => realPathOfNearestAncestor(path.resolve(root))));
+  } catch (error) {
+    throw new CoopToolArgsError(`${field} cannot be resolved: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!realRoots.some((root) => isPathInside(root, real))) {
     throw new CoopToolArgsError(`${field} must be inside the repository roots: ${resolved}`);
   }
   return resolved;

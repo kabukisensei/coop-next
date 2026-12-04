@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import fs from "node:fs/promises";
+import os from "node:os";
 
 import { resolveScope } from "../packages/config/src/index.ts";
 import { CoopToolRegistry, PolicyKernel } from "../packages/policy/src/index.ts";
@@ -221,4 +223,58 @@ test("pbi_report_mutate takes no free-form extraArgs; the service host is only r
   await tool.execute({ subcommand: "preview", reportPath: "reports/sales", host: "desktop" }, ctx);
   assert.equal(executed.length, 1);
   assert.match(executed[0]!, /preview reports\/sales --host desktop$/);
+});
+
+test("data_doc and lineage_impact refuse an outputDir that is a symlinked directory pointing outside the repository (N5)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-n5-"));
+  try {
+    const repoRoot = path.join(tmpRoot, "acme-repo");
+    const outside = path.join(tmpRoot, "outside");
+    await fs.mkdir(path.join(repoRoot, "docs", "real-out"), { recursive: true });
+    await fs.mkdir(outside, { recursive: true });
+    try {
+      await fs.symlink(outside, path.join(repoRoot, "docs", "out"), process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    const scope = resolveScope({
+      repoRoot,
+      clientBaseDir: path.join(tmpRoot, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const executed: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => {
+        throw new Error("ENOENT");
+      },
+      writeFile: async () => {},
+      exec: async (command) => {
+        executed.push(command);
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    };
+    const handlers = registerAllCoopCliTools(new CoopToolRegistry());
+    const ctx = { scope, env, cwd: repoRoot };
+    for (const outputDir of ["docs/out", "docs/out/nested", path.join(repoRoot, "docs", "out")]) {
+      await assert.rejects(
+        handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir }, ctx),
+        /inside the repository roots/,
+        `data_doc ${outputDir}`,
+      );
+      await assert.rejects(
+        handlers.get("lineage_impact")!.execute({ object: "silver.orders", outputDir }, ctx),
+        /inside the repository roots/,
+        `lineage_impact ${outputDir}`,
+      );
+    }
+    assert.deepEqual(executed, [], "nothing may run against the outside directory");
+
+    // A real directory inside the repository is still accepted.
+    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/real-out" }, ctx);
+    assert.equal(executed.length, 1);
+    assert.match(executed[0]!, /real-out/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });

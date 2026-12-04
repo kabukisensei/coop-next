@@ -136,7 +136,7 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
       const target = optCliArg(args.target, "target");
       if (target) cliArgs.push(target);
       if (args.outputDir !== undefined) {
-        cliArgs.push("--output", dirWithinRoots(args.outputDir, ctx.cwd, ctx.scope.allowedWriteRoots, "outputDir"));
+        cliArgs.push("--output", await dirWithinRoots(args.outputDir, ctx.cwd, ctx.scope.allowedWriteRoots, "outputDir"));
       }
       const { stdout } = await runCli(ctx.env, "coop-data-doc", cliArgs, ctx.cwd);
       return { stdout };
@@ -167,7 +167,7 @@ export function createLineageImpactTool(): RegisteredCoopTool<
         throw new TypeError("maxDepth must be an integer from 1 to 50.");
       }
       // Docs may be rebuilt into outputDir (autoRefresh), so it must be inside the repository.
-      const outputDir = dirWithinRoots(
+      const outputDir = await dirWithinRoots(
         args.outputDir ?? path.join(ctx.cwd, "docs", "data-doc"),
         ctx.cwd,
         ctx.scope.allowedWriteRoots,
