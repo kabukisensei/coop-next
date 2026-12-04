@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathToFileURL } from "node:url";
 
 import {
   createModels,
@@ -21,6 +22,7 @@ import { resolveScope } from "../packages/config/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
 import {
   CoopSessionRuntime,
+  InMemoryWorkflow,
   openCoopHarness,
   type ModelCandidate,
 } from "../packages/runtime/src/index.ts";
@@ -375,6 +377,50 @@ test("durable harness: sqlsc_read with a subcommand outside its allowlist is an 
     assert.equal((await fs.readFile(log, "utf8")).trim(), "status --json", "executablePath must not pick the binary");
   } finally {
     restorePath();
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("durable harness: @-prefixed and percent-encoded file:// paths are judged as the file the tool really opens", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f2-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  const sqlFile = path.join(repoRoot, "sql", "silver", "orders.sql");
+  await fs.mkdir(path.dirname(sqlFile), { recursive: true });
+  await fs.writeFile(path.join(repoRoot, ".env"), "API_TOKEN=fake-not-a-secret\n", "utf8");
+  await fs.writeFile(sqlFile, "SELECT 1;\n", "utf8");
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_f2", scope, cwd: repoRoot, models, model, storage: "memory" });
+  try {
+    const envUrl = pathToFileURL(path.join(repoRoot, ".env")).href.replace(/\/\.env$/, "/%2eenv");
+    for (const p of ["@.env", envUrl]) {
+      const seen: ToolResultMessage[] = [];
+      scriptOneCall(faux, "read", { path: p }, seen);
+      await coop.prompt(`read ${p}`);
+      assert.equal(seen[0]?.isError, true, `${p}: ${textOf(seen[0])}`);
+      assert.match(textOf(seen[0]), /\[coop-policy:require_approval\] Secret file access/, p);
+      assert.doesNotMatch(textOf(seen[0]), /fake-not-a-secret/, p);
+    }
+
+    // With an approved PLAN but no lineage check, an encoded .sql path still hits the lineage gate.
+    (coop.workflow as InMemoryWorkflow).approvePlan("plan_docs");
+    const sqlUrl = pathToFileURL(sqlFile).href.replace(/\.sql$/, ".%73ql");
+    const seenEdit: ToolResultMessage[] = [];
+    scriptOneCall(faux, "edit", { path: sqlUrl, edits: [{ oldText: "SELECT 1", newText: "SELECT 2" }] }, seenEdit);
+    await coop.prompt("edit orders");
+    assert.equal(seenEdit[0]?.isError, true, textOf(seenEdit[0]));
+    assert.match(textOf(seenEdit[0]), /\[coop-policy:deny\] Lineage gate/);
+    assert.equal(await fs.readFile(sqlFile, "utf8"), "SELECT 1;\n");
+
+    // A normal relative path still works, and the tool runs on the path the kernel judged.
+    const seenRead: ToolResultMessage[] = [];
+    scriptOneCall(faux, "read", { path: "@sql/silver/orders.sql" }, seenRead);
+    await coop.prompt("read orders");
+    assert.equal(seenRead[0]?.isError, false, textOf(seenRead[0]));
+    assert.match(textOf(seenRead[0]), /SELECT 1;/);
+  } finally {
     await coop.close();
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

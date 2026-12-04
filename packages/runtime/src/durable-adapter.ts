@@ -9,6 +9,9 @@
  * - data plane: `env: () => GuardedDurableEnv`, which routes every file mutation through the
  *   coop `GuardedEnv` jail + out-of-repo backup and strips credentials from subprocesses.
  */
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import {
@@ -20,6 +23,7 @@ import {
   MemoryStorage,
   ToolTask,
   type Conversation,
+  type JsonObject,
   type Report,
   type SettledSubmissionRecord,
   type ToolRegistration,
@@ -438,6 +442,44 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
 /** Tools without a schema of their own take no arguments. */
 const NO_ARGS = obj({});
 
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * The path a pi-durable coding tool actually touches for argument `p`, by the same rules: the tools
+ * normalise Unicode spaces and strip a leading `@`, then `NodeExecutionEnv` expands `~`, decodes a
+ * `file://` URL, and resolves against `cwd`. The policy hook judges (and passes on) this path, so the
+ * kernel's secret-file and lineage checks see the file the tool will open.
+ */
+export function normalizeToolPathArg(p: string, cwd: string): string {
+  let n = p.replace(UNICODE_SPACES, " ");
+  if (n.startsWith("@")) n = n.slice(1);
+  if (n === "~") n = os.homedir();
+  else if (n.startsWith("~/") || (process.platform === "win32" && n.startsWith("~\\"))) {
+    n = path.join(os.homedir(), n.slice(2));
+  } else if (n.startsWith("file://")) {
+    try {
+      n = fileURLToPath(n);
+    } catch {
+      // Same as NodeExecutionEnv: a malformed URL stays an ordinary path.
+    }
+  }
+  return path.isAbsolute(n) ? path.resolve(n) : path.resolve(cwd, n);
+}
+
+const PATH_ARG_KEYS = ["path", "file_path"] as const;
+
+/** `args` with every path-style argument normalised; the same object when nothing changed. */
+function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<string, unknown> {
+  let out = args;
+  for (const key of PATH_ARG_KEYS) {
+    const v = args[key];
+    if (typeof v !== "string") continue;
+    const n = normalizeToolPathArg(v, cwd);
+    if (n !== v) out = { ...out, [key]: n };
+  }
+  return out;
+}
+
 function resultText(result: unknown): string {
   if (typeof result === "string") return result;
   if (result === undefined) return "";
@@ -553,7 +595,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             scope,
             env: toCoopEnv(api.env, ctx),
             cwd: api.env.cwd,
-            onLineageVerified: (target) => workflow.recordLineage(target),
+            onLineageVerified: (target) => {
+              // Coding-tool paths reach the kernel normalised; record both spellings.
+              workflow.recordLineage(target);
+              workflow.recordLineage(normalizeToolPathArg(target, api.env!.cwd));
+            },
             ...(opts.requestUserDecision ? { requestUserDecision: opts.requestUserDecision } : {}),
           });
           return { output: [{ type: "text", text: resultText(result) }] };
@@ -567,8 +613,13 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     name: "coop-policy",
     hooks: [
       hook(ToolTask, {
-        beforeTool: async (call) => {
-          const args = (call.arguments ?? {}) as Record<string, unknown>;
+        beforeTool: async (call, api) => {
+          const raw = (call.arguments ?? {}) as Record<string, unknown>;
+          const conversation = await harness.conversation(api.conversationId, context);
+          const cwd = (conversation ? (await conversation.agent(context)).cwd : undefined) ?? opts.cwd;
+          // Judge the paths the tool will really open, and run the tool on exactly those.
+          const args = normalizePathArgs(raw, cwd);
+          const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
           const decision = await kernel.evaluate(call.name, args, {
             sessionId: opts.sessionId,
             turnId: call.id,
@@ -577,9 +628,9 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             ...(opts.probes ? { probes: opts.probes } : {}),
           });
           decisions.set(call.id, decision);
-          if (decision.action === "allow") return undefined;
-          if (decision.action === "require_approval" && approvals.consume(call.name, args)) {
-            return undefined;
+          if (decision.action === "allow") return rewritten;
+          if (decision.action === "require_approval" && approvals.consume(call.name, raw)) {
+            return rewritten;
           }
           const suffix =
             decision.action === "require_prod_permit" && decision.requiredPermitPhrase
