@@ -47,6 +47,22 @@ export function backupRelativePath(
   return p.join(head, resolved.slice(fsRoot.length));
 }
 
+/** `realpath` of the nearest existing ancestor of absolute `p`, with the missing tail re-appended. */
+async function realPathOfNearestAncestor(p: string): Promise<string> {
+  let existing = p;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return path.join(await fs.realpath(existing), ...tail);
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return p;
+      tail.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
+
 const SENSITIVE_ENV_KEY = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|COOKIE|BEARER)/i;
 
 /** Drops credential-looking variables from a subprocess environment. */
@@ -77,9 +93,16 @@ export class GuardedEnv implements ExecutionEnv {
     this.scope = scope;
   }
 
-  private assertWithinAllowedRoots(filePath: string): string {
+  /**
+   * Throws GuardedEnvError unless `filePath` is inside an allowed root, judged on real paths: the
+   * nearest existing ancestor (of the target and of each root) goes through `realpath`, so a
+   * symlink inside the repository cannot point a write outside it.
+   */
+  async assertWithinAllowedRoots(filePath: string): Promise<string> {
     const resolved = path.resolve(filePath);
-    const allowed = this.scope.allowedWriteRoots.some((root) => isPathInside(root, resolved));
+    const real = await realPathOfNearestAncestor(resolved);
+    const roots = await Promise.all(this.scope.allowedWriteRoots.map((r) => realPathOfNearestAncestor(path.resolve(r))));
+    const allowed = roots.some((root) => isPathInside(root, real));
     if (!allowed) {
       throw new GuardedEnvError(
         `Write blocked outside declared repository boundaries: ${resolved}`,
@@ -90,8 +113,9 @@ export class GuardedEnv implements ExecutionEnv {
 
   private async backupBeforeWrite(resolvedPath: string): Promise<string | undefined> {
     try {
-      const stat = await fs.stat(resolvedPath);
-      if (!stat.isFile()) return undefined; // Directories etc. are not snapshotted
+      // lstat: a symlink is not followed, so its target is never copied into the backups.
+      const stat = await fs.lstat(resolvedPath);
+      if (!stat.isFile()) return undefined; // Directories, symlinks etc. are not snapshotted
     } catch {
       return undefined; // New file; nothing to back up
     }
@@ -111,7 +135,7 @@ export class GuardedEnv implements ExecutionEnv {
    * Callers that write through another environment (e.g. pi-durable's) run this first.
    */
   async guardWrite(filePath: string): Promise<{ resolved: string; backupPath?: string }> {
-    const resolved = this.assertWithinAllowedRoots(filePath);
+    const resolved = await this.assertWithinAllowedRoots(filePath);
     const backupPath = await this.backupBeforeWrite(resolved);
     return backupPath ? { resolved, backupPath } : { resolved };
   }

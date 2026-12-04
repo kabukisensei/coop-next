@@ -383,3 +383,34 @@ test("GuardedEnv: an allowed root that is the filesystem root admits its childre
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("GuardedEnv.guardWrite does not follow a symlink into the backups (lstat)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-lstat-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const repoRoot = scope.allowedWriteRoots[0]!;
+    await fs.mkdir(repoRoot, { recursive: true });
+    await fs.writeFile(path.join(repoRoot, "real.md"), "real\n", "utf8");
+    const link = path.join(repoRoot, "link.md");
+    try {
+      await fs.symlink(path.join(repoRoot, "real.md"), link, "file");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    const inner: ExecutionEnv = {
+      readFile: async () => "",
+      writeFile: async () => {},
+      exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    };
+    const guarded = new GuardedEnv(inner, scope);
+    const res = await guarded.guardWrite(link);
+    assert.equal(res.backupPath, undefined, "a symlink is not snapshotted as a regular file");
+    // A regular file still is.
+    const real = await guarded.guardWrite(path.join(repoRoot, "real.md"));
+    assert.ok(real.backupPath);
+    assert.equal(await fs.readFile(real.backupPath!, "utf8"), "real\n");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

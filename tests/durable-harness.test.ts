@@ -582,3 +582,63 @@ test("ApprovalLedger: grants expire, bind to conversation and cwd, never serve n
   assert.equal(ledger.consume("t", { list: [] }, rootCall), false);
   assert.equal(ledger.consume("t", { list: [null] }, rootCall), true);
 });
+
+test("GuardedDurableEnv: rename, flush, temp names and symlinked directories cannot reach outside the jail", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f6-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  const outside = path.join(tmpRoot, "outside");
+  await fs.mkdir(path.join(repoRoot, "docs"), { recursive: true });
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(repoRoot, "docs", "notes.md"), "notes\n", "utf8");
+  await fs.writeFile(path.join(outside, "victim.md"), "victim\n", "utf8");
+
+  const { models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_f6", scope, cwd: repoRoot, models, model, storage: "memory" });
+  const env = coop.env();
+  const c = coop.context;
+  try {
+    // rename to outside: denied before anything is backed up.
+    const renamed = await env.renameFile("docs/notes.md", path.join(outside, "escape.md"), c);
+    assert.equal(renamed.ok, false);
+    assert.equal(!renamed.ok && renamed.error.code, "permission_denied");
+    assert.equal(await exists(scope.paths.backupsDir), false, "a denied rename leaves no backup");
+    assert.equal(await exists(path.join(repoRoot, "docs", "notes.md")), true);
+
+    // flushFile opens for writing: jail-checked.
+    const flushed = await env.flushFile(path.join(outside, "victim.md"), c);
+    assert.equal(flushed.ok, false);
+    assert.equal(!flushed.ok && flushed.error.code, "permission_denied");
+
+    // Temp name parts are names, not paths.
+    const relToTmp = path.relative(os.tmpdir(), tmpRoot);
+    const sepPrefix = `${relToTmp}${path.sep}esc-`;
+    const dotPrefix = `..${path.sep}${path.basename(os.tmpdir())}${path.sep}${relToTmp}${path.sep}esc2-`;
+    for (const prefix of [sepPrefix, dotPrefix]) {
+      const dir = await env.createTempDir(prefix, c);
+      assert.equal(dir.ok, false, `createTempDir(${prefix}) must be refused`);
+      const file = await env.createTempFile({ prefix }, c);
+      assert.equal(file.ok, false, `createTempFile(prefix ${prefix}) must be refused`);
+    }
+    assert.equal((await env.createTempFile({ suffix: `${path.sep}x` }, c)).ok, false);
+    assert.deepEqual((await fs.readdir(tmpRoot)).filter((n) => n.startsWith("esc")), []);
+    const plain = await env.createTempDir("coop-ok-", c);
+    assert.equal(plain.ok, true, "a plain prefix still works");
+    if (plain.ok) await fs.rm(plain.value, { recursive: true, force: true });
+
+    // A symlinked directory inside the repository does not extend the jail.
+    const link = path.join(repoRoot, "linked");
+    try {
+      await fs.symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      return; // no symlink support on this machine; the checks above still ran
+    }
+    const written = await env.writeFile("linked/planted.md", "planted\n", c);
+    assert.equal(written.ok, false);
+    assert.equal(!written.ok && written.error.code, "permission_denied");
+    assert.equal(await exists(path.join(outside, "planted.md")), false);
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

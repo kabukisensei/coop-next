@@ -263,11 +263,18 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
     this.inner.cwd = value;
   }
 
-  private async gate(filePath: string, context: Context): Promise<Result<string, FileError>> {
+  /** Jail check, then a backup of an existing file (`backup: false`: the jail check only). */
+  private async gate(
+    filePath: string,
+    context: Context,
+    backup = true,
+  ): Promise<Result<string, FileError>> {
     const abs = await this.inner.absolutePath(filePath, context);
     if (!abs.ok) return abs;
     try {
-      const { resolved } = await this.guard.guardWrite(abs.value);
+      const resolved = backup
+        ? (await this.guard.guardWrite(abs.value)).resolved
+        : await this.guard.assertWithinAllowedRoots(abs.value);
       return ok(resolved);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -293,6 +300,9 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   }
 
   async renameFile(src: string, dst: string, c: Context): Promise<Result<void, FileError>> {
+    // Both ends must be inside the jail before either is backed up.
+    const cd = await this.gate(dst, c, false);
+    if (!cd.ok) return cd;
     const gs = await this.gate(src, c);
     if (!gs.ok) return gs;
     const gd = await this.gate(dst, c);
@@ -318,7 +328,9 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   }
 
   async flushFile(p: string, c: Context): Promise<Result<void, FileError>> {
-    return this.inner.flushFile(p, c);
+    // Opens the file for writing: jail check, no backup (it changes no content).
+    const g = await this.gate(p, c, false);
+    return g.ok ? this.inner.flushFile(g.value, c) : g;
   }
 
   // --- subprocesses: credentials stripped ---------------------------------------------------
@@ -397,17 +409,25 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
     return this.inner.exists(p, c);
   }
   createTempDir(prefix: string | undefined, c: Context): Promise<Result<string, FileError>> {
-    return this.inner.createTempDir(prefix, c);
+    const bad = badTempName(prefix);
+    return bad ? Promise.resolve(err(bad)) : this.inner.createTempDir(prefix, c);
   }
   createTempFile(
     options: { prefix?: string; suffix?: string } | undefined,
     c: Context,
   ): Promise<Result<string, FileError>> {
-    return this.inner.createTempFile(options, c);
+    const bad = badTempName(options?.prefix) ?? badTempName(options?.suffix);
+    return bad ? Promise.resolve(err(bad)) : this.inner.createTempFile(options, c);
   }
   cleanup(c: Context): Promise<void> {
     return this.inner.cleanup(c);
   }
+}
+
+/** Temp name parts are joined onto the temp dir, so they must not hold separators or `..`. */
+function badTempName(part: string | undefined): FileError | undefined {
+  if (part === undefined || (!/[\\/]/.test(part) && !part.includes(".."))) return undefined;
+  return new FileError("permission_denied", `Temp name part may not contain a path: ${part}`, part);
 }
 
 /** Presents a pi-durable env through the minimal coop `ExecutionEnv` that coop CLI adapters use. */
@@ -602,6 +622,8 @@ export interface CoopHarness {
   readonly harness: Harness;
   /** The Chord context the adapter passes to the Harness, for calls through `harness` / `root()`. */
   readonly context: Context;
+  /** The guarded environment the Harness gives tools for `cwd` (default: the root cwd). */
+  env(cwd?: string): DurableExecutionEnv;
   root(): Promise<Conversation>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
@@ -782,6 +804,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     decisions,
     harness,
     context,
+    env: (cwd) => envFor(cwd),
     root,
     async prompt(text, options) {
       const conversation = await root();
