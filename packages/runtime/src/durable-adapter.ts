@@ -61,6 +61,7 @@ import {
   GuardedEnv,
   GuardedEnvError,
   PolicyKernel,
+  realPathOfNearestAncestor,
   sanitizeExecEnv,
   type CoopToolContract,
   type ExecutionEnv as CoopExecutionEnv,
@@ -572,6 +573,25 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
 }
 
 /**
+ * The real files behind the path arguments whose last component is a symlink (`docs/readme.txt ->
+ * ../.env`): the tools follow such links, so the kernel judges the target's name as well. A path
+ * that is only reached through symlinked directories (macOS `/var` -> `/private/var`) keeps its
+ * own name and adds nothing. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
+ */
+export async function symlinkAliases(args: Record<string, unknown>): Promise<string[]> {
+  const aliases: string[] = [];
+  for (const key of PATH_ARG_KEYS) {
+    const p = args[key];
+    if (typeof p !== "string") continue;
+    const real = await realPathOfNearestAncestor(p);
+    const viaParent = path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
+    const same = path.sep === "\\" ? real.toLowerCase() === viaParent.toLowerCase() : real === viaParent;
+    if (!same) aliases.push(real);
+  }
+  return aliases;
+}
+
+/**
  * The policy hook's answer to a nested call (one a running tool made, `call.parent` set): a block
  * reason unless the tool's contract lets tools call it. Model calls (`parent` unset) pass.
  */
@@ -756,11 +776,20 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             });
             return { block: nestedBlock };
           }
+          let pathAliases: string[];
+          try {
+            pathAliases = await symlinkAliases(args);
+          } catch (error) {
+            const reason = `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
+            decisions.set(call.id, { action: "deny", effectiveCapability: "destructive", replay: "unsafe", reason });
+            return { block: `[coop-policy:deny] ${reason}` };
+          }
           const decision = await kernel.evaluate(call.name, args, {
             sessionId: opts.sessionId,
             turnId: call.id,
             scope,
             workflow: workflow.get(),
+            ...(pathAliases.length > 0 ? { pathAliases } : {}),
             ...(opts.probes ? { probes: opts.probes } : {}),
           });
           decisions.set(call.id, decision);

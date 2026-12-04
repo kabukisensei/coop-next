@@ -901,3 +901,54 @@ test("durable harness: quoted git globals and -c alias overrides cannot slip a c
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("durable harness: a symlink's target is judged too: secret read needs approval, source edit hits the lineage gate (N3)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-n3-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  const sqlFile = path.join(repoRoot, "sql", "silver", "orders.sql");
+  await fs.mkdir(path.dirname(sqlFile), { recursive: true });
+  await fs.mkdir(path.join(repoRoot, "docs"), { recursive: true });
+  await fs.writeFile(path.join(repoRoot, ".env"), "API_TOKEN=fake-not-a-secret\n", "utf8");
+  await fs.writeFile(sqlFile, "SELECT 1;\n", "utf8");
+  try {
+    await fs.symlink(path.join("..", ".env"), path.join(repoRoot, "docs", "readme.txt"), "file");
+    await fs.symlink(path.join("..", "sql", "silver", "orders.sql"), path.join(repoRoot, "docs", "notes.md"), "file");
+  } catch {
+    t.skip("no symlink support on this machine");
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+    return;
+  }
+
+  const { faux, models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_n3", scope, cwd: repoRoot, models, model, storage: "memory" });
+  try {
+    const seenRead: ToolResultMessage[] = [];
+    scriptOneCall(faux, "read", { path: "docs/readme.txt" }, seenRead);
+    await coop.prompt("read the readme");
+    assert.equal(seenRead[0]?.isError, true, textOf(seenRead[0]));
+    assert.match(textOf(seenRead[0]), /\[coop-policy:require_approval\] Secret file access.*readme\.txt -> .*\.env/);
+    assert.doesNotMatch(textOf(seenRead[0]), /fake-not-a-secret/);
+
+    // Under an approved docs PLAN, editing "notes.md" is really editing orders.sql: lineage first.
+    (coop.workflow as InMemoryWorkflow).approvePlan("plan_docs");
+    const edit = { path: "docs/notes.md", edits: [{ oldText: "SELECT 1", newText: "SELECT 2" }] };
+    const seenEdit: ToolResultMessage[] = [];
+    scriptOneCall(faux, "edit", edit, seenEdit);
+    await coop.prompt("edit the notes");
+    assert.equal(seenEdit[0]?.isError, true, textOf(seenEdit[0]));
+    assert.match(textOf(seenEdit[0]), /\[coop-policy:deny\] Lineage gate.*orders\.sql/);
+    assert.equal(await fs.readFile(sqlFile, "utf8"), "SELECT 1;\n");
+
+    // Once lineage is recorded for the real file, the same edit goes through.
+    coop.workflow.recordLineage(await fs.realpath(sqlFile));
+    const seenAfter: ToolResultMessage[] = [];
+    scriptOneCall(faux, "edit", edit, seenAfter);
+    await coop.prompt("edit the notes again");
+    assert.equal(seenAfter[0]?.isError, false, textOf(seenAfter[0]));
+    assert.equal(await fs.readFile(sqlFile, "utf8"), "SELECT 2;\n");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

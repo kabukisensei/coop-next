@@ -59,20 +59,23 @@ export class PolicyKernel {
           : typeof args.file_path === "string"
             ? args.file_path
             : undefined;
-      if (pathArg && isSecretFile(pathArg)) {
+      // The path as given and every alias (its symlink target) are judged alike.
+      const pathNames = pathArg ? [pathArg, ...(ctx.pathAliases ?? []).filter((a) => a !== pathArg)] : [];
+      const secret = pathNames.find(isSecretFile);
+      if (pathArg && secret) {
         return await this.finalize(toolName, ctx, {
           action: "require_approval",
           effectiveCapability: maxCapability(contract.capability, "write_local"),
           replay: contract.replay,
-          targets: [pathArg],
-          reason: `Secret file access requires explicit approval: ${pathArg}`,
+          targets: pathNames,
+          reason: `Secret file access requires explicit approval: ${secret === pathArg ? pathArg : `${pathArg} -> ${secret}`}`,
         });
       }
 
       // 2. Run tool-specific classifier (or default shell classifier for bash)
       let effectiveCapability: CapabilityClass = contract.capability;
       let reason = `Tool "${toolName}" evaluated under capability "${contract.capability}".`;
-      let targets: string[] | undefined = pathArg ? [pathArg] : undefined;
+      let targets: string[] | undefined = pathArg ? pathNames : undefined;
       let environment: "nonprod" | "production" | undefined;
 
       if (contract.classifyArgs) {

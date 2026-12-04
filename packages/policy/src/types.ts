@@ -58,6 +58,11 @@ export interface PolicyEvaluationContext {
   turnId: string;
   scope: ResolvedScope;
   workflow: WorkflowState;
+  /**
+   * Other names of the path argument that the secret-file and lineage checks must judge too, e.g.
+   * the real file a symlink points at (`docs/readme.txt -> ../.env`).
+   */
+  pathAliases?: readonly string[];
   /** Optional callback to check git staged files or Power BI Desktop status. */
   probes?: {
     getStagedFiles?: () => Promise<string[]>;
