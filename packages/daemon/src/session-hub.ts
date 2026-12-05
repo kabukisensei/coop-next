@@ -76,8 +76,11 @@ export interface SessionHubOptions {
    * the session's lock. A test can hold it to fire a racing request; a throw fails the submission.
    */
   beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
-  /** For tests: called each time one of a turn's runs has settled, after the turn ended if it could. */
-  afterRunSettled?: (sessionId: string) => void;
+  /**
+   * For tests: called each time one of a turn's runs has settled, after the turn ended if it could. A
+   * throw, or a returned promise that rejects, is ignored.
+   */
+  afterRunSettled?: (sessionId: string) => void | Promise<void>;
   /**
    * Probes the policy kernel calls while it judges a call (git staged files, Power BI Desktop status).
    * Default none: a git commit is then refused fail-closed, as before.
@@ -603,7 +606,8 @@ export class SessionHub {
         if (!keepEarlierFailure) turn.last = outcome;
         this.maybeEndTurn(s, turn);
         try {
-          this.afterRunSettled?.(s.runtime.sessionId);
+          // An async hook's rejection is observed here too, not left unhandled.
+          void Promise.resolve(this.afterRunSettled?.(s.runtime.sessionId)).catch(() => undefined);
         } catch {
           // A test hook that throws must not become an unhandled rejection of the turn's run.
         }

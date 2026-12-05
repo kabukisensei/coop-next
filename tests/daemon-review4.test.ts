@@ -713,3 +713,47 @@ test("daemon shutdown: requests queued on a session's lock when close() starts a
     else await cleanup(d, fx);
   }
 });
+
+/** Collects unhandled promise rejections while `fn` runs, and for a few event-loop turns after it. */
+async function unhandledRejectionsDuring(fn: () => Promise<void>): Promise<unknown[]> {
+  const seen: unknown[] = [];
+  const onRejection = (reason: unknown) => seen.push(reason);
+  process.on("unhandledRejection", onRejection);
+  try {
+    await fn();
+    // Node reports an unhandled rejection once the microtasks of the turn that rejected it have run.
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  } finally {
+    process.off("unhandledRejection", onRejection);
+  }
+  return seen;
+}
+
+test("daemon hooks: an async afterRunSettled hook that rejects leaves no unhandled rejection, and the session goes on (review 4 minor)", async () => {
+  const fx = await makeFixture("coop-r4-asynchook-");
+  let calls = 0;
+  const d = await startDaemon(fx, {
+    afterRunSettled: async () => {
+      calls += 1;
+      await new Promise((r) => setImmediate(r));
+      throw new Error("async afterRunSettled hook failed");
+    },
+  });
+  try {
+    const seen = await unhandledRejectionsDuring(async () => {
+      const { sessionId } = await createSession(d, fx.repoRoot);
+      const stream = await openStream(d, sessionId);
+      for (const [i, text] of ["One.", "Two."].entries()) {
+        fx.faux.setResponses([fauxAssistantMessage(fauxText(text))]);
+        assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: `h${i}`, text: "Go" })).status, 200);
+        await waitFor(`turn ${i + 1}`, () => opsOf(stream, "turn_ended")[i]);
+        assert.equal(opsOf(stream, "turn_ended")[i]!.reason, "answered");
+      }
+      await waitFor("both hook calls", () => calls === 2);
+      stream.close();
+    });
+    assert.deepEqual(seen.map(String), [], "no unhandled rejection");
+  } finally {
+    await cleanup(d, fx);
+  }
+});
