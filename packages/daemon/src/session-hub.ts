@@ -116,10 +116,12 @@ interface ActiveTurn {
   last?: CoopRunOutcome | undefined;
   /** One line for the person, sent with turn_ended (a model error with no stored sign-in, say). */
   message?: string | undefined;
+  /** Withdraw handles of this turn's approval notes not settled yet (a note may still be queued). */
+  notes: Set<() => Promise<boolean>>;
 }
 
 function newTurn(): ActiveTurn {
-  return { inflight: 0, aborted: false, settling: new Set() };
+  return { inflight: 0, aborted: false, settling: new Set(), notes: new Set() };
 }
 
 function abortedAnswer(questionId: string): UserDecisionResponse {
@@ -589,13 +591,21 @@ export class SessionHub {
     s: ManagedSession,
     turn: ActiveTurn,
     settled: Promise<CoopRunOutcome>,
-    note?: { onUnanswered: () => void },
+    note?: { onUnanswered: () => void; withdraw: () => Promise<boolean> },
   ): void {
+    if (note) turn.notes.add(note.withdraw);
     turn.inflight += 1;
     const done = settled
       .catch((): CoopRunOutcome => ({ status: "unanswered", reason: "faulted" }))
       .then(async (outcome) => {
+        if (note) turn.notes.delete(note.withdraw);
         if (note && outcome.status !== "done") note.onUnanswered();
+        if (outcome.status !== "done") {
+          // A run that ended unanswered leaves no live run to place a note still queued behind it: a
+          // failed run withdraws its queued inputs, but a scheduler fault (or an orphaned task) does
+          // not. Withdraw such notes, so their grants are revoked and the turn can end.
+          await Promise.allSettled([...turn.notes].map((withdraw) => withdraw()));
+        }
         if (outcome.reason === "model_error" && s.signInProblem && turn.message === undefined) {
           turn.message = await s.signInProblem().catch(() => undefined);
         }
@@ -767,7 +777,8 @@ export class SessionHub {
     turn.inflight += 1;
     s.pendingApprovals.delete(approvalId);
     s.approvalScopes.delete(approvalId);
-    if (body.approved) coop.approvals.grant(pending.toolName, pending.args, scope);
+    // The handle revokes this grant only: an identical call approved separately keeps its own grant.
+    const grant = body.approved ? coop.approvals.grant(pending.toolName, pending.args, scope) : undefined;
     this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: body.approved });
 
     // Fixed text only: the tool name and call id are echoed when they are plain identifiers; the
@@ -784,24 +795,23 @@ export class SessionHub {
           model: `[coop] A person declined your blocked ${call}. Do not retry it; continue without it, or ask the person how to proceed.`,
           display: `Declined: ${pending.toolName}`,
         };
-    let settled: Promise<CoopRunOutcome>;
+    let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
     try {
       await this.beforeSubmit?.(s.runtime.sessionId, "note");
-      ({ settled } = await coop.submit(note.model, {
+      submitted = await coop.submit(note.model, {
         display: { role: "system", messageId: `note_${crypto.randomUUID().slice(0, 8)}`, text: note.display },
-      }));
+      });
     } catch (error) {
       // The model never hears of the approval, so the grant must not outlive this failure.
-      if (body.approved) coop.approvals.revoke(pending.toolName, pending.args, scope);
+      grant?.revoke();
       turn.inflight -= 1;
       this.maybeEndTurn(s, turn);
       throw error;
     }
-    this.trackRun(s, turn, settled, {
+    this.trackRun(s, turn, submitted.settled, {
       // The model never got to retry: the grant must not outlive the note (another approval may keep the turn open).
-      onUnanswered: () => {
-        if (body.approved) coop.approvals.revoke(pending.toolName, pending.args, scope);
-      },
+      onUnanswered: () => grant?.revoke(),
+      withdraw: submitted.withdraw,
     });
     turn.inflight -= 1; // the note's run now holds the turn
     await this.abortIfAbandoned(s, coop, turn);

@@ -1,0 +1,346 @@
+/**
+ * Tests for the fixes from the fifth review round (Codex re-review of 757593c). Same approach as
+ * daemon-review4.test.ts: a real HTTP server on an ephemeral port, a real SSE client, pi-ai's faux
+ * provider, the real kernel, harness and SQLite. Waits poll a condition with a bound; races are forced
+ * with hub hooks, never with sleeps.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxToolCall,
+  type FauxProviderHandle,
+} from "@earendil-works/pi-ai";
+
+import { loadProjectConfig, resolveScope } from "../packages/config/src/index.ts";
+import { CoopDaemonServer, SessionHub, type SessionSnapshot, type StreamFrame } from "../packages/daemon/src/index.ts";
+import { openCoopHarness } from "../packages/runtime/src/index.ts";
+
+// The daemon works on physical paths (it resolves repoRoot once). Fixtures live under the temp
+// directory's physical path, so the paths a test builds compare equal to the ones the daemon shows
+// (macOS /var -> /private/var; Windows 8.3 short names such as RUNNER~1).
+process.env.TMPDIR = process.env.TEMP = process.env.TMP = realpathSync.native(os.tmpdir());
+
+const TOKEN = "review5-test-token";
+
+const PACK = [
+  "schema_version: 1",
+  'client_id: "acme"',
+  "repositories:",
+  "  - name: docs",
+  '    path: "./docs"',
+  "    role: docs",
+  "",
+].join("\n");
+
+interface Fixture {
+  tmp: string;
+  repoRoot: string;
+  clientBaseDir: string;
+  faux: FauxProviderHandle;
+  models: ReturnType<typeof createModels>;
+  model: { provider: string; modelId: string };
+}
+
+interface Daemon {
+  hub: SessionHub;
+  server: CoopDaemonServer;
+  url: string;
+  stop(): Promise<void>;
+}
+
+async function makeCheckout(dir: string, pack = PACK): Promise<string> {
+  await fs.mkdir(path.join(dir, ".coop"), { recursive: true });
+  await fs.mkdir(path.join(dir, "docs"), { recursive: true });
+  await fs.writeFile(path.join(dir, ".coop", "project.yml"), pack, "utf8");
+  return dir;
+}
+
+/** A fast faux model by default; `slow` streams about 200 characters a second, so a run is still busy when a person decides. */
+async function makeFixture(prefix: string, slow = false): Promise<Fixture> {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const repoRoot = await makeCheckout(path.join(tmp, "acme-repo"));
+  const faux = slow
+    ? fauxProvider({ tokensPerSecond: 50, tokenSize: { min: 4, max: 4 } })
+    : fauxProvider({ tokensPerSecond: 4000, tokenSize: { min: 8, max: 8 } });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const m = faux.getModel();
+  return { tmp, repoRoot, clientBaseDir: path.join(tmp, "clients"), faux, models, model: { provider: m.provider, modelId: m.id } };
+}
+
+type HubOptions = NonNullable<ConstructorParameters<typeof SessionHub>[0]>;
+
+async function startDaemon(fx: Fixture, options: Partial<HubOptions> = {}): Promise<Daemon> {
+  const hub = new SessionHub({
+    clientBaseDir: fx.clientBaseDir,
+    machineDir: path.join(fx.tmp, "machine"),
+    modelFactory: () => ({ models: fx.models, model: fx.model }),
+    ...options,
+  });
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { url } = await server.start();
+  return {
+    hub,
+    server,
+    url,
+    async stop() {
+      await server.stop();
+      await hub.close();
+    },
+  };
+}
+
+async function call(d: Daemon, method: string, route: string, body?: unknown): Promise<{ status: number; json: any }> {
+  const res = await fetch(`${d.url}${route}`, {
+    method,
+    headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
+  });
+  const text = await res.text();
+  return { status: res.status, json: text ? JSON.parse(text) : undefined };
+}
+
+/** Polls `check` until it returns a value (not undefined/false), or fails after `ms`. */
+async function waitFor<T>(label: string, check: () => T | undefined | false, ms = 15_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = check();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function waitForAsync<T>(label: string, check: () => Promise<T | undefined | false>, ms = 15_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function snapshotOf(d: Daemon, sessionId: string): Promise<SessionSnapshot> {
+  const res = await call(d, "GET", `/v1/sessions/${sessionId}/snapshot`);
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  return res.json;
+}
+
+interface Stream {
+  frames: StreamFrame[];
+  close(): void;
+}
+
+async function openStream(d: Daemon, sessionId: string): Promise<Stream> {
+  const controller = new AbortController();
+  const res = await fetch(`${d.url}/v1/sessions/${sessionId}/stream`, {
+    headers: { authorization: `Bearer ${TOKEN}` },
+    signal: controller.signal,
+  });
+  assert.equal(res.status, 200);
+  const frames: StreamFrame[] = [];
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  void (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        buffer += decoder.decode(value, { stream: true });
+        let cut: number;
+        while ((cut = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, cut);
+          buffer = buffer.slice(cut + 2);
+          for (const line of block.split("\n")) {
+            if (line.startsWith("data: ")) frames.push(JSON.parse(line.slice(6)) as StreamFrame);
+          }
+        }
+      }
+    } catch {
+      // aborted by close()
+    }
+  })();
+  await waitFor("snapshot frame", () => frames.some((f) => f.type === "snapshot"));
+  return { frames, close: () => controller.abort() };
+}
+
+type DeltaOp = Extract<StreamFrame, { type: "delta" }>["op"];
+
+function opsOf<K extends DeltaOp["kind"]>(stream: Stream, kind: K): Extract<DeltaOp, { kind: K }>[] {
+  return stream.frames.flatMap((f) => (f.type === "delta" && f.op.kind === kind ? [f.op as Extract<DeltaOp, { kind: K }>] : []));
+}
+
+async function createSession(d: Daemon, repoRoot: string, sessionId?: string): Promise<{ sessionId: string; resumed: boolean; snapshot: SessionSnapshot }> {
+  const res = await call(d, "POST", "/v1/sessions", { repoRoot, ...(sessionId ? { sessionId } : {}) });
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  return res.json;
+}
+
+async function cleanup(d: Daemon | undefined, fx: Fixture): Promise<void> {
+  await d?.stop();
+  // Windows may still hold a just-closed SQLite/WAL file for a moment: retry instead of failing.
+  await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+async function readOrNull(file: string): Promise<string | null> {
+  return fs.readFile(file, "utf8").catch(() => null);
+}
+
+/**
+ * An answer that streams `text`, then makes pi-durable's scheduler fault the generation task: its final
+ * message carries a value JSON cannot store (a BigInt on the text block, which the streamed partials do
+ * not copy). pi-durable then converts the committed partial itself, in a commit with no task scope.
+ */
+function faultingAnswer(text: string) {
+  return () => {
+    const message = fauxAssistantMessage(fauxText(text));
+    (message.content[0] as unknown as Record<string, unknown>).unstorable = 10n;
+    return message;
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding 4: a scheduler fault or an orphaned run never strands a queued approval note
+// ---------------------------------------------------------------------------------------------
+
+test("daemon approvals: a note queued behind a run the scheduler faults is withdrawn, its grant revoked, and the turn ends (finding 4)", async () => {
+  const fx = await makeFixture("coop-r5-fault-", true);
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+
+    // The write is blocked; the model keeps talking (about 1.5 s), then the scheduler faults its task.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "F=1" }), { stopReason: "toolUse" }),
+      faultingAnswer("Let me explain what I am waiting for. ".repeat(8)),
+      // Only a retry after the approval would reach these; none may happen.
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "F=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "f1", text: "Write .env" })).status, 200);
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    // Approve while the faulting answer still streams: the note is queued behind that run.
+    await waitFor("a partial of the faulting answer", () => opsOf(stream, "assistant_text").find((op) => !op.final));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "faulted");
+    const snap = await snapshotOf(d, sessionId);
+    assert.equal(snap.busy, false);
+    assert.deepEqual(snap.pendingApprovals, []);
+    assert.equal(await readOrNull(env), null, "the approved call never ran");
+    assert.equal(fx.faux.state.callCount, 2, "the note never reached the model");
+
+    // The session takes the next turn, and the withdrawn note's grant is gone: the same write asks again.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "F=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting again.")),
+    ]);
+    const next = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "f2", text: "Try again" });
+    assert.equal(next.status, 200, JSON.stringify(next.json));
+    await waitFor("a second approval", () => opsOf(stream, "approval_requested")[1]);
+    assert.equal(await readOrNull(env), null, "no stale grant ran the call");
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon restart: a stored session holding a note queued behind a run that already failed is adopted, the note withdrawn, and the session freed (finding 4)", async () => {
+  const fx = await makeFixture("coop-r5-oldnote-", true);
+  let d: Daemon | undefined;
+  try {
+    // An older database: a run the scheduler faulted, with a note still queued behind it. Written
+    // through the adapter as the daemon writes a session (same file, same working directory).
+    const scope = resolveScope({ repoRoot: fx.repoRoot, project: await loadProjectConfig(fx.repoRoot), clientBaseDir: fx.clientBaseDir, machineDir: path.join(fx.tmp, "machine") });
+    const sqlitePath = path.join(scope.paths.clientDir, "sessions", "s_old.sqlite");
+    await fs.mkdir(path.dirname(sqlitePath), { recursive: true });
+    const coop = await openCoopHarness({ sessionId: "s_old", scope, cwd: fx.repoRoot, models: fx.models, model: fx.model, sqlitePath, afterFailedRun: "withdraw" });
+    fx.faux.setResponses([faultingAnswer("Working on it. ".repeat(6))]);
+    const first = await coop.submit("Hello", { display: { role: "user", messageId: "msg_old1" } });
+    const note = await coop.submit("[coop] A person approved your blocked call.", { display: { role: "system", messageId: "note_old1", text: "Approved: write" } });
+    assert.deepEqual(await first.settled, { status: "unanswered", reason: "faulted" });
+    const left = await coop.harness.inspect(coop.context);
+    assert.deepEqual(left.submissions.map((s) => s.status), ["queued"], "the note is still queued behind the faulted run");
+    void note.settled.catch(() => undefined); // rejected when the harness closes
+    await coop.close();
+
+    // A daemon opens it: the queued note is the session's unfinished work, and no run can place it.
+    d = await startDaemon(fx);
+    const opened = await createSession(d, fx.repoRoot, "s_old");
+    assert.equal(opened.resumed, true);
+    assert.equal(opened.snapshot.busy, true, "the queued note is unfinished work: busy from the first snapshot");
+    const stream = await openStream(d, "s_old");
+    await waitForAsync("the adopted work to end", async () => !(await snapshotOf(d!, "s_old")).busy);
+    assert.deepEqual((await snapshotOf(d, "s_old")).pendingApprovals, []);
+    assert.equal(fx.faux.state.callCount, 1, "the withdrawn note never reached the model");
+
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Fresh answer."))]);
+    const next = await call(d, "POST", "/v1/sessions/s_old/turns", { requestId: "o2", text: "Again" });
+    assert.equal(next.status, 200, JSON.stringify(next.json));
+    await waitFor("the fresh turn", () => opsOf(stream, "turn_ended").find((op) => op.reason === "answered"));
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon approvals: two identical calls approved separately keep separate grants; a note that fails admission revokes only its own (finding 4)", async () => {
+  const fx = await makeFixture("coop-r5-twogrants-", true);
+  let failNextNote = false;
+  const d = await startDaemon(fx, {
+    beforeSubmit: (_id, kind) => {
+      if (kind === "note" && failNextNote) {
+        failNextNote = false;
+        throw new Error("note admission failed");
+      }
+    },
+  });
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+
+    // The same call twice in one message: two approvals for one identical call, then a slow answer.
+    const same = { path: ".env", content: "S=1" };
+    fx.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("write", same), fauxToolCall("write", same)], { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Both writes wait for a person. ".repeat(8))),
+      fauxAssistantMessage(fauxToolCall("write", same), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written once.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "t1", text: "Write it" });
+    await waitFor("two approvals", () => opsOf(stream, "approval_requested").length === 2);
+    const [one, two] = opsOf(stream, "approval_requested").map((op) => op.approval);
+    await waitFor("a partial of the answer", () => opsOf(stream, "assistant_text").find((op) => !op.final));
+
+    // The second is approved first: its note waits behind the streaming answer. Then the first one's
+    // note fails admission (HTTP 500), which must revoke the first grant only.
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${two!.approvalId}`, { approved: true })).status, 200);
+    failNextNote = true;
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${one!.approvalId}`, { approved: true })).status, 500);
+
+    // The queued note reaches the model, which retries the call once: the surviving grant runs it.
+    await waitFor("the retry to run or to be asked about again", () => opsOf(stream, "turn_ended")[0] ?? opsOf(stream, "approval_requested")[2]);
+    assert.equal(opsOf(stream, "approval_requested").length, 2, "the retry was not asked about again: its grant survived");
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "answered");
+    assert.equal(await readOrNull(env), "S=1", "the other person-approved retry still ran");
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

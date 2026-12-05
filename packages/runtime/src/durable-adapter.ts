@@ -169,6 +169,11 @@ export interface ApprovalLedgerOptions {
 
 const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
 
+/** One issued grant: `revoke()` withdraws this grant only, never another grant for the same call. */
+export interface ApprovalGrant {
+  revoke(): void;
+}
+
 /**
  * Approvals a person granted for one exact call: conversation + cwd + tool name + arguments.
  *
@@ -183,8 +188,8 @@ const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
  * is in workflow state.
  */
 export class ApprovalLedger {
-  /** key -> expiry times (ms) of the unused grants for that exact call. */
-  private readonly grants = new Map<string, number[]>();
+  /** key -> the unused grants for that exact call (each its own object, so one can be revoked alone). */
+  private readonly grants = new Map<string, { expiresAt: number }[]>();
   private readonly defaultCwd: string;
   private readonly ttlMs: number;
   private readonly now: () => number;
@@ -209,9 +214,18 @@ export class ApprovalLedger {
     return [String(conversation), fold(dir), toolName, stableJson(normalized), stableJson(realTargets)].join("\u0000");
   }
 
-  grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
+  /** Records one grant; the handle revokes exactly this grant (two identical approvals are two grants). */
+  grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): ApprovalGrant {
     const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases);
-    this.grants.set(k, [...(this.grants.get(k) ?? []), this.now() + this.ttlMs]);
+    const issued = { expiresAt: this.now() + this.ttlMs };
+    this.grants.set(k, [...(this.grants.get(k) ?? []), issued]);
+    return {
+      revoke: () => {
+        const left = (this.grants.get(k) ?? []).filter((g) => g !== issued);
+        if (left.length === 0) this.grants.delete(k);
+        else this.grants.set(k, left);
+      },
+    };
   }
 
   /** Withdraws every unused grant for this exact call. */
@@ -236,7 +250,7 @@ export class ApprovalLedger {
   ): boolean {
     if (call.nested) return false;
     const k = this.key(toolName, args, call.conversationId, call.cwd, call.aliases);
-    const live = (this.grants.get(k) ?? []).filter((expiresAt) => expiresAt > this.now());
+    const live = (this.grants.get(k) ?? []).filter((g) => g.expiresAt > this.now());
     if (live.length === 0) {
       this.grants.delete(k);
       return false;
@@ -756,11 +770,13 @@ export interface CoopHarness {
    * Durably admit input to the root conversation and return without waiting for the run; `settled`
    * resolves when it is answered or ends unanswered. `whenBusy: "reject"` throws
    * `CoopConversationBusyError` while a run is working (default: queue as a follow-up).
+   * `withdraw()` settles the input unanswered (reason `aborted`) if it is still queued, and resolves
+   * true then; false when a run already placed it or it settled.
    */
   submit(
     text: string,
     options?: { requestId?: string; whenBusy?: "reject"; display?: CoopInputDisplay },
-  ): Promise<{ settled: Promise<CoopRunOutcome> }>;
+  ): Promise<{ settled: Promise<CoopRunOutcome>; withdraw(): Promise<boolean> }>;
   /**
    * The root conversation's stored transcript, then its changes as `CoopTurnEvent`s: completed
    * messages, the streamed partial answer, and tool call status. Events come one at a time, in order.
@@ -774,7 +790,9 @@ export interface CoopHarness {
    * for that work (pi-durable's waits resume tasks themselves) and resolves once the root
    * conversation is idle again, with the outcome of the newest unsettled submission when there was
    * one; it rejects if the harness closes first. Call it when the host is ready to see the work run.
-   * Calling `adopt()` again returns the same promise.
+   * Calling `adopt()` again returns the same promise. With `afterFailedRun: "withdraw"`, inputs still
+   * queued once the conversation is idle (behind a run a scheduler fault ended, which withdraws
+   * nothing) are withdrawn: no live run can place them. The newest one then ends `run_failed`.
    */
   unfinished(): Promise<{ adopt(): Promise<CoopRunOutcome> } | undefined>;
   /** Continue work a previous process left unfinished (crash recovery). */
@@ -1048,7 +1066,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
         if (error instanceof ConversationBusy) throw new CoopConversationBusyError(error.message);
         throw error;
       }
-      return { settled: submission.wait(context).then(runOutcome) };
+      const handle = submission;
+      return {
+        settled: handle.wait(context).then(runOutcome),
+        withdraw: async () => (await handle.abort(context)) === "aborted",
+      };
     },
     follow: async (listener) => followConversation(await root(), context, listener),
     async abort() {
@@ -1061,15 +1083,28 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       const newest = inspection.submissions.at(-1);
       // Handles only: submission.wait() and waitForIdle() resume tasks, so neither is called here.
       const submission = newest ? await harness.submission(newest.id, context) : undefined;
+      const unsettled = inspection.submissions.map((s) => s.id);
       let adopted: Promise<CoopRunOutcome> | undefined;
+      const adopt = async (): Promise<CoopRunOutcome> => {
+        await conversation.waitForIdle(context);
+        // Idle, yet an input is still queued: no live run can place it (a scheduler fault ended the run
+        // it waited behind, which withdraws nothing). Withdrawn as a failed run's queued inputs are.
+        let stranded = false;
+        if (opts.afterFailedRun === "withdraw") {
+          for (const id of unsettled) {
+            const result = await harness.abortSubmission(id, context);
+            if (id === newest?.id && result === "aborted") stranded = true;
+          }
+        }
+        if (stranded) {
+          await submission?.wait(context).catch(() => undefined);
+          return { status: "unanswered", reason: "run_failed" };
+        }
+        return submission ? submission.wait(context).then(runOutcome) : { status: "done" };
+      };
       return {
-        // Promise.all observes both waits at once: a close that rejects both leaves none unhandled.
-        // Memoised: a second call returns the same promise instead of starting a second, unobserved pair.
-        adopt: () =>
-          (adopted ??= Promise.all([
-            conversation.waitForIdle(context),
-            submission ? submission.wait(context).then(runOutcome) : Promise.resolve<CoopRunOutcome>({ status: "done" }),
-          ]).then(([, outcome]) => outcome)),
+        // Memoised: a second call returns the same promise instead of starting a second, unobserved wait.
+        adopt: () => (adopted ??= adopt()),
       };
     },
     resume: () => harness.resume(),
