@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { DaemonHttpError, type SessionHub } from "./session-hub.ts";
@@ -27,6 +28,25 @@ export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 
 /** Default cap on what an SSE stream buffers for a client that does not read. */
 export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+
+/** Host headers a loopback daemon answers: anything else is a rebound DNS name (421). */
+const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+/** Compares two secrets in time independent of where they differ (hashing makes the lengths equal). */
+function sameSecret(given: string, expected: string): boolean {
+  const a = crypto.createHash("sha256").update(given, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+/** A path segment, percent-decoded; malformed encoding is the client's error (400), not ours. */
+function segment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new DaemonHttpError(400, "Malformed percent-encoding in the URL.");
+  }
+}
 
 async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Promise<T> {
   const chunks: Buffer[] = [];
@@ -72,16 +92,23 @@ export class CoopDaemonServer {
   private readonly port: number;
 
   constructor(opts: DaemonServerOptions) {
+    if (typeof opts.bearerToken !== "string" || opts.bearerToken === "") {
+      throw new Error("CoopDaemonServer needs a non-empty bearerToken.");
+    }
     this.host = opts.host ?? "127.0.0.1";
     this.port = opts.port ?? 0;
     const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     const maxStreamBuffer = opts.maxStreamBufferBytes ?? DEFAULT_MAX_STREAM_BUFFER_BYTES;
+    const expectedAuth = `Bearer ${opts.bearerToken}`;
 
     this.server = http.createServer(async (req, res) => {
       try {
-        const url = new URL(req.url ?? "/", `http://${this.host}`);
-        const auth = req.headers.authorization;
-        if (auth !== `Bearer ${opts.bearerToken}`) {
+        // Only the path is used; a fixed base keeps an IPv6 bind address from breaking URL parsing.
+        const url = new URL(req.url ?? "/", "http://localhost");
+        if (!LOOPBACK_HOST.test(req.headers.host ?? "")) {
+          return sendJson(res, 421, { error: "Misdirected request: this daemon answers loopback hosts only." });
+        }
+        if (!sameSecret(req.headers.authorization ?? "", expectedAuth)) {
           return sendJson(res, 401, { error: "Unauthorized" });
         }
 
@@ -96,13 +123,13 @@ export class CoopDaemonServer {
 
         const snapMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshot$/);
         if (req.method === "GET" && snapMatch) {
-          const snap = opts.hub.getSnapshot(decodeURIComponent(snapMatch[1]!));
+          const snap = opts.hub.getSnapshot(segment(snapMatch[1]!));
           return snap ? sendJson(res, 200, snap) : sendJson(res, 404, { error: "Not found" });
         }
 
         const streamMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/stream$/);
         if (req.method === "GET" && streamMatch) {
-          const sessionId = decodeURIComponent(streamMatch[1]!);
+          const sessionId = segment(streamMatch[1]!);
           if (!opts.hub.getSnapshot(sessionId)) {
             return sendJson(res, 404, { error: "Session not found" });
           }
@@ -138,7 +165,7 @@ export class CoopDaemonServer {
 
         const turnMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/turns$/);
         if (req.method === "POST" && turnMatch) {
-          const sessionId = decodeURIComponent(turnMatch[1]!);
+          const sessionId = segment(turnMatch[1]!);
           const body = await readJsonBody<SubmitTurnRequest>(req, maxBody);
           const result = await opts.hub.submitTurn(sessionId, body);
           return sendJson(res, 200, result);
@@ -146,13 +173,13 @@ export class CoopDaemonServer {
 
         const abortMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/abort$/);
         if (req.method === "POST" && abortMatch) {
-          return sendJson(res, 200, await opts.hub.abortTurn(decodeURIComponent(abortMatch[1]!)));
+          return sendJson(res, 200, await opts.hub.abortTurn(segment(abortMatch[1]!)));
         }
 
         const apprMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/approvals\/([^/]+)$/);
         if (req.method === "POST" && apprMatch) {
-          const sessionId = decodeURIComponent(apprMatch[1]!);
-          const approvalId = decodeURIComponent(apprMatch[2]!);
+          const sessionId = segment(apprMatch[1]!);
+          const approvalId = segment(apprMatch[2]!);
           const body = await readJsonBody<ApprovalDecisionBody>(req, maxBody);
           const { status, ...result } = await opts.hub.resolveApproval(sessionId, approvalId, body);
           return sendJson(res, status ?? (result.ok ? 200 : 403), result);
@@ -160,8 +187,8 @@ export class CoopDaemonServer {
 
         const qMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/questions\/([^/]+)$/);
         if (req.method === "POST" && qMatch) {
-          const sessionId = decodeURIComponent(qMatch[1]!);
-          const questionId = decodeURIComponent(qMatch[2]!);
+          const sessionId = segment(qMatch[1]!);
+          const questionId = segment(qMatch[2]!);
           const body = await readJsonBody<QuestionAnswerBody>(req, maxBody);
           const result = await opts.hub.answerQuestion(sessionId, questionId, body);
           return sendJson(res, result.ok ? 200 : 404, result);

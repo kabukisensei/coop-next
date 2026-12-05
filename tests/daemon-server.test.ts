@@ -180,3 +180,33 @@ test("daemon stream: an error after the stream's headers ends the stream instead
     await server.stop();
   }
 });
+
+test("daemon server: loopback Host only (421), bearer token compared whole and never empty, bad URL encoding is 400 (S7)", async () => {
+  assert.throws(() => new CoopDaemonServer({ hub: new SessionHub(), bearerToken: "" }), /non-empty bearerToken/);
+
+  const hub = new SessionHub();
+  attach(hub, "sess_host");
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { port } = await server.start();
+  try {
+    for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`, "localhost", "LOCALHOST:1"]) {
+      assert.equal((await rawRequest(port, { path: "/v1/health", host, token: TOKEN })).status, 200, host);
+    }
+    // A page on a rebound DNS name reaches the port with its own name as Host.
+    for (const host of [`evil.example:${port}`, "evil.example", `127.0.0.1.evil.example:${port}`, `localhost.evil:${port}`]) {
+      const res = await rawRequest(port, { path: "/v1/health", host, token: TOKEN });
+      assert.equal(res.status, 421, `Host ${JSON.stringify(host)}`);
+    }
+
+    for (const token of [TOKEN.slice(0, -1), `${TOKEN}x`, TOKEN.toUpperCase(), `${TOKEN.slice(0, -1)}é`, ""]) {
+      assert.equal((await rawRequest(port, { path: "/v1/health", token })).status, 401, JSON.stringify(token));
+    }
+    assert.equal((await rawRequest(port, { path: "/v1/health" })).status, 401, "no Authorization header");
+
+    const bad = await rawRequest(port, { path: "/v1/sessions/%E0%A4%A/snapshot", token: TOKEN });
+    assert.equal(bad.status, 400);
+    assert.match(bad.body, /percent-encoding/);
+  } finally {
+    await server.stop();
+  }
+});
