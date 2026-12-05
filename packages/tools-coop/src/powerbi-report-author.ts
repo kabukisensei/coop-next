@@ -1,24 +1,30 @@
 import { runCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
+import { cliArg, CoopToolArgsError, oneOf, optCliArg } from "./validate.ts";
+
+export const PBI_REPORT_READ_SUBCOMMANDS = ["doctor", "catalog", "validate", "preview-status"] as const;
+export const PBI_REPORT_MUTATE_SUBCOMMANDS = [
+  "scaffold",
+  "formatting",
+  "expr",
+  "theme",
+  "text",
+  "pack",
+  "unpack",
+  "preview",
+] as const;
+export const PBI_REPORT_HOSTS = ["desktop", "service"] as const;
 
 export interface PbiReportReadArgs {
-  subcommand: "doctor" | "catalog" | "validate" | "preview-status";
+  subcommand: (typeof PBI_REPORT_READ_SUBCOMMANDS)[number];
   reportPath?: string;
 }
 
 export interface PbiReportMutateArgs {
-  subcommand:
-    | "scaffold"
-    | "formatting"
-    | "expr"
-    | "theme"
-    | "text"
-    | "pack"
-    | "unpack"
-    | "preview";
+  subcommand: (typeof PBI_REPORT_MUTATE_SUBCOMMANDS)[number];
   reportPath: string;
-  host?: "desktop" | "service";
-  extraArgs?: string[];
+  /** Where the command runs; `service` is a live remote workspace (write_external, any subcommand). */
+  host?: (typeof PBI_REPORT_HOSTS)[number];
 }
 
 /** Read-only PBIR validation & catalog inspection via @microsoft/powerbi-report-authoring-cli. */
@@ -33,8 +39,9 @@ export function createPbiReportReadTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs: string[] = [args.subcommand];
-      if (args.reportPath) cliArgs.push(args.reportPath);
+      const cliArgs: string[] = [oneOf(args.subcommand, PBI_REPORT_READ_SUBCOMMANDS, "subcommand")];
+      const reportPath = optCliArg(args.reportPath, "reportPath");
+      if (reportPath) cliArgs.push(reportPath);
       const { stdout } = await runCli(ctx.env, "powerbi-report-author", cliArgs, ctx.cwd);
       return { stdout };
     },
@@ -52,11 +59,12 @@ export function createPbiReportMutateTool(): RegisteredCoopTool<
       capability: "write_local",
       replay: "unsafe",
       classifyArgs(args) {
-        if (args.subcommand === "preview" && args.host === "service") {
+        // Whatever the subcommand, `--host service` reaches a live remote workspace.
+        if (args.host === "service") {
           return {
             effectiveCapability: "write_external",
             targetPaths: [args.reportPath],
-            reason: "Power BI Service preview interacts with a live remote workspace.",
+            reason: `powerbi-report-author ${args.subcommand} --host service interacts with a live remote workspace.`,
           };
         }
         return {
@@ -67,9 +75,16 @@ export function createPbiReportMutateTool(): RegisteredCoopTool<
       },
     },
     async execute(args, ctx) {
-      const cliArgs = [args.subcommand, args.reportPath];
-      if (args.host) cliArgs.push("--host", args.host);
-      if (args.extraArgs?.length) cliArgs.push(...args.extraArgs);
+      const cliArgs: string[] = [
+        oneOf(args.subcommand, PBI_REPORT_MUTATE_SUBCOMMANDS, "subcommand"),
+        cliArg(args.reportPath, "reportPath"),
+      ];
+      if (args.host !== undefined) cliArgs.push("--host", oneOf(args.host, PBI_REPORT_HOSTS, "host"));
+      // No free-form flags: an extra `--host service` would reach a live workspace while
+      // classifyArgs, which only sees the typed `host`, judged a local write.
+      if ("extraArgs" in args) {
+        throw new CoopToolArgsError("pbi_report_mutate takes no extraArgs; use the typed parameters.");
+      }
       const { stdout } = await runCli(ctx.env, "powerbi-report-author", cliArgs, ctx.cwd);
       return { stdout };
     },

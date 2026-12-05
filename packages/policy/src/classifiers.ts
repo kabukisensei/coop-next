@@ -17,11 +17,127 @@ const SECRET_PATTERNS: RegExp[] = [
 /** Source file extensions that require lineage check before edit and cannot be committed. */
 const LINEAGE_EXTENSIONS = new Set([".sql", ".tmdl", ".dax", ".bim"]);
 
+/** Characters a plain shell word may contain: nothing the shell expands, splits on or redirects. */
+const SAFE_WORD_CHAR = /^[A-Za-z0-9_.\/:=@%+,-]$/;
+
+/**
+ * The words of `command` if it is one simple command and nothing more: plain words of
+ * SAFE_WORD_CHAR separated by spaces, plus '…' / "…" strings of the same characters and spaces.
+ * Anything else (`$`, backticks, `\\`, `!`, `#`, `; & | < > ( ) { }`, globs, `~`, tabs, newlines,
+ * an unterminated quote) gives `undefined`, and the caller must not treat the command as a read.
+ */
+export function simpleWords(command: string): string[] | undefined {
+  const words: string[] = [];
+  let word: string | undefined;
+  let quote: string | undefined;
+  for (const ch of command) {
+    if (quote === undefined && (ch === "'" || ch === '"')) {
+      quote = ch;
+      word ??= "";
+    } else if (ch === quote) {
+      quote = undefined;
+    } else if (ch === " " && quote === undefined) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+    } else if (SAFE_WORD_CHAR.test(ch) || ch === " ") {
+      word = (word ?? "") + ch;
+    } else {
+      return undefined;
+    }
+  }
+  if (quote !== undefined) return undefined;
+  if (word !== undefined) words.push(word);
+  return words;
+}
+
+/** Programs that only read (no option of theirs runs a command or writes a file). */
+const READ_PROGRAMS = new Set(["cat", "echo", "grep", "head", "ls", "pwd", "tail", "wc", "which"]);
+const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files"]);
+
+/**
+ * Long options of `git diff` / `log` / `show` that write a file, run an external diff or textconv
+ * program, read paths outside the repository, or open a man page / browser (`--help`, `--web`). git
+ * accepts any unambiguous prefix of a long option, so a word that abbreviates one of these
+ * (`--outp`, `--ext`) counts as well.
+ */
+const GIT_UNSAFE_LONG_OPTIONS = ["output", "ext-diff", "no-index", "textconv", "help", "web", "man", "info"];
+const isUnsafeGitOption = (w: string): boolean => {
+  if (!w.startsWith("--")) return false;
+  const name = w.slice(2).split("=")[0]!.toLowerCase();
+  return name.startsWith("output") || (name !== "" && GIT_UNSAFE_LONG_OPTIONS.some((o) => o.startsWith(name)));
+};
+
+/**
+ * A device path other than /dev/null (`/dev/zero`, `../../dev/stdin`, `-f/dev/tty`), and `tail -f` / `-F` / `--follow` / `+5f`: they never end.
+ * A /proc/ path too: it reaches stdin (`/proc/self/fd/0`), devices (`/proc/self/root/dev/zero`) and other processes' environments.
+ */
+const DEVICE_PATH = /(^|[=:@.]|^-[A-Za-z0-9]+)\/+(?:dev\/(?!null$)|proc\/)/i;
+const TAIL_FOLLOW = /^(-[^-]*|\+.*)f|^--f/i;
+
+/**
+ * Whether the words of a simple command are a read: a READ_PROGRAMS program, or
+ * `git [-C .] [-c color.*=<v>] <read subcommand> …` (none of GIT_UNSAFE_LONG_OPTIONS), a
+ * `git branch` listing, or a bare `git --exec-path`. `git push` is never a read: it writes to a
+ * remote. `-C` is a read only for `.`: another directory's repository config (core.fsmonitor,
+ * diff.external, a pager) can run a program.
+ */
+function isReadOnlyCommand(words: readonly string[]): boolean {
+  const [program, ...args] = words;
+  if (args.some((w) => DEVICE_PATH.test(w)) || (program === "tail" && args.some((w) => TAIL_FOLLOW.test(w)))) return false;
+  if (program !== "git") return program !== undefined && READ_PROGRAMS.has(program);
+  if (args.length === 1 && args[0] === "--exec-path") return true;
+  let i = 0;
+  while (i + 1 < args.length && ((args[i] === "-C" && args[i + 1] === ".") || (args[i] === "-c" && /^color\./i.test(args[i + 1]!)))) i += 2;
+  const [sub, ...rest] = args.slice(i);
+  if (sub === "branch") return rest.every((w) => ["--list", "-a", "-r", "-v"].includes(w));
+  return sub !== undefined && GIT_READ_SUBCOMMANDS.has(sub) && !rest.some(isUnsafeGitOption);
+}
+
+const isGitWord = (w: string | undefined): boolean => w !== undefined && /^(.*[\\/])?git(\.exe)?$/i.test(w);
+const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"]);
+
+/** The subcommand of the git invocation whose program word is `words[at]`: global options and their values skipped. */
+function gitSubcommand(words: readonly string[], at: number): string | undefined {
+  for (let j = at + 1; j < words.length; j++) {
+    if (GIT_VALUE_OPTIONS.has(words[j]!)) j++;
+    else if (!words[j]!.startsWith("-")) return words[j]!.toLowerCase();
+  }
+  return undefined;
+}
+
+/** Index of the program word of a simple command: after any leading `NAME=value` assignments. */
+const programIndex = (words: readonly string[]): number => {
+  const i = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+  return i < 0 ? words.length : i;
+};
+
+/**
+ * Whether `command` may run `git commit`: a `git` program word whose subcommand word is `commit`.
+ * - A simple command (see simpleWords) is parsed: any `git` word (so `sudo git commit` and
+ *   `GIT_DIR=x git commit` count) whose first non-option word is `commit`; a word holding spaces
+ *   (`bash -c '…'`) is judged the same way, depth ≤ 3.
+ * - Anything with shell syntax is not parsed: quotes, backslashes and line continuations are
+ *   dropped, the text is split at blanks and shell metacharacters, and a `git` word followed
+ *   anywhere later by a whole `commit` word counts, so no quoting, nesting or substitution hides one.
+ * A bare `commit` / `--commit` / `x=commit` word without a git program is not a commit. The kernel
+ * asks this only for commands that are not reads; false positives only add the staged-file check.
+ */
+export function isGitCommitCommand(command: string, depth = 0): boolean {
+  const words = simpleWords(command);
+  if (!words) {
+    const tokens = command.replace(/\\\r?\n|['"\\]/g, "").split(/[\s;&|()<>`${}]+/);
+    const at = tokens.findIndex(isGitWord);
+    return at >= 0 && tokens.slice(at + 1).some((t) => t.toLowerCase() === "commit");
+  }
+  return words.some(
+    (w, i) =>
+      (isGitWord(w) && gitSubcommand(words, i) === "commit") ||
+      (depth < 3 && w.includes(" ") && isGitCommitCommand(w, depth + 1)),
+  );
+}
+
 const DESTRUCTIVE_SHELL_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b/i, label: "rm -rf" },
-  { re: /\bgit\s+push\b[^\n]*(--force\b|-f\b|--force-with-lease\b)/i, label: "git push --force" },
-  { re: /\bgit\s+reset\s+--hard\b/i, label: "git reset --hard" },
-  { re: /\bgit\s+clean\s+-[a-zA-Z]*f/i, label: "git clean -f" },
   { re: /\b(DROP|TRUNCATE)\s+(TABLE|VIEW|DATABASE|SCHEMA|PROCEDURE|FUNCTION)\b/i, label: "SQL DROP/TRUNCATE" },
 ];
 
@@ -31,16 +147,90 @@ const FABRIC_CICD_MUTATIONS =
 const NON_GET_AZ_OR_FAB =
   /\b(az\s+rest\b[^\n]*(-m|--method)\s+(post|put|patch|delete)\b|fab\s+api\b[^\n]*-X\s+(post|put|patch|delete)\b)/i;
 
-const PBI_DESKTOP_RELOAD =
-  /\b(powerbi-desktop\s+reload|powerbi-report-author\s+preview)\b/i;
+/**
+ * Whether `command` is a Power BI Desktop reload / preview: a simple command whose program and
+ * subcommand words are `powerbi-desktop reload` or `powerbi-report-author preview` (a bare `.exe`
+ * program counts; a path or wrapper does not). Arguments never count, so a quoted
+ * "powerbi-desktop reload" cannot relabel another command.
+ */
+export function isPbiReloadCommand(command: string): boolean {
+  const [program, sub] = (simpleWords(command) ?? []).map((w) => w.toLowerCase().replace(/^(powerbi-[a-z-]+)\.exe$/, "$1"));
+  return (program === "powerbi-desktop" && sub === "reload") || (program === "powerbi-report-author" && sub === "preview");
+}
 
-export function isSecretFile(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, "/");
+/** `--host service` / `--host=service`: the command reaches the live remote workspace. */
+function targetsPbiService(words: readonly string[]): boolean {
+  return words.some((w, i) => /^--host=service$/i.test(w) || (w.toLowerCase() === "--host" && words[i + 1]?.toLowerCase() === "service"));
+}
+
+/**
+ * On Windows, NTFS opens `name::$DATA` (any `name:stream`) on the file `name`, and the Win32 API
+ * drops trailing dots and spaces from every name, so `.env `, `.npmrc.` and `orders.sql::$DATA`
+ * are `.env`, `.npmrc` and `orders.sql`. Strip those before judging a win32 path; `.`/`..` and a
+ * drive (`C:`) are left alone.
+ */
+export function ntfsBasePath(filePath: string): string {
+  return filePath
+    .split(/([\\/])/)
+    .map((part, i) => {
+      if (i % 2 === 1 || /^\.+$/.test(part) || /^[a-zA-Z]:$/.test(part)) return part;
+      const colon = part.indexOf(":", /^[a-zA-Z]:/.test(part) && i === 0 ? 2 : 0);
+      return (colon >= 0 ? part.slice(0, colon) : part).replace(/[. ]+$/, "");
+    })
+    .join("");
+}
+
+/** `p` is injectable so the win32 (NTFS) behaviour is testable on any OS. */
+export function isSecretFile(filePath: string, p: path.PlatformPath = path): boolean {
+  const normalized = (p.sep === "\\" ? ntfsBasePath(filePath) : filePath).replace(/\\/g, "/");
   return SECRET_PATTERNS.some((re) => re.test(normalized));
 }
 
-export function requiresLineageTarget(filePath: string): boolean {
-  return LINEAGE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+export function requiresLineageTarget(filePath: string, p: path.PlatformPath = path): boolean {
+  const name = p.sep === "\\" ? ntfsBasePath(filePath) : filePath;
+  return LINEAGE_EXTENSIONS.has(p.extname(name).toLowerCase());
+}
+
+/**
+ * The path of a `file:` URL, decoded the same way on every OS. `url.fileURLToPath` is not used: on
+ * Windows it throws for a URL without a drive letter (`file:///repo/%2eenv`), which would leave the
+ * word looking harmless. Undefined when a percent escape is malformed.
+ */
+export function decodeFileUrlPath(url: string): string | undefined {
+  const rest = url.replace(/^file:/i, "").replace(/^\/\/[^/]*/, "");
+  try {
+    return decodeURIComponent(rest.split(/[?#]/)[0] ?? "");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The first word of a simple command that names a secret file, judged like the file tools' path
+ * argument: as written, without a leading `@`, decoded from a `file:` URL, and also the value after
+ * `=` (`--file=.env`), after short options (`-f.env`, `-Ff.env`) or after a `:` (`git show HEAD:.env`). Only literal names are seen: globs,
+ * `grep -r`, and a symlink to a secret remain the known limits of an unsandboxed shell.
+ */
+function secretWord(words: readonly string[]): string | undefined {
+  return words.find((w) => {
+    const names = [w, w.replace(/^@/, "")];
+    if (w.includes("=")) names.push(w.slice(w.indexOf("=") + 1));
+    // Bundled short options (`-Ff.env`, `-oX.env`): the value may start after any option letter. A
+    // bundle longer than 32 is not provably harmless (and bounds the work to linear time).
+    const bundle = /^-[A-Za-z0-9]*/.exec(w)?.[0].length ?? 0;
+    if (bundle > 32) return true;
+    for (let k = 2; k <= bundle && k < w.length; k++) names.push(w.slice(k));
+    if (w.includes(":")) names.push(w.slice(w.lastIndexOf(":") + 1));
+    for (const n of [...names]) {
+      if (/^file:/i.test(n)) {
+        const decoded = decodeFileUrlPath(n);
+        // A `file:` word that cannot be decoded is not provably harmless: treat it as naming a secret.
+        if (decoded === undefined) return true;
+        names.push(decoded);
+      }
+    }
+    return names.some((n) => isSecretFile(n));
+  });
 }
 
 export function matchesProductionTarget(text: string, scope: ResolvedScope): string | undefined {
@@ -135,11 +325,14 @@ export function classifySqlQuery(
 }
 
 /**
- * Classifies shell commands (bash/PowerShell) porting coop-guardrails rules:
+ * Classifies shell commands (bash/PowerShell). An allowlist: only a single simple command (see
+ * simpleWords) whose program is a known read is `read`. Before that, the coop-guardrails rules:
  * - destructive commands
  * - fabric-cicd deploys (prompt dev/test; block prod or unnamed targets)
  * - non-GET az rest / fab api calls
- * - Power BI Desktop reload / preview
+ * - Power BI Desktop reload / preview (as a simple command)
+ * After it, anything that may be a git commit goes to the kernel's staged-file check, and every
+ * other command is `destructive` (`prod_mutation` on a prod target), which always needs approval.
  */
 export function classifyShellCommand(
   command: string,
@@ -189,22 +382,52 @@ export function classifyShellCommand(
     };
   }
 
-  if (PBI_DESKTOP_RELOAD.test(command)) {
+  const words = simpleWords(command);
+  // A secret file named on an otherwise-read command needs approval, as the `read` tool's does.
+  const secret = words && secretWord(words);
+  if (words && !secret && isPbiReloadCommand(command)) {
+    if (prodMatch) {
+      return {
+        effectiveCapability: "prod_mutation",
+        environment: "production",
+        reason: `Power BI reload/preview names a production target (${prodMatch}).`,
+      };
+    }
+    if (targetsPbiService(words)) {
+      return {
+        effectiveCapability: "write_external",
+        reason: "powerbi-report-author --host service interacts with a live remote workspace.",
+      };
+    }
     return {
       effectiveCapability: "write_local",
       reason: "Power BI Desktop reload/preview requires unsaved-changes status verification.",
     };
   }
 
-  if (/\bgit\s+commit\b/i.test(command)) {
+  if (words && !secret && isReadOnlyCommand(words)) {
     return {
-      effectiveCapability: "write_local",
-      reason: "git commit requires staged-file allowlist verification.",
+      effectiveCapability: "read",
+      reason: "Shell command classified as read-only.",
     };
   }
 
+  // A simple `git … commit` goes to the kernel's staged-file check. Anything else that may commit
+  // (wrappers, shell syntax) stays below: the kernel runs the same check for every non-read.
+  if (words && isGitWord(words[programIndex(words)]) && gitSubcommand(words, programIndex(words)) === "commit") {
+    return {
+      effectiveCapability: prodMatch ? "prod_mutation" : "write_local",
+      ...(prodMatch ? { environment: "production" as const } : {}),
+      reason: `git commit requires staged-file allowlist verification${prodMatch ? ` and names a production target (${prodMatch})` : ""}.`,
+    };
+  }
+
+  // Not provably a single read-only command: a person approves the exact text.
   return {
-    effectiveCapability: "read",
-    reason: "Shell command classified as read-only.",
+    effectiveCapability: prodMatch ? "prod_mutation" : "destructive",
+    environment: prodMatch ? "production" : "nonprod",
+    reason: secret
+      ? `Shell command names a secret file (${secret}); it needs approval as written: ${command}`
+      : `Shell command is not a simple allowlisted read; it needs approval as written: ${command}`,
   };
 }

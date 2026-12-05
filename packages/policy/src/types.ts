@@ -27,7 +27,12 @@ export interface CoopToolContract<TArgs = Record<string, unknown>> {
   classifyArgs?: (args: TArgs, scope: ResolvedScope) => ClassificationResult;
   /** Whether edits through this tool require a lineage_impact check on SQL/TMDL/DAX targets. */
   requiresLineageCheck?: boolean;
+  /** Who may call the tool; default from `allowedCallers()` (only plain reads are callable by tools). */
+  callers?: readonly ToolCaller[];
 }
+
+/** `model`: the model's own tool calls. `tools`: nested calls a running tool makes (e.g. code mode). */
+export type ToolCaller = "model" | "tools";
 
 export interface ProdPermit {
   target: string;
@@ -53,6 +58,11 @@ export interface PolicyEvaluationContext {
   turnId: string;
   scope: ResolvedScope;
   workflow: WorkflowState;
+  /**
+   * Other names of the path argument that the secret-file and lineage checks must judge too, e.g.
+   * the real file a symlink points at (`docs/readme.txt -> ../.env`).
+   */
+  pathAliases?: readonly string[];
   /** Optional callback to check git staged files or Power BI Desktop status. */
   probes?: {
     getStagedFiles?: () => Promise<string[]>;
@@ -81,7 +91,8 @@ export interface AuditEntry {
   tool: string;
   capability: CapabilityClass;
   replay: ReplayPolicy;
-  decision: PolicyAction;
+  /** `approved`: a person's one-shot grant let a `require_approval` call run. */
+  decision: PolicyAction | "approved";
   reason: string;
   planId?: string;
   environment?: "nonprod" | "production";

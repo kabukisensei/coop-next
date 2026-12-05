@@ -10,7 +10,142 @@ export class GuardedEnvError extends Error {
   }
 }
 
+/**
+ * Whether `target` is `root` or inside it. Uses `relative()` rather than a string prefix, so a
+ * filesystem root (`/`, `C:\`) works, and compares case-insensitively for win32 paths.
+ * `p` is injectable so win32 behaviour is testable on any OS.
+ */
+export function isPathInside(root: string, target: string, p: path.PlatformPath = path): boolean {
+  let r = p.resolve(root);
+  let t = p.resolve(target);
+  if (p.sep === "\\") {
+    r = r.toLowerCase();
+    t = t.toLowerCase();
+  }
+  const rel = p.relative(r, t);
+  return rel === "" || (!p.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${p.sep}`));
+}
+
+/**
+ * Where a backup of `resolved` goes below `<backups>/<stamp>/`: its path relative to the first
+ * allowed root that contains it. Never absolute and never `..`-relative (on Windows `relative()`
+ * across drives returns an absolute `D:\\…`, which is illegal mid-path): without a containing root
+ * the fallback is the absolute path with its root made a plain segment (`D:\\x` → `D\\x`).
+ */
+export function backupRelativePath(
+  roots: readonly string[],
+  resolved: string,
+  p: path.PlatformPath = path,
+): string {
+  const root = roots.find((r) => isPathInside(r, resolved, p));
+  if (root) {
+    const rel = p.relative(p.resolve(root), resolved);
+    if (rel && !p.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${p.sep}`)) return rel;
+  }
+  const { root: fsRoot } = p.parse(resolved);
+  const head = fsRoot.replace(/[:\\/]+/g, "_").replace(/^_+|_+$/g, "") || "root";
+  return p.join(head, resolved.slice(fsRoot.length));
+}
+
+const MAX_SYMLINK_HOPS = 40;
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/** Only "this component does not exist (yet)" lets resolution walk up; anything else fails closed. */
+function isMissing(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function unresolvable(p: string, error: unknown): GuardedEnvError {
+  return new GuardedEnvError(`Cannot resolve the real path of ${p} (${errorCode(error) ?? String(error)}); refusing the write.`);
+}
+
+/**
+ * The path the OS will really touch for `p`. An existing path is `realpath`. Otherwise the path is
+ * walked left to right the way the kernel does: each existing component goes through `realpath`
+ * (so Windows case and 8.3 names come out canonical), a dangling symlink is replaced by its target's
+ * components (from the link's real directory, or from the target's root), and `..` pops the path
+ * resolved so far, never the raw link text. Components after the first missing one are appended.
+ * More than 40 links (a loop), `..` after a missing component, or any error other than
+ * ENOENT/ENOTDIR (EACCES, ELOOP, …) throws GuardedEnvError instead of guessing.
+ */
+export async function realPathOfNearestAncestor(p: string): Promise<string> {
+  const abs = path.resolve(p);
+  try {
+    return await fs.realpath(abs);
+  } catch (error) {
+    if (!isMissing(error)) throw unresolvable(abs, error);
+  }
+  const components = (s: string) => s.split(path.sep === "\\" ? /[\\/]+/ : /\/+/).filter(Boolean);
+  let resolved = path.parse(abs).root;
+  const todo = components(abs.slice(resolved.length));
+  let missing = false;
+  let hops = 0;
+  for (let name = todo.shift(); name !== undefined; name = todo.shift()) {
+    if (name === ".") continue;
+    if (name === "..") {
+      if (missing) throw unresolvable(p, new Error("'..' after a missing component"));
+      resolved = path.dirname(resolved);
+      continue;
+    }
+    const next = path.join(resolved, name);
+    if (missing) {
+      resolved = next;
+      continue;
+    }
+    try {
+      resolved = await fs.realpath(next);
+      continue;
+    } catch (error) {
+      if (!isMissing(error)) throw unresolvable(next, error);
+    }
+    let stat: Awaited<ReturnType<typeof fs.lstat>> | undefined;
+    try {
+      stat = await fs.lstat(next);
+    } catch (error) {
+      if (!isMissing(error)) throw unresolvable(next, error);
+    }
+    if (!stat) {
+      missing = true;
+      resolved = next;
+      continue;
+    }
+    // lstat sees it but realpath does not, and it is not a link (a race, or something odd): do not guess.
+    if (!stat.isSymbolicLink()) throw unresolvable(next, new Error("realpath failed on an existing entry"));
+    if (++hops > MAX_SYMLINK_HOPS) {
+      throw new GuardedEnvError(`Too many symbolic links resolving ${p} (loop?); refusing the write.`);
+    }
+    let target: string;
+    try {
+      target = await fs.readlink(next);
+    } catch (error) {
+      throw unresolvable(next, error);
+    }
+    // A dangling link: continue with its target, from the link's (real) directory or its root.
+    const targetRoot = path.parse(target).root;
+    if (targetRoot) resolved = path.parse(path.resolve(resolved, target)).root;
+    todo.unshift(...components(target.slice(targetRoot.length)));
+  }
+  return resolved;
+}
+
 const SENSITIVE_ENV_KEY = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|COOKIE|BEARER)/i;
+
+/** Drops credential-looking variables from a subprocess environment. */
+export function sanitizeExecEnv(
+  baseEnv: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const sanitized: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (!SENSITIVE_ENV_KEY.test(k)) {
+      sanitized[k] = v;
+    }
+  }
+  return sanitized;
+}
 
 /**
  * Data-plane enforcement wrapper around pi-durable's ExecutionEnv:
@@ -27,15 +162,16 @@ export class GuardedEnv implements ExecutionEnv {
     this.scope = scope;
   }
 
-  private assertWithinAllowedRoots(filePath: string): string {
+  /**
+   * Throws GuardedEnvError unless `filePath` is inside an allowed root, judged on real paths: the
+   * nearest existing ancestor (of the target and of each root) goes through `realpath`, so a
+   * symlink inside the repository cannot point a write outside it.
+   */
+  async assertWithinAllowedRoots(filePath: string): Promise<string> {
     const resolved = path.resolve(filePath);
-    const allowed = this.scope.allowedWriteRoots.some((root) => {
-      const normalizedRoot = path.resolve(root);
-      return (
-        resolved === normalizedRoot ||
-        resolved.startsWith(`${normalizedRoot}${path.sep}`)
-      );
-    });
+    const real = await realPathOfNearestAncestor(resolved);
+    const roots = await Promise.all(this.scope.allowedWriteRoots.map((r) => realPathOfNearestAncestor(path.resolve(r))));
+    const allowed = roots.some((root) => isPathInside(root, real));
     if (!allowed) {
       throw new GuardedEnvError(
         `Write blocked outside declared repository boundaries: ${resolved}`,
@@ -46,17 +182,15 @@ export class GuardedEnv implements ExecutionEnv {
 
   private async backupBeforeWrite(resolvedPath: string): Promise<string | undefined> {
     try {
-      await fs.access(resolvedPath);
+      // lstat: a symlink is not followed, so its target is never copied into the backups.
+      const stat = await fs.lstat(resolvedPath);
+      if (!stat.isFile()) return undefined; // Directories, symlinks etc. are not snapshotted
     } catch {
       return undefined; // New file; nothing to back up
     }
 
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const rel = path.relative(
-      this.scope.allowedWriteRoots[0] ?? path.dirname(resolvedPath),
-      resolvedPath,
-    );
-    const safeRel = rel.startsWith("..") ? path.basename(resolvedPath) : rel;
+    const safeRel = backupRelativePath(this.scope.allowedWriteRoots, resolvedPath);
     const backupPath = path.join(this.scope.paths.backupsDir, stamp, safeRel);
 
     await fs.mkdir(path.dirname(backupPath), { recursive: true });
@@ -64,13 +198,23 @@ export class GuardedEnv implements ExecutionEnv {
     return backupPath;
   }
 
+  /**
+   * Data-plane gate for any mutation of `filePath`: throws GuardedEnvError outside the
+   * declared repository roots, then snapshots an existing file to <client>/backups/<timestamp>/.
+   * Callers that write through another environment (e.g. pi-durable's) run this first.
+   */
+  async guardWrite(filePath: string): Promise<{ resolved: string; backupPath?: string }> {
+    const resolved = await this.assertWithinAllowedRoots(filePath);
+    const backupPath = await this.backupBeforeWrite(resolved);
+    return backupPath ? { resolved, backupPath } : { resolved };
+  }
+
   async readFile(filePath: string): Promise<string> {
     return this.inner.readFile(filePath);
   }
 
   async writeFile(filePath: string, content: string): Promise<void> {
-    const resolved = this.assertWithinAllowedRoots(filePath);
-    await this.backupBeforeWrite(resolved);
+    const { resolved } = await this.guardWrite(filePath);
     await this.inner.writeFile(resolved, content);
   }
 
@@ -83,13 +227,7 @@ export class GuardedEnv implements ExecutionEnv {
       scopedEnv?: Record<string, string>;
     },
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-    const baseEnv = options?.env ?? process.env;
-    const sanitizedEnv: Record<string, string | undefined> = {};
-    for (const [k, v] of Object.entries(baseEnv)) {
-      if (!SENSITIVE_ENV_KEY.test(k)) {
-        sanitizedEnv[k] = v;
-      }
-    }
+    const sanitizedEnv = sanitizeExecEnv(options?.env ?? process.env);
     const finalEnv = { ...sanitizedEnv, ...(options?.scopedEnv ?? {}) };
     return this.inner.exec(command, {
       ...(options?.cwd ? { cwd: options.cwd } : {}),

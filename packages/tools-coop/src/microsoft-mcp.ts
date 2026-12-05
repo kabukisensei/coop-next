@@ -85,11 +85,15 @@ export function buildMicrosoftMcpContract(
         ? "destructive"
         : "write_external";
 
+    // A read-only tool gets no classifier: classifyArgs can escalate, so it rules out replay "safe".
+    if (isReadOnly) {
+      return { name: registeredName, capability: "read", replay: "safe" };
+    }
     return {
       name: registeredName,
       capability: baseCapability,
-      replay: isReadOnly ? "safe" : "unsafe",
-      requiresLineageCheck: !isReadOnly,
+      replay: "unsafe",
+      requiresLineageCheck: true,
       classifyArgs(args, scope) {
         const targetText = JSON.stringify(args);
         const prodMatch = matchesProductionTarget(targetText, scope);
@@ -120,10 +124,13 @@ export function buildMicrosoftMcpContract(
       ? "destructive"
       : "write_external";
 
+  if (isRead) {
+    return { name: registeredName, capability: "read", replay: "safe" };
+  }
   return {
     name: registeredName,
     capability: baseCapability,
-    replay: isRead ? "safe" : "unsafe",
+    replay: "unsafe",
     classifyArgs(args, scope: ResolvedScope) {
       const prodMatch = matchesProductionTarget(JSON.stringify(args), scope);
       if (!isRead && prodMatch) {

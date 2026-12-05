@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import fs from "node:fs/promises";
+import os from "node:os";
 
 import { resolveScope } from "../packages/config/src/index.ts";
 import { CoopToolRegistry, PolicyKernel } from "../packages/policy/src/index.ts";
@@ -157,4 +159,206 @@ test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escala
     { scope, env: fakeEnv, cwd: path.resolve("/tmp/acme-repo") },
   );
   assert.deepEqual(compare.destructiveChanges, ["gold.old_fact (drop)"]);
+});
+
+test("coop tool handlers re-validate model arguments at runtime and never run a disallowed command", async () => {
+  const scope = makeScope();
+  const registry = new CoopToolRegistry();
+  const handlers = registerAllCoopCliTools(registry, { tabularEditor: { executablePath: "/opt/te/te" } });
+  const executed: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => {
+      throw new Error("ENOENT");
+    },
+    writeFile: async () => {},
+    exec: async (command) => {
+      executed.push(command);
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  const ctx = { scope, env, cwd: "/tmp/acme-repo" };
+  const call = (name: string, args: Record<string, unknown>) => handlers.get(name)!.execute(args, ctx);
+
+  await assert.rejects(call("sqlsc_read", { subcommand: "deploy", target: "Acme-Prod" }), /Invalid subcommand "deploy"/);
+  await assert.rejects(call("sqlsc_read", { subcommand: "status", target: "--force" }), /Invalid target/);
+  await assert.rejects(call("pbi_report_read", { subcommand: "pack", reportPath: "r" }), /Invalid subcommand "pack"/);
+  await assert.rejects(call("data_doc", { subcommand: "build", outputDir: "/outside" }), /Invalid subcommand "build"/);
+  await assert.rejects(call("data_doc", { subcommand: "scan", outputDir: "/outside/repo" }), /inside the repository roots/);
+  await assert.rejects(call("lineage_impact", { object: "x.sql", outputDir: "/outside/repo" }), /inside the repository roots/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "drop-everything" }), /Invalid subcommand/);
+  await assert.rejects(call("te_mutate", { mode: "shell", modelPath: "m" }), /Invalid mode/);
+  assert.deepEqual(executed, [], "no rejected call may reach a subprocess");
+
+  // The binary comes from host configuration, not from the arguments.
+  await call("te_bpa_check", { modelPath: "pbi/model.tmdl", executablePath: "sh" });
+  assert.deepEqual(executed, ["/opt/te/te pbi/model.tmdl -A --json"]);
+});
+
+test("pbi_report_mutate takes no free-form extraArgs; the service host is only reachable through the typed, classified host (N4)", async () => {
+  const scope = makeScope();
+  const registry = new CoopToolRegistry();
+  const handlers = registerAllCoopCliTools(registry);
+  const executed: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => "",
+    writeFile: async () => {},
+    exec: async (command) => {
+      executed.push(command);
+      return { exitCode: 0, stdout: "ok", stderr: "" };
+    },
+  };
+  const tool = handlers.get("pbi_report_mutate")!;
+  const ctx = { scope, env, cwd: "/tmp/acme-repo" };
+  await assert.rejects(
+    tool.execute({ subcommand: "preview", reportPath: "reports/sales", extraArgs: ["--host", "service"] }, ctx),
+    /no extraArgs/,
+  );
+  await assert.rejects(tool.execute({ subcommand: "theme", reportPath: "reports/sales", extraArgs: [] }, ctx), /no extraArgs/);
+  assert.deepEqual(executed, [], "extraArgs must never reach the CLI");
+
+  // The typed host is what classifyArgs sees: service preview is an external write.
+  const classify = registry.get("pbi_report_mutate")!.classifyArgs!;
+  assert.equal(classify({ subcommand: "preview", reportPath: "r", host: "service" }, scope).effectiveCapability, "write_external");
+  assert.equal(classify({ subcommand: "preview", reportPath: "r", host: "desktop" }, scope).effectiveCapability, "write_local");
+  await tool.execute({ subcommand: "preview", reportPath: "reports/sales", host: "desktop" }, ctx);
+  assert.equal(executed.length, 1);
+  assert.match(executed[0]!, /preview reports\/sales --host desktop$/);
+});
+
+test("data_doc and lineage_impact refuse an outputDir that is a symlinked directory pointing outside the repository (N5)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-n5-"));
+  try {
+    const repoRoot = path.join(tmpRoot, "acme-repo");
+    const outside = path.join(tmpRoot, "outside");
+    await fs.mkdir(path.join(repoRoot, "docs", "real-out"), { recursive: true });
+    await fs.mkdir(outside, { recursive: true });
+    try {
+      await fs.symlink(outside, path.join(repoRoot, "docs", "out"), process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    const scope = resolveScope({
+      repoRoot,
+      clientBaseDir: path.join(tmpRoot, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const executed: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => {
+        throw new Error("ENOENT");
+      },
+      writeFile: async () => {},
+      exec: async (command) => {
+        executed.push(command);
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    };
+    const handlers = registerAllCoopCliTools(new CoopToolRegistry());
+    const ctx = { scope, env, cwd: repoRoot };
+    for (const outputDir of ["docs/out", "docs/out/nested", path.join(repoRoot, "docs", "out")]) {
+      await assert.rejects(
+        handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir }, ctx),
+        /inside the repository roots/,
+        `data_doc ${outputDir}`,
+      );
+      await assert.rejects(
+        handlers.get("lineage_impact")!.execute({ object: "silver.orders", outputDir }, ctx),
+        /inside the repository roots/,
+        `lineage_impact ${outputDir}`,
+      );
+    }
+    assert.deepEqual(executed, [], "nothing may run against the outside directory");
+
+    // A real directory inside the repository is still accepted.
+    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/real-out" }, ctx);
+    assert.equal(executed.length, 1);
+    assert.match(executed[0]!, /real-out/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("data_doc and lineage_impact judge `..` in a dangling outputDir link after following the link before it (R1)", async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r1-out-"));
+  try {
+    const repoRoot = path.join(tmpRoot, "acme-repo");
+    const outside = path.join(tmpRoot, "outside");
+    await fs.mkdir(path.join(repoRoot, "docs", "sub"), { recursive: true });
+    await fs.mkdir(path.join(outside, "sub"), { recursive: true });
+    try {
+      await fs.symlink(path.join(outside, "sub"), path.join(repoRoot, "docs", "dirlink"), process.platform === "win32" ? "junction" : "dir");
+      await fs.symlink("dirlink/../pwned", path.join(repoRoot, "docs", "evil"), "dir");
+      await fs.symlink("sub/../fresh-out", path.join(repoRoot, "docs", "fine"), "dir");
+    } catch {
+      t.skip("no symlink support on this machine");
+      return;
+    }
+    const scope = resolveScope({
+      repoRoot,
+      clientBaseDir: path.join(tmpRoot, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const executed: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => {
+        throw new Error("ENOENT");
+      },
+      writeFile: async () => {},
+      exec: async (command) => {
+        executed.push(command);
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    };
+    const handlers = registerAllCoopCliTools(new CoopToolRegistry());
+    const ctx = { scope, env, cwd: repoRoot };
+    for (const outputDir of ["docs/evil", "docs/evil/nested"]) {
+      await assert.rejects(
+        handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir }, ctx),
+        /inside the repository roots/,
+        `data_doc ${outputDir}`,
+      );
+      await assert.rejects(
+        handlers.get("lineage_impact")!.execute({ object: "silver.orders", outputDir }, ctx),
+        /inside the repository roots/,
+        `lineage_impact ${outputDir}`,
+      );
+    }
+    assert.deepEqual(executed, [], "nothing may run against the outside directory");
+
+    // a/../b inside the repository is still accepted, through a link and as a plain path.
+    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/fine" }, ctx);
+    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/sub/../plain-out" }, ctx);
+    assert.equal(executed.length, 2);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("pbi_report_mutate: host service needs a person's approval for every subcommand, not only preview (R5)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r5-"));
+  try {
+    const scope = resolveScope({
+      repoRoot: path.join(tmpRoot, "acme-repo"),
+      clientBaseDir: path.join(tmpRoot, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const registry = new CoopToolRegistry();
+    registerAllCoopCliTools(registry);
+    const kernel = new PolicyKernel(registry);
+    const { PBI_REPORT_MUTATE_SUBCOMMANDS } = await import("../packages/tools-coop/src/index.ts");
+    const workflow: WorkflowState = { phase: "execute", approvedPlanId: "plan_r5", lineageCheckedTargets: [], activeProdPermits: [], isAtDeskSession: true };
+    for (const subcommand of PBI_REPORT_MUTATE_SUBCOMMANDS) {
+      const svc = await kernel.evaluate("pbi_report_mutate", { subcommand, reportPath: "reports/sales", host: "service" }, { sessionId: "s", turnId: subcommand, scope, workflow });
+      assert.equal(svc.effectiveCapability, "write_external", subcommand);
+      assert.equal(svc.action, "require_approval", `${subcommand}: ${svc.reason}`);
+      // Local hosts stay local writes under the approved PLAN.
+      for (const host of ["desktop", undefined]) {
+        const local = await kernel.evaluate("pbi_report_mutate", { subcommand, reportPath: "reports/sales", ...(host ? { host } : {}) }, { sessionId: "s", turnId: subcommand, scope, workflow });
+        assert.equal(local.action, "allow", `${subcommand} ${host ?? "(no host)"}: ${local.reason}`);
+      }
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });

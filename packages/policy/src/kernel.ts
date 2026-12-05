@@ -2,6 +2,8 @@ import { appendAuditEntry } from "./audit.ts";
 import {
   classifyShellCommand,
   isCommittableDocPath,
+  isGitCommitCommand,
+  isPbiReloadCommand,
   isSecretFile,
   matchesProductionTarget,
   requiresLineageTarget,
@@ -58,20 +60,23 @@ export class PolicyKernel {
           : typeof args.file_path === "string"
             ? args.file_path
             : undefined;
-      if (pathArg && isSecretFile(pathArg)) {
+      // The path as given and every alias (its symlink target) are judged alike.
+      const pathNames = pathArg ? [pathArg, ...(ctx.pathAliases ?? []).filter((a) => a !== pathArg)] : [];
+      const secret = pathNames.find((n) => isSecretFile(n));
+      if (pathArg && secret) {
         return await this.finalize(toolName, ctx, {
           action: "require_approval",
           effectiveCapability: maxCapability(contract.capability, "write_local"),
           replay: contract.replay,
-          targets: [pathArg],
-          reason: `Secret file access requires explicit approval: ${pathArg}`,
+          targets: pathNames,
+          reason: `Secret file access requires explicit approval: ${secret === pathArg ? pathArg : `${pathArg} -> ${secret}`}`,
         });
       }
 
       // 2. Run tool-specific classifier (or default shell classifier for bash)
       let effectiveCapability: CapabilityClass = contract.capability;
       let reason = `Tool "${toolName}" evaluated under capability "${contract.capability}".`;
-      let targets: string[] | undefined = pathArg ? [pathArg] : undefined;
+      let targets: string[] | undefined = pathArg ? pathNames : undefined;
       let environment: "nonprod" | "production" | undefined;
 
       if (contract.classifyArgs) {
@@ -105,14 +110,15 @@ export class PolicyKernel {
           });
         }
 
-        // Special probe: git commit staged-file allowlist
-        if (/\bgit\s+commit\b/i.test(args.command)) {
+        // Special probe: git commit staged-file allowlist (a read cannot commit)
+        if (effectiveCapability !== "read" && isGitCommitCommand(args.command)) {
           const staged = ctx.probes?.getStagedFiles ? await ctx.probes.getStagedFiles() : null;
           if (!staged || staged.length === 0) {
             return await this.finalize(toolName, ctx, {
               action: "deny",
-              effectiveCapability: "write_local",
+              effectiveCapability,
               replay: "unsafe",
+              ...(environment ? { environment } : {}),
               reason: "Unable to verify git staged files before commit (fail-closed).",
             });
           }
@@ -120,35 +126,46 @@ export class PolicyKernel {
           if (blocked.length > 0) {
             return await this.finalize(toolName, ctx, {
               action: "deny",
-              effectiveCapability: "write_local",
+              effectiveCapability,
               replay: "unsafe",
+              ...(environment ? { environment } : {}),
               targets: blocked,
               reason: `Never commit source rule blocked staged files: ${blocked.join(", ")}`,
             });
           }
-          return await this.finalize(toolName, ctx, {
-            action: "require_approval",
-            effectiveCapability: "write_local",
-            replay: "unsafe",
-            targets: staged,
-            reason: "Docs-only git commit requires explicit approval.",
-          });
+          // Only a plain local commit gets the docs-only approval; anything stronger goes on to steps 6-7.
+          if (effectiveCapability === "write_local" && environment !== "production") {
+            return await this.finalize(toolName, ctx, {
+              action: "require_approval",
+              effectiveCapability: "write_local",
+              replay: "unsafe",
+              targets: staged,
+              reason: `Docs-only git commit requires explicit approval: ${args.command}`,
+            });
+          }
         }
 
         // Special probe: Power BI Desktop reload/preview unsaved changes check
-        if (/\b(powerbi-desktop\s+reload|powerbi-report-author\s+preview)\b/i.test(args.command)) {
+        if (isPbiReloadCommand(args.command)) {
           const status = ctx.probes?.getPowerBiDesktopStatus
             ? await ctx.probes.getPowerBiDesktopStatus()
             : null;
           if (!status || !status.verified || status.headless) {
             return await this.finalize(toolName, ctx, {
               action: "deny",
-              effectiveCapability: "write_local",
+              effectiveCapability,
               replay: "unsafe",
+              ...(environment ? { environment } : {}),
               reason: "Power BI Desktop reload blocked: instance is headless or unverified.",
             });
           }
-          if (status.hasUnsavedChanges) {
+          // Like the docs-only commit above: a production / external / destructive classification is never
+          // relaxed to the ordinary unsaved-changes confirmation; it goes on to steps 6-7.
+          if (
+            status.hasUnsavedChanges &&
+            effectiveCapability === "write_local" &&
+            environment !== "production"
+          ) {
             return await this.finalize(toolName, ctx, {
               action: "require_approval",
               effectiveCapability: "write_local",
@@ -190,7 +207,7 @@ export class PolicyKernel {
       if (
         ctx.scope.guardrails.requireLineageBeforePlan &&
         (contract.requiresLineageCheck || effectiveCapability === "write_local") &&
-        targets?.some(requiresLineageTarget)
+        targets?.some((t) => requiresLineageTarget(t))
       ) {
         const checked = new Set(ctx.workflow.lineageCheckedTargets.map((t) => t.toLowerCase()));
         const missing = targets.filter(
