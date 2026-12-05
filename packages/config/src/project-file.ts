@@ -235,22 +235,30 @@ async function realPathOfNearest(p: string): Promise<string> {
 const WINDOWS_DEVICE_COMPONENT = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])$/i;
 
 /**
- * Why a pack's repository path is refused from its text alone, or undefined. The same rules on every
- * OS, because a pack written anywhere may be opened on Windows: no UNC or device path (two leading
- * slashes or backslashes, either way round), no `:` except a leading drive letter followed by a
- * separator (so no drive-relative path, URL or alternate data stream), no component naming a Windows
- * device (`CON`, `nul.txt`, `COM1.log`: a device in any directory), and the path resolved against
- * the repository must stay inside it.
+ * Why `p` is not a plain local path, judged from its text alone (no filesystem call), or undefined.
+ * The same rules on every OS, because the path may be opened on Windows, where merely resolving a
+ * UNC path opens an SMB connection: no UNC or device path (two leading slashes or backslashes, either
+ * way round: `\\host\share`, `//host/x`, `\\?\`, `\\.\`), no `:` except a leading drive letter
+ * followed by a separator (so no drive-relative path, URL or alternate data stream), and no
+ * component naming a Windows device (`CON`, `nul.txt`, `COM1.log`: a device in any directory).
  */
-function lexicalRepositoryPathProblem(p: string, repoRoot: string): string | undefined {
-  if (/^[\\/]{2}/.test(p)) return "is a network (UNC) or device path; a repository path must be inside the repository that holds .coop/";
-  if (/:/.test(p.replace(/^[A-Za-z]:(?=[\\/])/, ""))) {
-    return "may hold ':' only after a leading drive letter; a repository path must be inside the repository that holds .coop/";
-  }
+export function localPathProblem(p: string): string | undefined {
+  if (/^[\\/]{2}/.test(p)) return "is a network (UNC) or device path";
+  if (/:/.test(p.replace(/^[A-Za-z]:(?=[\\/])/, ""))) return "may hold ':' only after a leading drive letter";
   // Windows opens a device for such a name in any directory, with any extension (CON.txt, nul, COM1.log).
   if (p.split(/[\\/]/).some((c) => WINDOWS_DEVICE_COMPONENT.test(c.replace(/[. ]+$/, "").split(".")[0]!.trimEnd()))) {
-    return "names a Windows device (CON, NUL, COM1, ...); a repository path must be inside the repository that holds .coop/";
+    return "names a Windows device (CON, NUL, COM1, ...)";
   }
+  return undefined;
+}
+
+/**
+ * Why a pack's repository path is refused from its text alone, or undefined: `localPathProblem`, and
+ * the path resolved against the repository must stay inside it.
+ */
+function lexicalRepositoryPathProblem(p: string, repoRoot: string): string | undefined {
+  const local = localPathProblem(p);
+  if (local) return `${local}; a repository path must be inside the repository that holds .coop/`;
   const resolved = path.resolve(repoRoot, p);
   if (resolved === path.parse(resolved).root || !isInside(path.resolve(repoRoot), resolved)) {
     return "must be inside the repository that holds .coop/";

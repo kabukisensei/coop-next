@@ -57,7 +57,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type { ResolvedScope } from "@coop/config";
+import { localPathProblem, type ResolvedScope } from "@coop/config";
 import {
   allowedCallers,
   appendAuditEntry,
@@ -604,6 +604,14 @@ export function normalizeToolPathArg(p: string, cwd: string): string {
 
 const PATH_ARG_KEYS = ["path", "file_path"] as const;
 
+/** A declared file argument refused from its text, before any filesystem call (`realPathTargets`). */
+export class PathArgumentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PathArgumentError";
+  }
+}
+
 /** `args` with every path-style argument normalised; the same object when nothing changed. */
 function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<string, unknown> {
   let out = args;
@@ -627,13 +635,24 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
  * case. An absolute path through another spelling of the working directory (the alias the checkout was
  * opened through) is compared as its physical spelling, so links inside the repository still count.
  * `keys`: the arguments that name paths (default `path`, `file_path`; a tool's `pathArgs` add more);
- * a relative value is relative to `cwd`. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
+ * a relative value is relative to `cwd`. A declared file argument (any key other than `path` /
+ * `file_path`) must be a plain local path by its text (`localPathProblem`), checked for every such
+ * argument before any filesystem call: PathArgumentError otherwise. Throws GuardedEnvError when a
+ * path cannot be resolved (loop, EACCES).
  */
 export async function realPathTargets(
   args: Record<string, unknown>,
   cwd: string,
   keys: readonly string[] = PATH_ARG_KEYS,
 ): Promise<{ aliases: string[]; realPaths: Record<string, string> }> {
+  // Lexically first: on Windows, resolving a UNC path (`\\host\share`) opens an SMB connection, and
+  // may send the person's credentials, before the kernel or a person has judged the call.
+  for (const key of keys) {
+    const v = args[key];
+    if ((PATH_ARG_KEYS as readonly string[]).includes(key) || typeof v !== "string" || v === "") continue;
+    const problem = localPathProblem(v);
+    if (problem) throw new PathArgumentError(`${key} ${problem}; a file argument must be a local path`);
+  }
   const aliases: string[] = [];
   const realPaths: Record<string, string> = {};
   let realCwd: string | undefined;
@@ -978,7 +997,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             const keys = [...PATH_ARG_KEYS, ...(registry.get(call.name)?.pathArgs ?? [])];
             ({ aliases: pathAliases, realPaths } = await realPathTargets(args, cwd, keys));
           } catch (error) {
-            const reason = `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
+            const reason =
+              error instanceof PathArgumentError
+                ? `Refused a file argument before any lookup: ${error.message}`
+                : `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
             await denyBeforeKernel("destructive", reason);
             return { block: `[coop-policy:deny] ${reason}` };
           }
