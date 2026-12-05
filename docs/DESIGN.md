@@ -157,6 +157,20 @@ The daemon has no real kernel probe yet: `SessionHubOptions.probes` defaults to 
 - **Probes are per session.** The option takes the form `(session: { sessionId, scope, cwd }) => Probes`, not one shared `Probes` object. `getStagedFiles()` takes no session or directory, so a probe closed over one repository would judge a commit in another session's repository by the wrong staged list.
 - **Every probe call has a timeout.** The policy check awaits the probe, and an abort takes the session lock and then waits for the running policy check. A probe that hangs therefore holds the abort, and with it the session lock, for good. On timeout a probe answers "unknown" (for `getStagedFiles()`, `null`), which the kernel already refuses fail-closed.
 
+### 4.6 Known limits (Slice 1b)
+
+The daemon slice adds these to §4.4. They are deliberate limits, not open bugs:
+
+- **Execution reopens a lexical path after the last check (TOCTOU).** The policy hook resolves real paths, then awaits the kernel and the audit log. The data plane checks again (repository root unchanged, destination inside it), then the env opens the path by name. A link or directory swapped after that last check redirects the operation.
+- **Hard links share content across canonical names.** Each link has its own real path, so a grant for one name does not cover another, but an in-place write through one changes them all. There is no policy for multiply linked files yet. Handle-based verification and I/O (open once, check the handle, write through it) is future work for this and the TOCTOU above.
+- **One daemon per client directory.** Two daemons sharing `<client base>/<client_id>/` are not supported. Creating a session and its binding file is not atomic across processes, and each daemon keeps its own locks and memory.
+- **A moved checkout is identified by path.** A session is bound to its repository's physical path. During a session, writes also check the directory's identity (device and inode), so a checkout moved away and replaced stops every write. On reopen only the path is compared: another checkout created at the old path inherits the session.
+- **Case-sensitive directories on Windows are not specially handled.** This covers per-directory case sensitivity, as WSL sets it. Repository roots, and the real paths a grant binds, fold case only where a probe shows the directory ignores case. Session ids, the containment comparison (`isPathInside`), and a grant's lexical arguments and aliases still fold case on every win32 path.
+- **Approvals and grants are memory-only.** A restart loses pending approvals and unused grants: the blocked call stays blocked and the person is asked again.
+- **The credential store belongs to the first runnable host.** That host chooses which persistent store the daemon reads, and how an OAuth refresh is locked across processes (a refresh rotates the token).
+- **The pack's declaration is not trusted evidence of non-production.** A destination the pack does not mark production is not thereby known to be non-production. `tier: nonprod` designations only sharpen the deploy conflict check. To guarantee an undeclared destination is non-production, the host must supply trusted destination data.
+- **The unsandboxed shell limits of Slice 1 remain** (§4.4).
+
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 
 ### 5.1 Tool Inventory & Safety Mapping
