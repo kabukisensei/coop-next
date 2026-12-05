@@ -583,10 +583,14 @@ export class SessionHub {
     if (body.approved) coop.approvals.grant(pending.toolName, pending.args, scope);
     this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: body.approved });
 
-    const call = `"${pending.toolName}" call (${pending.turnId})`;
+    // Fixed text only: the tool name and call id are echoed when they are plain identifiers; the
+    // model-chosen arguments are never repeated (the blocked call already holds them).
+    const tool = /^[A-Za-z0-9_.-]{1,64}$/.test(pending.toolName) ? pending.toolName : "tool";
+    const callId = /^[A-Za-z0-9_.:-]{1,64}$/.test(pending.turnId) ? ` (${pending.turnId})` : "";
+    const call = `"${tool}" call${callId}`;
     const note = body.approved
       ? {
-          model: `[coop] A person approved your blocked ${call}. Retry exactly the same call now, with these arguments: ${JSON.stringify(pending.args)}. A call with any other arguments is blocked again.`,
+          model: `[coop] A person approved your blocked ${call}. Retry exactly the same call now, with the same arguments as the blocked call. A call with any other arguments is blocked again.`,
           display: `Approved: ${pending.toolName}`,
         }
       : {
