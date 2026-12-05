@@ -435,3 +435,160 @@ test("follower: a view older than a flush never labels its partial with a later 
   assert.deepEqual(events.filter((e) => e.kind === "partial").map((e) => e.text), ["Hel", "Ret"], "the stale view showed nothing");
   await follower.stop();
 });
+
+// ---------------------------------------------------------------------------------------------
+// Finding 3: one verified physical directory for scope, pack and harness cwd; the stored cwd must match it
+// ---------------------------------------------------------------------------------------------
+
+/** Points `link` (a directory symlink; a junction on Windows, which needs no privilege) at `target`, replacing it. */
+async function relink(link: string, target: string): Promise<void> {
+  await fs.rm(link, { force: true }).catch(() => fs.rmdir(link));
+  await fs.symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+}
+
+/** Scripts a turn that reads `where.txt` (relative to the session's working directory) and records what the tool returned. */
+function scriptRead(fx: Fixture, seen: string[]): void {
+  fx.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("read", { path: "where.txt" }), { stopReason: "toolUse" }),
+    (context) => {
+      const result = context.messages.filter((m) => m.role === "toolResult").at(-1);
+      seen.push(JSON.stringify(result?.content ?? null));
+      return fauxAssistantMessage(fauxText("Read it."));
+    },
+  ]);
+}
+
+test("daemon sessions: a session opened through a directory link works in the physical directory, so moving the link later changes nothing (finding 3)", async () => {
+  const fx = await makeFixture("coop-r5-movinglink-");
+  const repoA = fx.repoRoot;
+  const repoB = await makeCheckout(path.join(fx.tmp, "second-checkout"));
+  await fs.writeFile(path.join(repoA, "where.txt"), "checkout-A\n", "utf8");
+  await fs.writeFile(path.join(repoB, "where.txt"), "checkout-B\n", "utf8");
+  const link = path.join(fx.tmp, "current");
+  await relink(link, repoA);
+  let d: Daemon | undefined = await startDaemon(fx);
+  try {
+    const seen: string[] = [];
+    await createSession(d, link, "s_link");
+    let stream = await openStream(d, "s_link");
+    scriptRead(fx, seen);
+    assert.equal((await call(d, "POST", "/v1/sessions/s_link/turns", { requestId: "l1", text: "Where am I?" })).status, 200);
+    await waitFor("the first turn", () => opsOf(stream, "turn_ended")[0]);
+    assert.match(seen[0]!, /checkout-A/);
+    stream.close();
+    await d.stop();
+
+    // The link now leads to the other checkout. Reopened through A's own path, the session still works in A.
+    await relink(link, repoB);
+    d = await startDaemon(fx);
+    const reopened = await createSession(d, repoA, "s_link");
+    assert.equal(reopened.resumed, true);
+    stream = await openStream(d, "s_link");
+    scriptRead(fx, seen);
+    assert.equal((await call(d, "POST", "/v1/sessions/s_link/turns", { requestId: "l2", text: "And now?" })).status, 200);
+    await waitFor("the second turn", () => opsOf(stream, "turn_ended")[0]);
+    assert.match(seen[1]!, /checkout-A/, "the tools run in the physical directory the session was opened in");
+    assert.doesNotMatch(seen[1]!, /checkout-B/);
+    stream.close();
+    await d.stop();
+
+    // Through the link, which now leads to B, the session is another repository's.
+    d = await startDaemon(fx);
+    const viaLink = await call(d, "POST", "/v1/sessions", { repoRoot: link, sessionId: "s_link" });
+    assert.equal(viaLink.status, 409, JSON.stringify(viaLink.json));
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon sessions: a stored session whose working directory was stored as a link spelling is refused rather than re-resolved, with or without a binding file (finding 3)", async () => {
+  const fx = await makeFixture("coop-r5-legacylink-");
+  const repoA = fx.repoRoot;
+  const repoB = await makeCheckout(path.join(fx.tmp, "second-checkout"));
+  const link = path.join(fx.tmp, "current");
+  await relink(link, repoA);
+  let d: Daemon | undefined;
+  try {
+    // As older daemons stored a session opened through the link: the root conversation's cwd is the
+    // link's spelling. Round 6 also wrote a binding file holding the resolved path; earlier ones none.
+    const scope = resolveScope({ repoRoot: link, project: await loadProjectConfig(link), clientBaseDir: fx.clientBaseDir, machineDir: path.join(fx.tmp, "machine") });
+    const sessionsDir = path.join(scope.paths.clientDir, "sessions");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    for (const sessionId of ["s_legacy", "s_bound"]) {
+      const coop = await openCoopHarness({ sessionId, scope, cwd: link, models: fx.models, model: fx.model, sqlitePath: path.join(sessionsDir, `${sessionId}.sqlite`) });
+      fx.faux.setResponses([fauxAssistantMessage(fauxText("Stored long ago."))]);
+      const first = await coop.submit("Hello", { display: { role: "user", messageId: `msg_${sessionId}` } });
+      assert.equal((await first.settled).status, "done");
+      assert.equal(await coop.rootCwd(), link);
+      await coop.close();
+    }
+    await fs.writeFile(path.join(sessionsDir, "s_bound.repo.json"), JSON.stringify({ repoKey: repoA }), "utf8");
+
+    // The link has moved to B since. The harness would run tools wherever the stored spelling leads
+    // today, so neither checkout may take these sessions: every spelling is refused.
+    await relink(link, repoB);
+    d = await startDaemon(fx);
+    for (const sessionId of ["s_legacy", "s_bound"]) {
+      for (const repoRoot of [repoB, repoA, link]) {
+        const res = await call(d, "POST", "/v1/sessions", { repoRoot, sessionId });
+        assert.equal(res.status, 409, `${sessionId} from ${path.basename(repoRoot)}: ${JSON.stringify(res.json)}`);
+        assert.equal(JSON.stringify(res.json).includes("Stored long ago."), false, "no transcript is returned");
+      }
+    }
+    assert.equal(await readOrNull(path.join(sessionsDir, "s_legacy.repo.json")), null, "no binding was written for a guess");
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon sessions: a repoRoot that cannot be resolved to a directory is refused, never opened under the spelling given (finding 3)", async () => {
+  const fx = await makeFixture("coop-r5-unresolved-");
+  const d = await startDaemon(fx);
+  try {
+    const dangling = path.join(fx.tmp, "dangling");
+    await fs.mkdir(path.join(fx.tmp, "nowhere"));
+    await fs.symlink(path.join(fx.tmp, "nowhere"), dangling, process.platform === "win32" ? "junction" : "dir");
+    await fs.rm(path.join(fx.tmp, "nowhere"), { recursive: true });
+    const notADir = path.join(fx.repoRoot, "where.txt");
+    await fs.writeFile(notADir, "x", "utf8");
+    // Nothing there: no pack either. Something there that is no directory: it cannot be the repository.
+    const expected: [string, RegExp][] = [
+      [path.join(fx.tmp, "missing"), /^No client pack: \.coop\/project\.yml does not exist\.$/],
+      [dangling, /^No client pack: \.coop\/project\.yml does not exist\.$/],
+      [notADir, /^repoRoot cannot be resolved to an existing directory \(ENOTDIR\)\.$/],
+    ];
+    for (const [repoRoot, message] of expected) {
+      const res = await call(d, "POST", "/v1/sessions", { repoRoot, sessionId: "s_none" });
+      assert.equal(res.status, 422, `${path.basename(repoRoot)}: ${JSON.stringify(res.json)}`);
+      assert.match(res.json.error, message, path.basename(repoRoot));
+    }
+    assert.equal((await call(d, "GET", "/v1/sessions/s_none/snapshot")).status, 404);
+    assert.equal(await readOrNull(path.join(fx.clientBaseDir, "acme", "sessions", "s_none.sqlite")), null);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon sessions: two directory names differing only in case are one repository only where the file system ignores case (finding 3)", async () => {
+  const fx = await makeFixture("coop-r5-case-");
+  const d = await startDaemon(fx);
+  try {
+    const upper = await makeCheckout(path.join(fx.tmp, "CaseRepo"));
+    const lower = path.join(fx.tmp, "caserepo");
+    const caseSensitive = await fs.mkdir(lower).then(
+      () => true,
+      () => false, // EEXIST: the same directory under another spelling
+    );
+    if (caseSensitive) await makeCheckout(lower);
+    await createSession(d, upper, "s_case");
+    const other = await call(d, "POST", "/v1/sessions", { repoRoot: lower, sessionId: "s_case" });
+    if (caseSensitive) {
+      assert.equal(other.status, 409, `two directories, two repositories: ${JSON.stringify(other.json)}`);
+    } else {
+      assert.equal(other.status, 200, `one directory, one repository: ${JSON.stringify(other.json)}`);
+      assert.equal(other.json.resumed, true);
+    }
+  } finally {
+    await cleanup(d, fx);
+  }
+});

@@ -5,6 +5,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +22,11 @@ import {
 
 import { CoopDaemonServer, SessionHub, type SessionSnapshot, type StreamFrame } from "../packages/daemon/src/index.ts";
 import { ApprovalLedger, createConfiguredModels, SIGN_IN_MESSAGE } from "../packages/runtime/src/index.ts";
+
+// The daemon works on physical paths (it resolves repoRoot once, round 7). Fixtures live under the temp
+// directory's physical path, so the paths a test builds compare equal to the ones the daemon shows
+// (macOS /var -> /private/var; Windows 8.3 short names such as RUNNER~1).
+process.env.TMPDIR = process.env.TEMP = process.env.TMP = realpathSync.native(os.tmpdir());
 
 const TOKEN = "review4-test-token";
 

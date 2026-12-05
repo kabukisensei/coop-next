@@ -89,7 +89,8 @@ export interface SessionHubOptions {
   /**
    * The platform whose path and file-name rules apply. Default `process.platform`. On win32 and
    * darwin, session ids that differ only in case are one session (one SQLite file on a
-   * case-insensitive file system); on win32 repoRoot must be a drive path and compares ignoring case.
+   * case-insensitive file system); on win32 repoRoot must be a drive path. repoRoot itself compares by
+   * its real path, ignoring case only where that directory's file system does.
    */
   platform?: NodeJS.Platform;
 }
@@ -139,6 +140,22 @@ function repoConflict(sessionId: string): DaemonHttpError {
   return new DaemonHttpError(409, `Session ${sessionId} belongs to another repository.`);
 }
 
+/**
+ * Whether names in directory `dir` (an existing real path) ignore case: the same path with every letter's
+ * case swapped reaches the same directory (same device and inode). A path with no letters, or an
+ * identity the file system does not report, counts as case-sensitive: nothing is folded then.
+ */
+async function ignoresCase(dir: string): Promise<boolean> {
+  const swapped = [...dir].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
+  if (swapped === dir) return false;
+  try {
+    const [a, b] = await Promise.all([fs.stat(dir, { bigint: true }), fs.stat(swapped, { bigint: true })]);
+    return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false; // the other spelling does not exist: case matters here
+  }
+}
+
 /** The canonical repository a stored session was created for, or undefined when no binding was stored. */
 async function readRepoBinding(file: string): Promise<string | undefined> {
   const text = await fs.readFile(file, "utf8").catch(() => undefined);
@@ -169,7 +186,7 @@ interface ManagedSession {
   coop?: CoopHarness | undefined;
   follower?: CoopFollower | undefined;
   repoRoot?: string;
-  /** `repoRoot` as sessions compare it (real path; case-folded on win32). */
+  /** `repoRoot` as sessions compare it (real path; case-folded where its file system ignores case). */
   repoKey?: string;
   turn?: ActiveTurn | undefined;
   /** From the session's model choice: why a model error may be a missing sign-in. */
@@ -233,10 +250,25 @@ export class SessionHub {
     return this.platform === "win32" || this.platform === "darwin" ? sessionId.toLowerCase() : sessionId;
   }
 
-  /** The repository a session is bound to, compared after symlinks are resolved (and ignoring case on win32). */
-  private async repoKey(repoRoot: string): Promise<string> {
-    const real = await fs.realpath(repoRoot).catch(() => repoRoot);
-    return this.platform === "win32" ? real.toLowerCase() : real;
+  /**
+   * The one physical directory a session works in: `repoRoot`'s real path, used for the pack, the
+   * scope and the harness cwd alike. A path that cannot be resolved, or is no directory, is refused
+   * (422): never a fallback to the spelling given. `key` is how sessions compare it: the real path,
+   * case-folded only where that directory's file system ignores case.
+   */
+  private async physicalRoot(repoRoot: string): Promise<{ path: string; key: string; foldsCase: boolean }> {
+    let real: string;
+    try {
+      real = await fs.realpath(repoRoot);
+      if (!(await fs.stat(real)).isDirectory()) throw Object.assign(new Error("not a directory"), { code: "ENOTDIR" });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+      // Nothing there (or a link to nothing): no pack either, as the loader would say.
+      if (code === "ENOENT") throw new DaemonHttpError(422, "No client pack: .coop/project.yml does not exist.");
+      throw new DaemonHttpError(422, `repoRoot cannot be resolved to an existing directory (${code}).`);
+    }
+    const foldsCase = await ignoresCase(real);
+    return { path: real, key: foldsCase ? real.toLowerCase() : real, foldsCase };
   }
 
   /**
@@ -278,8 +310,8 @@ export class SessionHub {
     if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
     const sessionId = req.sessionId ?? `s_${crypto.randomUUID()}`;
     const key = this.sessionKey(sessionId);
-    const repoRoot = path.resolve(req.repoRoot);
-    const repoKey = await this.repoKey(repoRoot);
+    const root = await this.physicalRoot(path.resolve(req.repoRoot));
+    const repoKey = root.key;
     // close() may have begun during that await; it only waits for opens already in `opening`.
     if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
     const conflict = () => new DaemonHttpError(409, `Session ${sessionId} is open for another repository.`);
@@ -293,7 +325,7 @@ export class SessionHub {
       if (inFlight.repoKey !== repoKey) throw conflict();
       return inFlight.promise;
     }
-    const promise = this.openHarnessSession(sessionId, key, repoRoot, repoKey).finally(() => this.opening.delete(key));
+    const promise = this.openHarnessSession(sessionId, key, root).finally(() => this.opening.delete(key));
     this.opening.set(key, { repoKey, promise });
     return promise;
   }
@@ -301,9 +333,16 @@ export class SessionHub {
   private async openHarnessSession(
     sessionId: string,
     key: string,
-    repoRoot: string,
-    repoKey: string,
+    root: { path: string; key: string; foldsCase: boolean },
   ): Promise<CreateSessionResponse> {
+    // One verified physical directory for the pack, the scope and the harness cwd: a link spelling
+    // given in the request is never stored, so moving that link later changes nothing here.
+    const repoRoot = root.path;
+    const repoKey = root.key;
+    const samePlace = (stored: string) => {
+      const p = path.resolve(stored);
+      return root.foldsCase ? p.toLowerCase() === repoKey : p === repoRoot;
+    };
     let scope: ResolvedScope;
     try {
       scope = resolveScope({
@@ -354,13 +393,15 @@ export class SessionHub {
     });
     const managed = this.newManagedSession(runtime);
     try {
-      if (resumed && bound === undefined) {
-        // Stored before the binding file existed (or it was lost): the root conversation's stored
-        // working directory is the session's repository. Checked before the transcript is read.
+      if (resumed) {
+        // The harness keeps the working directory the root conversation was created with, and runs
+        // tools there. It must be this physical directory, spelled as it is now, whether or not a
+        // binding file exists: a link spelling stored by an older daemon may lead elsewhere today
+        // (ambiguous), so it is refused rather than resolved again. Checked before anything is read.
         // No root conversation yet: nothing was stored, so there is nothing to protect.
         const storedCwd = await coop.rootCwd();
-        if (storedCwd !== undefined && (await this.repoKey(storedCwd)) !== repoKey) throw repoConflict(sessionId);
-        await writeRepoBinding(bindingPath, repoKey);
+        if (storedCwd !== undefined && !samePlace(storedCwd)) throw repoConflict(sessionId);
+        if (bound === undefined) await writeRepoBinding(bindingPath, repoKey);
       }
       managed.coop = coop;
       managed.signInProblem = signInProblem;
