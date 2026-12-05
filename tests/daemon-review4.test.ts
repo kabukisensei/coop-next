@@ -655,3 +655,61 @@ test("daemon turns: with the default model factory and no stored login, the turn
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Review 4 minors in the hub: shutdown refuses queued mutations; an async test hook's rejection is observed
+// ---------------------------------------------------------------------------------------------
+
+/** A hook a test holds: `entered` resolves when code reaches it, `open()` lets it continue. */
+function makeGate(): { hold: () => Promise<void>; entered: Promise<void>; open: () => void } {
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((r) => (enter = r));
+  const opened = new Promise<void>((r) => (release = r));
+  return {
+    hold: async () => {
+      enter();
+      await opened;
+    },
+    entered,
+    open: () => release(),
+  };
+}
+
+test("daemon shutdown: requests queued on a session's lock when close() starts are refused with 503, not run against closing storage (review 4 minor)", async () => {
+  const fx = await makeFixture("coop-r4-closing-");
+  let gate: ReturnType<typeof makeGate> | undefined;
+  const d = await startDaemon(fx, { beforeSubmit: async () => void (await gate?.hold()) });
+  let closed = false;
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    // A turn holds the session's lock (inside submitTurn, at the hook) ...
+    gate = makeGate();
+    const first = d.hub.submitTurn(sessionId, { requestId: "c1", text: "Hello" }).then(
+      () => "ran",
+      (e: { status?: number; message?: string }) => `failed ${e.status ?? e.message}`,
+    );
+    await gate.entered;
+    // ... while three more requests queue behind it.
+    const outcome = (p: Promise<unknown>) =>
+      p.then(
+        () => "ran",
+        (e: { status?: number; message?: string }) => (e.status === 503 ? "refused 503" : `failed ${e.status ?? e.message}`),
+      );
+    const queued = [
+      outcome(d.hub.abortTurn(sessionId)),
+      outcome(d.hub.answerQuestion(sessionId, "q_none", {})),
+      outcome(d.hub.submitTurn(sessionId, { requestId: "c2", text: "Again" })),
+    ];
+    await d.server.stop();
+    const closing = d.hub.close();
+    closed = true;
+    gate.open();
+    await closing;
+    assert.deepEqual(await Promise.all(queued), ["refused 503", "refused 503", "refused 503"]);
+    assert.match(await first, /^(ran|failed)/, "the request that held the lock finishes one way or the other");
+  } finally {
+    if (closed) await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    else await cleanup(d, fx);
+  }
+});

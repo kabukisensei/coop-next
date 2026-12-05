@@ -189,6 +189,8 @@ interface ManagedSession {
    * at a time, so an abort never lands between "a run is launched" and "the turn owns that run".
    */
   lock: Promise<void>;
+  /** Set by close() before it awaits anything: a step still queued on the lock is refused (503). */
+  closing: boolean;
 }
 
 /**
@@ -232,9 +234,15 @@ export class SessionHub {
     return this.platform === "win32" ? real.toLowerCase() : real;
   }
 
-  /** Runs `step` after every earlier locked step of this session has finished. */
+  /**
+   * Runs `step` after every earlier locked step of this session has finished. A step whose turn comes
+   * once the daemon is shutting down is refused (503) instead of acting on storage being closed.
+   */
   private locked<T>(s: ManagedSession, step: () => Promise<T> | T): Promise<T> {
-    const run = s.lock.then(step);
+    const run = s.lock.then(() => {
+      if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+      return step();
+    });
     s.lock = run.then(
       () => undefined,
       () => undefined,
@@ -386,6 +394,8 @@ export class SessionHub {
   /** Stops every session's harness (the daemon is shutting down). */
   async close(): Promise<void> {
     this.closed = true;
+    // Before the first await: requests already queued on a session's lock find it closing.
+    for (const s of this.sessions.values()) s.closing = true;
     // Opens still in flight finish first; each sees `closed` and closes its own harness.
     await Promise.allSettled([...this.opening.values()].map((o) => o.promise));
     const sessions = [...this.sessions.values()];
@@ -447,6 +457,7 @@ export class SessionHub {
       pendingQuestions: new Map(),
       subscribers: new Set(),
       lock: Promise.resolve(),
+      closing: false,
     };
   }
 
