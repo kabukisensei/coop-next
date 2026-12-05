@@ -69,7 +69,7 @@ const LEGIT_PACK = [
   "mcp:",
   "  fabric: { enabled: true }",
   "guardrails:",
-  '  committable_doc_paths: ["docs/", "data-docs/", "*.md", "*.txt", "notes/"]',
+  '  committable_doc_paths: ["docs/", "data-docs/", "*.md", "*.txt", "*.rst"]',
   '  production_targets: ["Acme-Prod"]',
   "",
 ].join("\n");
@@ -88,7 +88,7 @@ test("client pack: a legitimate multi-repository pack resolves, with only the fi
       path.join(repoRoot, "docs"),
     ]);
     assert.ok(scope.guardrails.committableDocPaths.includes("*.txt"));
-    assert.ok(scope.guardrails.committableDocPaths.includes("notes/"));
+    assert.ok(scope.guardrails.committableDocPaths.includes("*.rst"));
     assert.ok(scope.guardrails.productionTargets.includes("Acme-Prod"));
 
     // Only validated fields come back: unknown keys (mcp, bpa_rules_path) are dropped, not copied.
@@ -169,7 +169,7 @@ test("client pack: a repository path may never reach outside the repository that
 
 test("client pack: committable_doc_paths can never make protected source or .coop/ committable (S5)", async () => {
   await withTmp("coop-pack-docs-", async (tmp) => {
-    const hostile = ["*.sql", "*.py", "*.SQL", "*.tmdl", "*.dax", "*.bim", "*.ipynb", "*.pbir", "*.pbip", "*.sql.", "*.b.sql", "models/orders.tmdl", ".coop/notes.md", "**/*.py", "*", "/etc/passwd", "../x.md", "C:x.md"];
+    const hostile = ["*.sql", "*.py", "*.SQL", "*.tmdl", "*.dax", "*.bim", "*.ipynb", "*.pbir", "*.pbip", "*.sql.", "*.b.sql", "models/orders.tmdl", "src/", ".coop/notes.md", "**/*.py", "*", "/etc/passwd", "../x.md", "C:x.md"];
     for (const [i, rule] of hostile.entries()) {
       const repoRoot = await writePack(
         tmp,
@@ -179,9 +179,9 @@ test("client pack: committable_doc_paths can never make protected source or .coo
       await refused(tmp, repoRoot, /committable_doc_paths/, `rule ${rule}`);
     }
     // Rules the machine list already holds add nothing and stay accepted; harmless new rules too.
-    const ok = await writePack(tmp, "docs-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md", "*.txt", "notes/"]\n');
+    const ok = await writePack(tmp, "docs-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md", "*.txt", "*.rst"]\n');
     const scope = await open(tmp, ok);
-    assert.ok(scope.guardrails.committableDocPaths.includes("notes/"));
+    assert.ok(scope.guardrails.committableDocPaths.includes("*.rst"));
     assert.ok(!scope.guardrails.committableDocPaths.some((rule) => /sql|py$/i.test(rule)));
   });
 });
@@ -256,7 +256,7 @@ test("client pack: YAML is parsed strictly: no merge keys, aliases, duplicate ke
   });
 });
 
-test("client pack: committable_doc_paths is an allowlist: plain directory prefixes and five doc extensions only (N5)", async () => {
+test("client pack: committable_doc_paths is an allowlist: the default directories and five doc extensions only (N5)", async () => {
   await withTmp("coop-pack-allow-", async (tmp) => {
     const hostile = [
       "*.coop/hooks.json", // matches .coop/hooks.json through the `*.` suffix compare
@@ -287,8 +287,8 @@ test("client pack: committable_doc_paths is an allowlist: plain directory prefix
       const repoRoot = await writePack(tmp, `allow-${i}`, `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: [${JSON.stringify(rule)}]\n`);
       await refused(tmp, repoRoot, new RegExp(`committable_doc_paths "${rule.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" is not an allowed rule`), `rule ${JSON.stringify(rule)}`);
     }
-    // Every default, plus a plain directory prefix and each doc extension, still passes.
-    const allowed = ["docs/", "site/", "data-docs/", "data-docs-site/", "*.md", "notes/", "docs/api_v2/", "*.mdx", "*.txt", "*.rst", "*.adoc"];
+    // Every default and each doc extension still passes.
+    const allowed = ["docs/", "site/", "data-docs/", "data-docs-site/", "*.md", "*.mdx", "*.txt", "*.rst", "*.adoc"];
     const ok = await writePack(tmp, "allow-ok", `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ${JSON.stringify(allowed)}\n`);
     const scope = await open(tmp, ok);
     for (const rule of allowed) assert.ok(scope.guardrails.committableDocPaths.includes(rule), rule);
@@ -371,5 +371,32 @@ test("client pack: .coop/ and .coop/project.yml must really be inside the reposi
     const bare = path.join(tmp, "bare");
     await fs.mkdir(bare, { recursive: true });
     await assert.rejects(loadProjectConfig(bare), (error: unknown) => error instanceof ProjectConfigError && error.code === "missing");
+  });
+});
+
+test("client pack: a directory rule is accepted only if it is a machine default, so no source directory becomes committable", async () => {
+  await withTmp("coop-pack-dirs-", async (tmp) => {
+    // Each would make every file under it committable, .sql/.tmdl/.py source included.
+    for (const rule of ["sql/", "src/", "models/", "reports/", "scripts/", "docs/other/", "notes/", "docs/api_v2/", "Docs/", "site/x/"]) {
+      const repoRoot = await writePack(tmp, `dir-${rule.replace(/\W/g, "_")}`, `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", ${JSON.stringify(rule)}]\n`);
+      await refused(tmp, repoRoot, new RegExp(`committable_doc_paths "${rule}" is not an allowed rule: a directory rule must be one of the machine defaults`), `rule ${rule}`);
+    }
+    // A default directory and a doc extension are accepted, and nothing else is added.
+    const ok = await writePack(tmp, "dir-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md"]\n');
+    const scope = await open(tmp, ok);
+    assert.deepEqual([...scope.guardrails.committableDocPaths].sort(), ["*.md", "data-docs-site/", "data-docs/", "docs/", "site/"]);
+
+    // Through the daemon: 422, and no session storage is created.
+    const hub = new SessionHub({
+      clientBaseDir: path.join(tmp, "clients"),
+      machineDir: path.join(tmp, "machine"),
+      modelFactory: () => {
+        throw new Error("the pack must be refused before any model is chosen");
+      },
+    });
+    const sqlDir = await writePack(tmp, "dir-daemon", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["sql/"]\n');
+    await assert.rejects(hub.openSession({ repoRoot: sqlDir }), (error: unknown) => error instanceof DaemonHttpError && error.status === 422 && /"sql\/"/.test(error.message));
+    await assert.rejects(fs.access(path.join(tmp, "clients", "acme", "sessions")), /ENOENT/);
+    await hub.close();
   });
 });
