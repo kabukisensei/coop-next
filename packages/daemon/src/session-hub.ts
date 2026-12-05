@@ -286,7 +286,7 @@ export class SessionHub {
         if (m.requestId) managed.seenRequestIds.add(m.requestId);
       }
       // Work a previous daemon left unfinished is this session's turn: busy, abortable, and it ends
-      // with turn_ended like any other.
+      // with turn_ended like any other. Inspected only; nothing runs before the session is attached.
       const unfinished = await coop.unfinished();
       // The daemon began shutting down while this opened: close it here (its SQLite handle with it).
       if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
@@ -294,7 +294,8 @@ export class SessionHub {
       if (unfinished) {
         const turn = newTurn();
         managed.turn = turn;
-        this.trackRun(managed, turn, unfinished.settled);
+        // Adopted only now: its policy blocks and questions find the session and its turn.
+        this.trackRun(managed, turn, unfinished.adopt());
       }
       coop.resume(); // continue work a previous daemon left unfinished
       return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };

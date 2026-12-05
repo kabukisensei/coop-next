@@ -744,11 +744,13 @@ export interface CoopHarness {
   /** Abort the root conversation's current work; resolves once it is idle. Idempotent. */
   abort(): Promise<void>;
   /**
-   * Work a previous process left unfinished (live tasks or unsettled submissions), read before
-   * `resume()`: `settled` resolves once the root conversation is idle again, with the outcome of the
-   * newest unsettled submission when there was one. Undefined when nothing is unfinished.
+   * Work a previous process left unfinished (live tasks or unsettled submissions), or undefined when
+   * nothing is. Only inspects: no task runs until `adopt()` or `resume()`. `adopt()` starts waiting
+   * for that work (pi-durable's waits resume tasks themselves) and resolves once the root
+   * conversation is idle again, with the outcome of the newest unsettled submission when there was
+   * one; it rejects if the harness closes first. Call it when the host is ready to see the work run.
    */
-  unfinished(): Promise<{ settled: Promise<CoopRunOutcome> } | undefined>;
+  unfinished(): Promise<{ adopt(): Promise<CoopRunOutcome> } | undefined>;
   /** Continue work a previous process left unfinished (crash recovery). */
   resume(): void;
   waitForIdle(): Promise<void>;
@@ -1010,12 +1012,16 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       if (inspection.tasks.length === 0 && inspection.submissions.length === 0) return undefined;
       const conversation = await root();
       const newest = inspection.submissions.at(-1);
+      // Handles only: submission.wait() and waitForIdle() resume tasks, so neither is called here.
       const submission = newest ? await harness.submission(newest.id, context) : undefined;
-      const outcome = submission ? submission.wait(context).then(runOutcome) : undefined;
-      const settled = conversation
-        .waitForIdle(context)
-        .then(async (): Promise<CoopRunOutcome> => (outcome ? await outcome : { status: "done" }));
-      return { settled };
+      return {
+        // Promise.all observes both waits at once: a close that rejects both leaves none unhandled.
+        adopt: () =>
+          Promise.all([
+            conversation.waitForIdle(context),
+            submission ? submission.wait(context).then(runOutcome) : Promise.resolve<CoopRunOutcome>({ status: "done" }),
+          ]).then(([, outcome]) => outcome),
+      };
     },
     resume: () => harness.resume(),
     waitForIdle: () => harness.waitForIdle(context),

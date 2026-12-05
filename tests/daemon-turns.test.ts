@@ -21,6 +21,8 @@ import {
   type SessionSnapshot,
   type StreamFrame,
 } from "../packages/daemon/src/index.ts";
+import { loadProjectConfig, resolveScope } from "../packages/config/src/index.ts";
+import { openCoopHarness } from "../packages/runtime/src/index.ts";
 
 const TOKEN = "test-token";
 
@@ -1276,5 +1278,168 @@ test("daemon sessions: an open in flight dedupes only for its own repository, an
   } finally {
     if (stopped) await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     else await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 2 fixes: adopting a resumed run (N2), approving mid-stream (N3), a block during an abort (N4)
+// ---------------------------------------------------------------------------------------------
+
+/** Collects unhandled promise rejections while `fn` runs, and for a few event-loop turns after it. */
+async function unhandledRejectionsDuring(fn: () => Promise<void>): Promise<unknown[]> {
+  const seen: unknown[] = [];
+  const onRejection = (reason: unknown) => seen.push(reason);
+  process.on("unhandledRejection", onRejection);
+  try {
+    await fn();
+    // Node reports an unhandled rejection once the microtasks of the turn that rejected it have run.
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  } finally {
+    process.off("unhandledRejection", onRejection);
+  }
+  return seen;
+}
+
+/** Leaves `sessionId` with an unfinished run: its ask_user question is open when the daemon stops. */
+async function leaveUnfinishedRun(fx: Fixture, sessionId: string): Promise<void> {
+  const d = await startDaemon(fx);
+  await createSession(d, fx, sessionId);
+  const stream = await openStream(d, sessionId);
+  const question = { question: "Which grain?", context: "Two candidates.", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] };
+  fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", question), { stopReason: "toolUse" })]);
+  await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: `${sessionId}-unfinished`, text: "Model it" });
+  await waitFor("the open question", () => opsOf(stream, "question_requested")[0]);
+  stream.close();
+  await d.stop();
+}
+
+test("daemon restart: unfinished() only inspects; the hub adopts the resumed run only once the session is attached (N2)", async () => {
+  const fx = await makeFixture("coop-dt-adopt-");
+  useFastModel(fx);
+  try {
+    await leaveUnfinishedRun(fx, "s_inspect");
+    // Straight on the adapter: reading what is unfinished starts nothing; adopting it does.
+    const scope = resolveScope({
+      repoRoot: fx.repoRoot,
+      project: await loadProjectConfig(fx.repoRoot),
+      clientBaseDir: fx.clientBaseDir,
+      machineDir: path.join(fx.tmp, "machine"),
+    });
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Carrying on."))]);
+    const coop = await openCoopHarness({
+      sessionId: "s_inspect",
+      scope,
+      cwd: fx.repoRoot,
+      models: fx.models,
+      model: fx.model,
+      sqlitePath: path.join(fx.clientBaseDir, "acme", "sessions", "s_inspect.sqlite"),
+    });
+    try {
+      const unfinished = await coop.unfinished();
+      assert.ok(unfinished, "the interrupted run is unfinished");
+      assert.equal((await coop.harness.inspect(coop.context)).scheduling, "paused", "unfinished() must not resume tasks");
+      const adopted = unfinished.adopt();
+      assert.equal((await coop.harness.inspect(coop.context)).scheduling, "running");
+      assert.equal((await adopted).status, "done");
+    } finally {
+      await coop.close();
+    }
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("daemon restart: closing the daemon while a resumed session opens or runs leaves no unhandled rejection (N2)", async () => {
+  const fx = await makeFixture("coop-dt-adopt-close-");
+  useFastModel(fx);
+  const question = { question: "Again?", context: "Resumed.", options: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] };
+  let d2: Daemon | undefined;
+  try {
+    // 1. hub.close() while the resumed session is still opening: the open is refused, nothing is left
+    //    rejecting unobserved.
+    await leaveUnfinishedRun(fx, "s_close_open");
+    let gate: ReturnType<typeof makeGate> | undefined = makeGate();
+    const d = await startDaemonWith(fx, {
+      modelFactory: async () => {
+        await gate?.hold();
+        return { models: fx.models, model: fx.model };
+      },
+    });
+    fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", question), { stopReason: "toolUse" })]);
+    const duringOpen = await unhandledRejectionsDuring(async () => {
+      const opening = d.hub.openSession({ repoRoot: fx.repoRoot, sessionId: "s_close_open" }).then(
+        () => "opened",
+        (e: { status?: number }) => `refused ${e.status}`,
+      );
+      await gate!.entered;
+      await d.server.stop();
+      const closing = d.hub.close();
+      gate!.open();
+      gate = undefined;
+      assert.equal(await opening, "refused 503");
+      await closing;
+    });
+    assert.deepEqual(duringOpen, [], "no unhandled rejection when the daemon closes during the open");
+
+    // 2. hub.close() after the open, while the resumed run waits for a person again.
+    await leaveUnfinishedRun(fx, "s_close_run");
+    fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", question), { stopReason: "toolUse" })]);
+    d2 = await startDaemon(fx);
+    const running = d2;
+    const duringRun = await unhandledRejectionsDuring(async () => {
+      const reopened = await createSession(running, fx, "s_close_run");
+      assert.equal(reopened.snapshot.busy, true);
+      await waitForAsync("the resumed run's question", async () => (await snapshotOf(running, "s_close_run")).pendingQuestions[0]);
+      d2 = undefined;
+      await running.stop();
+    });
+    assert.deepEqual(duringRun, [], "no unhandled rejection when the daemon closes during a resumed run");
+  } finally {
+    await cleanup(d2, fx);
+  }
+});
+
+test("daemon restart: a resumed run's first, fast blocked call is the session's pending approval; a finished session resumes idle (N2, M6)", async () => {
+  const fx = await makeFixture("coop-dt-adopt-fast-");
+  useFastModel(fx);
+  let d: Daemon | undefined;
+  try {
+    // The resumed run's very first step is a call the policy holds for a person.
+    await leaveUnfinishedRun(fx, "s_fast");
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Need approval.")),
+    ]);
+    d = await startDaemon(fx);
+    const reopened = await createSession(d, fx, "s_fast");
+    assert.equal(reopened.snapshot.busy, true);
+    const stream = await openStream(d, "s_fast");
+    const ask = await waitFor("the resumed run's approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.equal(ask.toolName, "write");
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Need approval."));
+    const waiting = await snapshotOf(d, "s_fast");
+    assert.equal(waiting.busy, true);
+    assert.deepEqual(waiting.pendingApprovals.map((a) => a.approvalId), [ask.approvalId]);
+    assert.equal((await call(d, "POST", `/v1/sessions/s_fast/abort`)).json.aborted, true);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    stream.close();
+
+    // A session whose last run finished resumes idle: not busy, and no turn_ended for it.
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("All done."))]);
+    const done = await createSession(d, fx, "s_done");
+    const doneStream = await openStream(d, "s_done");
+    await call(d, "POST", `/v1/sessions/s_done/turns`, { requestId: "done-1", text: "Finish" });
+    await waitFor("the finished turn", () => opsOf(doneStream, "turn_ended")[0]);
+    doneStream.close();
+    await d.stop();
+    d = await startDaemon(fx);
+    const resumed = await createSession(d, fx, done.sessionId);
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.snapshot.busy, false, "a finished run is not a turn after a restart");
+    assert.deepEqual(resumed.snapshot.messages.map((m) => m.text), ["Finish", "All done."]);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Next."))]);
+    assert.equal((await call(d, "POST", `/v1/sessions/s_done/turns`, { requestId: "done-2", text: "Next" })).status, 200);
+  } finally {
+    await cleanup(d, fx);
   }
 });
