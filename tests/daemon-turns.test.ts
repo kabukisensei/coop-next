@@ -955,3 +955,79 @@ test("daemon races: submit and abort racing leave no run behind, 20 rounds (C1)"
     await cleanup(d, fx);
   }
 });
+
+test("daemon approvals: a grant the model did not use never reaches a later call: turn end, abort, failed note (S1)", async () => {
+  const fx = await makeFixture("coop-dt-stale-");
+  useFastModel(fx);
+  let failNote = false;
+  const d = await startHookedDaemon(fx, (_id, kind) => {
+    if (kind === "note" && failNote) {
+      failNote = false;
+      throw new Error("note submission failed (test)");
+    }
+  });
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+    const asks = () => opsOf(stream, "approval_requested").map((op) => op.approval);
+    const ends = () => opsOf(stream, "turn_ended");
+    const writeEnv = () => fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" });
+
+    // 1. The turn ends without the retry: the next turn's identical call asks again.
+    fx.faux.setResponses([writeEnv(), fauxAssistantMessage(fauxText("Need approval.")), fauxAssistantMessage(fauxText("On second thought, no."))]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "s1-a", text: "Write .env" });
+    const a = await waitFor("approval 1", () => asks()[0]);
+    await waitFor("answer 1", () => opsOf(stream, "message_added").find((op) => op.message.text === "Need approval."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${a.approvalId}`, { approved: true })).status, 200);
+    await waitFor("turn 1 end", () => ends()[0]);
+    fx.faux.setResponses([writeEnv(), fauxAssistantMessage(fauxText("Asked again."))]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "s1-b", text: "Something else" });
+    await waitFor("approval 2", () => asks()[1]);
+    assert.equal(await readOrNull(env), null, "the turn-1 grant ran a turn-2 call");
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/abort`)).json.aborted, true);
+    await waitFor("turn 2 end", () => ends()[1]);
+
+    // 2. Approved, then aborted while the model still talks, before any retry: the next turn's
+    //    identical call asks again.
+    const musing = "Let me think about that first. ".repeat(8000); // ~250k characters: far longer than the test
+    fx.faux.setResponses([writeEnv(), fauxAssistantMessage(fauxText("Need approval.")), fauxAssistantMessage(fauxText(musing))]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "s1-c", text: "Write .env" });
+    const c = await waitFor("approval 3", () => asks()[2]);
+    await waitFor("answer 3", () => opsOf(stream, "message_added").filter((op) => op.message.text === "Need approval.").length === 2);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${c.approvalId}`, { approved: true })).status, 200);
+    await waitFor("the model musing", () => opsOf(stream, "assistant_text").find((op) => !op.final && op.text.startsWith("Let me think")));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/abort`)).json.aborted, true);
+    await waitFor("turn 3 end", () => ends()[2]);
+    fx.faux.setResponses([writeEnv(), fauxAssistantMessage(fauxText("Asked again."))]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "s1-d", text: "Something else" });
+    await waitFor("approval 4", () => asks()[3]);
+    assert.equal(await readOrNull(env), null, "the grant survived the abort");
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/abort`)).json.aborted, true);
+    await waitFor("turn 4 end", () => ends()[3]);
+
+    // 3. The approval note cannot be submitted: its grant is withdrawn, even while the turn goes on.
+    fx.faux.setResponses([
+      writeEnv(),
+      fauxAssistantMessage(fauxToolCall("write", { path: "config/.env", content: "B=2" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Need two approvals.")),
+      writeEnv(), // after the decline note: the very call whose approval never reached the model
+      fauxAssistantMessage(fauxText("Done.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "s1-e", text: "Write both" });
+    const e1 = await waitFor("approval 5", () => asks()[4]);
+    const e2 = await waitFor("approval 6", () => asks()[5]);
+    await waitFor("answer 5", () => opsOf(stream, "message_added").find((op) => op.message.text === "Need two approvals."));
+    failNote = true;
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${e1.approvalId}`, { approved: true })).status, 500);
+    assert.equal((await snapshotOf(d, sessionId)).busy, true, "the second approval still waits");
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${e2.approvalId}`, { approved: false })).status, 200);
+    const again = await waitFor("approval 7", () => asks()[6]);
+    assert.equal(again.args.content, "A=1");
+    assert.equal(await readOrNull(env), null, "a grant whose note failed ran the call");
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/abort`)).json.aborted, true);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

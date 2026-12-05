@@ -437,6 +437,8 @@ export class SessionHub {
   private maybeEndTurn(s: ManagedSession, turn: ActiveTurn): void {
     if (s.turn !== turn || turn.inflight > 0 || s.pendingApprovals.size > 0) return;
     s.turn = undefined;
+    // A grant the model did not use dies with its turn: a later turn can never consume it.
+    s.coop?.approvals.clear();
     const reason = turn.aborted
       ? "aborted"
       : turn.last?.status === "done"
@@ -495,6 +497,7 @@ export class SessionHub {
   private async abortHarnessTurn(s: ManagedSession, coop: CoopHarness): Promise<{ ok: true; aborted: boolean }> {
     const turn = s.turn;
     if (turn) turn.aborted = true;
+    coop.approvals.clear(); // an approved call not retried yet must not run after the abort
     for (const approvalId of [...s.pendingApprovals.keys()]) {
       s.pendingApprovals.delete(approvalId);
       s.approvalScopes.delete(approvalId);
@@ -585,6 +588,8 @@ export class SessionHub {
         display: { role: "system", messageId: `note_${crypto.randomUUID().slice(0, 8)}`, text: note.display },
       }));
     } catch (error) {
+      // The model never hears of the approval, so the grant must not outlive this failure.
+      if (body.approved) coop.approvals.revoke(pending.toolName, pending.args, scope);
       this.maybeEndTurn(s, turn);
       throw error;
     }
