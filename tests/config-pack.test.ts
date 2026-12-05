@@ -73,3 +73,60 @@ test("client pack: client_id must name one directory inside the client base (S4)
     await hub.close();
   });
 });
+
+test("client pack: a repository path may never reach outside the repository that holds .coop/ (S5)", async () => {
+  await withTmp("coop-pack-repo-", async (tmp) => {
+    const outside = path.join(tmp, "outside");
+    await fs.mkdir(outside, { recursive: true });
+    const hostile: [string, string][] = [
+      ["root", path.parse(tmp).root],
+      ["dotdot", "../.."],
+      ["sibling", "../outside"],
+      ["absolute outside", outside],
+      ["inner dotdot", "sql/../../outside"],
+    ];
+    for (const [label, repoPath] of hostile) {
+      const repoRoot = await writePack(
+        tmp,
+        `repo-${label.replace(/\W/g, "-")}`,
+        `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ${JSON.stringify(repoPath)}, role: other }]\n`,
+      );
+      await refused(tmp, repoRoot, /repositories\[0\]\.path/, label);
+    }
+    // resolveScope applies the same rule to a config built in code.
+    assert.throws(
+      () =>
+        resolveScope({
+          repoRoot: path.join(tmp, "repo"),
+          project: { schema_version: 1, client_id: "acme", repositories: [{ name: "x", path: "/", role: "other" }] },
+          clientBaseDir: path.join(tmp, "clients"),
+        }),
+      /repositories\[0\]\.path/,
+    );
+
+    // A link inside the repository that points outside it is not a way out either.
+    // (A directory junction on Windows: it needs no extra privilege, unlike a symlink.)
+    const linked = await writePack(tmp, "linked", "schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ./escape, role: other }]\n");
+    await fs.symlink(outside, path.join(linked, "escape"), process.platform === "win32" ? "junction" : "dir");
+    await refused(tmp, linked, /repositories\[0\]\.path/, "link to outside");
+  });
+});
+
+test("client pack: committable_doc_paths can never make protected source or .coop/ committable (S5)", async () => {
+  await withTmp("coop-pack-docs-", async (tmp) => {
+    const hostile = ["*.sql", "*.py", "*.SQL", "*.tmdl", "*.dax", "*.bim", "*.ipynb", "*.pbir", "*.pbip", "*.sql.", "*.b.sql", "models/orders.tmdl", "src/", ".coop/notes.md", "**/*.py", "*", "/etc/passwd", "../x.md", "C:x.md"];
+    for (const [i, rule] of hostile.entries()) {
+      const repoRoot = await writePack(
+        tmp,
+        `docs-${i}`,
+        `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: [${JSON.stringify(rule)}]\n`,
+      );
+      await refused(tmp, repoRoot, /committable_doc_paths/, `rule ${rule}`);
+    }
+    // Rules the machine list already holds add nothing and stay accepted; harmless new rules too.
+    const ok = await writePack(tmp, "docs-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md", "*.txt", "notes/README.rst"]\n');
+    const scope = await open(tmp, ok);
+    assert.ok(scope.guardrails.committableDocPaths.includes("notes/README.rst"));
+    assert.ok(!scope.guardrails.committableDocPaths.some((rule) => /sql|py$/i.test(rule)));
+  });
+});

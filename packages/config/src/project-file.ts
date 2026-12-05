@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { isInside } from "./inside.ts";
 import type { ProjectConfig, RepoEntry } from "./types.ts";
 
 /** Why a client pack could not be loaded: the file is absent, or it is not a valid pack. */
@@ -83,6 +84,29 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
   return { ...(raw as unknown as ProjectConfig), repositories: repos as RepoEntry[] };
 }
 
+/** The real path of `p`, or of its nearest existing ancestor with the missing rest appended. A dangling link is refused. */
+async function realPathOfNearest(p: string): Promise<string> {
+  let current = path.resolve(p);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      return path.join(await fs.realpath(current), ...missing);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+      const dangling = await fs.lstat(current).then(
+        () => true,
+        () => false,
+      );
+      if (dangling) throw new Error(`${current} is a link to nothing`);
+      const parent = path.dirname(current);
+      if (parent === current) return path.join(current, ...missing);
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 /** Reads and validates `<repoRoot>/.coop/project.yml`. */
 export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig> {
   const file = path.join(repoRoot, ".coop", "project.yml");
@@ -102,5 +126,19 @@ export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig
   } catch (error) {
     throw invalid(file, `not valid YAML (${(error as Error).message.split("\n")[0]})`);
   }
-  return validateProjectConfig(raw, file);
+  const config = validateProjectConfig(raw, file);
+  // A repository path must really be inside the repository: a symlink in it may not point a write root elsewhere.
+  const realRoot = await realPathOfNearest(repoRoot).catch(() => path.resolve(repoRoot));
+  for (const [i, repo] of config.repositories.entries()) {
+    let real: string;
+    try {
+      real = await realPathOfNearest(path.resolve(repoRoot, repo.path));
+    } catch (error) {
+      throw invalid(file, `repositories[${i}].path cannot be resolved (${(error as Error).message})`);
+    }
+    if (real === path.parse(real).root || !isInside(realRoot, real)) {
+      throw invalid(file, `repositories[${i}].path "${repo.path}" must be inside the repository that holds .coop/`);
+    }
+  }
+  return config;
 }
