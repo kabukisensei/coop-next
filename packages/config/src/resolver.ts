@@ -7,6 +7,7 @@ import type {
   ResolvedScope,
   ThreePlacesPaths,
   UserProfile,
+  VerifiedRoot,
 } from "./types.ts";
 
 export const DEFAULT_COMMITTABLE_DOC_PATHS = [
@@ -59,6 +60,11 @@ export class ConfigSecurityError extends Error {
 
 export interface ResolveScopeInput {
   repoRoot: string;
+  /**
+   * `repoRoot` verified by `verifyRepositoryRoot()`: its real path becomes the scope's repository root
+   * and its write authority. Must be the verification of `repoRoot` itself (its path equals `repoRoot`).
+   */
+  verifiedRoot?: VerifiedRoot;
   project: ProjectConfig;
   machineDir?: string;
   clientBaseDir?: string;
@@ -84,6 +90,9 @@ export function defaultClientBaseDir(): string {
 export function resolveScope(input: ResolveScopeInput): ResolvedScope {
   const repoRoot = path.resolve(input.repoRoot);
   const { project } = input;
+  if (input.verifiedRoot && input.verifiedRoot.path !== repoRoot) {
+    throw new ConfigSecurityError("The verified repository root is not the repository root being resolved.");
+  }
 
   if (!project.client_id || !CLIENT_ID.test(project.client_id) || project.client_id.endsWith(".")) {
     throw new ConfigSecurityError("Invalid or missing client_id in .coop/project.yml");
@@ -184,6 +193,7 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     paths,
     repositories,
     allowedWriteRoots,
+    ...(input.verifiedRoot ? { writeAuthority: { ...input.verifiedRoot } } : {}),
     guardrails,
     userProfile: input.userProfile ?? null,
     ...(project.fabric?.tenant_id ? { fabricTenantId: project.fabric.tenant_id } : {}),

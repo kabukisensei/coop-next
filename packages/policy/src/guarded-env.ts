@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ResolvedScope } from "@coop/config";
+import type { ResolvedScope, VerifiedRoot } from "@coop/config";
 import type { ExecutionEnv } from "./types.ts";
 
 export class GuardedEnvError extends Error {
@@ -33,8 +33,46 @@ export function isPathInside(root: string, target: string, p: path.PlatformPath 
  * own would admit the link's outside target. So it stays metadata; the enclosing root decides.
  */
 export function containmentRoots(roots: readonly string[], p: path.PlatformPath = path): string[] {
-  const resolved = [...new Set(roots.map((r) => p.resolve(r)))];
-  return resolved.filter((r) => !resolved.some((other) => other !== r && isPathInside(other, r, p)));
+  // Shortest first, and a root is kept only if no kept root holds it: two spellings of one directory
+  // (C:\Repo, C:\repo) keep the first, where comparing each with every other would drop both.
+  const resolved = roots.map((r) => p.resolve(r)).sort((a, b) => a.length - b.length);
+  const kept: string[] = [];
+  for (const r of resolved) if (!kept.some((k) => isPathInside(k, r, p))) kept.push(r);
+  return kept;
+}
+
+/**
+ * Throws GuardedEnvError unless the verified root still is what it was verified as: its path resolves
+ * to itself (no link put in its place or above it) and names the same directory (device and inode, when
+ * the file system reports them). Moving the checkout, or replacing it by a junction or another
+ * directory, stops every write instead of following it.
+ */
+export async function assertRootUnchanged(root: VerifiedRoot): Promise<void> {
+  let real: string;
+  let stat: { dev: bigint; ino: bigint };
+  try {
+    real = await fs.realpath(root.path);
+    stat = await fs.stat(root.path, { bigint: true });
+  } catch (error) {
+    throw new GuardedEnvError(`The repository root can no longer be resolved (${errorCode(error) ?? String(error)}); refusing the write.`);
+  }
+  const sameIdentity = root.ino === undefined || (String(stat.dev) === root.dev && String(stat.ino) === root.ino);
+  if (real !== root.path || !sameIdentity) {
+    throw new GuardedEnvError("The repository root changed since the session opened (moved, or replaced by a link or another directory); refusing the write.");
+  }
+}
+
+/**
+ * Whether the real path `real` is inside the write authority: the verified root when the scope has one
+ * (checked unchanged first), else the enclosing roots of `roots`, each resolved now.
+ */
+export async function insideWriteRoots(real: string, roots: readonly string[], authority: VerifiedRoot | undefined): Promise<boolean> {
+  if (authority) {
+    await assertRootUnchanged(authority);
+    return isPathInside(authority.path, real);
+  }
+  const realRoots = await Promise.all(containmentRoots(roots).map((r) => realPathOfNearestAncestor(r)));
+  return realRoots.some((root) => isPathInside(root, real));
 }
 
 /**
@@ -174,16 +212,18 @@ export class GuardedEnv implements ExecutionEnv {
   }
 
   /**
-   * Throws GuardedEnvError unless `filePath` is inside an allowed root, judged on real paths: the
-   * nearest existing ancestor (of the target and of each root) goes through `realpath`, so a
-   * symlink inside the repository cannot point a write outside it.
+   * Throws GuardedEnvError unless `filePath` is inside the write authority, judged on real paths: the
+   * target's nearest existing ancestor goes through `realpath`, so a symlink inside the repository
+   * cannot point a write outside it. With `scope.writeAuthority`, the target is compared with that
+   * verified root, which must still be the same directory; without one, with the enclosing roots of
+   * `allowedWriteRoots`, resolved now.
    */
   async assertWithinAllowedRoots(filePath: string): Promise<string> {
     const resolved = path.resolve(filePath);
     const real = await realPathOfNearestAncestor(resolved);
-    // Only the enclosing roots: a declared subdirectory turned into a link must not become a root of its own.
-    const roots = await Promise.all(containmentRoots(this.scope.allowedWriteRoots).map((r) => realPathOfNearestAncestor(r)));
-    const allowed = roots.some((root) => isPathInside(root, real));
+    // One authority: the root verified when the scope was resolved (else only the enclosing roots, so a
+    // declared subdirectory turned into a link never becomes a root of its own).
+    const allowed = await insideWriteRoots(real, this.scope.allowedWriteRoots, this.scope.writeAuthority);
     if (!allowed) {
       throw new GuardedEnvError(
         `Write blocked outside declared repository boundaries: ${resolved}`,

@@ -7,7 +7,9 @@ import {
   loadProjectConfig,
   ProjectConfigError,
   resolveScope,
+  verifyRepositoryRoot,
   type ResolvedScope,
+  type VerifiedRoot,
 } from "@coop/config";
 import type { ExecutionEnv } from "@coop/policy";
 import {
@@ -136,6 +138,15 @@ const NO_IN_PROCESS_ENV: ExecutionEnv = {
   exec: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
 };
 
+/** A session's repository: its verified physical directory, and how sessions compare it. */
+interface PhysicalRoot {
+  path: string;
+  /** `path`, case-folded where its file system ignores case. */
+  key: string;
+  foldsCase: boolean;
+  verified: VerifiedRoot;
+}
+
 function repoConflict(sessionId: string): DaemonHttpError {
   return new DaemonHttpError(409, `Session ${sessionId} belongs to another repository.`);
 }
@@ -256,19 +267,19 @@ export class SessionHub {
    * (422): never a fallback to the spelling given. `key` is how sessions compare it: the real path,
    * case-folded only where that directory's file system ignores case.
    */
-  private async physicalRoot(repoRoot: string): Promise<{ path: string; key: string; foldsCase: boolean }> {
-    let real: string;
+  private async physicalRoot(repoRoot: string): Promise<PhysicalRoot> {
+    let verified: VerifiedRoot;
     try {
-      real = await fs.realpath(repoRoot);
-      if (!(await fs.stat(real)).isDirectory()) throw Object.assign(new Error("not a directory"), { code: "ENOTDIR" });
+      verified = await verifyRepositoryRoot(repoRoot);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
       // Nothing there (or a link to nothing): no pack either, as the loader would say.
       if (code === "ENOENT") throw new DaemonHttpError(422, "No client pack: .coop/project.yml does not exist.");
       throw new DaemonHttpError(422, `repoRoot cannot be resolved to an existing directory (${code}).`);
     }
+    const real = verified.path;
     const foldsCase = await ignoresCase(real);
-    return { path: real, key: foldsCase ? real.toLowerCase() : real, foldsCase };
+    return { path: real, key: foldsCase ? real.toLowerCase() : real, foldsCase, verified };
   }
 
   /**
@@ -333,7 +344,7 @@ export class SessionHub {
   private async openHarnessSession(
     sessionId: string,
     key: string,
-    root: { path: string; key: string; foldsCase: boolean },
+    root: PhysicalRoot,
   ): Promise<CreateSessionResponse> {
     // One verified physical directory for the pack, the scope and the harness cwd: a link spelling
     // given in the request is never stored, so moving that link later changes nothing here.
@@ -347,6 +358,8 @@ export class SessionHub {
     try {
       scope = resolveScope({
         repoRoot,
+        // The write authority: writes stay inside this directory, and stop if it is moved or replaced.
+        verifiedRoot: root.verified,
         project: await loadProjectConfig(repoRoot),
         clientBaseDir: this.clientBaseDir,
         ...(this.machineDir ? { machineDir: this.machineDir } : {}),

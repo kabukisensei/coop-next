@@ -1,5 +1,6 @@
 import path from "node:path";
-import { containmentRoots, isPathInside, realPathOfNearestAncestor } from "@coop/policy";
+import type { VerifiedRoot } from "@coop/config";
+import { insideWriteRoots, realPathOfNearestAncestor } from "@coop/policy";
 
 /**
  * Runtime argument checks for coop tool handlers. TypeScript unions are compile-time only and the
@@ -32,22 +33,28 @@ export function optCliArg(value: unknown, field: string): string | undefined {
 }
 
 /**
- * Resolves `dir` against `cwd` and requires it inside one of `roots` (the repository write jail),
- * judged on real paths like GuardedEnv: a symlinked directory inside the repository that points
- * outside it is rejected, and so is a path that cannot be resolved.
+ * Resolves `dir` against `cwd` and requires it inside the repository write jail, judged on real paths
+ * like GuardedEnv: a symlinked directory inside the repository that points outside it is rejected,
+ * and so is a path that cannot be resolved. `authority` (the scope's `writeAuthority`) is the one
+ * verified root to compare with, which must still be the same directory; without it, the enclosing
+ * roots of `roots`, resolved now.
  */
-export async function dirWithinRoots(dir: unknown, cwd: string, roots: readonly string[], field: string): Promise<string> {
+export async function dirWithinRoots(
+  dir: unknown,
+  cwd: string,
+  roots: readonly string[],
+  field: string,
+  authority?: VerifiedRoot,
+): Promise<string> {
   const resolved = path.resolve(cwd, cliArg(dir, field));
-  let real: string;
-  let realRoots: string[];
+  let inside: boolean;
   try {
-    real = await realPathOfNearestAncestor(resolved);
-    // Only the enclosing roots, as GuardedEnv: a declared subdirectory turned into a link is no root of its own.
-    realRoots = await Promise.all(containmentRoots(roots).map((root) => realPathOfNearestAncestor(root)));
+    const real = await realPathOfNearestAncestor(resolved);
+    inside = await insideWriteRoots(real, roots, authority);
   } catch (error) {
     throw new CoopToolArgsError(`${field} cannot be resolved: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (!realRoots.some((root) => isPathInside(root, real))) {
+  if (!inside) {
     throw new CoopToolArgsError(`${field} must be inside the repository roots: ${resolved}`);
   }
   return resolved;

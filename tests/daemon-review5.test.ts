@@ -20,7 +20,9 @@ import {
   type FauxProviderHandle,
 } from "@earendil-works/pi-ai";
 
-import { loadProjectConfig, resolveScope } from "../packages/config/src/index.ts";
+import { loadProjectConfig, resolveScope, verifyRepositoryRoot } from "../packages/config/src/index.ts";
+import { containmentRoots, GuardedEnv } from "../packages/policy/src/index.ts";
+import { dirWithinRoots } from "../packages/tools-coop/src/index.ts";
 import { CoopDaemonServer, SessionHub, type SessionSnapshot, type StreamFrame } from "../packages/daemon/src/index.ts";
 import { openCoopHarness } from "../packages/runtime/src/index.ts";
 
@@ -590,5 +592,114 @@ test("daemon sessions: two directory names differing only in case are one reposi
     }
   } finally {
     await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Finding 6: one verified top-level directory is the write authority, checked unchanged on each write
+// ---------------------------------------------------------------------------------------------
+
+/** Opens a session, then replaces the repository directory itself (`replace`), then has an approved write of `.env` attempted. */
+async function writeAfterRootReplaced(prefix: string, replace: (fx: Fixture, outside: string) => Promise<void>): Promise<{ fx: Fixture; outside: string; writes: { status: string; summary: string }[] }> {
+  const fx = await makeFixture(prefix);
+  const outside = path.join(fx.tmp, "outside");
+  await fs.mkdir(outside, { recursive: true });
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    await replace(fx, outside);
+    const write = fauxToolCall("write", { path: ".env", content: "LEAK=1" });
+    fx.faux.setResponses([
+      fauxAssistantMessage(write, { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "LEAK=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Done.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "w1", text: "Write .env" })).status, 200);
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+    await waitFor("the turn to end", () => opsOf(stream, "turn_ended")[0]);
+    stream.close();
+    const writes = opsOf(stream, "tool_status").filter((op) => op.tool === "write" && op.status !== "running");
+    return { fx, outside, writes };
+  } finally {
+    await d.stop();
+  }
+}
+
+test("daemon jail: the repository directory moved away and replaced by a link after the session opened admits no write through the link (finding 6)", async () => {
+  const { fx, outside, writes } = await writeAfterRootReplaced("coop-r5-rootlink-", async (fx, outside) => {
+    await fs.rename(fx.repoRoot, `${fx.repoRoot}-moved`);
+    await fs.symlink(outside, fx.repoRoot, process.platform === "win32" ? "junction" : "dir");
+  });
+  try {
+    assert.equal(await readOrNull(path.join(outside, ".env")), null, "nothing was written outside the repository");
+    assert.equal(await readOrNull(path.join(`${fx.repoRoot}-moved`, ".env")), null);
+    assert.equal(writes.length, 2, JSON.stringify(writes));
+    assert.equal(writes[1]!.status, "error", "the approved retry was refused");
+    assert.match(writes[1]!.summary, /repository root changed since the session opened/);
+  } finally {
+    await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("daemon jail: the repository directory replaced by another directory of the same name admits no write; its identity is checked (finding 6)", async () => {
+  const { fx, writes } = await writeAfterRootReplaced("coop-r5-rootswap-", async (fx) => {
+    await fs.rename(fx.repoRoot, `${fx.repoRoot}-old`);
+    await fs.mkdir(fx.repoRoot);
+  });
+  try {
+    assert.equal(await readOrNull(path.join(fx.repoRoot, ".env")), null, "nothing was written into the replacement");
+    assert.equal(writes[1]?.status, "error", JSON.stringify(writes));
+    assert.match(writes[1]!.summary, /repository root changed since the session opened/);
+  } finally {
+    await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("dirWithinRoots: an output directory is judged against the root verified when the scope was resolved, not against where a link leads now (finding 6)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r5-clidir-"));
+  try {
+    const repo = path.join(tmp, "repo");
+    const outside = path.join(tmp, "outside");
+    await fs.mkdir(path.join(repo, "docs"), { recursive: true });
+    await fs.mkdir(path.join(outside, "docs"), { recursive: true });
+    const link = path.join(tmp, "current");
+    await relink(link, repo);
+    const authority = await verifyRepositoryRoot(link);
+    assert.equal(authority.path, repo);
+    const roots = [link, path.join(link, "docs")];
+    assert.equal(await dirWithinRoots("docs", link, roots, "outputDir", authority), path.join(link, "docs"), "inside while the link leads to the repository");
+    await relink(link, outside);
+    await assert.rejects(dirWithinRoots("docs", link, roots, "outputDir", authority), /outputDir/);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("containment roots: two spellings of one Windows directory keep one root, not none (finding 6)", () => {
+  assert.deepEqual(containmentRoots(["C:\\work\\Repo", "C:\\work\\repo", "C:\\work\\Repo\\docs"], path.win32), ["C:\\work\\Repo"]);
+  assert.deepEqual(containmentRoots(["C:\\work\\repo\\docs", "C:\\work\\REPO"], path.win32), ["C:\\work\\REPO"]);
+  assert.deepEqual(containmentRoots(["/srv/a", "/srv/b", "/srv/a/x"], path.posix), ["/srv/a", "/srv/b"]);
+});
+
+test("GuardedEnv on Windows: a scope listing its root in two case spellings still admits writes inside it (finding 6)", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("two spellings of one directory exist only where names ignore case; the rule is covered with path.win32 on every OS above");
+    return;
+  }
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r5-wincase-"));
+  try {
+    const repoRoot = await makeCheckout(path.join(tmp, "Repo"));
+    const scope = resolveScope({ repoRoot, project: await loadProjectConfig(repoRoot), clientBaseDir: path.join(tmp, "clients"), machineDir: path.join(tmp, "machine") });
+    const env = new GuardedEnv({ readFile: async () => "", writeFile: async () => undefined, exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }) }, {
+      ...scope,
+      allowedWriteRoots: [repoRoot, repoRoot.toUpperCase()],
+    });
+    assert.equal(await env.assertWithinAllowedRoots(path.join(repoRoot, "docs", "a.md")), path.join(repoRoot, "docs", "a.md"));
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

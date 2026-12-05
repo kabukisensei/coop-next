@@ -63,11 +63,28 @@ export interface ThreePlacesPaths {
   proposedLearningsPath: string;
 }
 
+/**
+ * A repository root verified once: its real path, and the directory's identity (device and inode as
+ * decimal strings) when the file system reports one. Writes compare against this, not a fresh lookup.
+ */
+export interface VerifiedRoot {
+  path: string;
+  dev?: string;
+  ino?: string;
+}
+
 export interface ResolvedScope {
   clientId: string;
   paths: ThreePlacesPaths;
   repositories: RepoEntry[];
+  /** The repository root, then every declared repository path: metadata; only the first one is a write root. */
   allowedWriteRoots: string[];
+  /**
+   * The one directory writes must stay inside, verified when the scope was resolved (`resolveScope`
+   * with `verifiedRoot`). Every write checks that this path still reaches the same directory. Unset:
+   * the write guard resolves `allowedWriteRoots` on each write (hosts that verify no root).
+   */
+  writeAuthority?: VerifiedRoot;
   guardrails: GuardrailConfig;
   userProfile: UserProfile | null;
   fabricTenantId?: string;
