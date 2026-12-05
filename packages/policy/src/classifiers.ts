@@ -56,15 +56,20 @@ const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-pars
 
 /**
  * Long options of `git diff` / `log` / `show` that write a file, run an external diff or textconv
- * program, or read paths outside the repository. git accepts any unambiguous prefix of a long
- * option, so a word that abbreviates one of these (`--outp`, `--ext`) counts as well.
+ * program, read paths outside the repository, or open a man page / browser (`--help`, `--web`). git
+ * accepts any unambiguous prefix of a long option, so a word that abbreviates one of these
+ * (`--outp`, `--ext`) counts as well.
  */
-const GIT_UNSAFE_LONG_OPTIONS = ["output", "ext-diff", "no-index", "textconv"];
+const GIT_UNSAFE_LONG_OPTIONS = ["output", "ext-diff", "no-index", "textconv", "help", "web", "man", "info"];
 const isUnsafeGitOption = (w: string): boolean => {
   if (!w.startsWith("--")) return false;
   const name = w.slice(2).split("=")[0]!.toLowerCase();
   return name.startsWith("output") || (name !== "" && GIT_UNSAFE_LONG_OPTIONS.some((o) => o.startsWith(name)));
 };
+
+/** A device path other than /dev/null (`/dev/zero`, `../../dev/stdin`, `-f/dev/tty`), and `tail -f` / `-F` / `--follow` / `+5f`: they never end. */
+const DEVICE_PATH = /(^|[=:@.]|^-[A-Za-z0-9]+)\/+dev\/(?!null$)/i;
+const TAIL_FOLLOW = /^(-[^-]*|\+.*)f|^--f/i;
 
 /**
  * Whether the words of a simple command are a read: a READ_PROGRAMS program, or
@@ -75,6 +80,7 @@ const isUnsafeGitOption = (w: string): boolean => {
  */
 function isReadOnlyCommand(words: readonly string[]): boolean {
   const [program, ...args] = words;
+  if (args.some((w) => DEVICE_PATH.test(w)) || (program === "tail" && args.some((w) => TAIL_FOLLOW.test(w)))) return false;
   if (program !== "git") return program !== undefined && READ_PROGRAMS.has(program);
   if (args.length === 1 && args[0] === "--exec-path") return true;
   let i = 0;

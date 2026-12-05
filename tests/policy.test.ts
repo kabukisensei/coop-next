@@ -21,6 +21,7 @@ import {
   isSecretFile,
   ntfsBasePath,
   requiresLineageTarget,
+  simpleWords,
 } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv, WorkflowState } from "../packages/policy/src/types.ts";
 
@@ -1140,4 +1141,99 @@ test("file: URL words are judged as secret files by their decoded path, and the 
   assert.equal(decodeFileUrlPath("file:///repo/%2eenv#frag"), "/repo/.env");
   assert.equal(decodeFileUrlPath("file://localhost/C:/repo/a%20b.md"), "/C:/repo/a b.md");
   assert.equal(decodeFileUrlPath("file:///repo/%zz"), undefined);
+});
+
+test("git help/web/man/info, device paths and tail -f are not reads; the read property holds for more metacharacters (round 5 M5)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-m5-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope).effectiveCapability;
+    // A4: these start man, info or a browser.
+    for (const cmd of ["git status --help", "git log --web", "git diff --man", "git show --info", "git ls-files --he", "git rev-parse --HELP"]) {
+      assert.notEqual(cls(cmd), "read", cmd);
+    }
+    // A5: a device other than /dev/null, or a followed tail, never ends.
+    for (const cmd of [
+      "cat /dev/zero",
+      "head -c 5 /dev/urandom",
+      "cat //dev/zero",
+      "cat /./dev/zero",
+      "cat /tmp/../dev/zero",
+      "cat ../../../../../../dev/zero",
+      "grep -f/dev/stdin docs/readme.md",
+      "grep --file=/dev/tty docs/readme.md",
+      "cat /DEV/zero",
+      "git show HEAD:/dev/zero",
+      "tail -f docs/readme.md",
+      "tail -F docs/readme.md",
+      "tail -n5 -f docs/readme.md",
+      "tail -5f docs/readme.md",
+      "tail +5f docs/readme.md",
+      "tail --follow=name docs/readme.md",
+      "tail --foll docs/readme.md",
+    ]) {
+      assert.notEqual(cls(cmd), "read", cmd);
+    }
+    for (const cmd of ["cat /dev/null", "grep -rn TODO docs/dev/notes.md", "tail -n 5 docs/readme.md", "head -f docs/readme.md", "git log --oneline", "git diff --name-status"]) {
+      assert.equal(cls(cmd), "read", cmd);
+    }
+
+    // A6: the round-3 property with more metacharacters and git / device / follow / secret pieces, fixed seed.
+    const metas = ["$", "`", "\\", "!", "\n", ";", "&", "|", "<", ">", "(", ")", "{", "}", "#", "\t", "\r", "*", "~", "?", "[", "]", "\0", "\x0b", "\x0c", "\u00a0"];
+    const programs = new Set(["git", "cat", "echo", "grep", "head", "ls", "pwd", "tail", "wc", "which"]);
+    const gitReads = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files", "branch"]);
+    const unsafeGit = new Set(["--help", "--web", "--man", "--info", "--output=x", "--ext-diff", "--textconv", "--no-index", "--he"]);
+    const pieces = [
+      ...metas, "'", '"', " ", " ", " ", " ", " ",
+      "git", "git", "git", "status", "diff", "log", "push", "commit", "-C", ".", "..", "-c", "color.ui=never", "core.pager=x",
+      ...unsafeGit, "--oneline", "tail", "tail", "cat", "grep", "-f", "-F", "--follow", "-n5", "/dev/zero", "/dev/null",
+      ".env", "-Ff.env", "x",
+    ];
+    let seed = 0x5eed5;
+    const random = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    let reads = 0;
+    let gitReadCount = 0;
+    let tailReadCount = 0;
+    for (let n = 0; n < 20000; n++) {
+      // Half the commands start like a real read, so the read-side assertions run often.
+      const starts = ["git ", "git status ", "git -C . diff ", "git -c color.ui=never log ", "tail ", "cat ", "grep x "];
+      const parts: string[] = random() < 0.5 ? [starts[Math.floor(random() * starts.length)]!] : [];
+      const len = 1 + Math.floor(random() * 6);
+      for (let k = 0; k < len; k++) parts.push(pieces[Math.floor(random() * pieces.length)]!, random() < 0.7 ? " " : "");
+      const cmd = parts.join("");
+      if (cls(cmd) !== "read") continue;
+      reads++;
+      const at = JSON.stringify(cmd);
+      for (const m of metas) assert.ok(!cmd.includes(m), `read ${at} contains ${JSON.stringify(m)}`);
+      const words = simpleWords(cmd);
+      assert.ok(words, `read ${at} is a simple command`);
+      const [program, ...args] = words;
+      assert.ok(programs.has(program!), `read ${at} runs ${JSON.stringify(program)}`);
+      for (const w of words) {
+        // A secret as written or after short options (`-Ff.env`), and /dev/zero as written, after `..` or after short options.
+        const secret = isSecretFile(w) || [...w].some((_, k) => k >= 2 && /^-[A-Za-z0-9]*$/.test(w.slice(0, k)) && isSecretFile(w.slice(k)));
+        assert.ok(!/(^|^-[A-Za-z0-9]+|\.\.)\/dev\/zero/.test(w) && !secret, `read ${at} names ${JSON.stringify(w)}`);
+      }
+      if (program === "tail") {
+        tailReadCount++;
+        for (const w of args) assert.ok(!["-f", "-F", "--follow"].includes(w), `read ${at} follows`);
+      }
+      if (program === "git") {
+        gitReadCount++;
+        if (args.length === 1 && args[0] === "--exec-path") continue;
+        let i = 0;
+        while ((args[i] === "-C" && args[i + 1] === ".") || (args[i] === "-c" && args[i + 1]?.startsWith("color."))) i += 2;
+        assert.ok(gitReads.has(args[i]!), `read ${at} runs git ${JSON.stringify(args[i])}`);
+        for (const w of args.slice(i + 1)) assert.ok(!unsafeGit.has(w), `read ${at} passes ${w}`);
+      }
+    }
+    assert.ok(reads > 200 && gitReadCount > 20 && tailReadCount > 20, `the generator must produce reads too (reads ${reads}, git ${gitReadCount}, tail ${tailReadCount})`);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });
