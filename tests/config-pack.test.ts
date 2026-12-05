@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,8 +8,10 @@ import path from "node:path";
 import {
   ConfigSecurityError,
   loadProjectConfig,
+  MAX_PROJECT_FILE_BYTES,
   ProjectConfigError,
   resolveScope,
+  type ProjectConfig,
 } from "../packages/config/src/index.ts";
 import { DaemonHttpError, SessionHub } from "../packages/daemon/src/index.ts";
 
@@ -46,6 +49,58 @@ async function refused(tmp: string, repoRoot: string, pattern: RegExp, label: st
     label,
   );
 }
+
+const LEGIT_PACK = [
+  "# A client with three repositories, each a subfolder of the repository that holds .coop/.",
+  "schema_version: 1",
+  'client_id: "acme-data.v2"',
+  "repositories:",
+  "  - { name: warehouse, path: ./sql, role: tsql }",
+  "  - { name: model, path: pbi/model, role: tmdl }",
+  "  - { name: docs, path: ./docs, role: docs }",
+  "fabric:",
+  "  tenant_id: 00000000-0000-0000-0000-000000000000",
+  "  environments:",
+  "    dev: { workspace: Acme-Dev, tier: nonprod }",
+  "    prod: { workspace: Acme-Prod, tier: production }",
+  "tools:",
+  "  tabular_editor_cli: { executable_path: te, bpa_rules_path: ./docs/bpa.json }",
+  "  data_doc: { output_dir: ./docs/data-doc, require_lineage_before_plan: true }",
+  "mcp:",
+  "  fabric: { enabled: true }",
+  "guardrails:",
+  '  committable_doc_paths: ["docs/", "data-docs/", "*.md", "*.txt", "CHANGELOG.rst"]',
+  '  production_targets: ["Acme-Prod"]',
+  "",
+].join("\n");
+
+test("client pack: a legitimate multi-repository pack resolves, with only the fields the daemon reads", async () => {
+  await withTmp("coop-pack-ok-", async (tmp) => {
+    const repoRoot = await writePack(tmp, "acme", LEGIT_PACK);
+    await fs.mkdir(path.join(repoRoot, "sql"), { recursive: true });
+    const scope = await open(tmp, repoRoot);
+    assert.equal(scope.clientId, "acme-data.v2");
+    assert.equal(scope.paths.clientDir, path.join(tmp, "clients", "acme-data.v2"));
+    assert.deepEqual(scope.allowedWriteRoots, [
+      repoRoot,
+      path.join(repoRoot, "sql"),
+      path.join(repoRoot, "pbi", "model"),
+      path.join(repoRoot, "docs"),
+    ]);
+    assert.ok(scope.guardrails.committableDocPaths.includes("*.txt"));
+    assert.ok(scope.guardrails.committableDocPaths.includes("CHANGELOG.rst"));
+    assert.ok(scope.guardrails.productionTargets.includes("Acme-Prod"));
+
+    // Only validated fields come back: unknown keys (mcp, bpa_rules_path) are dropped, not copied.
+    const project = await loadProjectConfig(repoRoot);
+    assert.deepEqual(Object.keys(project).sort(), ["client_id", "fabric", "guardrails", "repositories", "schema_version", "tools"]);
+    assert.deepEqual(project.tools, { tabular_editor_cli: { executable_path: "te" }, data_doc: { output_dir: "./docs/data-doc", require_lineage_before_plan: true } });
+
+    // An absolute path inside the repository is fine too.
+    const abs = await writePack(tmp, "abs", `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ${JSON.stringify(path.join(tmp, "abs", "sub"))}, role: other }]\n`);
+    assert.deepEqual((await open(tmp, abs)).allowedWriteRoots, [abs, path.join(abs, "sub")]);
+  });
+});
 
 test("client pack: client_id must name one directory inside the client base (S4)", async () => {
   await withTmp("coop-pack-cid-", async (tmp) => {
@@ -128,5 +183,75 @@ test("client pack: committable_doc_paths can never make protected source or .coo
     const scope = await open(tmp, ok);
     assert.ok(scope.guardrails.committableDocPaths.includes("notes/README.rst"));
     assert.ok(!scope.guardrails.committableDocPaths.some((rule) => /sql|py$/i.test(rule)));
+  });
+});
+
+test("client pack: the file must be a regular file of at most 256 KiB", async (t) => {
+  await withTmp("coop-pack-file-", async (tmp) => {
+    const big = await writePack(tmp, "big", `schema_version: 1\nclient_id: acme\n# ${"x".repeat(MAX_PROJECT_FILE_BYTES)}\n`);
+    await refused(tmp, big, /larger than 262144 bytes/, "oversize");
+
+    const dir = path.join(tmp, "dir-pack");
+    await fs.mkdir(path.join(dir, ".coop", "project.yml"), { recursive: true });
+    await refused(tmp, dir, /not a regular file/, "directory");
+
+    await t.test("a symlink to a FIFO or to /dev/zero is refused at once", async (st) => {
+      if (process.platform === "win32") {
+        st.skip("POSIX only: Windows has no FIFOs or /dev/zero, and symlinks there need extra privilege");
+        return;
+      }
+      const fifo = path.join(tmp, "pipe");
+      execFileSync("mkfifo", [fifo]);
+      for (const [label, target] of [
+        ["fifo", fifo],
+        ["dev-zero", "/dev/zero"],
+      ] as const) {
+        const repoRoot = path.join(tmp, `special-${label}`);
+        await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
+        await fs.symlink(target, path.join(repoRoot, ".coop", "project.yml"));
+        let timer: NodeJS.Timeout | undefined;
+        const outcome = await Promise.race([
+          open(tmp, repoRoot).then(
+            () => "accepted",
+            (error: Error) => error.message,
+          ),
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve("hung"), 5_000);
+          }),
+        ]);
+        clearTimeout(timer);
+        assert.match(outcome, /not a regular file/, label);
+      }
+    });
+  });
+});
+
+test("client pack: YAML is parsed strictly: no merge keys, aliases, duplicate keys, or copied unknown fields", async () => {
+  await withTmp("coop-pack-yaml-", async (tmp) => {
+    // %YAML 1.1 would switch on `<<` merge keys: with an alias it is refused, inline it is an inert key.
+    const merged = await writePack(tmp, "merge-alias", "%YAML 1.1\n---\nbase: &b { client_id: merged-client }\nschema_version: 1\n<<: *b\n");
+    await refused(tmp, merged, /not valid YAML/, "merge through an alias");
+    const inline = await writePack(tmp, "merge-inline", "%YAML 1.1\n---\nschema_version: 1\n<<: { client_id: merged-client }\n");
+    await refused(tmp, inline, /client_id must be a non-empty string/, "inline merge is inert");
+    const overrides = await writePack(
+      tmp,
+      "merge-guardrails",
+      '%YAML 1.1\n---\nschema_version: 1\nclient_id: acme\n<<: { guardrails: { committable_doc_paths: ["*.sql"] } }\n',
+    );
+    const scope = await open(tmp, overrides);
+    assert.ok(!scope.guardrails.committableDocPaths.includes("*.sql"), "a merge key adds nothing");
+
+    const alias = await writePack(tmp, "alias", "schema_version: 1\nclient_id: &c acme\nother: *c\n");
+    await refused(tmp, alias, /not valid YAML/, "alias");
+    const dup = await writePack(tmp, "dup", "schema_version: 1\nclient_id: acme\nclient_id: other\n");
+    await refused(tmp, dup, /not valid YAML/, "duplicate key");
+
+    // `__proto__` and unknown keys are never copied into the config.
+    const proto = await writePack(tmp, "proto", "schema_version: 1\nclient_id: acme\n__proto__: { polluted: true }\nextra: { big: true }\n");
+    const project: ProjectConfig = await loadProjectConfig(proto);
+    assert.deepEqual(Object.keys(project).sort(), ["client_id", "repositories", "schema_version"]);
+    assert.equal(Object.getPrototypeOf(project), Object.prototype);
+    assert.equal((project as unknown as Record<string, unknown>).polluted, undefined);
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
   });
 });

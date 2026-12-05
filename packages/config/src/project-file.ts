@@ -1,8 +1,28 @@
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parseDocument, type DocumentOptions, type ParseOptions, type SchemaOptions, type ToJSOptions } from "yaml";
 import { isInside } from "./inside.ts";
-import type { ProjectConfig, RepoEntry } from "./types.ts";
+import type { FabricEnvironment, ProjectConfig, RepoEntry } from "./types.ts";
+
+/** Largest `.coop/project.yml` read. A real pack is a few KiB. */
+export const MAX_PROJECT_FILE_BYTES = 256 * 1024;
+
+/**
+ * YAML 1.2 core schema only: no `<<` merge keys (also not after a `%YAML 1.1` directive), no
+ * aliases, no tags that build Dates/Maps/Sets/binary, duplicate keys are an error, and nothing is
+ * logged. `logLevel: "silent"` would also hide errors from `parse()`, so the document's errors are
+ * checked explicitly.
+ */
+const YAML_OPTIONS: ParseOptions & DocumentOptions & SchemaOptions & ToJSOptions = {
+  schema: "core",
+  merge: false,
+  resolveKnownTags: false,
+  maxAliasCount: 0,
+  logLevel: "silent",
+  uniqueKeys: true,
+  strict: true,
+};
 
 /** Why a client pack could not be loaded: the file is absent, or it is not a valid pack. */
 export class ProjectConfigError extends Error {
@@ -26,20 +46,28 @@ function invalid(file: string, detail: string): ProjectConfigError {
   return new ProjectConfigError("invalid", `Invalid client pack ${file}: ${detail}`);
 }
 
-function optionalStringList(value: unknown, file: string, field: string): void {
-  if (value === undefined) return;
+function optionalStringList(value: unknown, file: string, field: string): string[] | undefined {
+  if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
     throw invalid(file, `${field} must be a list of strings`);
   }
+  return [...(value as string[])];
 }
 
-function optionalBoolean(value: unknown, file: string, field: string): void {
+function optionalBoolean(value: unknown, file: string, field: string): boolean | undefined {
   if (value !== undefined && typeof value !== "boolean") throw invalid(file, `${field} must be true or false`);
+  return value;
+}
+
+function optionalString(value: unknown, file: string, field: string): string | undefined {
+  if (value !== undefined && typeof value !== "string") throw invalid(file, `${field} must be a string`);
+  return value;
 }
 
 /**
- * Checks the fields `resolveScope()` reads. Keys it does not read (for example `mcp`) are left alone;
- * guardrail monotonicity and `client_id` characters are enforced by `resolveScope()` itself.
+ * Checks the fields `resolveScope()` reads and returns a new config holding only those fields:
+ * keys it does not read (for example `mcp`) are dropped, never copied. Guardrail monotonicity,
+ * `client_id` characters and repository containment are enforced by `resolveScope()` itself.
  */
 export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"): ProjectConfig {
   if (!isRecord(raw)) throw invalid(file, "the file must hold a mapping");
@@ -49,39 +77,109 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
   }
   const repos = raw.repositories ?? [];
   if (!Array.isArray(repos)) throw invalid(file, "repositories must be a list");
-  repos.forEach((repo, i) => {
+  const repositories: RepoEntry[] = repos.map((repo: unknown, i) => {
     if (!isRecord(repo) || typeof repo.name !== "string" || typeof repo.path !== "string") {
       throw invalid(file, `repositories[${i}] needs a name and a path`);
     }
     if (typeof repo.role !== "string" || !REPO_ROLES.has(repo.role as RepoEntry["role"])) {
       throw invalid(file, `repositories[${i}].role must be one of ${[...REPO_ROLES].join(", ")}`);
     }
+    return { name: repo.name, path: repo.path, role: repo.role as RepoEntry["role"] };
   });
+  const config: ProjectConfig = { schema_version: 1, client_id: raw.client_id, repositories };
+
   if (raw.fabric !== undefined) {
     if (!isRecord(raw.fabric)) throw invalid(file, "fabric must be a mapping");
-    if (raw.fabric.tenant_id !== undefined && typeof raw.fabric.tenant_id !== "string") {
-      throw invalid(file, "fabric.tenant_id must be a string");
-    }
+    const tenantId = optionalString(raw.fabric.tenant_id, file, "fabric.tenant_id");
     const envs = raw.fabric.environments;
+    let environments: Record<string, FabricEnvironment> | undefined;
     if (envs !== undefined) {
       if (!isRecord(envs)) throw invalid(file, "fabric.environments must be a mapping");
-      for (const [key, env] of Object.entries(envs)) {
-        if (!isRecord(env) || typeof env.workspace !== "string" || !TIERS.has(String(env.tier))) {
-          throw invalid(file, `fabric.environments.${key} needs a workspace and a tier (nonprod or production)`);
-        }
-      }
+      environments = Object.fromEntries(
+        Object.entries(envs).map(([key, env]) => {
+          if (!isRecord(env) || typeof env.workspace !== "string" || !TIERS.has(String(env.tier))) {
+            throw invalid(file, `fabric.environments.${key} needs a workspace and a tier (nonprod or production)`);
+          }
+          return [key, { workspace: env.workspace, tier: env.tier as FabricEnvironment["tier"] }];
+        }),
+      );
     }
+    config.fabric = {
+      ...(tenantId !== undefined ? { tenant_id: tenantId } : {}),
+      ...(environments !== undefined ? { environments } : {}),
+    };
   }
-  if (raw.tools !== undefined && !isRecord(raw.tools)) throw invalid(file, "tools must be a mapping");
+  if (raw.tools !== undefined) {
+    if (!isRecord(raw.tools)) throw invalid(file, "tools must be a mapping");
+    const tools: NonNullable<ProjectConfig["tools"]> = {};
+    const te = raw.tools.tabular_editor_cli;
+    if (te !== undefined) {
+      if (!isRecord(te)) throw invalid(file, "tools.tabular_editor_cli must be a mapping");
+      const exe = optionalString(te.executable_path, file, "tools.tabular_editor_cli.executable_path");
+      tools.tabular_editor_cli = exe !== undefined ? { executable_path: exe } : {};
+    }
+    const dd = raw.tools.data_doc;
+    if (dd !== undefined) {
+      if (!isRecord(dd)) throw invalid(file, "tools.data_doc must be a mapping");
+      const outputDir = optionalString(dd.output_dir, file, "tools.data_doc.output_dir");
+      const lineage = optionalBoolean(dd.require_lineage_before_plan, file, "tools.data_doc.require_lineage_before_plan");
+      tools.data_doc = {
+        ...(outputDir !== undefined ? { output_dir: outputDir } : {}),
+        ...(lineage !== undefined ? { require_lineage_before_plan: lineage } : {}),
+      };
+    }
+    config.tools = tools;
+  }
   if (raw.guardrails !== undefined) {
     const g = raw.guardrails;
     if (!isRecord(g)) throw invalid(file, "guardrails must be a mapping");
-    optionalStringList(g.committable_doc_paths, file, "guardrails.committable_doc_paths");
-    optionalStringList(g.production_targets, file, "guardrails.production_targets");
-    optionalBoolean(g.require_out_of_repo_backup, file, "guardrails.require_out_of_repo_backup");
-    optionalBoolean(g.block_source_commits, file, "guardrails.block_source_commits");
+    const committable = optionalStringList(g.committable_doc_paths, file, "guardrails.committable_doc_paths");
+    const prod = optionalStringList(g.production_targets, file, "guardrails.production_targets");
+    const backup = optionalBoolean(g.require_out_of_repo_backup, file, "guardrails.require_out_of_repo_backup");
+    const block = optionalBoolean(g.block_source_commits, file, "guardrails.block_source_commits");
+    config.guardrails = {
+      ...(committable !== undefined ? { committable_doc_paths: committable } : {}),
+      ...(prod !== undefined ? { production_targets: prod } : {}),
+      ...(backup !== undefined ? { require_out_of_repo_backup: backup } : {}),
+      ...(block !== undefined ? { block_source_commits: block } : {}),
+    };
   }
-  return { ...(raw as unknown as ProjectConfig), repositories: repos as RepoEntry[] };
+  return config;
+}
+
+/** Reads at most `MAX_PROJECT_FILE_BYTES` of a regular file; anything else (FIFO, device, directory, larger file) is refused. */
+async function readPackFile(file: string): Promise<string> {
+  let stat;
+  try {
+    stat = await fs.stat(file);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new ProjectConfigError("missing", `No client pack: ${file} does not exist.`);
+    }
+    throw new ProjectConfigError("invalid", `Cannot read client pack ${file}: ${(error as Error).message}`);
+  }
+  // A FIFO or device would block or never end: only a regular file is opened at all.
+  if (!stat.isFile()) throw invalid(file, "it is not a regular file");
+  if (stat.size > MAX_PROJECT_FILE_BYTES) throw invalid(file, `it is larger than ${MAX_PROJECT_FILE_BYTES} bytes`);
+  // O_NONBLOCK (POSIX): if the path was swapped for a FIFO after the stat, opening it does not wait for a writer.
+  const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)).catch((error: Error) => {
+    throw new ProjectConfigError("invalid", `Cannot read client pack ${file}: ${error.message}`);
+  });
+  try {
+    if (!(await handle.stat()).isFile()) throw invalid(file, "it is not a regular file");
+    const buf = Buffer.alloc(MAX_PROJECT_FILE_BYTES + 1);
+    let total = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buf, total, buf.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_PROJECT_FILE_BYTES) throw invalid(file, `it is larger than ${MAX_PROJECT_FILE_BYTES} bytes`);
+    }
+    return buf.subarray(0, total).toString("utf8");
+  } finally {
+    await handle.close();
+  }
 }
 
 /** The real path of `p`, or of its nearest existing ancestor with the missing rest appended. A dangling link is refused. */
@@ -110,19 +208,12 @@ async function realPathOfNearest(p: string): Promise<string> {
 /** Reads and validates `<repoRoot>/.coop/project.yml`. */
 export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig> {
   const file = path.join(repoRoot, ".coop", "project.yml");
-  let text: string;
-  try {
-    text = await fs.readFile(file, "utf8");
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      throw new ProjectConfigError("missing", `No client pack: ${file} does not exist.`);
-    }
-    throw new ProjectConfigError("invalid", `Cannot read client pack ${file}: ${(error as Error).message}`);
-  }
+  const text = await readPackFile(file);
   let raw: unknown;
   try {
-    raw = parseYaml(text);
+    const doc = parseDocument(text, YAML_OPTIONS);
+    if (doc.errors.length > 0) throw doc.errors[0]!;
+    raw = doc.toJS(YAML_OPTIONS);
   } catch (error) {
     throw invalid(file, `not valid YAML (${(error as Error).message.split("\n")[0]})`);
   }
