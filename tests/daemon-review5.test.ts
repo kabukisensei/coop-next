@@ -849,3 +849,94 @@ test("sqlsc deploy: a workspace the pack marks nonprod, neutral in name, paired 
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Review 5 minors that are one-liners: listen errors, the bound loopback Host, a throwing sign-in
+// lookup, and control characters in pack values echoed in a message
+// ---------------------------------------------------------------------------------------------
+
+test("daemon server: a listen error rejects start() instead of escaping as an unhandled error; a 127.0.0.x bind answers the URL it returns (review 5 minor)", async (t) => {
+  const hub = new SessionHub();
+  const first = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { port } = await first.start();
+  try {
+    const second = new CoopDaemonServer({ hub, bearerToken: TOKEN, port });
+    await assert.rejects(second.start(), /EADDRINUSE/);
+  } finally {
+    await first.stop();
+  }
+
+  const other = new CoopDaemonServer({ hub, bearerToken: TOKEN, host: "127.0.0.2" });
+  const started = await other.start().catch((error: NodeJS.ErrnoException) => error);
+  if (started instanceof Error) {
+    // macOS configures only 127.0.0.1 on its loopback interface by default.
+    assert.equal(started.code, "EADDRNOTAVAIL", String(started));
+    t.diagnostic("127.0.0.2 is not configured on this machine; the bound-Host part was not exercised");
+    return;
+  }
+  try {
+    const res = await fetch(`${started.url}/v1/health`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(res.status, 200, `the URL start() returned is answered: ${started.url}`);
+  } finally {
+    await other.stop();
+  }
+});
+
+test("daemon turns: a sign-in lookup that throws before returning a promise still ends the turn, with no unhandled rejection (review 5 minor)", async () => {
+  const fx = await makeFixture("coop-r5-signinthrow-");
+  const seen: unknown[] = [];
+  const onRejection = (reason: unknown) => seen.push(reason);
+  process.on("unhandledRejection", onRejection);
+  const d = await startDaemon(fx, {
+    modelFactory: () => ({
+      models: fx.models,
+      model: fx.model,
+      signInProblem: () => {
+        throw new Error("credential lookup failed synchronously");
+      },
+    }),
+  });
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText(""), { stopReason: "error", errorMessage: "Bad request: unsupported parameter" })]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "e1", text: "Hello" })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "model_error");
+    assert.equal(ended.message, undefined, "no sign-in message could be found");
+    assert.equal((await snapshotOf(d, sessionId)).busy, false);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    assert.deepEqual(seen.map(String), [], "no unhandled rejection");
+    stream.close();
+  } finally {
+    process.off("unhandledRejection", onRejection);
+    await cleanup(d, fx);
+  }
+});
+
+// Built from a string so the source holds no raw separator characters.
+const CONTROL_CHARACTERS = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]");
+
+test("client pack: DEL, C1 controls and line separators in an echoed pack value are escaped (review 5 minor)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r5-del-"));
+  try {
+    const raw = "x\u007fy\u0085z\u2028w";
+    const cases: [string, string][] = [
+      ["committable rule", `schema_version: 1\nclient_id: acme\nrepositories: []\nguardrails:\n  committable_doc_paths: [${JSON.stringify(raw + "/")}]\n`],
+      ["repository path", `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ${JSON.stringify("../" + raw)}, role: other }]\n`],
+    ];
+    const hub = new SessionHub({ clientBaseDir: path.join(tmp, "clients"), machineDir: path.join(tmp, "machine") });
+    for (const [label, pack] of cases) {
+      const repoRoot = await makeCheckout(path.join(tmp, label.replace(/\W+/g, "-")), pack);
+      await assert.rejects(hub.openSession({ repoRoot }), (error: { status?: number; message: string }) => {
+        assert.equal(error.status, 422, `${label}: ${error.message}`);
+        assert.ok(!CONTROL_CHARACTERS.test(error.message), `${label}: ${JSON.stringify(error.message)}`);
+        assert.match(error.message, /x\\u007fy\\u0085z\\u2028w/, label);
+        return true;
+      });
+    }
+    await hub.close();
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

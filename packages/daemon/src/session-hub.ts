@@ -645,7 +645,11 @@ export class SessionHub {
           await Promise.allSettled([...turn.notes].map((withdraw) => withdraw()));
         }
         if (outcome.reason === "model_error" && s.signInProblem && turn.message === undefined) {
-          turn.message = await s.signInProblem().catch(() => undefined);
+          // A host callback that throws before returning its promise is caught too: the turn must end.
+          const signInProblem = s.signInProblem;
+          turn.message = await Promise.resolve()
+            .then(() => signInProblem())
+            .catch(() => undefined);
         }
         await s.follower?.flush(); // every stored message is out before the turn ends
         turn.inflight -= 1;

@@ -126,7 +126,7 @@ export class CoopDaemonServer {
 
     this.server = http.createServer(async (req, res) => {
       try {
-        if (!LOOPBACK_HOST.test(req.headers.host ?? "")) {
+        if (!LOOPBACK_HOST.test(req.headers.host ?? "") && !this.boundHost(req.headers.host)) {
           return sendJson(res, 421, { error: "Misdirected request: this daemon answers loopback hosts only." });
         }
         if (!sameSecret(req.headers.authorization ?? "", expectedAuth)) {
@@ -255,9 +255,27 @@ export class CoopDaemonServer {
     });
   }
 
+  /**
+   * Whether a Host header names the loopback address this server is bound to (127.0.0.2, say), so the
+   * URL `start()` returns is one the server answers. Only for a loopback bind.
+   */
+  private boundHost(header: string | undefined): boolean {
+    if (header === undefined || !isLoopbackBind(this.host) || /^localhost$/i.test(this.host)) return false;
+    const bound = this.host.includes(":") ? `[${this.host.replace(/^\[|\]$/g, "")}]` : this.host;
+    const port = (this.server.address() as AddressInfo | null)?.port;
+    return header.toLowerCase() === bound.toLowerCase() || header.toLowerCase() === `${bound}:${port}`.toLowerCase();
+  }
+
   async start(): Promise<{ url: string; port: number }> {
-    await new Promise<void>((resolve) => {
-      this.server.listen(this.port, this.host, () => resolve());
+    await new Promise<void>((resolve, reject) => {
+      // A listen error (port in use, an address the machine does not have) rejects instead of being
+      // thrown as an unhandled 'error' event.
+      const onError = (error: Error) => reject(error);
+      this.server.once("error", onError);
+      this.server.listen(this.port, this.host, () => {
+        this.server.off("error", onError);
+        resolve();
+      });
     });
     const addr = this.server.address() as AddressInfo;
     const host = this.host.includes(":") ? `[${this.host}]` : this.host; // an IPv6 address is bracketed in a URL

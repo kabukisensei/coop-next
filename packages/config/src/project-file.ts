@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseDocument, type DocumentOptions, type ParseOptions, type SchemaOptions, type ToJSOptions } from "yaml";
 import { isInside } from "./inside.ts";
+import { shownValue } from "./shown.ts";
 import type { FabricEnvironment, ProjectConfig, RepoEntry } from "./types.ts";
 
 /** Largest `.coop/project.yml` read. A real pack is a few KiB. */
@@ -50,10 +51,8 @@ function invalid(file: string, detail: string): ProjectConfigError {
   return new ProjectConfigError("invalid", `Invalid client pack ${file}: ${detail}`);
 }
 
-/** A pack value echoed in a message: JSON-quoted (control characters escaped) and cut to 80 characters. */
-function shown(value: string): string {
-  return JSON.stringify(value).slice(0, 80);
-}
+/** A pack value echoed in a message: quoted, every control character escaped, cut to 80 characters. */
+const shown = shownValue;
 
 /** A mapping key as a field name: `.key` when it is a plain name, else a bounded quoted form. */
 function fieldKey(key: string): string {

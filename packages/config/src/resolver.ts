@@ -1,6 +1,7 @@
 import path from "node:path";
 import os from "node:os";
 import { isInside } from "./inside.ts";
+import { shownValue } from "./shown.ts";
 import type {
   GuardrailConfig,
   ProjectConfig,
@@ -137,7 +138,7 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     const resolved = path.resolve(repoRoot, repo.path);
     if (resolved === path.parse(resolved).root || !isInside(repoRoot, resolved)) {
       throw new ConfigSecurityError(
-        `repositories[${i}].path ${JSON.stringify(repo.path).slice(0, 80)} must be inside the repository that holds .coop/.`,
+        `repositories[${i}].path ${shownValue(repo.path)} must be inside the repository that holds .coop/.`,
       );
     }
     return { ...repo, path: resolved };
@@ -177,7 +178,7 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
       // The rule is the repo's text: quoted and escaped, and cut to 80 characters, so a huge rule or
       // one holding control characters cannot fill or garble the message a client shows.
       throw new ConfigSecurityError(
-        `guardrails.committable_doc_paths ${JSON.stringify(rule).slice(0, 80)} ${problem}; a repo pack may never make source or .coop/ committable.`,
+        `guardrails.committable_doc_paths ${shownValue(rule)} ${problem}; a repo pack may never make source or .coop/ committable.`,
       );
     }
   }
