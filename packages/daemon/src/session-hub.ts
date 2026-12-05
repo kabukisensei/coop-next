@@ -420,6 +420,28 @@ export class SessionHub {
     return { executed: false };
   }
 
+  /**
+   * Aborts the session's turn through pi-durable's abort: the running work stops, approvals that
+   * waited for a person are withdrawn, and `turn_ended` (reason `aborted`) follows. Idempotent: with
+   * no turn running it changes nothing and reports `aborted: false`.
+   */
+  async abortTurn(sessionId: string): Promise<{ ok: true; aborted: boolean }> {
+    const s = this.requireSession(sessionId);
+    if (!s.coop) throw new DaemonHttpError(409, "This session has no durable harness; there is no turn to abort.");
+    const turn = s.turn;
+    if (turn) turn.aborted = true;
+    for (const approvalId of [...s.pendingApprovals.keys()]) {
+      s.pendingApprovals.delete(approvalId);
+      s.approvalScopes.delete(approvalId);
+      this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
+    }
+    await s.coop.abort();
+    if (!turn) return { ok: true, aborted: false };
+    await Promise.allSettled([...turn.settling]);
+    this.maybeEndTurn(s, turn);
+    return { ok: true, aborted: true };
+  }
+
   /** The policy hook held a model call for a person: show it as a pending approval. */
   private onPolicyBlock(sessionId: string, block: CoopPolicyBlock): void {
     const s = this.sessions.get(sessionId);

@@ -570,3 +570,70 @@ test("daemon approvals: a typedPermit, or approving a production permit, is 403 
     await cleanup(d, fx);
   }
 });
+
+test("daemon abort: aborting mid-turn ends the turn at once and frees the session for the next turn", async () => {
+  const fx = await makeFixture("coop-dt-abort-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const turnEnds = () => opsOf(stream, "turn_ended");
+
+    // A long answer (~20 s at the faux stream rate), aborted after its first partial.
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Lorem ipsum dolor sit amet. ".repeat(150)))]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "long", text: "Write a lot" });
+    const partial = await waitFor("a partial", () => opsOf(stream, "assistant_text")[0]);
+    const startedAt = Date.now();
+    const aborted = await call(d, "POST", `/v1/sessions/${sessionId}/abort`);
+    assert.equal(aborted.status, 200);
+    assert.equal(aborted.json.aborted, true);
+    const ended = await waitFor("turn_ended", () => turnEnds()[0]);
+    assert.equal(ended.reason, "aborted");
+    assert.ok(Date.now() - startedAt < 5_000, "abort must not wait for the answer to finish");
+    const afterAbort = await snapshotOf(d, sessionId);
+    assert.equal(afterAbort.busy, false);
+    const cut = afterAbort.messages.find((m) => m.id === partial.messageId);
+    assert.ok(!cut || cut.text.length < 150 * 28, "the answer was cut off");
+
+    // Idempotent: a second abort changes nothing.
+    const framesBefore = stream.frames.length;
+    const again = await call(d, "POST", `/v1/sessions/${sessionId}/abort`);
+    assert.equal(again.status, 200);
+    assert.equal(again.json.aborted, false);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(stream.frames.length, framesBefore);
+
+    // The session takes the next turn.
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Short answer."))]);
+    const next = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "next", text: "Short please" });
+    assert.equal(next.status, 200);
+    await waitFor("the next turn to end", () => turnEnds()[1]);
+    assert.equal(turnEnds()[1]!.reason, "answered");
+    assert.equal((await snapshotOf(d, sessionId)).messages.at(-1)!.text, "Short answer.");
+
+    // Aborting a turn that waits for an approval withdraws the approval and ends the turn.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "Z=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "gated", text: "Write .env" });
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    await waitFor("the waiting answer", () =>
+      opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."),
+    );
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/abort`)).json.aborted, true);
+    await waitFor("the gated turn to end", () => turnEnds()[2]);
+    assert.equal(turnEnds()[2]!.reason, "aborted");
+    assert.deepEqual(
+      opsOf(stream, "approval_resolved").map((r) => [r.approvalId, r.approved]),
+      [[ask.approvalId, false]],
+    );
+    const last = await snapshotOf(d, sessionId);
+    assert.deepEqual(last.pendingApprovals, []);
+    assert.equal(last.busy, false);
+    assert.equal(await readOrNull(path.join(fx.repoRoot, ".env")), null);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

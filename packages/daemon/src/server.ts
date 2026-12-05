@@ -95,6 +95,11 @@ export class CoopDaemonServer {
           return sendJson(res, 200, result);
         }
 
+        const abortMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/abort$/);
+        if (req.method === "POST" && abortMatch) {
+          return sendJson(res, 200, await opts.hub.abortTurn(decodeURIComponent(abortMatch[1]!)));
+        }
+
         const apprMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/approvals\/([^/]+)$/);
         if (req.method === "POST" && apprMatch) {
           const sessionId = decodeURIComponent(apprMatch[1]!);

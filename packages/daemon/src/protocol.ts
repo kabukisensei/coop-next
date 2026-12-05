@@ -42,7 +42,9 @@ export interface SessionSnapshot {
  * - `assistant_text`: the answer being written. `text` is the whole text so far (replace, do not
  *   append); `messageId` is stable and equals the `message_added` message that completes it. The last
  *   frame of an answer has `final: true` and is followed by its `message_added`. An answer cut off
- *   (abort, error) may end without a `final` frame.
+ *   by an abort is stored as far as it got, so it also ends with a `final` frame holding that partial
+ *   text (then `turn_ended` with reason `aborted`); a run that fails before storing anything sends no
+ *   `final` frame.
  * - `tool_status`: a tool call's progress: `running`, then `done` or `error` with a one-line `summary`
  *   (a call blocked by the policy is an `error` whose summary carries the policy decision).
  * - `turn_ended`: the turn started by `POST .../turns` is over (`reason`: `answered`, `aborted`, or why
