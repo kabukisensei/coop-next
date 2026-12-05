@@ -284,3 +284,34 @@ test("daemon server: bound to ::1, start() returns a usable bracketed URL (M5)",
     await server.stop();
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Review 4 minors: loopback bind, URL parsed after auth
+// ---------------------------------------------------------------------------------------------
+
+test("daemon server: binds to loopback only unless the host explicitly allows another address (review 4 minor)", async () => {
+  const hub = new SessionHub();
+  for (const host of ["0.0.0.0", "::", "192.168.1.10", "10.0.0.1", "example.org", ""]) {
+    assert.throws(() => new CoopDaemonServer({ hub, bearerToken: TOKEN, host }), /loopback address only/, JSON.stringify(host));
+  }
+  for (const host of ["127.0.0.1", "127.0.0.2", "localhost", "::1"]) {
+    assert.doesNotThrow(() => new CoopDaemonServer({ hub, bearerToken: TOKEN, host }), host);
+  }
+  // An explicit opt-in still constructs (it is not started here).
+  assert.doesNotThrow(() => new CoopDaemonServer({ hub, bearerToken: TOKEN, host: "0.0.0.0", allowNonLoopbackBind: true }));
+});
+
+test("daemon server: the request target is parsed only after the Host and bearer checks; a malformed one is 400, not 500 (review 4 minor)", async () => {
+  const hub = new SessionHub();
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { port } = await server.start();
+  try {
+    assert.equal((await rawRequest(port, { path: "//[" })).status, 401, "no token: refused before the target is parsed");
+    assert.equal((await rawRequest(port, { path: "//[", host: "evil.example", token: TOKEN })).status, 421);
+    const bad = await rawRequest(port, { path: "//[", token: TOKEN });
+    assert.equal(bad.status, 400, bad.body);
+    assert.match(bad.body, /Malformed request target/);
+  } finally {
+    await server.stop();
+  }
+});

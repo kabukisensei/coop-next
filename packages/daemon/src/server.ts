@@ -21,6 +21,11 @@ export interface DaemonServerOptions {
    * client reconnects and starts again from a fresh snapshot. Default `DEFAULT_MAX_STREAM_BUFFER_BYTES`.
    */
   maxStreamBufferBytes?: number;
+  /**
+   * Allow `host` to be an address other than loopback. Off by default: the daemon trusts the bearer
+   * token alone, so a LAN or wildcard listener is refused unless the host asks for it explicitly.
+   */
+  allowNonLoopbackBind?: boolean;
 }
 
 /** Default cap on a request body: far above any turn, approval or session request. */
@@ -28,6 +33,11 @@ export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 
 /** Default cap on what an SSE stream buffers for a client that does not read. */
 export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+
+/** Whether `host` is a loopback bind address: 127.0.0.0/8, ::1 or localhost. */
+function isLoopbackBind(host: string): boolean {
+  return /^(?:localhost|::1|\[::1\]|127(?:\.\d{1,3}){3}|::ffff:127(?:\.\d{1,3}){3})$/i.test(host);
+}
 
 /** Host headers a loopback daemon answers: anything else is a rebound DNS name (421). */
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
@@ -96,6 +106,9 @@ export class CoopDaemonServer {
       throw new Error("CoopDaemonServer needs a non-empty bearerToken.");
     }
     this.host = opts.host ?? "127.0.0.1";
+    if (!isLoopbackBind(this.host) && opts.allowNonLoopbackBind !== true) {
+      throw new Error("CoopDaemonServer binds to a loopback address only (127.0.0.1, ::1 or localhost); set allowNonLoopbackBind to bind elsewhere.");
+    }
     this.port = opts.port ?? 0;
     const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     const maxStreamBuffer = opts.maxStreamBufferBytes ?? DEFAULT_MAX_STREAM_BUFFER_BYTES;
@@ -103,13 +116,19 @@ export class CoopDaemonServer {
 
     this.server = http.createServer(async (req, res) => {
       try {
-        // Only the path is used; a fixed base keeps an IPv6 bind address from breaking URL parsing.
-        const url = new URL(req.url ?? "/", "http://localhost");
         if (!LOOPBACK_HOST.test(req.headers.host ?? "")) {
           return sendJson(res, 421, { error: "Misdirected request: this daemon answers loopback hosts only." });
         }
         if (!sameSecret(req.headers.authorization ?? "", expectedAuth)) {
           return sendJson(res, 401, { error: "Unauthorized" });
+        }
+        // Parsed only after the Host and bearer checks. Only the path is used; a fixed base keeps an
+        // IPv6 bind address from breaking URL parsing.
+        let url: URL;
+        try {
+          url = new URL(req.url ?? "/", "http://localhost");
+        } catch {
+          return sendJson(res, 400, { error: "Malformed request target." });
         }
 
         if (req.method === "GET" && url.pathname === "/v1/health") {
