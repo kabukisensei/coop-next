@@ -150,6 +150,13 @@ The Slice 1 kernel and `GuardedEnv` stop a model that follows its tools. They ar
 - **Windows and macOS CI were unverified at the time of writing.** Win32 path logic is unit-tested with `path.win32` on Linux; symlink tests skip visibly where the OS refuses links.
 - **The read allowlist will widen.** It is deliberately short (`cat`, `echo`, `grep`, `head`, `ls`, `pwd`, `tail`, `wc`, `which`, and a few `git` reads). We expect to add programs as we learn which read-only commands people actually run, each only after checking that no option of it runs a program, writes a file, or reaches the network.
 
+### 4.5 Before wiring a real probe
+
+The daemon has no real kernel probe yet: `SessionHubOptions.probes` defaults to none, so a `git commit` is refused fail-closed. Two rules apply before a host passes a real one, such as a `getStagedFiles()` that runs `git`:
+
+- **Probes are per session.** The option takes the form `(session: { sessionId, scope, cwd }) => Probes`, not one shared `Probes` object. `getStagedFiles()` takes no session or directory, so a probe closed over one repository would judge a commit in another session's repository by the wrong staged list.
+- **Every probe call has a timeout.** The policy check awaits the probe, and an abort takes the session lock and then waits for the running policy check. A probe that hangs therefore holds the abort, and with it the session lock, for good. On timeout a probe answers "unknown" (for `getStagedFiles()`, `null`), which the kernel already refuses fail-closed.
+
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 
 ### 5.1 Tool Inventory & Safety Mapping
