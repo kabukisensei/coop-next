@@ -120,6 +120,34 @@ const NO_IN_PROCESS_ENV: ExecutionEnv = {
   exec: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
 };
 
+function repoConflict(sessionId: string): DaemonHttpError {
+  return new DaemonHttpError(409, `Session ${sessionId} belongs to another repository.`);
+}
+
+/** The canonical repository a stored session was created for, or undefined when no binding was stored. */
+async function readRepoBinding(file: string): Promise<string | undefined> {
+  const text = await fs.readFile(file, "utf8").catch(() => undefined);
+  if (text === undefined) return undefined;
+  try {
+    const value = (JSON.parse(text) as { repoKey?: unknown }).repoKey;
+    return typeof value === "string" && value !== "" ? value : undefined;
+  } catch {
+    return undefined; // unreadable: the stored root working directory decides instead
+  }
+}
+
+/** Stores the session's canonical repository next to its SQLite file (write, then rename: never half written). */
+async function writeRepoBinding(file: string, repoKey: string): Promise<void> {
+  const tmp = `${file}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify({ repoKey }), "utf8");
+  try {
+    await fs.rename(tmp, file);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 interface ManagedSession {
   runtime: CoopSessionRuntime;
   /** Set for sessions the daemon opened on a durable harness (`openSession`). */
@@ -266,11 +294,18 @@ export class SessionHub {
     }
     // One SQLite file per session under the client directory: a session is its root conversation.
     const sqlitePath = path.join(scope.paths.clientDir, "sessions", `${key}.sqlite`);
+    const bindingPath = path.join(scope.paths.clientDir, "sessions", `${key}.repo.json`);
     const resumed = await fs.stat(sqlitePath).then(
       () => true,
       () => false,
     );
     await fs.mkdir(path.dirname(sqlitePath), { recursive: true });
+    // A stored session belongs to the repository that created it. Two checkouts of one client share
+    // the client directory, so the same (client_id, sessionId) from another repository is refused
+    // before anything of the stored session is read or run.
+    const bound = resumed ? await readRepoBinding(bindingPath) : undefined;
+    if (bound !== undefined && bound !== repoKey) throw repoConflict(sessionId);
+    if (!resumed) await writeRepoBinding(bindingPath, repoKey);
     const { models, model } = await this.modelFactory({ sessionId, scope });
 
     const runtime = new CoopSessionRuntime({
@@ -290,6 +325,14 @@ export class SessionHub {
     });
     const managed = this.newManagedSession(runtime);
     try {
+      if (resumed && bound === undefined) {
+        // Stored before the binding file existed (or it was lost): the root conversation's stored
+        // working directory is the session's repository. Checked before the transcript is read.
+        // No root conversation yet: nothing was stored, so there is nothing to protect.
+        const storedCwd = await coop.rootCwd();
+        if (storedCwd !== undefined && (await this.repoKey(storedCwd)) !== repoKey) throw repoConflict(sessionId);
+        await writeRepoBinding(bindingPath, repoKey);
+      }
       managed.coop = coop;
       managed.repoRoot = repoRoot;
       managed.repoKey = repoKey;

@@ -725,6 +725,11 @@ export interface CoopHarness {
   /** The guarded environment the Harness gives tools for `cwd` (default: the root cwd). */
   env(cwd?: string): DurableExecutionEnv;
   root(): Promise<Conversation>;
+  /**
+   * The working directory stored with the root conversation, or undefined when storage holds no root
+   * yet. Reads only: unlike `root()` it never creates the root, and it reads no entries.
+   */
+  rootCwd(): Promise<string | undefined>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
   /**
@@ -970,6 +975,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     context,
     env: (cwd) => envFor(cwd),
     root,
+    async rootCwd() {
+      const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
+      return conversation ? (await conversation.agent(context)).cwd : undefined;
+    },
     async prompt(text, options) {
       const conversation = await root();
       const submission = await conversation.submit(
