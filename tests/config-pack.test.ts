@@ -490,3 +490,48 @@ test("client pack: a refused rule is quoted, escaped and cut to 80 characters in
     await hub.close();
   });
 });
+
+test("client pack: an environment tier must be the string nonprod or production; a sequence or mapping holding production is 422, never a silent loss of the production mark (finding 8)", async () => {
+  await withTmp("coop-pack-tier-", async (tmp) => {
+    const pack = (tier: string) =>
+      `schema_version: 1\nclient_id: acme\nrepositories: []\nfabric:\n  environments:\n    live:\n      workspace: Acme-Live\n      tier: ${tier}\n`;
+    for (const [label, tier] of [
+      ["one-element flow sequence", "[production]"],
+      ["block sequence", "\n        - production"],
+      ["mapping", "{ production: true }"],
+      ["two-element sequence", "[nonprod, production]"],
+      ["number", "1"],
+      ["null", "null"],
+      ["boolean", "true"],
+      ["empty string", '""'],
+      ["other word", "staging"],
+    ] as const) {
+      const repoRoot = await writePack(tmp, `tier-${label.replace(/\W+/g, "-")}`, pack(tier));
+      await refused(tmp, repoRoot, /fabric\.environments\.live needs a workspace and a tier \(nonprod or production\)/, label);
+    }
+
+    // The string forms still work, and production marks both the key and the workspace.
+    const prodRoot = await writePack(tmp, "tier-production", pack("production"));
+    assert.deepEqual([...(await open(tmp, prodRoot)).guardrails.productionTargets].sort(), ["Acme-Live", "live"]);
+    const quotedRoot = await writePack(tmp, "tier-quoted", pack('"production"'));
+    assert.deepEqual([...(await open(tmp, quotedRoot)).guardrails.productionTargets].sort(), ["Acme-Live", "live"]);
+    const nonprodRoot = await writePack(tmp, "tier-nonprod", pack("nonprod"));
+    assert.deepEqual((await open(tmp, nonprodRoot)).guardrails.productionTargets, []);
+
+    // Through the daemon: 422 before any model is chosen.
+    const hub = new SessionHub({
+      clientBaseDir: path.join(tmp, "clients"),
+      machineDir: path.join(tmp, "machine"),
+      modelFactory: () => {
+        throw new Error("the pack must be refused before any model is chosen");
+      },
+    });
+    const seqRoot = await writePack(tmp, "tier-daemon", pack("[production]"));
+    await assert.rejects(hub.openSession({ repoRoot: seqRoot }), (error: unknown) => {
+      assert.ok(error instanceof DaemonHttpError && error.status === 422, String(error));
+      assert.match(error.message, /tier \(nonprod or production\)/);
+      return true;
+    });
+    await hub.close();
+  });
+});

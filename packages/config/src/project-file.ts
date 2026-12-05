@@ -98,7 +98,9 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
       if (!isRecord(envs)) throw invalid(file, "fabric.environments must be a mapping");
       environments = Object.fromEntries(
         Object.entries(envs).map(([key, env]) => {
-          if (!isRecord(env) || typeof env.workspace !== "string" || !TIERS.has(String(env.tier))) {
+          // A string, then the enum: `String(["production"])` is "production", but the resolver compares
+          // the stored value strictly, so a one-element sequence would silently lose the production mark.
+          if (!isRecord(env) || typeof env.workspace !== "string" || typeof env.tier !== "string" || !TIERS.has(env.tier)) {
             throw invalid(file, `fabric.environments.${key} needs a workspace and a tier (nonprod or production)`);
           }
           return [key, { workspace: env.workspace, tier: env.tier as FabricEnvironment["tier"] }];
