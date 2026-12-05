@@ -16,6 +16,7 @@ import {
 
 import {
   CoopDaemonServer,
+  DEFAULT_MAX_BODY_BYTES,
   SessionHub,
   type SessionSnapshot,
   type StreamFrame,
@@ -67,13 +68,13 @@ async function makeFixture(prefix: string): Promise<Fixture> {
   return { tmp, repoRoot, clientBaseDir: path.join(tmp, "clients"), faux, models, model: { provider: m.provider, modelId: m.id } };
 }
 
-async function startDaemon(fx: Fixture): Promise<Daemon> {
+async function startDaemon(fx: Fixture, extra: { maxBodyBytes?: number } = {}): Promise<Daemon> {
   const hub = new SessionHub({
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
   });
-  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, ...extra });
   const { url } = await server.start();
   return {
     hub,
@@ -687,6 +688,30 @@ test("daemon restart: a new daemon over the same SQLite file resumes the session
       ["assistant", "Still here."],
     ]);
     again.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon limits: request bodies over the cap are 413 and run nothing; the default cap is 1 MiB", async () => {
+  const fx = await makeFixture("coop-dt-cap-");
+  const d = await startDaemon(fx, { maxBodyBytes: 2048 });
+  try {
+    assert.equal(DEFAULT_MAX_BODY_BYTES, 1024 * 1024);
+    const big = await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot, pad: "x".repeat(4096) });
+    assert.equal(big.status, 413);
+    assert.match(big.json.error, /larger than 2048 bytes/);
+
+    const { sessionId } = await createSession(d, fx);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("never"))]);
+    const bigTurn = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "big", text: "y".repeat(4096) });
+    assert.equal(bigTurn.status, 413);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(fx.faux.state.callCount, 0);
+    assert.deepEqual((await snapshotOf(d, sessionId)).messages, []);
+    // The same requestId with a body under the cap is a new turn, not a duplicate.
+    const small = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "big", text: "small" });
+    assert.equal(small.json.duplicate, false);
   } finally {
     await cleanup(d, fx);
   }

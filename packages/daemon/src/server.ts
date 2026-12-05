@@ -13,13 +13,29 @@ export interface DaemonServerOptions {
   bearerToken: string;
   host?: string;
   port?: number;
+  /** Largest request body accepted; larger ones are answered 413. Default `DEFAULT_MAX_BODY_BYTES`. */
+  maxBodyBytes?: number;
 }
 
-async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+/** Default cap on a request body: far above any turn, approval or session request. */
+export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+
+async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Promise<T> {
   const chunks: Buffer[] = [];
+  let size = 0;
+  let tooLarge = Number(req.headers["content-length"]) > maxBytes;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    if (size > maxBytes) tooLarge = true;
+    // Drain a moderately oversized body so the client reads the 413; drop the connection past that.
+    if (size > maxBytes * 16) {
+      req.destroy();
+      break;
+    }
+    if (!tooLarge) chunks.push(buf);
   }
+  if (tooLarge) throw new DaemonHttpError(413, `Request body is larger than ${maxBytes} bytes.`);
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   try {
     return (raw ? JSON.parse(raw) : {}) as T;
@@ -45,6 +61,7 @@ export class CoopDaemonServer {
   constructor(opts: DaemonServerOptions) {
     this.host = opts.host ?? "127.0.0.1";
     this.port = opts.port ?? 0;
+    const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 
     this.server = http.createServer(async (req, res) => {
       try {
@@ -59,7 +76,7 @@ export class CoopDaemonServer {
         }
 
         if (req.method === "POST" && url.pathname === "/v1/sessions") {
-          const body = await readJsonBody<CreateSessionRequest>(req);
+          const body = await readJsonBody<CreateSessionRequest>(req, maxBody);
           return sendJson(res, 200, await opts.hub.openSession(body));
         }
 
@@ -90,7 +107,7 @@ export class CoopDaemonServer {
         const turnMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/turns$/);
         if (req.method === "POST" && turnMatch) {
           const sessionId = decodeURIComponent(turnMatch[1]!);
-          const body = await readJsonBody<SubmitTurnRequest>(req);
+          const body = await readJsonBody<SubmitTurnRequest>(req, maxBody);
           const result = await opts.hub.submitTurn(sessionId, body);
           return sendJson(res, 200, result);
         }
@@ -104,7 +121,7 @@ export class CoopDaemonServer {
         if (req.method === "POST" && apprMatch) {
           const sessionId = decodeURIComponent(apprMatch[1]!);
           const approvalId = decodeURIComponent(apprMatch[2]!);
-          const body = await readJsonBody<ApprovalDecisionBody>(req);
+          const body = await readJsonBody<ApprovalDecisionBody>(req, maxBody);
           const { status, ...result } = await opts.hub.resolveApproval(sessionId, approvalId, body);
           return sendJson(res, status ?? (result.ok ? 200 : 403), result);
         }
@@ -113,7 +130,7 @@ export class CoopDaemonServer {
         if (req.method === "POST" && qMatch) {
           const sessionId = decodeURIComponent(qMatch[1]!);
           const questionId = decodeURIComponent(qMatch[2]!);
-          const body = await readJsonBody<QuestionAnswerBody>(req);
+          const body = await readJsonBody<QuestionAnswerBody>(req, maxBody);
           const result = opts.hub.answerQuestion(sessionId, questionId, body);
           return sendJson(res, result.ok ? 200 : 404, result);
         }
