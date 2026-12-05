@@ -67,6 +67,8 @@ export interface SessionHubOptions {
    * the session's lock. A test can hold it to fire a racing request; a throw fails the submission.
    */
   beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
+  /** For tests: called each time one of a turn's runs has settled, after the turn ended if it could. */
+  afterRunSettled?: (sessionId: string) => void;
   /**
    * The platform whose path and file-name rules apply. Default `process.platform`. On win32 and
    * darwin, session ids that differ only in case are one session (one SQLite file on a
@@ -158,6 +160,7 @@ export class SessionHub {
   private readonly clientBaseDir: string;
   private readonly machineDir: string | undefined;
   private readonly beforeSubmit: SessionHubOptions["beforeSubmit"];
+  private readonly afterRunSettled: SessionHubOptions["afterRunSettled"];
   private readonly platform: NodeJS.Platform;
 
   constructor(options: SessionHubOptions = {}) {
@@ -166,6 +169,7 @@ export class SessionHub {
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
     this.machineDir = options.machineDir;
     this.beforeSubmit = options.beforeSubmit;
+    this.afterRunSettled = options.afterRunSettled;
   }
 
   /** The map key (and SQLite file name) of a session id: case-folded where file names ignore case. */
@@ -495,6 +499,7 @@ export class SessionHub {
         turn.inflight -= 1;
         turn.last = outcome;
         this.maybeEndTurn(s, turn);
+        this.afterRunSettled?.(s.runtime.sessionId);
       });
     turn.settling.add(done);
     void done.finally(() => turn.settling.delete(done));
@@ -632,6 +637,10 @@ export class SessionHub {
     if (typeof body?.approved !== "boolean") {
       return { ok: false, status: 400, error: "approved must be true or false." };
     }
+    // Hold the turn open from here until the note's run is tracked: the blocking run may settle while
+    // the note is submitted, and with no approval pending it would end the turn (and drop the grant).
+    const turn = (s.turn ??= newTurn());
+    turn.inflight += 1;
     s.pendingApprovals.delete(approvalId);
     s.approvalScopes.delete(approvalId);
     if (body.approved) coop.approvals.grant(pending.toolName, pending.args, scope);
@@ -651,7 +660,6 @@ export class SessionHub {
           model: `[coop] A person declined your blocked ${call}. Do not retry it; continue without it, or ask the person how to proceed.`,
           display: `Declined: ${pending.toolName}`,
         };
-    const turn = (s.turn ??= newTurn());
     let settled: Promise<CoopRunOutcome>;
     try {
       await this.beforeSubmit?.(s.runtime.sessionId, "note");
@@ -661,10 +669,12 @@ export class SessionHub {
     } catch (error) {
       // The model never hears of the approval, so the grant must not outlive this failure.
       if (body.approved) coop.approvals.revoke(pending.toolName, pending.args, scope);
+      turn.inflight -= 1;
       this.maybeEndTurn(s, turn);
       throw error;
     }
     this.trackRun(s, turn, settled);
+    turn.inflight -= 1; // the note's run now holds the turn
     await this.abortIfAbandoned(s, coop, turn);
     await s.follower?.flush();
     return { ok: true };

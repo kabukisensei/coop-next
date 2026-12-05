@@ -1443,3 +1443,55 @@ test("daemon restart: a resumed run's first, fast blocked call is the session's 
     await cleanup(d, fx);
   }
 });
+
+test("daemon approvals: approving while the blocking run still streams keeps the turn and the grant; the approved retry runs (N3)", async () => {
+  const fx = await makeFixture("coop-dt-midstream-");
+  // The blocking run settles while the approval note is still being submitted: the note is held at
+  // beforeSubmit until the hub has handled that run's end.
+  let firstRunSettled!: () => void;
+  const settled = new Promise<void>((r) => (firstRunSettled = r));
+  let noteHeld = false;
+  const d = await startDaemonWith(fx, {
+    beforeSubmit: async (_id, kind) => {
+      if (kind !== "note") return;
+      noteHeld = true;
+      await settled;
+    },
+    afterRunSettled: () => firstRunSettled(),
+  });
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+    const trailing = "I am waiting for a person to approve writing .env before I go on with anything else. ".repeat(4);
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText(trailing)), // ~340 characters at ~200 a second: still streaming when approved
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "mid-1", text: "Set A=1 in .env" });
+    const ask = await waitFor("approval_requested", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.ok(
+      !opsOf(stream, "message_added").some((op) => op.message.text === trailing),
+      "the approval is given while the blocking run still streams",
+    );
+    const approved = await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true });
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    assert.ok(noteHeld, "the note waited for the blocking run to settle");
+
+    await waitForAsync("the approved write", async () => (await readOrNull(env)) === "A=1");
+    await waitFor("the answer after the write", () => opsOf(stream, "message_added").find((op) => op.message.text === "Written."));
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "answered");
+    // One turn_ended, and only after the approved retry ran and was answered.
+    const order = ops(stream).flatMap((op) =>
+      op.kind === "turn_ended" ? ["turn_ended"] : op.kind === "message_added" && op.message.text === "Written." ? ["written"] : [],
+    );
+    assert.deepEqual(order, ["written", "turn_ended"]);
+    assert.equal((await snapshotOf(d, sessionId)).busy, false);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
