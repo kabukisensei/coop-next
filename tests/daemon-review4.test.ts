@@ -466,6 +466,8 @@ test("approval ledger: a grant holds only while the call reaches the same real f
   // Revoke matches the same binding.
   ledger.grant("write", args, { conversationId: 0, cwd, aliases: shown });
   ledger.revoke("write", args, { conversationId: 0, cwd, aliases: other });
+  assert.equal(ledger.consume("write", args, call(shown)), true, "a revoke for other files left this grant alone");
+  ledger.grant("write", args, { conversationId: 0, cwd, aliases: shown });
   ledger.revoke("write", args, { conversationId: 0, cwd, aliases: shown });
   assert.equal(ledger.consume("write", args, call(shown)), false, "revoked");
 });
