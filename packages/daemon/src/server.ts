@@ -15,10 +15,18 @@ export interface DaemonServerOptions {
   port?: number;
   /** Largest request body accepted; larger ones are answered 413. Default `DEFAULT_MAX_BODY_BYTES`. */
   maxBodyBytes?: number;
+  /**
+   * Most bytes an SSE stream may have waiting for a slow client. Past it the stream is closed; the
+   * client reconnects and starts again from a fresh snapshot. Default `DEFAULT_MAX_STREAM_BUFFER_BYTES`.
+   */
+  maxStreamBufferBytes?: number;
 }
 
 /** Default cap on a request body: far above any turn, approval or session request. */
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+
+/** Default cap on what an SSE stream buffers for a client that does not read. */
+export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 
 async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Promise<T> {
   const chunks: Buffer[] = [];
@@ -45,6 +53,11 @@ async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Pro
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.headersSent) {
+    // A stream already answered 200: no JSON can follow. End it; the client reconnects.
+    if (!res.writableEnded) res.end();
+    return;
+  }
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
 }
@@ -62,6 +75,7 @@ export class CoopDaemonServer {
     this.host = opts.host ?? "127.0.0.1";
     this.port = opts.port ?? 0;
     const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    const maxStreamBuffer = opts.maxStreamBufferBytes ?? DEFAULT_MAX_STREAM_BUFFER_BYTES;
 
     this.server = http.createServer(async (req, res) => {
       try {
@@ -97,10 +111,28 @@ export class CoopDaemonServer {
             "cache-control": "no-cache",
             connection: "keep-alive",
           });
-          const unsub = opts.hub.watch(sessionId, (frame) => {
+          let unsub: (() => void) | undefined;
+          let done = false;
+          const cleanup = () => {
+            if (done) return;
+            done = true;
+            unsub?.();
+          };
+          res.on("close", cleanup);
+          res.on("error", cleanup);
+          req.on("close", cleanup);
+          unsub = opts.hub.watch(sessionId, (frame) => {
+            if (done || res.destroyed || res.writableEnded) return cleanup();
+            // A client that does not read must not grow the daemon: once more than the cap waits for
+            // it, drop it (it reconnects from a snapshot). One frame always goes out, however large.
+            if (res.writableLength > maxStreamBuffer) {
+              cleanup();
+              res.destroy();
+              return;
+            }
             res.write(`data: ${JSON.stringify(frame)}\n\n`);
           });
-          req.on("close", () => unsub());
+          if (done) unsub(); // closed while the first frames were written
           return;
         }
 
@@ -137,12 +169,16 @@ export class CoopDaemonServer {
 
         return sendJson(res, 404, { error: "Route not found" });
       } catch (err) {
-        if (err instanceof DaemonHttpError) {
-          return sendJson(res, err.status, { error: err.message });
+        try {
+          if (err instanceof DaemonHttpError) {
+            return sendJson(res, err.status, { error: err.message });
+          }
+          return sendJson(res, 500, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } catch {
+          res.destroy(); // nothing more can be said on this connection
         }
-        return sendJson(res, 500, {
-          error: err instanceof Error ? err.message : String(err),
-        });
       }
     });
   }

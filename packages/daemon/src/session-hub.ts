@@ -333,17 +333,21 @@ export class SessionHub {
   watch(sessionId: string, listener: (frame: StreamFrame) => void): () => void {
     const s = this.requireSession(sessionId);
     s.subscribers.add(listener);
-
-    listener({
-      type: "hello",
-      protocolVersion: 1,
-      sessionId,
-      serverTime: new Date().toISOString(),
-    });
-    listener({
-      type: "snapshot",
-      snapshot: this.buildSnapshot(s),
-    });
+    try {
+      listener({
+        type: "hello",
+        protocolVersion: 1,
+        sessionId,
+        serverTime: new Date().toISOString(),
+      });
+      listener({
+        type: "snapshot",
+        snapshot: this.buildSnapshot(s),
+      });
+    } catch (error) {
+      s.subscribers.delete(listener);
+      throw error;
+    }
 
     return () => {
       s.subscribers.delete(listener);
@@ -721,8 +725,13 @@ export class SessionHub {
   ): void {
     s.seq += 1;
     const frame: StreamFrame = { type: "delta", seq: s.seq, op };
-    for (const sub of s.subscribers) {
-      sub(frame);
+    for (const sub of [...s.subscribers]) {
+      try {
+        sub(frame);
+      } catch {
+        // One broken subscriber must not stop the others, nor the request that changed the state.
+        s.subscribers.delete(sub);
+      }
     }
   }
 }
