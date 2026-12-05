@@ -16,6 +16,7 @@ import {
   createConfiguredModels,
   type CoopFollower,
   type CoopPolicyBlock,
+  type CoopRuntimeOptions,
   type CoopRunOutcome,
   type CoopHarness,
   type CoopTurnEvent,
@@ -69,6 +70,11 @@ export interface SessionHubOptions {
   beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
   /** For tests: called each time one of a turn's runs has settled, after the turn ended if it could. */
   afterRunSettled?: (sessionId: string) => void;
+  /**
+   * Probes the policy kernel calls while it judges a call (git staged files, Power BI Desktop status).
+   * Default none: a git commit is then refused fail-closed, as before.
+   */
+  probes?: CoopRuntimeOptions["probes"];
   /**
    * The platform whose path and file-name rules apply. Default `process.platform`. On win32 and
    * darwin, session ids that differ only in case are one session (one SQLite file on a
@@ -161,6 +167,7 @@ export class SessionHub {
   private readonly machineDir: string | undefined;
   private readonly beforeSubmit: SessionHubOptions["beforeSubmit"];
   private readonly afterRunSettled: SessionHubOptions["afterRunSettled"];
+  private readonly probes: SessionHubOptions["probes"];
   private readonly platform: NodeJS.Platform;
 
   constructor(options: SessionHubOptions = {}) {
@@ -170,6 +177,7 @@ export class SessionHub {
     this.machineDir = options.machineDir;
     this.beforeSubmit = options.beforeSubmit;
     this.afterRunSettled = options.afterRunSettled;
+    this.probes = options.probes;
   }
 
   /** The map key (and SQLite file name) of a session id: case-folded where file names ignore case. */
@@ -270,6 +278,7 @@ export class SessionHub {
       cwd: repoRoot,
       modelCandidates: [],
       requestUserDecision: this.createQuestionHandler(sessionId),
+      ...(this.probes ? { probes: this.probes } : {}),
     });
     const coop = await runtime.openDurableHarness({
       models,
@@ -569,11 +578,7 @@ export class SessionHub {
     const turn = s.turn;
     if (turn) turn.aborted = true;
     coop.approvals.clear(); // an approved call not retried yet must not run after the abort
-    for (const approvalId of [...s.pendingApprovals.keys()]) {
-      s.pendingApprovals.delete(approvalId);
-      s.approvalScopes.delete(approvalId);
-      this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
-    }
+    this.withdrawApprovals(s);
     // An open ask_user question holds its tool call, and pi-durable's abort waits for running tools:
     // close the question as unanswered first, or the abort would wait for a person forever.
     for (const [questionId, entry] of [...s.pendingQuestions]) {
@@ -583,16 +588,28 @@ export class SessionHub {
       entry.resolve(response);
     }
     await coop.abort();
+    // Defence in depth: nothing that arrived while the work stopped may keep the session waiting.
+    this.withdrawApprovals(s);
     if (!turn) return { ok: true, aborted: false };
     await Promise.allSettled([...turn.settling]);
     this.maybeEndTurn(s, turn);
     return { ok: true, aborted: true };
   }
 
+  /** Withdraws every pending approval (`approval_resolved approved:false`). */
+  private withdrawApprovals(s: ManagedSession): void {
+    for (const approvalId of [...s.pendingApprovals.keys()]) {
+      s.pendingApprovals.delete(approvalId);
+      s.approvalScopes.delete(approvalId);
+      this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
+    }
+  }
+
   /** The policy hook held a model call for a person: show it as a pending approval. */
   private onPolicyBlock(sessionId: string, block: CoopPolicyBlock): void {
     const s = this.sessions.get(this.sessionKey(sessionId));
-    if (!s) return;
+    // A block that lands while its turn is being aborted asks no person: the call stays blocked.
+    if (!s || s.turn?.aborted) return;
     const approval: PendingApproval = {
       approvalId: `apr_${crypto.randomUUID().slice(0, 8)}`,
       sessionId,

@@ -1495,3 +1495,53 @@ test("daemon approvals: approving while the blocking run still streams keeps the
     await cleanup(d, fx);
   }
 });
+
+test("daemon abort: a policy block that lands while the abort runs is ignored; the turn ends and nothing stays pending (N4)", async () => {
+  const fx = await makeFixture("coop-dt-abort-block-");
+  useFastModel(fx);
+  // The kernel judges a git commit by asking for the staged files: the test holds that probe, so the
+  // policy hook is still evaluating the call when the abort comes in.
+  const probe = makeGate();
+  const d = await startDaemonWith(fx, {
+    probes: {
+      getStagedFiles: async () => {
+        await probe.hold();
+        return ["docs/notes.md"]; // docs-only: the kernel asks a person (require_approval)
+      },
+    },
+  });
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("bash", { command: "git commit -m 'Update docs'" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Not reached after the abort.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "ab-1", text: "Write .env, then commit the docs" });
+    const first = await waitFor("the first approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    await probe.entered; // the commit's policy check is under way
+
+    const aborting = d.hub.abortTurn(sessionId);
+    // The abort has withdrawn the pending approvals and is waiting for the running work: let the
+    // policy check finish now, so its block arrives during the abort.
+    await waitFor("the withdrawn approval", () => opsOf(stream, "approval_resolved").find((op) => op.approvalId === first.approvalId));
+    probe.open();
+    assert.equal((await aborting).aborted, true);
+
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "aborted");
+    const snap = await snapshotOf(d, sessionId);
+    assert.equal(snap.busy, false);
+    assert.deepEqual(snap.pendingApprovals, [], "no phantom approval");
+    assert.deepEqual(opsOf(stream, "approval_requested").map((op) => op.approval.approvalId), [first.approvalId]);
+
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Fresh."))]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "ab-2", text: "Hi" })).status, 200);
+    await waitFor("the next turn", () => opsOf(stream, "turn_ended")[1]);
+    stream.close();
+  } finally {
+    probe.open();
+    await cleanup(d, fx);
+  }
+});
