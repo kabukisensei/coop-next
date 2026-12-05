@@ -631,3 +631,74 @@ test("GuardedEnv: where names are case-sensitive, a case-distinct sibling of the
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Review 5 minors: the session lock is free while the transcript flush is held at a known point
+// ---------------------------------------------------------------------------------------------
+
+/** `promise`'s value, or a rejection naming `label` once `ms` pass first. */
+async function within<T>(label: string, promise: Promise<T>, ms = 5_000): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out: ${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("daemon lock: while submitTurn's and an approval decision's transcript flush is held, a request that needs the session's lock completes (review 5 minor)", async () => {
+  const fx = await makeFixture("coop-r6-flushhold-");
+  let hold: Promise<void> = Promise.resolve();
+  let held = 0;
+  const d = await startDaemon(fx, {
+    beforeFlush: async () => {
+      held += 1;
+      await hold;
+    },
+  });
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot, "s_flush");
+    const frames: StreamFrame[] = [];
+    const unsub = d.hub.watch(sessionId, (f) => frames.push(f));
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "R=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Need approval.")),
+      fauxAssistantMessage(fauxText("Fine, not writing it.")),
+    ]);
+    const lockProbe = () => within("a locked request while the flush is held", d.hub.answerQuestion(sessionId, "no-such-question", {}));
+
+    // submitTurn: held at the flush, after its locked part.
+    let release!: () => void;
+    hold = new Promise((r) => (release = r));
+    let returned = false;
+    const submitted = d.hub.submitTurn(sessionId, { requestId: "h1", text: "Write .env" }).then((r) => ((returned = true), r));
+    await waitFor("submitTurn to reach the held flush", () => held === 1);
+    assert.equal((await lockProbe()).ok, false, "the locked request ran (an unknown question is answered ok:false)");
+    assert.equal(returned, false, "submitTurn is still held at its flush");
+    release();
+    assert.equal((await submitted).accepted, true);
+
+    // An approval decision: held at its flush the same way.
+    const ask = await waitFor("approval", () =>
+      frames.flatMap((f) => (f.type === "delta" && f.op.kind === "approval_requested" ? [f.op.approval] : []))[0],
+    );
+    await waitFor("the waiting answer", () => frames.some((f) => f.type === "delta" && f.op.kind === "message_added" && f.op.message.text === "Need approval."));
+    hold = new Promise((r) => (release = r));
+    let decided = false;
+    const decision = d.hub.resolveApproval(sessionId, ask.approvalId, { approved: false }).then((r) => ((decided = true), r));
+    await waitFor("the decision to reach the held flush", () => held === 2);
+    assert.equal((await lockProbe()).ok, false);
+    assert.equal(decided, false, "the decision is still held at its flush");
+    release();
+    assert.equal((await decision).ok, true);
+    await waitFor("turn_ended", () => frames.some((f) => f.type === "delta" && f.op.kind === "turn_ended"));
+    unsub();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

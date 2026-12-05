@@ -79,6 +79,11 @@ export interface SessionHubOptions {
    */
   beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
   /**
+   * For tests: runs just before submitTurn or an approval decision waits for the transcript flush,
+   * after the session's lock was released. A test can hold it to show the lock is free meanwhile.
+   */
+  beforeFlush?: (sessionId: string) => Promise<void> | void;
+  /**
    * For tests: called each time one of a turn's runs has settled, after the turn ended if it could. A
    * throw, or a returned promise that rejects, is ignored.
    */
@@ -243,6 +248,7 @@ export class SessionHub {
   private readonly clientBaseDir: string;
   private readonly machineDir: string | undefined;
   private readonly beforeSubmit: SessionHubOptions["beforeSubmit"];
+  private readonly beforeFlush: SessionHubOptions["beforeFlush"];
   private readonly afterRunSettled: SessionHubOptions["afterRunSettled"];
   private readonly probes: SessionHubOptions["probes"];
   private readonly platform: NodeJS.Platform;
@@ -254,6 +260,7 @@ export class SessionHub {
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
     this.machineDir = options.machineDir;
     this.beforeSubmit = options.beforeSubmit;
+    this.beforeFlush = options.beforeFlush;
     this.afterRunSettled = options.afterRunSettled;
     this.probes = options.probes;
   }
@@ -577,7 +584,10 @@ export class SessionHub {
     if (coop) {
       const result = await this.locked(s, () => this.submitHarnessTurn(s, coop, req));
       // Outside the lock: an abort need not wait while the transcript catches up.
-      if (!result.duplicate) await s.follower?.flush(); // the stored user message is in the snapshot before we answer
+      if (!result.duplicate) {
+        await this.beforeFlush?.(sessionId);
+        await s.follower?.flush(); // the stored user message is in the snapshot before we answer
+      }
       return result;
     }
     if (s.seenRequestIds.has(req.requestId)) {
@@ -819,7 +829,10 @@ export class SessionHub {
     body: ApprovalDecisionBody,
   ): Promise<{ ok: boolean; status?: number; error?: string }> {
     return this.locked(s, () => this.decideHarnessApproval(s, coop, approvalId, body)).then(async (result) => {
-      if (result.ok) await s.follower?.flush(); // outside the lock, like submitTurn
+      if (result.ok) {
+        await this.beforeFlush?.(s.runtime.sessionId);
+        await s.follower?.flush(); // outside the lock, like submitTurn
+      }
       return result;
     });
   }
