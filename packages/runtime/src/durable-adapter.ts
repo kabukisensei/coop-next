@@ -749,6 +749,7 @@ export interface CoopHarness {
    * for that work (pi-durable's waits resume tasks themselves) and resolves once the root
    * conversation is idle again, with the outcome of the newest unsettled submission when there was
    * one; it rejects if the harness closes first. Call it when the host is ready to see the work run.
+   * Calling `adopt()` again returns the same promise.
    */
   unfinished(): Promise<{ adopt(): Promise<CoopRunOutcome> } | undefined>;
   /** Continue work a previous process left unfinished (crash recovery). */
@@ -1014,13 +1015,15 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       const newest = inspection.submissions.at(-1);
       // Handles only: submission.wait() and waitForIdle() resume tasks, so neither is called here.
       const submission = newest ? await harness.submission(newest.id, context) : undefined;
+      let adopted: Promise<CoopRunOutcome> | undefined;
       return {
         // Promise.all observes both waits at once: a close that rejects both leaves none unhandled.
+        // Memoised: a second call returns the same promise instead of starting a second, unobserved pair.
         adopt: () =>
-          Promise.all([
+          (adopted ??= Promise.all([
             conversation.waitForIdle(context),
             submission ? submission.wait(context).then(runOutcome) : Promise.resolve<CoopRunOutcome>({ status: "done" }),
-          ]).then(([, outcome]) => outcome),
+          ]).then(([, outcome]) => outcome)),
       };
     },
     resume: () => harness.resume(),

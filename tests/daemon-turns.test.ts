@@ -1803,3 +1803,41 @@ test("daemon sessions: an open that fails after the session is registered leaves
     await cleanup(d, fx);
   }
 });
+
+test("daemon restart: adopt() is memoised, so a second call returns the same promise and starts no second wait (m7)", async () => {
+  const fx = await makeFixture("coop-dt-adopt-memo-");
+  useFastModel(fx);
+  try {
+    await leaveUnfinishedRun(fx, "s_memo");
+    const scope = resolveScope({
+      repoRoot: fx.repoRoot,
+      project: await loadProjectConfig(fx.repoRoot),
+      clientBaseDir: fx.clientBaseDir,
+      machineDir: path.join(fx.tmp, "machine"),
+    });
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Carrying on."))]);
+    const callsBefore = fx.faux.state.callCount;
+    const coop = await openCoopHarness({
+      sessionId: "s_memo",
+      scope,
+      cwd: fx.repoRoot,
+      models: fx.models,
+      model: fx.model,
+      sqlitePath: path.join(fx.clientBaseDir, "acme", "sessions", "s_memo.sqlite"),
+    });
+    try {
+      const unfinished = await coop.unfinished();
+      assert.ok(unfinished, "the interrupted run is unfinished");
+      const first = unfinished.adopt();
+      const second = unfinished.adopt();
+      assert.equal(second, first, "a second adopt() returns the very same promise");
+      assert.equal((await first).status, "done");
+      assert.equal(unfinished.adopt(), first, "and so does a call after it settled");
+      assert.equal(fx.faux.state.callCount - callsBefore, 1, "the resumed run called the model once");
+    } finally {
+      await coop.close();
+    }
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
