@@ -62,6 +62,11 @@ export interface SessionHubOptions {
   /** Where client directories (and their session storage) live. Default `~/.coop/clients`. */
   clientBaseDir?: string;
   machineDir?: string;
+  /**
+   * For tests: runs just before a turn's input or an approval note is submitted to the harness, inside
+   * the session's lock. A test can hold it to fire a racing request; a throw fails the submission.
+   */
+  beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
 }
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -79,6 +84,14 @@ interface ActiveTurn {
   aborted: boolean;
   settling: Set<Promise<void>>;
   last?: CoopRunOutcome | undefined;
+}
+
+function newTurn(): ActiveTurn {
+  return { inflight: 0, aborted: false, settling: new Set() };
+}
+
+function abortedAnswer(questionId: string): UserDecisionResponse {
+  return { questionId, freeText: "[coop] The person aborted the turn; no answer was given.", answeredAt: new Date().toISOString() };
 }
 
 /** Daemon sessions run tools only through the durable harness; the in-process tool path is closed. */
@@ -110,6 +123,11 @@ interface ManagedSession {
     }
   >;
   subscribers: Set<(frame: StreamFrame) => void>;
+  /**
+   * Tail of the session's lock: submitTurn, approval decisions, abortTurn and answerQuestion run one
+   * at a time, so an abort never lands between "a run is launched" and "the turn owns that run".
+   */
+  lock: Promise<void>;
 }
 
 /**
@@ -123,11 +141,23 @@ export class SessionHub {
   private readonly modelFactory: SessionModelFactory;
   private readonly clientBaseDir: string;
   private readonly machineDir: string | undefined;
+  private readonly beforeSubmit: SessionHubOptions["beforeSubmit"];
 
   constructor(options: SessionHubOptions = {}) {
     this.modelFactory = options.modelFactory ?? (() => createConfiguredModels());
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
     this.machineDir = options.machineDir;
+    this.beforeSubmit = options.beforeSubmit;
+  }
+
+  /** Runs `step` after every earlier locked step of this session has finished. */
+  private locked<T>(s: ManagedSession, step: () => Promise<T> | T): Promise<T> {
+    const run = s.lock.then(step);
+    s.lock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /**
@@ -222,6 +252,7 @@ export class SessionHub {
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     for (const s of sessions) {
+      if (s.turn) s.turn.aborted = true; // a submission still landing must not leave a run behind
       // An open question holds its tool call, and the harness waits for running tools on close: fail
       // the call so the close can finish instead of waiting for a person forever. ask_user is
       // replay-unsafe, so the resumed run reports the call as interrupted.
@@ -276,20 +307,12 @@ export class SessionHub {
       approvalScopes: new Map(),
       pendingQuestions: new Map(),
       subscribers: new Set(),
+      lock: Promise.resolve(),
     };
   }
 
   attachRuntime(runtime: CoopSessionRuntime): SessionSnapshot {
-    const managed: ManagedSession = {
-      runtime,
-      seq: 0,
-      messages: [],
-      seenRequestIds: new Set(),
-      pendingApprovals: new Map(),
-      approvalScopes: new Map(),
-      pendingQuestions: new Map(),
-      subscribers: new Set(),
-    };
+    const managed = this.newManagedSession(runtime);
     this.sessions.set(runtime.sessionId, managed);
     return this.buildSnapshot(managed);
   }
@@ -333,32 +356,12 @@ export class SessionHub {
     if (!req || typeof req.requestId !== "string" || req.requestId === "" || typeof req.text !== "string") {
       throw new DaemonHttpError(400, "requestId and text must be strings (requestId non-empty).");
     }
+    const coop = s.coop;
+    if (coop) return this.locked(s, () => this.submitHarnessTurn(s, coop, req));
     if (s.seenRequestIds.has(req.requestId)) {
       return { accepted: true, duplicate: true };
     }
     const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
-    if (s.coop) {
-      if (s.turn) throw new DaemonHttpError(409, BUSY_MESSAGE);
-      s.seenRequestIds.add(req.requestId);
-      const turn: ActiveTurn = { inflight: 0, aborted: false, settling: new Set() };
-      s.turn = turn;
-      let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
-      try {
-        submitted = await s.coop.submit(req.text, {
-          requestId: req.requestId,
-          whenBusy: "reject",
-          display: { role: "user", messageId },
-        });
-      } catch (error) {
-        s.turn = undefined;
-        s.seenRequestIds.delete(req.requestId);
-        if (error instanceof CoopConversationBusyError) throw new DaemonHttpError(409, BUSY_MESSAGE);
-        throw error;
-      }
-      this.trackRun(s, turn, submitted.settled);
-      await s.follower?.flush(); // the stored user message is in the snapshot before we answer
-      return { accepted: true, duplicate: false, messageId };
-    }
     s.seenRequestIds.add(req.requestId);
 
     const message: TranscriptMessage = {
@@ -370,6 +373,50 @@ export class SessionHub {
     s.messages.push(message);
     this.emitDelta(s, { kind: "message_added", message });
     return { accepted: true, duplicate: false, messageId: message.id };
+  }
+
+  /** submitTurn on a harness session; runs under the session's lock. */
+  private async submitHarnessTurn(
+    s: ManagedSession,
+    coop: CoopHarness,
+    req: SubmitTurnRequest,
+  ): Promise<{ accepted: boolean; duplicate: boolean; messageId?: string }> {
+    if (s.seenRequestIds.has(req.requestId)) {
+      return { accepted: true, duplicate: true };
+    }
+    if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE);
+    const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+    s.seenRequestIds.add(req.requestId);
+    const turn = newTurn();
+    s.turn = turn;
+    let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
+    try {
+      await this.beforeSubmit?.(s.runtime.sessionId, "turn");
+      submitted = await coop.submit(req.text, {
+        requestId: req.requestId,
+        whenBusy: "reject",
+        display: { role: "user", messageId },
+      });
+    } catch (error) {
+      if (s.turn === turn) s.turn = undefined;
+      s.seenRequestIds.delete(req.requestId);
+      if (error instanceof CoopConversationBusyError) throw new DaemonHttpError(409, BUSY_MESSAGE);
+      throw error;
+    }
+    this.trackRun(s, turn, submitted.settled);
+    await this.abortIfAbandoned(s, coop, turn);
+    await s.follower?.flush(); // the stored user message is in the snapshot before we answer
+    return { accepted: true, duplicate: false, messageId };
+  }
+
+  /**
+   * After a run was launched: if its turn was aborted or replaced meanwhile (the lock rules that out for
+   * requests; a daemon shutdown does not take it), nothing may run on: withdraw grants and abort.
+   */
+  private async abortIfAbandoned(s: ManagedSession, coop: CoopHarness, turn: ActiveTurn): Promise<void> {
+    if (!turn.aborted && s.turn === turn) return;
+    coop.approvals.clear();
+    await coop.abort().catch(() => undefined);
   }
 
   /** Counts a run of the turn until it settles; the turn ends when nothing runs and nothing waits. */
@@ -440,7 +487,12 @@ export class SessionHub {
    */
   async abortTurn(sessionId: string): Promise<{ ok: true; aborted: boolean }> {
     const s = this.requireSession(sessionId);
-    if (!s.coop) throw new DaemonHttpError(409, "This session has no durable harness; there is no turn to abort.");
+    const coop = s.coop;
+    if (!coop) throw new DaemonHttpError(409, "This session has no durable harness; there is no turn to abort.");
+    return this.locked(s, () => this.abortHarnessTurn(s, coop));
+  }
+
+  private async abortHarnessTurn(s: ManagedSession, coop: CoopHarness): Promise<{ ok: true; aborted: boolean }> {
     const turn = s.turn;
     if (turn) turn.aborted = true;
     for (const approvalId of [...s.pendingApprovals.keys()]) {
@@ -451,16 +503,12 @@ export class SessionHub {
     // An open ask_user question holds its tool call, and pi-durable's abort waits for running tools:
     // close the question as unanswered first, or the abort would wait for a person forever.
     for (const [questionId, entry] of [...s.pendingQuestions]) {
-      const response: UserDecisionResponse = {
-        questionId,
-        freeText: "[coop] The person aborted the turn; no answer was given.",
-        answeredAt: new Date().toISOString(),
-      };
+      const response = abortedAnswer(questionId);
       s.pendingQuestions.delete(questionId);
       this.emitDelta(s, { kind: "question_resolved", response });
       entry.resolve(response);
     }
-    await s.coop.abort();
+    await coop.abort();
     if (!turn) return { ok: true, aborted: false };
     await Promise.allSettled([...turn.settling]);
     this.maybeEndTurn(s, turn);
@@ -490,7 +538,16 @@ export class SessionHub {
    * call in the ApprovalLedger and tells the model to retry that identical call; declining tells the
    * model it was declined. A production permit is never satisfied here (403, nothing runs).
    */
-  private async resolveHarnessApproval(
+  private resolveHarnessApproval(
+    s: ManagedSession,
+    coop: CoopHarness,
+    approvalId: string,
+    body: ApprovalDecisionBody,
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    return this.locked(s, () => this.decideHarnessApproval(s, coop, approvalId, body));
+  }
+
+  private async decideHarnessApproval(
     s: ManagedSession,
     coop: CoopHarness,
     approvalId: string,
@@ -520,21 +577,20 @@ export class SessionHub {
           model: `[coop] A person declined your blocked ${call}. Do not retry it; continue without it, or ask the person how to proceed.`,
           display: `Declined: ${pending.toolName}`,
         };
-    let turn = s.turn;
-    if (!turn) {
-      turn = { inflight: 0, aborted: false, settling: new Set() };
-      s.turn = turn;
-    }
+    const turn = (s.turn ??= newTurn());
+    let settled: Promise<CoopRunOutcome>;
     try {
-      const { settled } = await coop.submit(note.model, {
+      await this.beforeSubmit?.(s.runtime.sessionId, "note");
+      ({ settled } = await coop.submit(note.model, {
         display: { role: "system", messageId: `note_${crypto.randomUUID().slice(0, 8)}`, text: note.display },
-      });
-      this.trackRun(s, turn, settled);
-      await s.follower?.flush();
+      }));
     } catch (error) {
       this.maybeEndTurn(s, turn);
       throw error;
     }
+    this.trackRun(s, turn, settled);
+    await this.abortIfAbandoned(s, coop, turn);
+    await s.follower?.flush();
     return { ok: true };
   }
 
@@ -586,6 +642,9 @@ export class SessionHub {
   createQuestionHandler(sessionId: string) {
     return (req: UserDecisionRequest): Promise<UserDecisionResponse> => {
       const s = this.requireSession(sessionId);
+      // A question asked while its turn is being aborted gets no person: answer it at once, or the
+      // abort (which waits for running tools) would wait for it forever.
+      if (s.turn?.aborted) return Promise.resolve(abortedAnswer(req.questionId));
       return new Promise<UserDecisionResponse>((resolve, reject) => {
         s.pendingQuestions.set(req.questionId, { req, resolve, reject });
         this.emitDelta(s, { kind: "question_requested", question: req });
@@ -597,8 +656,16 @@ export class SessionHub {
     sessionId: string,
     questionId: string,
     body: QuestionAnswerBody,
-  ): { ok: boolean; error?: string; response?: UserDecisionResponse } {
+  ): Promise<{ ok: boolean; error?: string; response?: UserDecisionResponse }> {
     const s = this.requireSession(sessionId);
+    return this.locked(s, () => this.answerOpenQuestion(s, questionId, body));
+  }
+
+  private answerOpenQuestion(
+    s: ManagedSession,
+    questionId: string,
+    body: QuestionAnswerBody,
+  ): { ok: boolean; error?: string; response?: UserDecisionResponse } {
     const entry = s.pendingQuestions.get(questionId);
     if (!entry) {
       return { ok: false, error: `Unknown questionId: ${questionId}` };

@@ -813,3 +813,145 @@ test("daemon restart: stopping the daemon while a question is open does not hang
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Round 1 fixes: one lock per session (S2, C1), grants die with their turn (S1), resumed runs are
+// turns (C2). Races are forced with the hub's beforeSubmit hook, never with sleeps.
+// ---------------------------------------------------------------------------------------------
+
+/** A hook a test holds: `entered` resolves when code reaches it, `open()` lets it continue. */
+function makeGate(): { hold: () => Promise<void>; entered: Promise<void>; open: () => void } {
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((r) => (enter = r));
+  const opened = new Promise<void>((r) => (release = r));
+  return {
+    hold: async () => {
+      enter();
+      await opened;
+    },
+    entered,
+    open: () => release(),
+  };
+}
+
+type BeforeSubmit = (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
+
+async function startHookedDaemon(fx: Fixture, beforeSubmit: BeforeSubmit): Promise<Daemon> {
+  const hub = new SessionHub({
+    clientBaseDir: fx.clientBaseDir,
+    machineDir: path.join(fx.tmp, "machine"),
+    modelFactory: () => ({ models: fx.models, model: fx.model }),
+    beforeSubmit,
+  });
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { url } = await server.start();
+  return {
+    hub,
+    server,
+    url,
+    async stop() {
+      await server.stop();
+      await hub.close();
+    },
+  };
+}
+
+/** Swaps the fixture's model for a fast faux provider, so many rounds fit in a test. */
+function useFastModel(fx: Fixture): void {
+  const fast = fauxProvider({ tokensPerSecond: 4000, tokenSize: { min: 8, max: 8 } });
+  fx.models.setProvider(fast.provider);
+  fx.faux = fast;
+  const m = fast.getModel();
+  fx.model = { provider: m.provider, modelId: m.id };
+}
+
+test("daemon races: approve and abort racing never run the approved call, 50 rounds (S2)", async () => {
+  const fx = await makeFixture("coop-dt-race-appr-");
+  useFastModel(fx);
+  let gate: ReturnType<typeof makeGate> | undefined;
+  const d = await startHookedDaemon(fx, (_id, kind) => (kind === "note" && gate ? gate.hold() : undefined));
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+    for (let round = 0; round < 50; round++) {
+      const content = `R=${round}`;
+      fx.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("write", { path: ".env", content }), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxText(`Need approval ${round}.`)),
+        // Only reached if the approved retry ever runs.
+        fauxAssistantMessage(fauxToolCall("write", { path: ".env", content }), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxText("Written.")),
+      ]);
+      const turn = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: `race-${round}`, text: "Write .env" });
+      assert.equal(turn.status, 200, `round ${round}: ${JSON.stringify(turn.json)}`);
+      const ask = await waitFor(`round ${round} approval`, () => opsOf(stream, "approval_requested")[round]?.approval);
+      await waitFor(`round ${round} answer`, () =>
+        opsOf(stream, "message_added").find((op) => op.message.text === `Need approval ${round}.`),
+      );
+
+      // The approval note is held just before it is submitted, and the abort enters the hub in that
+      // window (called directly, so it has arrived before the note goes on).
+      gate = makeGate();
+      const approving = call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true });
+      await gate.entered;
+      const aborting = d.hub.abortTurn(sessionId);
+      gate.open();
+      const [approved, aborted] = await Promise.all([approving, aborting]);
+      gate = undefined;
+      assert.equal(approved.status, 200, `round ${round}: ${JSON.stringify(approved.json)}`);
+      assert.equal(aborted.aborted, true, `round ${round}: the abort ended the turn`);
+      const ended = await waitFor(`round ${round} turn_ended`, () => opsOf(stream, "turn_ended")[round]);
+      assert.equal(ended.reason, "aborted");
+      assert.equal((await snapshotOf(d, sessionId)).busy, false);
+      assert.equal(await readOrNull(env), null, `round ${round}: the approved call must not run after the abort`);
+    }
+    // Nothing is left running: the next turn is admitted at once, and the file was never written.
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Idle."))]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "after", text: "hi" })).status, 200);
+    await waitFor("the last turn", () => opsOf(stream, "turn_ended")[50]);
+    assert.equal(await readOrNull(env), null);
+    assert.equal(opsOf(stream, "tool_status").filter((t) => t.tool === "write" && t.status === "done").length, 0);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon races: submit and abort racing leave no run behind, 20 rounds (C1)", async () => {
+  const fx = await makeFixture("coop-dt-race-sub-");
+  useFastModel(fx);
+  let gate: ReturnType<typeof makeGate> | undefined;
+  const d = await startHookedDaemon(fx, (_id, kind) => (kind === "turn" && gate ? gate.hold() : undefined));
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const long = "A long answer that the abort cuts off. ".repeat(200); // ~8000 characters
+    for (let round = 0; round < 20; round++) {
+      fx.faux.setResponses([fauxAssistantMessage(fauxText(long))]);
+      gate = makeGate();
+      const submitting = call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: `sub-${round}`, text: "Go" });
+      await gate.entered;
+      const aborting = d.hub.abortTurn(sessionId); // in the hub before the submission goes on
+      gate.open();
+      const [submitted, aborted] = await Promise.all([submitting, aborting]);
+      gate = undefined;
+      assert.equal(submitted.status, 200, `round ${round}: ${JSON.stringify(submitted.json)}`);
+      assert.equal(aborted.aborted, true, `round ${round}: the abort owns the submitted turn`);
+      const ended = await waitFor(`round ${round} turn_ended`, () => opsOf(stream, "turn_ended")[round]);
+      assert.equal(ended.reason, "aborted");
+      assert.equal((await snapshotOf(d, sessionId)).busy, false);
+    }
+    // No run is left behind: pi-durable admits the next input at once (a live run would make it 409).
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Short."))]);
+    const next = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "next", text: "Short please" });
+    assert.equal(next.status, 200, JSON.stringify(next.json));
+    await waitFor("the next turn", () => opsOf(stream, "turn_ended")[20]);
+    assert.equal(opsOf(stream, "turn_ended")[20]!.reason, "answered");
+    assert.ok(!(await snapshotOf(d, sessionId)).messages.some((m) => m.text === long), "no aborted answer ran to the end");
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

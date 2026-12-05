@@ -131,7 +131,7 @@ export class CoopDaemonServer {
           const sessionId = decodeURIComponent(qMatch[1]!);
           const questionId = decodeURIComponent(qMatch[2]!);
           const body = await readJsonBody<QuestionAnswerBody>(req, maxBody);
-          const result = opts.hub.answerQuestion(sessionId, questionId, body);
+          const result = await opts.hub.answerQuestion(sessionId, questionId, body);
           return sendJson(res, result.ok ? 200 : 404, result);
         }
 
