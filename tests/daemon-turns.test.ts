@@ -799,6 +799,7 @@ test("daemon restart: stopping the daemon while a question is open does not hang
       d.stop().then(() => "stopped" as const),
       new Promise<"hung">((r) => setTimeout(() => r("hung"), 5_000)),
     ]);
+    if (stopped === "hung") d = undefined; // cleanup must not wait on it a second time
     assert.equal(stopped, "stopped", "stopping the daemon must not wait for a person");
 
     d = await startDaemon(fx);
