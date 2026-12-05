@@ -314,3 +314,120 @@ test("daemon jail: a declared repository subdirectory replaced by a link after t
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Finding 4: an approval note queued behind a run that then fails is withdrawn, and the turn ends
+// ---------------------------------------------------------------------------------------------
+
+/** The fixture's model, streaming slowly (about 200 characters a second), so a run is still busy when a person decides. */
+function useSlowModel(fx: Fixture): void {
+  const slow = fauxProvider({ tokensPerSecond: 50, tokenSize: { min: 4, max: 4 } });
+  fx.models.setProvider(slow.provider);
+  fx.faux = slow;
+  const m = slow.getModel();
+  fx.model = { provider: m.provider, modelId: m.id };
+}
+
+test("daemon approvals: approving while the blocking run still streams, then that run failing, withdraws the note and its grant and ends the turn (finding 4)", async () => {
+  const fx = await makeFixture("coop-r4-queued-");
+  useSlowModel(fx);
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+
+    // The write is blocked; the model keeps talking (~1.5 s), then its provider fails (not retryable).
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "Q=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Let me explain what I am waiting for. ".repeat(8)), {
+        stopReason: "error",
+        errorMessage: "Bad request: unsupported parameter",
+      }),
+      // Only a retry after the approval would reach these; none may happen.
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "Q=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "q1", text: "Write .env" })).status, 200);
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    // Approve while the blocking run is still streaming: the note is queued behind it.
+    await waitFor("a partial of the failing answer", () => opsOf(stream, "assistant_text").find((op) => !op.final));
+    assert.equal(opsOf(stream, "turn_ended").length, 0, "the blocking run is still going");
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+
+    // The run fails: the queued note is withdrawn and the turn ends with the model's failure.
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "model_error");
+    const snap = await snapshotOf(d, sessionId);
+    assert.equal(snap.busy, false);
+    assert.deepEqual(snap.pendingApprovals, []);
+    assert.equal(await readOrNull(env), null, "the approved call never ran");
+    assert.equal(fx.faux.state.callCount, 2, "the model was not asked again after the failure");
+
+    // A fresh turn is admitted, and the unused grant did not survive: the same write asks again.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "Q=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting again.")),
+    ]);
+    const next = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "q2", text: "Try again" });
+    assert.equal(next.status, 200, JSON.stringify(next.json));
+    await waitFor("a second approval", () => opsOf(stream, "approval_requested")[1]);
+    assert.equal(await readOrNull(env), null, "no stale grant ran the call");
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon approvals: a withdrawn note's grant is revoked even while another approval keeps the turn open (finding 4)", async () => {
+  const fx = await makeFixture("coop-r4-revoke-");
+  useSlowModel(fx);
+  let settled = 0;
+  const d = await startDaemon(fx, { afterRunSettled: () => void (settled += 1) });
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+
+    // Two blocked calls in one message (two approvals), then a slow answer that fails.
+    fx.faux.setResponses([
+      fauxAssistantMessage(
+        [fauxToolCall("write", { path: ".env", content: "A=1" }), fauxToolCall("write", { path: ".env.local", content: "B=1" })],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(fauxText("Both of these need a person. ".repeat(10)), {
+        stopReason: "error",
+        errorMessage: "Bad request: unsupported parameter",
+      }),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "r1", text: "Write both" });
+    await waitFor("two approvals", () => opsOf(stream, "approval_requested").length === 2);
+    const [first, second] = opsOf(stream, "approval_requested").map((op) => op.approval);
+    const envAsk = [first!, second!].find((a) => a.args.path === env)!;
+    const localAsk = [first!, second!].find((a) => a !== envAsk)!;
+    await waitFor("a partial of the failing answer", () => opsOf(stream, "assistant_text").find((op) => !op.final));
+    // Approve .env while the run streams: its note is queued, then withdrawn when the run fails.
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${envAsk.approvalId}`, { approved: true })).status, 200);
+    await waitFor("the failed answer to be stored", () => opsOf(stream, "assistant_text").find((op) => op.final));
+    // Both runs settled: the failed one, and the note withdrawn behind it.
+    await waitFor("the failed run and the withdrawn note to settle", () => settled === 2);
+    assert.equal(fx.faux.state.callCount, 2, "the note never reached the model");
+    assert.equal((await snapshotOf(d, sessionId)).pendingApprovals.length, 1);
+    assert.equal(opsOf(stream, "turn_ended").length, 0, "the other approval keeps the turn open");
+
+    // Declining the other one runs the model again; it retries the .env call, which must ask again.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${localAsk.approvalId}`, { approved: false })).status, 200);
+    const again = await waitFor("the .env call to be asked again", () => opsOf(stream, "approval_requested")[2]?.approval);
+    assert.equal(again.args.path, env);
+    assert.equal(await readOrNull(env), null, "the withdrawn note's grant did not run the call");
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/abort`)).status, 200);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

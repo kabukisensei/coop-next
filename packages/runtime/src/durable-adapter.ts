@@ -643,6 +643,12 @@ export interface OpenCoopHarnessOptions {
   /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
+  /**
+   * What happens to inputs queued behind a run that fails (model error, crash, turn limit): pi-durable's
+   * `settings.afterFailedRun`. Default pi-durable's "keep": they wait for the next input. "withdraw"
+   * settles them unanswered (reason `run_failed`); "continue" starts the next run with them.
+   */
+  afterFailedRun?: "keep" | "continue" | "withdraw";
   onReport?: (report: Report) => void;
   /**
    * Called when the policy hook blocks a model-issued call with `require_approval` or
@@ -954,7 +960,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       models: opts.models,
       registry: durableRegistry,
       env: ({ cwd }) => envFor(cwd),
-      ...(opts.toolExecution ? { settings: { toolExecution: opts.toolExecution } } : {}),
+      ...(opts.toolExecution || opts.afterFailedRun
+        ? {
+            settings: {
+              ...(opts.toolExecution ? { toolExecution: opts.toolExecution } : {}),
+              ...(opts.afterFailedRun ? { afterFailedRun: opts.afterFailedRun } : {}),
+            },
+          }
+        : {}),
       ...(opts.onReport ? { onReport: opts.onReport } : {}),
     },
     context,

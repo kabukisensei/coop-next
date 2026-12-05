@@ -321,6 +321,9 @@ export class SessionHub {
       models,
       ...(model ? { model } : {}),
       sqlitePath,
+      // Only approval notes are ever queued (turn inputs are refused while busy). If the run they wait
+      // behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.
+      afterFailedRun: "withdraw",
       onPolicyBlock: (block) => this.onPolicyBlock(sessionId, block),
     });
     const managed = this.newManagedSession(runtime);
@@ -549,15 +552,27 @@ export class SessionHub {
     await coop.abort().catch(() => undefined);
   }
 
-  /** Counts a run of the turn until it settles; the turn ends when nothing runs and nothing waits. */
-  private trackRun(s: ManagedSession, turn: ActiveTurn, settled: Promise<CoopRunOutcome>): void {
+  /**
+   * Counts a run of the turn until it settles; the turn ends when nothing runs and nothing waits.
+   * `note` marks an approval note's run: if it ends without an answer (withdrawn because the run it
+   * waited behind failed, say), `onUnanswered` runs, and its outcome does not hide that run's reason.
+   */
+  private trackRun(
+    s: ManagedSession,
+    turn: ActiveTurn,
+    settled: Promise<CoopRunOutcome>,
+    note?: { onUnanswered: () => void },
+  ): void {
     turn.inflight += 1;
     const done = settled
       .catch((): CoopRunOutcome => ({ status: "unanswered", reason: "faulted" }))
       .then(async (outcome) => {
+        if (note && outcome.status !== "done") note.onUnanswered();
         await s.follower?.flush(); // every stored message is out before the turn ends
         turn.inflight -= 1;
-        turn.last = outcome;
+        // A note withdrawn behind a failed run keeps that run's reason (model_error, say), not run_failed.
+        const keepEarlierFailure = note && outcome.status !== "done" && turn.last !== undefined && turn.last.status !== "done";
+        if (!keepEarlierFailure) turn.last = outcome;
         this.maybeEndTurn(s, turn);
         try {
           this.afterRunSettled?.(s.runtime.sessionId);
@@ -748,7 +763,12 @@ export class SessionHub {
       this.maybeEndTurn(s, turn);
       throw error;
     }
-    this.trackRun(s, turn, settled);
+    this.trackRun(s, turn, settled, {
+      // The model never got to retry: the grant must not outlive the note (another approval may keep the turn open).
+      onUnanswered: () => {
+        if (body.approved) coop.approvals.revoke(pending.toolName, pending.args, scope);
+      },
+    });
     turn.inflight -= 1; // the note's run now holds the turn
     await this.abortIfAbandoned(s, coop, turn);
     return { ok: true };
