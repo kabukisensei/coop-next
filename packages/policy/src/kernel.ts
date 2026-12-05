@@ -116,8 +116,9 @@ export class PolicyKernel {
           if (!staged || staged.length === 0) {
             return await this.finalize(toolName, ctx, {
               action: "deny",
-              effectiveCapability: "write_local",
+              effectiveCapability,
               replay: "unsafe",
+              ...(environment ? { environment } : {}),
               reason: "Unable to verify git staged files before commit (fail-closed).",
             });
           }
@@ -125,14 +126,15 @@ export class PolicyKernel {
           if (blocked.length > 0) {
             return await this.finalize(toolName, ctx, {
               action: "deny",
-              effectiveCapability: "write_local",
+              effectiveCapability,
               replay: "unsafe",
+              ...(environment ? { environment } : {}),
               targets: blocked,
               reason: `Never commit source rule blocked staged files: ${blocked.join(", ")}`,
             });
           }
-          // A production classification is never relaxed to a docs-only approval: it goes on to step 6.
-          if (effectiveCapability !== "prod_mutation" && environment !== "production") {
+          // Only a plain local commit gets the docs-only approval; anything stronger goes on to steps 6-7.
+          if (effectiveCapability === "write_local" && environment !== "production") {
             return await this.finalize(toolName, ctx, {
               action: "require_approval",
               effectiveCapability: "write_local",
@@ -151,8 +153,9 @@ export class PolicyKernel {
           if (!status || !status.verified || status.headless) {
             return await this.finalize(toolName, ctx, {
               action: "deny",
-              effectiveCapability: "write_local",
+              effectiveCapability,
               replay: "unsafe",
+              ...(environment ? { environment } : {}),
               reason: "Power BI Desktop reload blocked: instance is headless or unverified.",
             });
           }

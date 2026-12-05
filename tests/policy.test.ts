@@ -1008,3 +1008,51 @@ test("a file: URL word in a shell read is decoded the same way on every OS and f
   assert.notEqual(cls("cat file:///repo/%zz"), "read", "a malformed escape is not provably harmless");
   assert.equal(cls("cat file:///repo/readme.md"), "read");
 });
+
+test("the docs-only commit approval and the probe denials keep the command's own capability and environment (round 5 M1)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-m1-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string, staged: string[], isAtDeskSession = true) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p", isAtDeskSession }),
+        probes: {
+          getStagedFiles: async () => staged,
+          getPowerBiDesktopStatus: async () => ({ verified: false, headless: true, hasUnsavedChanges: false }),
+        },
+      });
+    // Non-prod destructive / external commands that also commit: step 7 asks, with their own label and reason.
+    const rm = await evaluate("rm -rf ./sql && git commit -m x", ["docs/readme.md"]);
+    assert.equal(rm.action, "require_approval");
+    assert.equal(rm.effectiveCapability, "destructive");
+    assert.match(rm.reason, /Destructive command detected: rm -rf/);
+    const ext = await evaluate("az rest -m post https://example.invalid/dev/items ; git commit -m x", ["docs/readme.md"]);
+    assert.equal(ext.action, "require_approval");
+    assert.equal(ext.effectiveCapability, "write_external");
+    // A plain commit keeps the docs-only approval.
+    const plain = await evaluate("git commit -m docs", ["docs/readme.md"]);
+    assert.equal(plain.action, "require_approval");
+    assert.equal(plain.effectiveCapability, "write_local");
+    assert.match(plain.reason, /Docs-only git commit/);
+    // The probe denials carry the real capability and environment.
+    for (const staged of [[], ["sql/silver/orders.sql"]]) {
+      const d = await evaluate("git push Acme-Prod main ; git commit -m x", staged);
+      assert.equal(d.action, "deny");
+      assert.equal(d.effectiveCapability, "prod_mutation", d.reason);
+      assert.equal(d.environment, "production", d.reason);
+    }
+    const pbi = await evaluate("powerbi-desktop reload Acme-Prod", []);
+    assert.equal(pbi.action, "deny");
+    assert.match(pbi.reason, /headless or unverified/);
+    assert.equal(pbi.effectiveCapability, "prod_mutation");
+    assert.equal(pbi.environment, "production");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
