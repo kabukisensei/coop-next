@@ -340,3 +340,56 @@ test(
     }
   },
 );
+
+// ---------------------------------------------------------------------------------------------
+// Item 3: each file argument's physical destination is bound, even when it adds nothing to the display
+// ---------------------------------------------------------------------------------------------
+
+test("daemon approvals: the checkout alias itself moved between two in-root directories while the person decides asks again (item 3)", async () => {
+  const fx = await makeFixture("coop-r7-movealias-");
+  const d = await startDaemon(fx);
+  try {
+    const release = path.join(fx.repoRoot, "release");
+    await fs.mkdir(release);
+    await fs.writeFile(path.join(fx.repoRoot, ".env"), "ROOT=1\n", "utf8");
+    await fs.writeFile(path.join(release, ".env"), "REL=1\n", "utf8");
+    const alias = path.join(fx.tmp, "alias");
+    await relink(alias, fx.repoRoot);
+    const { sessionId } = await createSession(d, alias, "s_movealias");
+    const stream = await openStream(d, sessionId);
+
+    // Through the alias, `.env` is the checkout's own file: no link inside the repository, nothing extra to show.
+    const write = { path: path.join(alias, ".env"), content: "X=1\n" };
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Blocked again.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "m1", text: "Update the env" })).status, 200);
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.equal(ask.decision.action, "require_approval");
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+
+    // Ordinary checkout maintenance: the alias now points at another directory inside the same root.
+    await relink(alias, release);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+    const again = await waitFor("a fresh approval for the file the alias now reaches", () => opsOf(stream, "approval_requested")[1]?.approval);
+    assert.equal(again.decision.action, "require_approval");
+    assert.equal(await readOrNull(path.join(release, ".env")), "REL=1\n", "the old grant did not write the other directory's file");
+    assert.equal(await readOrNull(path.join(fx.repoRoot, ".env")), "ROOT=1\n");
+
+    // Positive control: approving the call as it stands now writes the file it reaches now.
+    await waitFor("the second waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Blocked again."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${again.approvalId}`, { approved: true })).status, 200);
+    assert.equal((await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0])).reason, "answered");
+    assert.equal(await readOrNull(path.join(release, ".env")), "X=1\n");
+    assert.equal(await readOrNull(path.join(fx.repoRoot, ".env")), "ROOT=1\n");
+    assert.equal(opsOf(stream, "approval_requested").length, 2);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

@@ -160,9 +160,11 @@ export interface ApprovalScope {
    */
   aliases?: readonly string[];
   /**
-   * The full real path of each path argument the call reaches through a link inside the repository (a
-   * parent directory or the file itself), by argument name (`CoopPolicyBlock.realPaths`; default none).
-   * Compared exactly on a retry: a junction moved between two directories asks again.
+   * The full physical path of each path argument, by argument name (`CoopPolicyBlock.realPaths`; default
+   * none). The policy hook binds here every path argument not spelled below the working directory, even
+   * when its physical path adds nothing to what the person is shown, and every one reached through a
+   * link inside the repository. Compared exactly on a retry: a junction, or the checkout alias the path
+   * is spelled through, moved between two directories asks again.
    */
   realPaths?: Readonly<Record<string, string>>;
 }
@@ -656,13 +658,18 @@ export async function realPathTargets(
  * resolved for it, wherever the spelling would name another path: the policy hook judges, shows and
  * binds that path, and hands exactly it to the CLI, so the file approved is the file opened. `path` /
  * `file_path` are left as given (the hook has already normalised them to the absolute path the coding
- * tool opens).
+ * tool opens). `bound`: what a grant binds, per argument, whether or not it adds anything to the
+ * display (`aliases` is deduplicated; the binding never is). An argument spelled below the working
+ * directory is identified by that spelling (the session's working directory is its physical, verified
+ * root) plus its `realPaths` entry when a link inside the repository is involved. Any other spelling (an
+ * alias of the checkout, any other absolute path) always has its physical path bound, so the alias
+ * itself moved before the retry asks again.
  */
 async function resolvePathArgs(
   args: Record<string, unknown>,
   cwd: string,
   keys: readonly string[],
-): Promise<{ args: Record<string, unknown>; aliases: string[]; realPaths: Record<string, string> }> {
+): Promise<{ args: Record<string, unknown>; aliases: string[]; realPaths: Record<string, string>; bound: Record<string, string> }> {
   const isFileArg = (key: string) => !(PATH_ARG_KEYS as readonly string[]).includes(key);
   // Lexically first: on Windows, resolving a UNC path (`\\host\share`) opens an SMB connection, and
   // may send the person's credentials, before the kernel or a person has judged the call.
@@ -675,6 +682,7 @@ async function resolvePathArgs(
   let out = args;
   const aliases: string[] = [];
   const realPaths: Record<string, string> = {};
+  const bound: Record<string, string> = {};
   let realCwd: string | undefined;
   for (const key of keys) {
     const v = args[key];
@@ -686,13 +694,15 @@ async function resolvePathArgs(
     // `..` after a link): then the CLI opens the same file through the same directories either way.
     const real = isFileArg(key) ? await realPathAsOpened(v, cwd) : await realPathOfNearestAncestor(p);
     if (isFileArg(key) && real !== path.resolve(realCwd, v)) out = { ...out, [key]: real };
+    if (!isBelow(cwd, p)) bound[key] = real;
     const spelled = await physicalSpelling(p, cwd, realCwd);
     if (real === spelled) continue;
     if (real.toLowerCase() === spelled.toLowerCase() && (await namesIgnoreCase(await nearestExisting(path.dirname(real))))) continue;
     realPaths[key] = real;
+    bound[key] = real;
     if (!aliases.includes(real)) aliases.push(real);
   }
-  return { args: out, aliases, realPaths };
+  return { args: out, aliases, realPaths, bound };
 }
 
 /**
@@ -702,10 +712,7 @@ async function resolvePathArgs(
  * repository altogether only the last component's own link counts.
  */
 async function physicalSpelling(p: string, cwd: string, realCwd: string): Promise<string> {
-  const below = (from: string) => {
-    const rel = path.relative(from, p);
-    return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)) ? rel : undefined;
-  };
+  const below = (from: string) => (isBelow(from, p) ? path.relative(from, p) : undefined);
   const rel = below(cwd);
   if (rel !== undefined) return path.join(realCwd, rel);
   for (let at = p; ; at = path.dirname(at)) {
@@ -713,6 +720,12 @@ async function physicalSpelling(p: string, cwd: string, realCwd: string): Promis
     if (path.dirname(at) === at) break;
   }
   return path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
+}
+
+/** Whether `p` is spelled as `dir` or below it (lexically). */
+function isBelow(dir: string, p: string): boolean {
+  const rel = path.relative(dir, p);
+  return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`));
 }
 
 /** `p` or its nearest existing ancestor (a directory, when `p` is one or does not exist). */
@@ -801,7 +814,7 @@ export interface CoopPolicyBlock {
   cwd: string;
   /** The real files behind linked path arguments, as the kernel judged (and the decision shows) them. */
   aliases: string[];
-  /** The full real path of each path argument reached through a link inside the repository, by argument (`realPathTargets`). */
+  /** The physical path of each path argument the grant binds, by argument (see `ApprovalScope.realPaths`). */
   realPaths: Record<string, string>;
 }
 
@@ -1022,7 +1035,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           try {
             // `path` / `file_path`, and the file arguments the tool declares (a CLI tool's modelPath, reportPath).
             const keys = [...PATH_ARG_KEYS, ...(registry.get(call.name)?.pathArgs ?? [])];
-            ({ args, aliases: pathAliases, realPaths } = await resolvePathArgs(normalized, cwd, keys));
+            // The grant binds `bound`, per argument, not the deduplicated display (`pathAliases`).
+            ({ args, aliases: pathAliases, bound: realPaths } = await resolvePathArgs(normalized, cwd, keys));
           } catch (error) {
             const reason =
               error instanceof PathArgumentError
