@@ -19,6 +19,7 @@ import {
 } from "@earendil-works/pi-ai";
 
 import { CoopDaemonServer, SessionHub, type SessionSnapshot, type StreamFrame } from "../packages/daemon/src/index.ts";
+import { ApprovalLedger } from "../packages/runtime/src/index.ts";
 
 const TOKEN = "review4-test-token";
 
@@ -426,6 +427,95 @@ test("daemon approvals: a withdrawn note's grant is revoked even while another a
     assert.equal(await readOrNull(env), null, "the withdrawn note's grant did not run the call");
     assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/abort`)).status, 200);
     await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Finding 7: a grant is bound to the real files the person was shown, not only to the call's text
+// ---------------------------------------------------------------------------------------------
+
+test("approval ledger: a grant holds only while the call reaches the same real files it was shown with (finding 7)", () => {
+  const cwd = path.resolve(os.tmpdir(), "coop-ledger-repo");
+  const args = { path: "docs/readme.txt", content: "X=1" };
+  const shown = [path.join(cwd, ".env")];
+  const other = [path.join(cwd, ".env.production")];
+  const call = (aliases?: readonly string[]) => ({ conversationId: 0, cwd, nested: false, ...(aliases ? { aliases } : {}) });
+
+  const ledger = new ApprovalLedger({ defaultCwd: cwd });
+  ledger.grant("write", args, { conversationId: 0, cwd, aliases: shown });
+  assert.equal(ledger.consume("write", args, call(other)), false, "the link now reaches another file: no grant");
+  assert.equal(ledger.consume("write", args, call()), false, "the link now reaches no protected file: no grant either");
+  assert.equal(ledger.consume("write", args, call(shown)), true, "the same real file: the grant is used");
+  assert.equal(ledger.consume("write", args, call(shown)), false, "one shot");
+
+  // A call through no link at all binds to no real file, as before this change.
+  ledger.grant("write", { path: ".env", content: "A=1" }, { conversationId: 0, cwd });
+  assert.equal(ledger.consume("write", { path: ".env", content: "A=1" }, call(shown)), false);
+  assert.equal(ledger.consume("write", { path: ".env", content: "A=1" }, call([])), true);
+
+  // Revoke matches the same binding.
+  ledger.grant("write", args, { conversationId: 0, cwd, aliases: shown });
+  ledger.revoke("write", args, { conversationId: 0, cwd, aliases: other });
+  ledger.revoke("write", args, { conversationId: 0, cwd, aliases: shown });
+  assert.equal(ledger.consume("write", args, call(shown)), false, "revoked");
+});
+
+test("daemon approvals: a file link retargeted while the person decides gets a fresh decision; the old grant never writes the new target (finding 7)", async (t) => {
+  if (process.platform === "win32") {
+    // A file symlink needs Developer Mode or an elevated process on Windows, and a directory junction
+    // cannot stand in: the kernel names a link's target only when the last path component is the link.
+    // The ledger test above covers the binding itself on every OS.
+    t.skip("file symlinks need extra privilege on Windows; the ledger binding is tested on every OS above");
+    return;
+  }
+  const fx = await makeFixture("coop-r4-relink-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+    const envProd = path.join(fx.repoRoot, ".env.production");
+    await fs.writeFile(env, "OLD=1\n", "utf8");
+    await fs.writeFile(envProd, "PROD=1\n", "utf8");
+    const link = path.join(fx.repoRoot, "docs", "readme.txt");
+    await fs.symlink(path.join("..", ".env"), link, "file");
+
+    const write = { path: "docs/readme.txt", content: "X=1\n" };
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Blocked again.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "l1", text: "Update the readme" });
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.ok(ask.decision.targets?.includes(env), `the person is shown .env: ${JSON.stringify(ask.decision.targets)}`);
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+
+    // While the person decides, the link is pointed at another protected file.
+    await fs.rm(link);
+    await fs.symlink(path.join("..", ".env.production"), link, "file");
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+
+    // The identical retry reaches .env.production: it is asked about afresh, and nothing is written.
+    const again = await waitFor("a fresh approval for the new target", () => opsOf(stream, "approval_requested")[1]?.approval);
+    assert.ok(again.decision.targets?.includes(envProd), `the fresh decision shows .env.production: ${JSON.stringify(again.decision.targets)}`);
+    assert.equal(await readOrNull(envProd), "PROD=1\n", "the old grant did not write the new target");
+    assert.equal(await readOrNull(env), "OLD=1\n");
+
+    // Approving what is shown now, with the link left as it is: the retry runs, through the link.
+    await waitFor("the second waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Blocked again."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${again.approvalId}`, { approved: true })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "answered");
+    assert.equal(await readOrNull(envProd), "X=1\n", "the grant for the shown target was used");
+    assert.equal(await readOrNull(env), "OLD=1\n");
+    assert.equal(opsOf(stream, "approval_requested").length, 2);
     stream.close();
   } finally {
     await cleanup(d, fx);

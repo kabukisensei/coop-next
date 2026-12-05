@@ -161,8 +161,8 @@ interface ManagedSession {
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
   pendingApprovals: Map<string, PendingApproval>;
-  /** Where the grant for a harness approval applies (conversation and cwd of the blocked call). */
-  approvalScopes: Map<string, { conversationId: number; cwd: string }>;
+  /** Where the grant for a harness approval applies (conversation and cwd of the blocked call, and the real files shown). */
+  approvalScopes: Map<string, { conversationId: number; cwd: string; aliases: string[] }>;
   pendingQuestions: Map<
     string,
     {
@@ -691,7 +691,8 @@ export class SessionHub {
     };
     s.turn ??= newTurn(); // a pending approval always has an owning turn: the session stays busy
     s.pendingApprovals.set(approval.approvalId, approval);
-    s.approvalScopes.set(approval.approvalId, { conversationId: block.conversationId, cwd: block.cwd });
+    // The grant binds to the real files the person is shown, too: a link changed before the retry asks again.
+    s.approvalScopes.set(approval.approvalId, { conversationId: block.conversationId, cwd: block.cwd, aliases: block.aliases });
     this.emitDelta(s, { kind: "approval_requested", approval });
   }
 

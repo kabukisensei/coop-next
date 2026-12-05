@@ -150,6 +150,12 @@ export interface ApprovalScope {
   /** A pi-durable conversation ID (`Conversation.id`). */
   conversationId?: number;
   cwd?: string;
+  /**
+   * The real files behind symlinked path arguments when the call was judged and shown to the person
+   * (`CoopPolicyBlock.aliases`; default none). The grant holds only while a retry resolves to the same
+   * files: a link changed meanwhile asks for a fresh decision.
+   */
+  aliases?: readonly string[];
 }
 
 export interface ApprovalLedgerOptions {
@@ -189,22 +195,28 @@ export class ApprovalLedger {
     this.now = options.now ?? Date.now;
   }
 
-  private key(toolName: string, args: Record<string, unknown>, conversation: number, cwd: string | undefined): string {
+  private key(
+    toolName: string,
+    args: Record<string, unknown>,
+    conversation: number,
+    cwd: string | undefined,
+    aliases: readonly string[] = [],
+  ): string {
+    const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
     const dir = path.resolve(cwd ?? this.defaultCwd);
     const normalized = normalizePathArgs(args, dir);
-    return [String(conversation), process.platform === "win32" ? dir.toLowerCase() : dir, toolName, stableJson(normalized)].join(
-      "\u0000",
-    );
+    const realTargets = [...new Set(aliases.map((a) => fold(path.resolve(a))))].sort();
+    return [String(conversation), fold(dir), toolName, stableJson(normalized), stableJson(realTargets)].join("\u0000");
   }
 
   grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
-    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd);
+    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases);
     this.grants.set(k, [...(this.grants.get(k) ?? []), this.now() + this.ttlMs]);
   }
 
   /** Withdraws every unused grant for this exact call. */
   revoke(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
-    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd));
+    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases));
   }
 
   /** Withdraws every unused grant. */
@@ -220,10 +232,10 @@ export class ApprovalLedger {
   consume(
     toolName: string,
     args: Record<string, unknown>,
-    call: { conversationId: number; cwd: string; isRoot?: boolean; nested: boolean },
+    call: { conversationId: number; cwd: string; isRoot?: boolean; nested: boolean; aliases?: readonly string[] },
   ): boolean {
     if (call.nested) return false;
-    const k = this.key(toolName, args, call.conversationId, call.cwd);
+    const k = this.key(toolName, args, call.conversationId, call.cwd, call.aliases);
     const live = (this.grants.get(k) ?? []).filter((expiresAt) => expiresAt > this.now());
     if (live.length === 0) {
       this.grants.delete(k);
@@ -664,9 +676,11 @@ export interface CoopPolicyBlock {
   /** The arguments as the hook judged them (path arguments normalised): what a grant must match. */
   args: Record<string, unknown>;
   decision: PolicyDecision;
-  /** Where a grant for this call applies (`ApprovalLedger.grant(..., { conversationId, cwd })`). */
+  /** Where a grant for this call applies (`ApprovalLedger.grant(..., { conversationId, cwd, aliases })`). */
   conversationId: number;
   cwd: string;
+  /** The real files behind symlinked path arguments, as the kernel judged (and the decision shows) them. */
+  aliases: string[];
 }
 
 /** Thrown by `CoopHarness.submit()` with `whenBusy: "reject"` while a run is working. */
@@ -899,6 +913,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               conversationId: api.conversationId,
               cwd,
               nested: call.parent !== undefined,
+              // The real files the person was shown must still be the ones this call reaches.
+              aliases: pathAliases,
             })
           ) {
             const approved: PolicyDecision = {
@@ -928,7 +944,15 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             (decision.action === "require_approval" || decision.action === "require_prod_permit")
           ) {
             try {
-              opts.onPolicyBlock({ callId: call.id, toolName: call.name, args, decision, conversationId: api.conversationId, cwd });
+              opts.onPolicyBlock({
+                callId: call.id,
+                toolName: call.name,
+                args,
+                decision,
+                conversationId: api.conversationId,
+                cwd,
+                aliases: pathAliases,
+              });
             } catch {
               // A host error must never turn a block into anything else.
             }
