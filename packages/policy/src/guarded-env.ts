@@ -26,6 +26,24 @@ export function isPathInside(root: string, target: string, p: path.PlatformPath 
   return rel === "" || (!p.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${p.sep}`));
 }
 
+function pathComponents(s: string, p: path.PlatformPath = path): string[] {
+  return p.resolve(s).split(p.sep).filter(Boolean);
+}
+
+/**
+ * Where `target` sits relative to `root`, by name alone: `"exact"` (inside, the root's components spelled
+ * the same), `"case-only"` (inside only if case is ignored: the caller must establish that it is the same
+ * directory), or `"outside"`. `p` is injectable so win32 paths are testable on any OS.
+ */
+export function rootContainment(root: string, target: string, p: path.PlatformPath = path): "exact" | "case-only" | "outside" {
+  const r = pathComponents(root, p);
+  const t = pathComponents(target, p);
+  if (t.length < r.length) return "outside";
+  if (r.every((c, i) => c === t[i])) return "exact";
+  if (r.every((c, i) => c.toLowerCase() === t[i]!.toLowerCase())) return "case-only";
+  return "outside";
+}
+
 /**
  * The roots that decide containment: every root that is not (lexically) inside another root. A root
  * inside another one (a declared repository subdirectory below the repository that holds .coop/) can
@@ -57,7 +75,9 @@ export async function assertRootUnchanged(root: VerifiedRoot): Promise<void> {
     throw new GuardedEnvError(`The repository root can no longer be resolved (${errorCode(error) ?? String(error)}); refusing the write.`);
   }
   const sameIdentity = root.ino === undefined || (String(stat.dev) === root.dev && String(stat.ino) === root.ino);
-  if (real !== root.path || !sameIdentity) {
+  // A case-only rename of the same directory (same identity, new canonical spelling) is still the root.
+  const renamedCase = root.ino !== undefined && real.toLowerCase() === root.path.toLowerCase();
+  if ((real !== root.path && !renamedCase) || !sameIdentity) {
     throw new GuardedEnvError("The repository root changed since the session opened (moved, or replaced by a link or another directory); refusing the write.");
   }
 }
@@ -69,7 +89,16 @@ export async function assertRootUnchanged(root: VerifiedRoot): Promise<void> {
 export async function insideWriteRoots(real: string, roots: readonly string[], authority: VerifiedRoot | undefined): Promise<boolean> {
   if (authority) {
     await assertRootUnchanged(authority);
-    return isPathInside(authority.path, real);
+    const by = rootContainment(authority.path, real);
+    if (by !== "case-only") return by === "exact";
+    // Inside only when case is ignored. Names need not ignore case everywhere (a case-sensitive Windows
+    // directory can hold Repo and repo side by side), so the directory at the root's depth must be the
+    // verified root itself, by identity. No identity, or no such directory: refused.
+    let at = real;
+    while (pathComponents(at).length > pathComponents(authority.path).length) at = path.dirname(at);
+    if (authority.ino === undefined) return false;
+    const stat = await fs.stat(at, { bigint: true }).catch(() => undefined);
+    return stat !== undefined && String(stat.dev) === authority.dev && String(stat.ino) === authority.ino;
   }
   const realRoots = await Promise.all(containmentRoots(roots).map((r) => realPathOfNearestAncestor(r)));
   return realRoots.some((root) => isPathInside(root, real));

@@ -5,6 +5,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -19,8 +20,8 @@ import {
   type FauxProviderHandle,
 } from "@earendil-works/pi-ai";
 
-import { resolveScope } from "../packages/config/src/index.ts";
-import { namesIgnoreCase } from "../packages/policy/src/index.ts";
+import { loadProjectConfig, resolveScope, verifyRepositoryRoot } from "../packages/config/src/index.ts";
+import { GuardedEnv, namesIgnoreCase, rootContainment } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
 import { CoopSessionRuntime, realPathTargets } from "../packages/runtime/src/index.ts";
 import {
@@ -527,5 +528,106 @@ test("daemon approvals: a CLI tool's file argument (pbi_report_mutate reportPath
     stream.close();
   } finally {
     await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Finding 6: a case-insensitive name match inside the verified root is trusted only with the root's identity
+// ---------------------------------------------------------------------------------------------
+
+const NO_IO_ENV: ExecutionEnv = { readFile: async () => "", writeFile: async () => undefined, exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }) };
+
+async function guardFor(tmp: string, repoRoot: string): Promise<GuardedEnv> {
+  const scope = resolveScope({
+    repoRoot,
+    verifiedRoot: await verifyRepositoryRoot(repoRoot),
+    project: await loadProjectConfig(repoRoot),
+    clientBaseDir: path.join(tmp, "clients"),
+    machineDir: path.join(tmp, "machine"),
+  });
+  return new GuardedEnv(NO_IO_ENV, scope);
+}
+
+test("rootContainment: a destination inside the root only when case is ignored is 'case-only', never plainly inside (finding 6)", () => {
+  const w = path.win32;
+  assert.equal(rootContainment("C:\\work\\Repo", "C:\\work\\Repo\\docs\\a.md", w), "exact");
+  assert.equal(rootContainment("C:\\work\\Repo", "C:\\work\\Repo", w), "exact");
+  assert.equal(rootContainment("C:\\work\\Repo", "C:\\work\\repo\\docs\\a.md", w), "case-only", "a case-distinct sibling is not taken as inside");
+  assert.equal(rootContainment("C:\\work\\Repo", "c:\\WORK\\REPO\\x", w), "case-only");
+  assert.equal(rootContainment("C:\\work\\Repo", "C:\\work\\Repo2\\x", w), "outside");
+  assert.equal(rootContainment("C:\\work\\Repo", "C:\\work", w), "outside");
+  assert.equal(rootContainment("C:\\work\\Repo", "D:\\work\\Repo\\x", w), "outside");
+  const x = path.posix;
+  assert.equal(rootContainment("/srv/Repo", "/srv/Repo/a", x), "exact");
+  assert.equal(rootContainment("/srv/Repo", "/srv/repo/a", x), "case-only");
+  assert.equal(rootContainment("/srv/Repo", "/srv/Repository/a", x), "outside");
+});
+
+test("GuardedEnv on Windows: in a case-sensitive directory holding Repo and repo, the verified Repo admits no write into repo (finding 6)", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("per-directory case sensitivity is a Windows (NTFS) setting; the name comparison is covered with path.win32 on every OS above");
+    return;
+  }
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r6-wincs-"));
+  try {
+    const parent = path.join(tmp, "parent");
+    await fs.mkdir(parent);
+    try {
+      execFileSync("fsutil.exe", ["file", "setCaseSensitiveInfo", parent, "enable"], { stdio: "pipe" });
+    } catch (error) {
+      t.skip(`this machine cannot make a directory case-sensitive (fsutil: ${String((error as Error).message).split("\n")[0]})`);
+      return;
+    }
+    const repo = await makeCheckout(path.join(parent, "Repo"));
+    const sibling = await makeCheckout(path.join(parent, "repo"));
+    const env = await guardFor(tmp, repo);
+    assert.equal(await env.assertWithinAllowedRoots(path.join(repo, "a.md")), path.join(repo, "a.md"));
+    await assert.rejects(env.assertWithinAllowedRoots(path.join(sibling, "a.md")), /outside declared repository boundaries/);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("GuardedEnv: a case-only rename of the verified root itself (same directory) still admits writes inside it (finding 6)", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r6-casemv-"));
+  try {
+    const repo = await makeCheckout(path.join(tmp, "Repo"));
+    if (!(await namesIgnoreCase(await fs.realpath(repo)))) {
+      t.skip("names are case-sensitive here: a case-only rename makes the old spelling disappear, which is a moved root");
+      return;
+    }
+    const env = await guardFor(tmp, repo);
+    const renamed = path.join(tmp, "REPO");
+    await fs.rename(repo, renamed);
+    // Windows reports the new canonical spelling for the old one too; either way it is the same directory.
+    t.diagnostic(`real path after the rename: ${path.basename(await fs.realpath(repo))}`);
+    assert.ok(await env.assertWithinAllowedRoots(path.join(renamed, "a.md")));
+    assert.ok(await env.assertWithinAllowedRoots(path.join(repo, "b.md")));
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("GuardedEnv: where names are case-sensitive, a case-distinct sibling of the verified root admits no write (finding 6)", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r6-cssib-"));
+  try {
+    const repo = await makeCheckout(path.join(tmp, "Repo"));
+    const made = await fs.mkdir(path.join(tmp, "repo")).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "EEXIST") return false;
+        throw error;
+      },
+    );
+    if (!made) {
+      t.skip("names ignore case here: repo is Repo (the Windows case-sensitive directory test covers that host)");
+      return;
+    }
+    const env = await guardFor(tmp, repo);
+    assert.equal(await env.assertWithinAllowedRoots(path.join(repo, "a.md")), path.join(repo, "a.md"));
+    await assert.rejects(env.assertWithinAllowedRoots(path.join(tmp, "repo", "a.md")), /outside declared repository boundaries/);
+    await assert.rejects(env.assertWithinAllowedRoots(path.join(tmp, "REPO", "a.md")), /outside declared repository boundaries/, "a spelling that does not exist");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
