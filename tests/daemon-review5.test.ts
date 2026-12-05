@@ -887,11 +887,13 @@ test("daemon turns: a sign-in lookup that throws before returning a promise stil
   const seen: unknown[] = [];
   const onRejection = (reason: unknown) => seen.push(reason);
   process.on("unhandledRejection", onRejection);
+  let lookups = 0;
   const d = await startDaemon(fx, {
     modelFactory: () => ({
       models: fx.models,
       model: fx.model,
       signInProblem: () => {
+        lookups += 1;
         throw new Error("credential lookup failed synchronously");
       },
     }),
@@ -904,6 +906,7 @@ test("daemon turns: a sign-in lookup that throws before returning a promise stil
     const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
     assert.equal(ended.reason, "model_error");
     assert.equal(ended.message, undefined, "no sign-in message could be found");
+    assert.equal(lookups, 1, "the sign-in lookup was made (and threw) once");
     assert.equal((await snapshotOf(d, sessionId)).busy, false);
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
     assert.deepEqual(seen.map(String), [], "no unhandled rejection");
