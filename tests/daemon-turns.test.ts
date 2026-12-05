@@ -638,6 +638,11 @@ test("daemon abort: aborting mid-turn ends the turn at once and frees the sessio
     assert.equal(afterAbort.busy, false);
     const cut = afterAbort.messages.find((m) => m.id === partial.messageId);
     assert.ok(!cut || cut.text.length < 150 * 28, "the answer was cut off");
+    // The observed partial's answer is stored as far as it got, and its id gets its final frame.
+    assert.ok(cut, "the cut-off answer is in the snapshot under the partial's id");
+    const finalFrame = opsOf(stream, "assistant_text").find((op) => op.messageId === partial.messageId && op.final);
+    assert.ok(finalFrame, "the observed partial's id received its final frame");
+    assert.equal(finalFrame.text, cut.text);
 
     // Idempotent: a second abort changes nothing.
     const framesBefore = stream.frames.length;
@@ -1522,6 +1527,7 @@ test("daemon restart: a resumed run's first, fast blocked call is the session's 
     const reopened = await createSession(d, fx, "s_fast");
     assert.equal(reopened.snapshot.busy, true);
     const stream = await openStream(d, "s_fast");
+    countSnapshotState(stream); // a fast resumed run may have asked (and answered) before the stream subscribed
     const ask = await waitForApproval(stream, 0, "the resumed run's approval");
     assert.equal(ask.toolName, "write");
     await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Need approval."));
@@ -1841,3 +1847,20 @@ test("daemon restart: adopt() is memoised, so a second call returns the same pro
     await cleanup(undefined, fx);
   }
 });
+
+/**
+ * What the stream's first snapshot already held counts as seen: each pending approval and each
+ * message is added to the stream as its op (approval_requested, message_added), so a wait on the
+ * deltas also finds what happened before the stream subscribed. Snapshot plus deltas is the state.
+ */
+function countSnapshotState(stream: Stream): void {
+  const snapshot = stream.frames.find((f) => f.type === "snapshot");
+  if (snapshot?.type !== "snapshot") return;
+  const seq = snapshot.snapshot.seq;
+  for (const approval of snapshot.snapshot.pendingApprovals) {
+    stream.frames.push({ type: "delta", seq, op: { kind: "approval_requested", approval } });
+  }
+  for (const message of snapshot.snapshot.messages) {
+    stream.frames.push({ type: "delta", seq, op: { kind: "message_added", message } });
+  }
+}
