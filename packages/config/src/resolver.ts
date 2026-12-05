@@ -1,5 +1,6 @@
 import path from "node:path";
 import os from "node:os";
+import { isInside } from "./inside.ts";
 import type {
   GuardrailConfig,
   ProjectConfig,
@@ -15,6 +16,39 @@ export const DEFAULT_COMMITTABLE_DOC_PATHS = [
   "data-docs-site/",
   "*.md",
 ];
+
+/** A client id is one directory name below the client base: no separators, no `.`/`..`, no trailing dot. */
+const CLIENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+
+/** Windows device names, bare or with any extension (`NUL`, `CON.v1`): such a "directory" opens the device. */
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+
+/**
+ * The extension rules a repo pack may add: documentation formats only. Not `*.txt`: it also matches
+ * build and dependency files (`requirements.txt`, `CMakeLists.txt`); only a machine list may hold it.
+ */
+export const REPO_DOC_EXTENSION_RULES: readonly string[] = ["*.md", "*.mdx", "*.rst", "*.adoc"];
+
+/**
+ * Why a repo-supplied `committable_doc_paths` rule is refused, or undefined when it is acceptable.
+ * An allowlist: the repo pack lives inside the repository the agent edits, so a rule is accepted
+ * only if it is exactly one of `REPO_DOC_EXTENSION_RULES` or exactly one of the machine's own list
+ * (`machineDocPaths`: the machine guardrails' list, else `DEFAULT_COMMITTABLE_DOC_PATHS`). Any other
+ * directory rule (`sql/`, `src/`, `docs/other/`, or a default the machine list leaves out) is
+ * refused: it would make every file under it committable, source included. Everything else
+ * (exact paths, other extensions, wildcards) is refused too.
+ */
+export function committableRuleProblem(
+  rule: string,
+  machineDocPaths: readonly string[] = DEFAULT_COMMITTABLE_DOC_PATHS,
+): string | undefined {
+  if (machineDocPaths.includes(rule) || REPO_DOC_EXTENSION_RULES.includes(rule)) return undefined;
+  const directories = machineDocPaths.filter((r) => r.endsWith("/")).join(", ") || "none";
+  if (rule.endsWith("/") || rule.endsWith("\\")) {
+    return `is not an allowed rule: a directory rule must be one of the machine defaults (${directories}), because it would make every file under it committable, source included`;
+  }
+  return `is not an allowed rule: only one of the machine default directories (${directories}) or exactly one of ${REPO_DOC_EXTENSION_RULES.join(", ")}`;
+}
 
 export class ConfigSecurityError extends Error {
   constructor(message: string) {
@@ -51,8 +85,11 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
   const repoRoot = path.resolve(input.repoRoot);
   const { project } = input;
 
-  if (!project.client_id || !/^[a-zA-Z0-9._-]+$/.test(project.client_id)) {
+  if (!project.client_id || !CLIENT_ID.test(project.client_id) || project.client_id.endsWith(".")) {
     throw new ConfigSecurityError("Invalid or missing client_id in .coop/project.yml");
+  }
+  if (WINDOWS_DEVICE_NAME.test(project.client_id)) {
+    throw new ConfigSecurityError(`client_id "${project.client_id}" is a Windows device name; choose another client_id.`);
   }
 
   // Guardrail monotonicity: repo config may never relax non-negotiable protections
@@ -68,9 +105,11 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
   }
 
   const machineDir = path.resolve(input.machineDir ?? defaultMachineDir());
-  const clientDir = path.resolve(
-    path.join(input.clientBaseDir ?? defaultClientBaseDir(), project.client_id),
-  );
+  const clientBaseDir = path.resolve(input.clientBaseDir ?? defaultClientBaseDir());
+  const clientDir = path.resolve(clientBaseDir, project.client_id);
+  if (clientDir === clientBaseDir || !isInside(clientBaseDir, clientDir)) {
+    throw new ConfigSecurityError(`client_id "${project.client_id}" does not name a directory inside the client base directory.`);
+  }
   const repoDir = path.join(repoRoot, ".coop");
 
   const paths: ThreePlacesPaths = {
@@ -83,11 +122,17 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     proposedLearningsPath: path.join(clientDir, "proposed-learnings.jsonl"),
   };
 
-  // Resolve repository paths relative to repoRoot
-  const repositories = project.repositories.map((repo) => ({
-    ...repo,
-    path: path.resolve(repoRoot, repo.path),
-  }));
+  // Resolve repository paths relative to repoRoot. The pack sits inside the repository, so a
+  // repository path may never reach outside it (or be a filesystem root): every one becomes a write root.
+  const repositories = project.repositories.map((repo, i) => {
+    const resolved = path.resolve(repoRoot, repo.path);
+    if (resolved === path.parse(resolved).root || !isInside(repoRoot, resolved)) {
+      throw new ConfigSecurityError(
+        `repositories[${i}].path "${repo.path}" must be inside the repository that holds .coop/ (${repoRoot}).`,
+      );
+    }
+    return { ...repo, path: resolved };
+  });
 
   const allowedWriteRoots = Array.from(
     new Set([repoRoot, ...repositories.map((r) => r.path)]),
@@ -106,11 +151,19 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     ]),
   );
 
+  const baseDocPaths = input.machineGuardrails?.committableDocPaths ?? DEFAULT_COMMITTABLE_DOC_PATHS;
+  for (const rule of project.guardrails?.committable_doc_paths ?? []) {
+    const problem = committableRuleProblem(rule, baseDocPaths);
+    if (problem) {
+      // The rule is the repo's text: quoted and escaped, and cut to 80 characters, so a huge rule or
+      // one holding control characters cannot fill or garble the message a client shows.
+      throw new ConfigSecurityError(
+        `guardrails.committable_doc_paths ${JSON.stringify(rule).slice(0, 80)} ${problem}; a repo pack may never make source or .coop/ committable.`,
+      );
+    }
+  }
   const committableDocPaths = Array.from(
-    new Set([
-      ...(input.machineGuardrails?.committableDocPaths ?? DEFAULT_COMMITTABLE_DOC_PATHS),
-      ...(project.guardrails?.committable_doc_paths ?? []),
-    ]),
+    new Set([...baseDocPaths, ...(project.guardrails?.committable_doc_paths ?? [])]),
   );
 
   // Lineage requirement: true if machine requires it OR repo requires it (tighten only)

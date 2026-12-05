@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import {
+  ConversationBusy,
   createRegistry,
   defineExtension,
   defineTool,
@@ -24,7 +25,9 @@ import {
   ROOT_CONVERSATION_ID,
   ToolTask,
   type Conversation,
+  type EntryRecord,
   type JsonObject,
+  type LiveState,
   type Report,
   type SettledSubmissionRecord,
   type ToolRegistration,
@@ -641,6 +644,71 @@ export interface OpenCoopHarnessOptions {
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
   onReport?: (report: Report) => void;
+  /**
+   * Called when the policy hook blocks a model-issued call with `require_approval` or
+   * `require_prod_permit` and no grant covered it. Informational: the call is blocked either way.
+   */
+  onPolicyBlock?: (block: CoopPolicyBlock) => void;
+}
+
+/** A model-issued call the policy hook blocked pending a person (see `onPolicyBlock`). */
+export interface CoopPolicyBlock {
+  callId: string;
+  toolName: string;
+  /** The arguments as the hook judged them (path arguments normalised): what a grant must match. */
+  args: Record<string, unknown>;
+  decision: PolicyDecision;
+  /** Where a grant for this call applies (`ApprovalLedger.grant(..., { conversationId, cwd })`). */
+  conversationId: number;
+  cwd: string;
+}
+
+/** Thrown by `CoopHarness.submit()` with `whenBusy: "reject"` while a run is working. */
+export class CoopConversationBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CoopConversationBusyError";
+  }
+}
+
+/** One completed transcript message, as hosts show it. Built only from stored entries. */
+export interface CoopTranscriptMessage {
+  /** Stable across restarts: an input's host-given ID, or `a<task>` for the generation that answered. */
+  id: string;
+  ts: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  /** The `requestId` a user input was submitted with. */
+  requestId?: string;
+}
+
+/** What `CoopHarness.follow()` reports, in commit order. */
+export type CoopTurnEvent =
+  | { kind: "message"; message: CoopTranscriptMessage }
+  /** The whole text so far of an answer being streamed; `messageId` is the final message's ID. */
+  | { kind: "assistant_partial"; messageId: string; text: string }
+  | { kind: "tool_status"; callId: string; tool: string; status: "running" | "done" | "error"; summary: string };
+
+/** How a submitted input's run ended. `reason` (for `unanswered`) is pi-durable's, e.g. `aborted`. */
+export interface CoopRunOutcome {
+  status: "done" | "unanswered";
+  reason?: string;
+}
+
+export interface CoopFollower {
+  /** The stored transcript when `follow()` attached, oldest first. */
+  readonly messages: CoopTranscriptMessage[];
+  /** Report every entry stored so far that has not been reported yet. */
+  flush(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+/** How an input is shown in the transcript; the model always sees the submitted text as a user message. */
+export interface CoopInputDisplay {
+  role: "user" | "system";
+  messageId: string;
+  /** Shown instead of the submitted text (system notes). */
+  text?: string;
 }
 
 export interface CoopHarness {
@@ -659,6 +727,31 @@ export interface CoopHarness {
   root(): Promise<Conversation>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
+  /**
+   * Durably admit input to the root conversation and return without waiting for the run; `settled`
+   * resolves when it is answered or ends unanswered. `whenBusy: "reject"` throws
+   * `CoopConversationBusyError` while a run is working (default: queue as a follow-up).
+   */
+  submit(
+    text: string,
+    options?: { requestId?: string; whenBusy?: "reject"; display?: CoopInputDisplay },
+  ): Promise<{ settled: Promise<CoopRunOutcome> }>;
+  /**
+   * The root conversation's stored transcript, then its changes as `CoopTurnEvent`s: completed
+   * messages, the streamed partial answer, and tool call status. Events come one at a time, in order.
+   */
+  follow(listener: (event: CoopTurnEvent) => void): Promise<CoopFollower>;
+  /** Abort the root conversation's current work; resolves once it is idle. Idempotent. */
+  abort(): Promise<void>;
+  /**
+   * Work a previous process left unfinished (live tasks or unsettled submissions), or undefined when
+   * nothing is. Only inspects: no task runs until `adopt()` or `resume()`. `adopt()` starts waiting
+   * for that work (pi-durable's waits resume tasks themselves) and resolves once the root
+   * conversation is idle again, with the outcome of the newest unsettled submission when there was
+   * one; it rejects if the harness closes first. Call it when the host is ready to see the work run.
+   * Calling `adopt()` again returns the same promise.
+   */
+  unfinished(): Promise<{ adopt(): Promise<CoopRunOutcome> } | undefined>;
   /** Continue work a previous process left unfinished (crash recovery). */
   resume(): void;
   waitForIdle(): Promise<void>;
@@ -818,6 +911,17 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             });
             return rewritten;
           }
+          if (
+            opts.onPolicyBlock &&
+            call.parent === undefined &&
+            (decision.action === "require_approval" || decision.action === "require_prod_permit")
+          ) {
+            try {
+              opts.onPolicyBlock({ callId: call.id, toolName: call.name, args, decision, conversationId: api.conversationId, cwd });
+            } catch {
+              // A host error must never turn a block into anything else.
+            }
+          }
           const suffix =
             decision.action === "require_prod_permit" && decision.requiredPermitPhrase
               ? ` Typed permit required: ${decision.requiredPermitPhrase}`
@@ -874,8 +978,272 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       );
       return submission.wait(context);
     },
+    async submit(text, options) {
+      const conversation = await root();
+      const display = options?.display;
+      const entry = display
+        ? display.role === "user"
+          ? { kind: USER_INPUT_KIND, data: { messageId: display.messageId, ...(options?.requestId ? { requestId: options.requestId } : {}) } }
+          : { kind: NOTE_INPUT_KIND, data: { messageId: display.messageId, text: display.text ?? text } }
+        : undefined;
+      let submission;
+      try {
+        submission = await conversation.submit(
+          {
+            type: "input",
+            content: text,
+            ...(options?.requestId ? { requestId: options.requestId } : {}),
+            ...(options?.whenBusy ? { whenBusy: options.whenBusy } : {}),
+            ...(entry ? { entry } : {}),
+          },
+          context,
+        );
+      } catch (error) {
+        if (error instanceof ConversationBusy) throw new CoopConversationBusyError(error.message);
+        throw error;
+      }
+      return { settled: submission.wait(context).then(runOutcome) };
+    },
+    follow: async (listener) => followConversation(await root(), context, listener),
+    async abort() {
+      await (await root()).abort(context);
+    },
+    async unfinished() {
+      const inspection = await harness.inspect(context);
+      if (inspection.tasks.length === 0 && inspection.submissions.length === 0) return undefined;
+      const conversation = await root();
+      const newest = inspection.submissions.at(-1);
+      // Handles only: submission.wait() and waitForIdle() resume tasks, so neither is called here.
+      const submission = newest ? await harness.submission(newest.id, context) : undefined;
+      let adopted: Promise<CoopRunOutcome> | undefined;
+      return {
+        // Promise.all observes both waits at once: a close that rejects both leaves none unhandled.
+        // Memoised: a second call returns the same promise instead of starting a second, unobserved pair.
+        adopt: () =>
+          (adopted ??= Promise.all([
+            conversation.waitForIdle(context),
+            submission ? submission.wait(context).then(runOutcome) : Promise.resolve<CoopRunOutcome>({ status: "done" }),
+          ]).then(([, outcome]) => outcome)),
+      };
+    },
     resume: () => harness.resume(),
     waitForIdle: () => harness.waitForIdle(context),
     close: () => harness.close(context),
+  };
+}
+
+function runOutcome(record: SettledSubmissionRecord): CoopRunOutcome {
+  const reason = (record as { reason?: unknown }).reason;
+  return { status: record.status, ...(typeof reason === "string" ? { reason } : {}) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host view of the root conversation: stored entries and `pi.live` mapped to coop shapes
+// ---------------------------------------------------------------------------------------------
+
+/** Entry kinds the adapter places inputs as, so their transcript IDs survive a restart. */
+const USER_INPUT_KIND = "coop.user";
+const NOTE_INPUT_KIND = "coop.note";
+const ENTRY_PAGE = 200;
+const SUMMARY_CHARS = 200;
+
+type ModelMessageLike = {
+  role?: string;
+  content?: unknown;
+  timestamp?: number;
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+};
+
+function textOfContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part && typeof part === "object" && (part as { type?: unknown }).type === "text" ? String((part as { text?: unknown }).text ?? "") : ""))
+    .join("");
+}
+
+function dataField(entry: EntryRecord, key: string): string | undefined {
+  const data = entry.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const value = (data as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+/** The transcript ID of the answer a generation task writes (and streams before it is written). */
+function answerId(taskId: unknown): string {
+  return `a${String(taskId)}`;
+}
+
+/** The message a stored entry shows as, if any (tool results, system prompts and the like show none). */
+export function entryToTranscriptMessage(entry: EntryRecord): CoopTranscriptMessage | undefined {
+  const msg = entry.model?.[0] as ModelMessageLike | undefined;
+  const ts = new Date(typeof msg?.timestamp === "number" ? msg.timestamp : Date.now()).toISOString();
+  switch (entry.kind) {
+    case USER_INPUT_KIND: {
+      const requestId = dataField(entry, "requestId");
+      return {
+        id: dataField(entry, "messageId") ?? `u${String(entry.id)}`,
+        ts,
+        role: "user",
+        text: textOfContent(msg?.content),
+        ...(requestId ? { requestId } : {}),
+      };
+    }
+    case "pi.user":
+      return { id: `u${String(entry.id)}`, ts, role: "user", text: textOfContent(msg?.content) };
+    case NOTE_INPUT_KIND:
+      return {
+        id: dataField(entry, "messageId") ?? `n${String(entry.id)}`,
+        ts,
+        role: "system",
+        text: dataField(entry, "text") ?? textOfContent(msg?.content),
+      };
+    case "pi.assistant": {
+      const text = textOfContent(msg?.content);
+      if (!text) return undefined; // a tool-calling turn without prose
+      return { id: answerId(entry.byTaskId ?? `e${String(entry.id)}`), ts, role: "assistant", text };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function toolResultOf(entry: EntryRecord): CoopTurnEvent | undefined {
+  const msg = entry.model?.[0] as ModelMessageLike | undefined;
+  if (msg?.role !== "toolResult" || typeof msg.toolCallId !== "string") return undefined;
+  // A result the Harness wrote itself (blocked, interrupted, ...) carries its diagnostic in `data`;
+  // its text wraps the same message in `<harness>` tags.
+  const diagnostics = (entry.data as { diagnostics?: { message?: unknown }[] } | undefined)?.diagnostics;
+  const diagnostic = Array.isArray(diagnostics) ? diagnostics.find((x) => typeof x?.message === "string")?.message : undefined;
+  const firstLine =
+    typeof diagnostic === "string"
+      ? diagnostic
+      : (textOfContent(msg.content)
+          .split(/\r?\n/)
+          .find((line) => line.trim() !== "" && !/^<\/?[a-z-]+>$/.test(line.trim())) ?? "");
+  return {
+    kind: "tool_status",
+    callId: msg.toolCallId,
+    tool: msg.toolName ?? "",
+    status: msg.isError ? "error" : "done",
+    summary: firstLine.length > SUMMARY_CHARS ? `${firstLine.slice(0, SUMMARY_CHARS - 1)}…` : firstLine,
+  };
+}
+
+async function readEntriesAfter(
+  conversation: Conversation,
+  context: Context,
+  after: EntryRecord["id"] | undefined,
+): Promise<EntryRecord[]> {
+  const out: EntryRecord[] = [];
+  let cursor: Parameters<Conversation["entries"]>[2];
+  do {
+    const page = await conversation.entries(
+      { order: "ascending", ...(after !== undefined ? { minEntryId: after } : {}) },
+      ENTRY_PAGE,
+      cursor,
+      context,
+    );
+    for (const e of page.items) if (after === undefined || e.id > after) out.push(e);
+    cursor = page.next;
+  } while (cursor !== undefined);
+  return out;
+}
+
+/**
+ * Reads the whole stored transcript, then watches the conversation. Entries are reported once each,
+ * in ID order, from storage or from the watch, whichever sees them first; a gap the watch window
+ * skipped is read back from storage. Partials and tool slots come from `pi.live`.
+ */
+async function followConversation(
+  conversation: Conversation,
+  context: Context,
+  listener: (event: CoopTurnEvent) => void,
+): Promise<CoopFollower> {
+  const watch = await conversation.watch(context);
+  const stored = await readEntriesAfter(conversation, context, undefined);
+  const messages: CoopTranscriptMessage[] = [];
+  let last: EntryRecord["id"] | undefined;
+  for (const e of stored) {
+    const m = entryToTranscriptMessage(e);
+    if (m) messages.push(m);
+    last = e.id;
+  }
+
+  const finished = new Set<string>(); // answers (and tool calls) already reported complete (ids only)
+  const partials = new Map<string, string>(); // answers still streaming: their latest partial text
+  const running = new Set<string>(); // tool calls reported running and not finished yet
+  const emit = (event: CoopTurnEvent) => {
+    try {
+      listener(event);
+    } catch {
+      // A listener error must not stop the follower.
+    }
+  };
+  const take = (entries: readonly EntryRecord[]) => {
+    for (const e of entries) {
+      if (last !== undefined && e.id <= last) continue;
+      last = e.id;
+      const tool = toolResultOf(e);
+      if (tool && tool.kind === "tool_status") {
+        finished.add(`tool:${tool.callId}`);
+        running.delete(`tool:${tool.callId}`);
+        emit(tool);
+        continue;
+      }
+      const message = entryToTranscriptMessage(e);
+      if (!message) continue;
+      if (message.role === "assistant") {
+        finished.add(message.id);
+        partials.delete(message.id); // only answers still streaming keep their partial text
+      }
+      emit({ kind: "message", message });
+    }
+  };
+  const live = (state: LiveState | undefined) => {
+    const run = state?.run;
+    const partial = textOfContent(state?.generation?.message?.content);
+    if (run && partial) {
+      const id = answerId(run.taskId);
+      if (!finished.has(id) && partials.get(id) !== partial) {
+        partials.set(id, partial);
+        emit({ kind: "assistant_partial", messageId: id, text: partial });
+      }
+    }
+    for (const slot of state?.tools ?? []) {
+      const key = `tool:${slot.callId}`;
+      if (slot.status === "running" && !finished.has(key) && !running.has(key)) {
+        running.add(key);
+        emit({ kind: "tool_status", callId: slot.callId, tool: slot.name, status: "running", summary: "" });
+      }
+    }
+  };
+
+  // Watch callbacks and flushes run one at a time, in order.
+  let chain: Promise<void> = Promise.resolve();
+  const enqueue = (step: () => Promise<void> | void): Promise<void> => {
+    chain = chain.then(step).catch(() => undefined);
+    return chain;
+  };
+  watch.start(async (call) => {
+    if (call.kind !== "value") return;
+    const view = call.value;
+    await enqueue(async () => {
+      if (view.before !== undefined && (last === undefined || view.before > last)) {
+        take(await readEntriesAfter(conversation, context, last));
+      }
+      take(view.entries);
+      live(view.docs["pi.live"] as unknown as LiveState | undefined);
+    });
+  });
+
+  return {
+    messages,
+    flush: () => enqueue(async () => take(await readEntriesAfter(conversation, context, last))),
+    stop: async () => {
+      await watch.stop();
+    },
   };
 }

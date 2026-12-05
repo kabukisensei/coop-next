@@ -86,5 +86,8 @@ export function applyStreamFrame(
           ),
         },
       };
+    default:
+      // Ops this client does not render (streaming, tool status, turn end, or newer ones): ignored.
+      return state;
   }
 }
