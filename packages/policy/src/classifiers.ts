@@ -140,17 +140,18 @@ const NON_GET_AZ_OR_FAB =
 
 /**
  * Whether `command` is a Power BI Desktop reload / preview: a simple command whose program and
- * subcommand words are `powerbi-desktop reload` or `powerbi-report-author preview`. Arguments
- * never count, so a quoted "powerbi-desktop reload" cannot relabel another command.
+ * subcommand words are `powerbi-desktop reload` or `powerbi-report-author preview` (a bare `.exe`
+ * program counts; a path or wrapper does not). Arguments never count, so a quoted
+ * "powerbi-desktop reload" cannot relabel another command.
  */
 export function isPbiReloadCommand(command: string): boolean {
-  const [program, sub] = (simpleWords(command) ?? []).map((w) => w.toLowerCase());
+  const [program, sub] = (simpleWords(command) ?? []).map((w) => w.toLowerCase().replace(/^(powerbi-[a-z-]+)\.exe$/, "$1"));
   return (program === "powerbi-desktop" && sub === "reload") || (program === "powerbi-report-author" && sub === "preview");
 }
 
 /** `--host service` / `--host=service`: the command reaches the live remote workspace. */
 function targetsPbiService(words: readonly string[]): boolean {
-  return words.some((w, i) => /^--host=service$/i.test(w) || (w === "--host" && words[i + 1]?.toLowerCase() === "service"));
+  return words.some((w, i) => /^--host=service$/i.test(w) || (w.toLowerCase() === "--host" && words[i + 1]?.toLowerCase() === "service"));
 }
 
 /**

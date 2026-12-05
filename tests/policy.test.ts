@@ -1082,3 +1082,46 @@ test("a secret file after bundled short options is seen, and a long bundle fails
   cls(`grep -${"a".repeat(50_000)} docs/readme.md`);
   assert.ok(performance.now() - started < 100, "a long option bundle is judged in linear time");
 });
+
+test("--HOST service is external in any case, and a bare .exe Power BI program meets the Desktop probe (round 5 M3)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-m3-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope).effectiveCapability;
+    for (const cmd of [
+      "powerbi-report-author preview reports/sales --HOST service",
+      "powerbi-report-author preview reports/sales --Host SERVICE",
+      "powerbi-report-author.exe preview reports/sales --host service",
+    ]) {
+      assert.equal(cls(cmd), "write_external", cmd);
+    }
+    assert.equal(cls("powerbi-desktop.exe reload"), "write_local");
+    assert.equal(cls("POWERBI-REPORT-AUTHOR.EXE preview reports/sales"), "write_local");
+    // A path or a wrapper is still not the Power BI program.
+    for (const cmd of ["./powerbi-desktop.exe reload", "env powerbi-desktop.exe reload", "C:/tools/powerbi-desktop.exe reload", "powerbi-desktop.exe.exe reload"]) {
+      assert.equal(cls(cmd), "destructive", cmd);
+    }
+
+    const registry = new CoopToolRegistry();
+    registry.register({ name: "bash", capability: "read", replay: "unsafe" });
+    const kernel = new PolicyKernel(registry);
+    const evaluate = (command: string, status: { verified: boolean; headless: boolean; hasUnsavedChanges: boolean }) =>
+      kernel.evaluate("bash", { command }, {
+        sessionId: "s",
+        turnId: "t",
+        scope,
+        workflow: baseWorkflow({ phase: "execute", approvedPlanId: "p" }),
+        probes: { getPowerBiDesktopStatus: async () => status },
+      });
+    const headless = await evaluate("powerbi-desktop.exe reload", { verified: true, headless: true, hasUnsavedChanges: false });
+    assert.equal(headless.action, "deny");
+    assert.match(headless.reason, /headless or unverified/);
+    const verified = await evaluate("powerbi-desktop.exe reload", { verified: true, headless: false, hasUnsavedChanges: false });
+    assert.equal(verified.action, "allow", verified.reason);
+    const service = await evaluate("powerbi-report-author preview reports/sales --HOST service", { verified: true, headless: false, hasUnsavedChanges: false });
+    assert.equal(service.action, "require_approval");
+    assert.equal(service.effectiveCapability, "write_external");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
