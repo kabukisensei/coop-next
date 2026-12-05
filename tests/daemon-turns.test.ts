@@ -1031,3 +1031,57 @@ test("daemon approvals: a grant the model did not use never reaches a later call
     await cleanup(d, fx);
   }
 });
+
+test("daemon restart: a run resumed after a restart is the session's turn: busy, 409, abortable, and owns its approval (C2)", async () => {
+  const fx = await makeFixture("coop-dt-resume-turn-");
+  useFastModel(fx);
+  let d: Daemon | undefined = await startDaemon(fx);
+  try {
+    const sessionId = "s_resumed";
+    await createSession(d, fx, sessionId);
+    const first = await openStream(d, sessionId);
+    const question = { question: "Which grain?", context: "Two candidates.", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] };
+    fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", question), { stopReason: "toolUse" })]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "r-1", text: "Model it" });
+    await waitFor("question", () => opsOf(first, "question_requested")[0]);
+    first.close();
+    await d.stop(); // the run is unfinished: its ask_user call was interrupted
+
+    // The resumed run asks for an approval, then asks the person again, and waits.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("ask_user", question), { stopReason: "toolUse" }),
+    ]);
+    d = await startDaemon(fx);
+    const reopened = await createSession(d, fx, sessionId);
+    assert.equal(reopened.snapshot.busy, true, "unfinished work is busy from the first snapshot");
+    const stream = await openStream(d, sessionId);
+    await waitFor("the resumed run's approval", () => opsOf(stream, "approval_requested")[0]);
+    await waitFor("the resumed run's question", () => opsOf(stream, "question_requested")[0]);
+    const snap = await snapshotOf(d, sessionId);
+    assert.equal(snap.busy, true);
+    assert.equal(snap.pendingApprovals.length, 1);
+
+    const second = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "r-2", text: "Another" });
+    assert.equal(second.status, 409, JSON.stringify(second.json));
+
+    const aborted = await call(d, "POST", `/v1/sessions/${sessionId}/abort`);
+    assert.equal(aborted.json.aborted, true);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "aborted");
+    const after = await snapshotOf(d, sessionId);
+    assert.equal(after.busy, false);
+    assert.deepEqual(after.pendingApprovals, []);
+    assert.deepEqual(after.pendingQuestions, []);
+
+    // The session is free: the refused request runs now.
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Fresh turn."))]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "r-2", text: "Another" })).status, 200);
+    await waitFor("the fresh turn", () => opsOf(stream, "turn_ended")[1]);
+    assert.equal(opsOf(stream, "turn_ended")[1]!.reason, "answered");
+    assert.equal(await readOrNull(path.join(fx.repoRoot, ".env")), null);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

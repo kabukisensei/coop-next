@@ -743,6 +743,12 @@ export interface CoopHarness {
   follow(listener: (event: CoopTurnEvent) => void): Promise<CoopFollower>;
   /** Abort the root conversation's current work; resolves once it is idle. Idempotent. */
   abort(): Promise<void>;
+  /**
+   * Work a previous process left unfinished (live tasks or unsettled submissions), read before
+   * `resume()`: `settled` resolves once the root conversation is idle again, with the outcome of the
+   * newest unsettled submission when there was one. Undefined when nothing is unfinished.
+   */
+  unfinished(): Promise<{ settled: Promise<CoopRunOutcome> } | undefined>;
   /** Continue work a previous process left unfinished (crash recovery). */
   resume(): void;
   waitForIdle(): Promise<void>;
@@ -993,20 +999,33 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
         if (error instanceof ConversationBusy) throw new CoopConversationBusyError(error.message);
         throw error;
       }
-      const settled = submission.wait(context).then((record): CoopRunOutcome => {
-        const reason = (record as { reason?: unknown }).reason;
-        return { status: record.status, ...(typeof reason === "string" ? { reason } : {}) };
-      });
-      return { settled };
+      return { settled: submission.wait(context).then(runOutcome) };
     },
     follow: async (listener) => followConversation(await root(), context, listener),
     async abort() {
       await (await root()).abort(context);
     },
+    async unfinished() {
+      const inspection = await harness.inspect(context);
+      if (inspection.tasks.length === 0 && inspection.submissions.length === 0) return undefined;
+      const conversation = await root();
+      const newest = inspection.submissions.at(-1);
+      const submission = newest ? await harness.submission(newest.id, context) : undefined;
+      const outcome = submission ? submission.wait(context).then(runOutcome) : undefined;
+      const settled = conversation
+        .waitForIdle(context)
+        .then(async (): Promise<CoopRunOutcome> => (outcome ? await outcome : { status: "done" }));
+      return { settled };
+    },
     resume: () => harness.resume(),
     waitForIdle: () => harness.waitForIdle(context),
     close: () => harness.close(context),
   };
+}
+
+function runOutcome(record: SettledSubmissionRecord): CoopRunOutcome {
+  const reason = (record as { reason?: unknown }).reason;
+  return { status: record.status, ...(typeof reason === "string" ? { reason } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------

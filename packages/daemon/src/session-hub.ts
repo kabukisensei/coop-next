@@ -238,7 +238,15 @@ export class SessionHub {
         managed.messages.push({ id: m.id, ts: m.ts, role: m.role, text: m.text });
         if (m.requestId) managed.seenRequestIds.add(m.requestId);
       }
+      // Work a previous daemon left unfinished is this session's turn: busy, abortable, and it ends
+      // with turn_ended like any other.
+      const unfinished = await coop.unfinished();
       this.sessions.set(sessionId, managed);
+      if (unfinished) {
+        const turn = newTurn();
+        managed.turn = turn;
+        this.trackRun(managed, turn, unfinished.settled);
+      }
       coop.resume(); // continue work a previous daemon left unfinished
       return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };
     } catch (error) {
@@ -531,6 +539,7 @@ export class SessionHub {
       decision: block.decision,
       createdAt: new Date().toISOString(),
     };
+    s.turn ??= newTurn(); // a pending approval always has an owning turn: the session stays busy
     s.pendingApprovals.set(approval.approvalId, approval);
     s.approvalScopes.set(approval.approvalId, { conversationId: block.conversationId, cwd: block.cwd });
     this.emitDelta(s, { kind: "approval_requested", approval });
