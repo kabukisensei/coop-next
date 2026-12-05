@@ -106,6 +106,7 @@ interface ManagedSession {
     {
       req: UserDecisionRequest;
       resolve: (res: UserDecisionResponse) => void;
+      reject: (error: Error) => void;
     }
   >;
   subscribers: Set<(frame: StreamFrame) => void>;
@@ -221,6 +222,13 @@ export class SessionHub {
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     for (const s of sessions) {
+      // An open question holds its tool call, and the harness waits for running tools on close: fail
+      // the call so the close can finish instead of waiting for a person forever. ask_user is
+      // replay-unsafe, so the resumed run reports the call as interrupted.
+      for (const entry of s.pendingQuestions.values()) {
+        entry.reject(new Error("The daemon stopped before a person answered this question; ask again if it still matters."));
+      }
+      s.pendingQuestions.clear();
       await s.follower?.stop().catch(() => undefined);
       await s.coop?.close().catch(() => undefined);
     }
@@ -426,8 +434,8 @@ export class SessionHub {
   }
 
   /**
-   * Aborts the session's turn through pi-durable's abort: the running work stops, approvals that
-   * waited for a person are withdrawn, and `turn_ended` (reason `aborted`) follows. Idempotent: with
+   * Aborts the session's turn through pi-durable's abort: the running work stops, approvals and
+   * questions that waited for a person are withdrawn, and `turn_ended` (reason `aborted`) follows. Idempotent: with
    * no turn running it changes nothing and reports `aborted: false`.
    */
   async abortTurn(sessionId: string): Promise<{ ok: true; aborted: boolean }> {
@@ -439,6 +447,18 @@ export class SessionHub {
       s.pendingApprovals.delete(approvalId);
       s.approvalScopes.delete(approvalId);
       this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
+    }
+    // An open ask_user question holds its tool call, and pi-durable's abort waits for running tools:
+    // close the question as unanswered first, or the abort would wait for a person forever.
+    for (const [questionId, entry] of [...s.pendingQuestions]) {
+      const response: UserDecisionResponse = {
+        questionId,
+        freeText: "[coop] The person aborted the turn; no answer was given.",
+        answeredAt: new Date().toISOString(),
+      };
+      s.pendingQuestions.delete(questionId);
+      this.emitDelta(s, { kind: "question_resolved", response });
+      entry.resolve(response);
     }
     await s.coop.abort();
     if (!turn) return { ok: true, aborted: false };
@@ -566,8 +586,8 @@ export class SessionHub {
   createQuestionHandler(sessionId: string) {
     return (req: UserDecisionRequest): Promise<UserDecisionResponse> => {
       const s = this.requireSession(sessionId);
-      return new Promise<UserDecisionResponse>((resolve) => {
-        s.pendingQuestions.set(req.questionId, { req, resolve });
+      return new Promise<UserDecisionResponse>((resolve, reject) => {
+        s.pendingQuestions.set(req.questionId, { req, resolve, reject });
         this.emitDelta(s, { kind: "question_requested", question: req });
       });
     };

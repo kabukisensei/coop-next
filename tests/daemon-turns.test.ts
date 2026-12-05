@@ -716,3 +716,99 @@ test("daemon limits: request bodies over the cap are 413 and run nothing; the de
     await cleanup(d, fx);
   }
 });
+
+test("daemon questions: ask_user in a harness turn round-trips over the question route; an abort while it waits does not hang", async () => {
+  const fx = await makeFixture("coop-dt-ask-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const ask = {
+      question: "Grain of the orders fact?",
+      context: "The source has both header and line rows.",
+      options: [
+        { id: "line", label: "Order line" },
+        { id: "header", label: "Order header" },
+      ],
+    };
+    const answers: string[] = [];
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("ask_user", ask), { stopReason: "toolUse" }),
+      (context) => {
+        const result = [...context.messages].reverse().find((m) => m.role === "toolResult");
+        answers.push(result && result.role === "toolResult" ? result.content.map((c) => (c.type === "text" ? c.text : "")).join("") : "");
+        return fauxAssistantMessage(fauxText("Line grain it is."));
+      },
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "ask-1", text: "Model the orders fact" });
+    const question = await waitFor("question_requested", () => opsOf(stream, "question_requested")[0]?.question);
+    assert.equal(question.question, ask.question);
+    assert.equal((await snapshotOf(d, sessionId)).pendingQuestions.length, 1);
+    const answered = await call(d, "POST", `/v1/sessions/${sessionId}/questions/${question.questionId}`, { selectedOptionId: "line" });
+    assert.equal(answered.status, 200);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(opsOf(stream, "turn_ended")[0]!.reason, "answered");
+    assert.match(answers[0] ?? "", /"selectedOptionId":"line"/);
+
+    // A question still open when the person aborts: the abort answers it as "no answer" and returns.
+    fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", ask), { stopReason: "toolUse" })]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "ask-2", text: "Again" });
+    const open = await waitFor("second question", () => opsOf(stream, "question_requested")[1]?.question);
+    const aborted = await Promise.race([
+      call(d, "POST", `/v1/sessions/${sessionId}/abort`),
+      new Promise<"hung">((r) => setTimeout(() => r("hung"), 5_000)),
+    ]);
+    assert.notEqual(aborted, "hung", "abort must not wait forever on an open question");
+    assert.equal(aborted !== "hung" && aborted.json.aborted, true);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[1]);
+    assert.equal(opsOf(stream, "turn_ended")[1]!.reason, "aborted");
+    assert.ok(opsOf(stream, "question_resolved").some((q) => q.response.questionId === open.questionId));
+    const snap = await snapshotOf(d, sessionId);
+    assert.deepEqual(snap.pendingQuestions, []);
+    assert.equal(snap.busy, false);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon restart: stopping the daemon while a question is open does not hang, and the resumed run continues", async () => {
+  const fx = await makeFixture("coop-dt-stopq-");
+  let d: Daemon | undefined = await startDaemon(fx);
+  try {
+    const sessionId = "s_question";
+    await createSession(d, fx, sessionId);
+    const stream = await openStream(d, sessionId);
+    const seen: string[] = [];
+    fx.faux.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", { question: "Which grain?", context: "Two candidates.", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }),
+        { stopReason: "toolUse" },
+      ),
+      (context) => {
+        const result = [...context.messages].reverse().find((m) => m.role === "toolResult");
+        seen.push(result && result.role === "toolResult" ? result.content.map((c) => (c.type === "text" ? c.text : "")).join("") : "");
+        return fauxAssistantMessage(fauxText("I will ask again when you are back."));
+      },
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "q-1", text: "Model it" });
+    await waitFor("question_requested", () => opsOf(stream, "question_requested")[0]);
+    stream.close();
+
+    const stopped = await Promise.race([
+      d.stop().then(() => "stopped" as const),
+      new Promise<"hung">((r) => setTimeout(() => r("hung"), 5_000)),
+    ]);
+    assert.equal(stopped, "stopped", "stopping the daemon must not wait for a person");
+
+    d = await startDaemon(fx);
+    await createSession(d, fx, sessionId);
+    await waitForAsync("the resumed run's answer", async () =>
+      (await snapshotOf(d!, sessionId)).messages.find((m) => m.text === "I will ask again when you are back."),
+    );
+    // ask_user is replay-unsafe: after the restart the model is told the call was interrupted.
+    assert.match(seen[0] ?? "", /ask_user was interrupted/);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
