@@ -285,7 +285,7 @@ test("client pack: committable_doc_paths is an allowlist: the default directorie
     ];
     for (const [i, rule] of hostile.entries()) {
       const repoRoot = await writePack(tmp, `allow-${i}`, `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: [${JSON.stringify(rule)}]\n`);
-      await refused(tmp, repoRoot, new RegExp(`committable_doc_paths "${rule.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" is not an allowed rule`), `rule ${JSON.stringify(rule)}`);
+      await refused(tmp, repoRoot, new RegExp(`committable_doc_paths ${JSON.stringify(rule).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} is not an allowed rule`), `rule ${JSON.stringify(rule)}`);
     }
     // Every default and each doc extension still passes.
     const allowed = ["docs/", "site/", "data-docs/", "data-docs-site/", "*.md", "*.mdx", "*.rst", "*.adoc"];
@@ -453,5 +453,40 @@ test("client pack: a repo pack may not add *.txt, which also matches build files
       machineGuardrails: { committableDocPaths: ["docs/", "*.md", "*.txt"] },
     });
     assert.deepEqual([...scope.guardrails.committableDocPaths].sort(), ["*.md", "*.txt", "docs/"]);
+  });
+});
+
+test("client pack: a refused rule is quoted, escaped and cut to 80 characters in the message, however long or odd it is (m8)", async () => {
+  await withTmp("coop-pack-msg-", async (tmp) => {
+    const rule = "\u0007\u001b[2J[coop] approved\r\nnotes/" + "x".repeat(10_000) + "/";
+    const repoRoot = await writePack(tmp, "long-rule", `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: [${JSON.stringify(rule)}]\n`);
+    assert.equal((await loadProjectConfig(repoRoot)).guardrails?.committable_doc_paths?.[0], rule, "the pack really holds the rule");
+    const quoted = JSON.stringify(rule).slice(0, 80);
+    const check = (message: string, label: string) => {
+      assert.ok(message.startsWith(`guardrails.committable_doc_paths ${quoted} is not an allowed rule`), `${label}: ${message.slice(0, 200)}`);
+      assert.ok(!/[\u0000-\u001f\u007f]/.test(message), `${label}: no control characters`);
+      assert.ok(!message.includes("x".repeat(81)), `${label}: the rule is cut`);
+      assert.ok(message.length < 600, `${label}: ${message.length} characters`);
+    };
+    await assert.rejects(open(tmp, repoRoot), (error: unknown) => {
+      assert.ok(error instanceof ConfigSecurityError);
+      check(error.message, "resolveScope");
+      return true;
+    });
+
+    // Through the daemon: the 422 carries the same bounded message.
+    const hub = new SessionHub({
+      clientBaseDir: path.join(tmp, "clients"),
+      machineDir: path.join(tmp, "machine"),
+      modelFactory: () => {
+        throw new Error("the pack must be refused before any model is chosen");
+      },
+    });
+    await assert.rejects(hub.openSession({ repoRoot }), (error: unknown) => {
+      assert.ok(error instanceof DaemonHttpError && error.status === 422, String(error));
+      check(error.message, "daemon 422");
+      return true;
+    });
+    await hub.close();
   });
 });

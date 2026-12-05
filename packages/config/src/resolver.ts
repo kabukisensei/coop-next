@@ -155,8 +155,10 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
   for (const rule of project.guardrails?.committable_doc_paths ?? []) {
     const problem = committableRuleProblem(rule, baseDocPaths);
     if (problem) {
+      // The rule is the repo's text: quoted and escaped, and cut to 80 characters, so a huge rule or
+      // one holding control characters cannot fill or garble the message a client shows.
       throw new ConfigSecurityError(
-        `guardrails.committable_doc_paths "${rule}" ${problem}; a repo pack may never make source or .coop/ committable.`,
+        `guardrails.committable_doc_paths ${JSON.stringify(rule).slice(0, 80)} ${problem}; a repo pack may never make source or .coop/ committable.`,
       );
     }
   }
