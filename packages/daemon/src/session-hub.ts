@@ -899,7 +899,6 @@ export class SessionHub {
     }
 
     s.pendingApprovals.delete(approvalId);
-    this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: true });
 
     const outcome = await s.runtime.invokeTool(
       pending.turnId,
@@ -907,6 +906,20 @@ export class SessionHub {
       pending.args,
       true,
     );
+    if (!outcome.executed) {
+      // The decision made now is stricter than the one the person saw (say, the production
+      // authorization expired while they decided). Nothing ran, and the approval is closed.
+      this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
+      return {
+        ok: false,
+        status: 403,
+        error:
+          outcome.decision.action === "require_prod_permit"
+            ? PROD_PERMIT_MESSAGE
+            : "The policy no longer allows this call as approved; nothing was run.",
+      };
+    }
+    this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: true });
     this.emitDelta(s, { kind: "workflow_updated", workflow: s.runtime.getWorkflowState() });
     return { ok: true, result: outcome.result };
   }
