@@ -69,7 +69,7 @@ const LEGIT_PACK = [
   "mcp:",
   "  fabric: { enabled: true }",
   "guardrails:",
-  '  committable_doc_paths: ["docs/", "data-docs/", "*.md", "*.txt", "CHANGELOG.rst"]',
+  '  committable_doc_paths: ["docs/", "data-docs/", "*.md", "*.txt", "notes/"]',
   '  production_targets: ["Acme-Prod"]',
   "",
 ].join("\n");
@@ -88,7 +88,7 @@ test("client pack: a legitimate multi-repository pack resolves, with only the fi
       path.join(repoRoot, "docs"),
     ]);
     assert.ok(scope.guardrails.committableDocPaths.includes("*.txt"));
-    assert.ok(scope.guardrails.committableDocPaths.includes("CHANGELOG.rst"));
+    assert.ok(scope.guardrails.committableDocPaths.includes("notes/"));
     assert.ok(scope.guardrails.productionTargets.includes("Acme-Prod"));
 
     // Only validated fields come back: unknown keys (mcp, bpa_rules_path) are dropped, not copied.
@@ -169,7 +169,7 @@ test("client pack: a repository path may never reach outside the repository that
 
 test("client pack: committable_doc_paths can never make protected source or .coop/ committable (S5)", async () => {
   await withTmp("coop-pack-docs-", async (tmp) => {
-    const hostile = ["*.sql", "*.py", "*.SQL", "*.tmdl", "*.dax", "*.bim", "*.ipynb", "*.pbir", "*.pbip", "*.sql.", "*.b.sql", "models/orders.tmdl", "src/", ".coop/notes.md", "**/*.py", "*", "/etc/passwd", "../x.md", "C:x.md"];
+    const hostile = ["*.sql", "*.py", "*.SQL", "*.tmdl", "*.dax", "*.bim", "*.ipynb", "*.pbir", "*.pbip", "*.sql.", "*.b.sql", "models/orders.tmdl", ".coop/notes.md", "**/*.py", "*", "/etc/passwd", "../x.md", "C:x.md"];
     for (const [i, rule] of hostile.entries()) {
       const repoRoot = await writePack(
         tmp,
@@ -179,9 +179,9 @@ test("client pack: committable_doc_paths can never make protected source or .coo
       await refused(tmp, repoRoot, /committable_doc_paths/, `rule ${rule}`);
     }
     // Rules the machine list already holds add nothing and stay accepted; harmless new rules too.
-    const ok = await writePack(tmp, "docs-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md", "*.txt", "notes/README.rst"]\n');
+    const ok = await writePack(tmp, "docs-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md", "*.txt", "notes/"]\n');
     const scope = await open(tmp, ok);
-    assert.ok(scope.guardrails.committableDocPaths.includes("notes/README.rst"));
+    assert.ok(scope.guardrails.committableDocPaths.includes("notes/"));
     assert.ok(!scope.guardrails.committableDocPaths.some((rule) => /sql|py$/i.test(rule)));
   });
 });
@@ -253,5 +253,44 @@ test("client pack: YAML is parsed strictly: no merge keys, aliases, duplicate ke
     assert.equal(Object.getPrototypeOf(project), Object.prototype);
     assert.equal((project as unknown as Record<string, unknown>).polluted, undefined);
     assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  });
+});
+
+test("client pack: committable_doc_paths is an allowlist: plain directory prefixes and five doc extensions only (N5)", async () => {
+  await withTmp("coop-pack-allow-", async (tmp) => {
+    const hostile = [
+      "*.coop/hooks.json", // matches .coop/hooks.json through the `*.` suffix compare
+      "*.",
+      ".coop./notes.txt", // Windows drops the trailing dot: this is .coop/notes.txt
+      "*.{sql,md}",
+      "**/*",
+      "*",
+      "?ql",
+      "[s]ql",
+      "*.SQL",
+      "docs/../.coop/",
+      ".coop/",
+      ".coop./x",
+      "*.MD", // exactly the listed extensions, not a spelling of them
+      "*.md.sql",
+      "docs", // a directory prefix ends in "/"
+      "docs//",
+      "./docs/",
+      "/docs/",
+      "docs\\api\\",
+      "do cs/",
+      ".hidden/",
+      "notes/README.rst", // an exact path is not on the allowlist
+      "",
+    ];
+    for (const [i, rule] of hostile.entries()) {
+      const repoRoot = await writePack(tmp, `allow-${i}`, `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: [${JSON.stringify(rule)}]\n`);
+      await refused(tmp, repoRoot, new RegExp(`committable_doc_paths "${rule.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" is not an allowed rule`), `rule ${JSON.stringify(rule)}`);
+    }
+    // Every default, plus a plain directory prefix and each doc extension, still passes.
+    const allowed = ["docs/", "site/", "data-docs/", "data-docs-site/", "*.md", "notes/", "docs/api_v2/", "*.mdx", "*.txt", "*.rst", "*.adoc"];
+    const ok = await writePack(tmp, "allow-ok", `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ${JSON.stringify(allowed)}\n`);
+    const scope = await open(tmp, ok);
+    for (const rule of allowed) assert.ok(scope.guardrails.committableDocPaths.includes(rule), rule);
   });
 });

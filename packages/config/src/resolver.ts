@@ -17,30 +17,28 @@ export const DEFAULT_COMMITTABLE_DOC_PATHS = [
   "*.md",
 ];
 
-/** File extensions of protected source: a repo pack may never make these agent-committable. */
-export const PROTECTED_SOURCE_EXTENSIONS = [".sql", ".tmdl", ".dax", ".bim", ".py", ".ipynb", ".pbir", ".pbip"];
-
 /** A client id is one directory name below the client base: no separators, no `.`/`..`, no trailing dot. */
 const CLIENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
+/** The extension rules a repo pack may add: documentation formats only. */
+export const REPO_DOC_EXTENSION_RULES: readonly string[] = ["*.md", "*.mdx", "*.txt", "*.rst", "*.adoc"];
+
+/** A plain directory prefix: name segments joined with `/`, ending in `/` (no dots, wildcards or `..`). */
+const DIRECTORY_RULE = /^(?:[A-Za-z0-9][A-Za-z0-9_-]*\/)+$/;
+
 /**
  * Why a repo-supplied `committable_doc_paths` rule is refused, or undefined when it is acceptable.
- * The repo pack lives inside the repository the agent edits, so it may only add rules that can
- * never match protected source or `.coop/`: an `*.ext` rule or an exact repo-relative path. A rule
- * the machine list already holds adds nothing and is accepted as is.
+ * An allowlist: the repo pack lives inside the repository the agent edits, so a rule is accepted
+ * only if it is a plain directory prefix (`notes/`, `docs/api/`; no segment is `.coop`) or exactly
+ * one of `REPO_DOC_EXTENSION_RULES`. Everything else is refused. A rule the machine list already
+ * holds adds nothing and is accepted as is.
  */
 export function committableRuleProblem(rule: string, base: ReadonlySet<string>): string | undefined {
-  if (base.has(rule)) return undefined;
-  const r = rule.replace(/\\/g, "/").replace(/^\.\//, "");
-  if (r.trim() === "" || r.trim() !== r) return "must be a non-empty path without surrounding spaces";
-  if (r.startsWith("/") || r.includes(":") || r.split("/").includes("..")) return "must be a repo-relative path";
-  if (r.split("/").some((segment) => segment.toLowerCase() === ".coop")) return "may not name .coop/";
-  if (r.endsWith("/")) return "a directory rule can match protected source files";
-  if (/[*?[\]{}]/.test(r.startsWith("*.") ? r.slice(2) : r)) return "only `*.ext` rules and exact paths are allowed";
-  // Windows ignores trailing dots and spaces in file names: `x.sql.` opens `x.sql`.
-  const tail = r.toLowerCase().replace(/[. ]+$/, "");
-  if (PROTECTED_SOURCE_EXTENSIONS.some((ext) => tail.endsWith(ext))) return "can match protected source files";
-  return undefined;
+  if (base.has(rule) || REPO_DOC_EXTENSION_RULES.includes(rule)) return undefined;
+  if (DIRECTORY_RULE.test(rule) && !rule.split("/").some((segment) => segment.toLowerCase() === ".coop")) {
+    return undefined;
+  }
+  return `is not an allowed rule: only a plain directory prefix such as "notes/" (segments of letters, digits, "_" and "-", ending in "/") or exactly one of ${REPO_DOC_EXTENSION_RULES.join(", ")}`;
 }
 
 export class ConfigSecurityError extends Error {
