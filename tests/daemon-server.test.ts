@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
+import { duplexPair } from "node:stream";
 
 import { resolveScope } from "../packages/config/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
@@ -337,9 +338,11 @@ test("daemon server: an oversized abort body is 413 before anything is aborted (
 });
 
 test("daemon stream: an idle session's large first snapshot to a client that never reads is dropped after the drain deadline (review 4 minor)", async () => {
+  let subscribed = false;
   let unsubscribed = false;
   class WatchedHub extends SessionHub {
     override watch(sessionId: string, listener: (frame: StreamFrame) => void): () => void {
+      subscribed = true;
       const unsub = super.watch(sessionId, listener);
       return () => {
         unsubscribed = true;
@@ -349,21 +352,42 @@ test("daemon stream: an idle session's large first snapshot to a client that nev
   }
   const hub = new WatchedHub();
   attach(hub, "sess_big_snapshot");
-  // About 9.6 MB of transcript, so the first snapshot alone is far above the cap and any socket buffer.
+  // About 9.6 MB of transcript, so the first snapshot alone is far above the cap.
   const text = "y".repeat(800 * 1024);
   for (let i = 0; i < 12; i++) await hub.submitTurn("sess_big_snapshot", { requestId: `big-${i}`, text });
-  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, maxStreamBufferBytes: 256 * 1024, streamDrainTimeoutMs: 200 });
+  const cap = 256 * 1024;
+  const deadlineMs = 200;
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, maxStreamBufferBytes: cap, streamDrainTimeoutMs: deadlineMs });
   const { port } = await server.start();
-  const socket = net.connect(port, "127.0.0.1");
+  // The client is one end of an in-memory duplex pair. The other end is handed to the daemon's own
+  // HTTP server as a connection, so routing, auth, the SSE writes and the drain deadline are the
+  // real code. This is not a loopback socket, because a TCP peer that never reads stalls the daemon
+  // only once the OS stops buffering for it. Windows auto-tunes loopback socket buffers to several
+  // MiB and took this whole 9.6 MB snapshot. The daemon then held nothing, so nothing needed dropping
+  // (windows-latest CI on a7dce14). Linux takes about 2 MiB. A pair end that is never read buffers
+  // nothing for the daemon on any OS.
+  const httpServer = (server as unknown as { server: unknown }).server;
+  assert.ok(httpServer instanceof http.Server, "the daemon's HTTP server, to hand it a connection");
+  const [client, daemonSide] = duplexPair();
+  let closedAt = 0;
+  daemonSide.on("close", () => (closedAt = Date.now()));
+  daemonSide.on("error", () => undefined);
+  client.on("error", () => undefined);
   try {
-    await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
-    socket.pause(); // never reads
-    socket.on("error", () => undefined);
-    socket.write(`GET /v1/sessions/sess_big_snapshot/stream HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${TOKEN}\r\n\r\n`);
+    httpServer.emit("connection", daemonSide);
+    const sentAt = Date.now();
+    client.write(`GET /v1/sessions/sess_big_snapshot/stream HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${TOKEN}\r\n\r\n`);
+    // The client never reads. The snapshot cannot drain: the daemon holds more than the cap for it.
+    await waitFor("the stream to open and stall on its snapshot", () => subscribed && daemonSide.writableLength > cap);
     // No further frame ever comes for this idle session: only the drain deadline can drop the stream.
-    await waitFor("the daemon to drop the stalled stream", () => unsubscribed, 10_000);
+    await waitFor("the daemon to drop the stalled stream", () => unsubscribed && closedAt > 0, 10_000);
+    assert.ok(daemonSide.destroyed, "the stalled connection is destroyed and its buffer freed");
+    // Not dropped at once, but on the deadline. Half of it, because timers run on the event loop's
+    // cached clock, which can be a little behind Date.now() when the timer is armed.
+    assert.ok(closedAt - sentAt >= deadlineMs / 2, `dropped ${closedAt - sentAt} ms after the request, deadline ${deadlineMs} ms`);
   } finally {
-    socket.destroy();
+    client.destroy();
+    daemonSide.destroy();
     await server.stop();
   }
 });
