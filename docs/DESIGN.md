@@ -165,11 +165,20 @@ The daemon slice adds these to §4.4. They are deliberate limits, not open bugs:
 - **Hard links share content across canonical names.** Each link has its own real path, so a grant for one name does not cover another, but an in-place write through one changes them all. There is no policy for multiply linked files yet. Handle-based verification and I/O (open once, check the handle, write through it) is future work for this and the TOCTOU above.
 - **One daemon per client directory.** Two daemons sharing `<client base>/<client_id>/` are not supported. Creating a session and its binding file is not atomic across processes, and each daemon keeps its own locks and memory.
 - **A moved checkout is identified by path.** A session is bound to its repository's physical path. During a session, writes also check the directory's identity (device and inode), so a checkout moved away and replaced stops every write. On reopen only the path is compared: another checkout created at the old path inherits the session.
-- **Case-sensitive directories on Windows are not specially handled.** This covers per-directory case sensitivity, as WSL sets it. Repository roots, and the real paths a grant binds, fold case only where a probe shows the directory ignores case. Session ids, the containment comparison (`isPathInside`), and a grant's lexical arguments and aliases still fold case on every win32 path.
+- **Case-sensitive directories on Windows are only partly handled.** This covers per-directory case sensitivity, as WSL sets it. Repository roots, and the real paths a grant binds, fold case only where a probe shows the directory ignores case. A write whose path matches the verified root only when case is ignored is admitted only if that directory is the root by identity. Session ids, and a grant's lexical arguments and aliases, still fold case on every win32 path.
 - **Approvals and grants are memory-only.** A restart loses pending approvals and unused grants: the blocked call stays blocked and the person is asked again.
 - **The credential store belongs to the first runnable host.** That host chooses which persistent store the daemon reads, and how an OAuth refresh is locked across processes (a refresh rotates the token).
 - **The pack's declaration is not trusted evidence of non-production.** A destination the pack does not mark production is not thereby known to be non-production. `tier: nonprod` designations only sharpen the deploy conflict check. To guarantee an undeclared destination is non-production, the host must supply trusted destination data.
 - **The unsandboxed shell limits of Slice 1 remain** (§4.4).
+
+Smaller limits from the last review, deferred:
+
+- **Bind address checks are textual.** `localhost` is passed to the OS resolver unvalidated, the loopback pattern accepts out-of-range octets, a bracketed IPv6 address goes to `listen` as written, and a client may spell an IPv4-mapped IPv6 address in a form the Host check refuses.
+- **No backpressure for large snapshots.** A snapshot is serialized whole and handed to one `write`. With a stream buffer cap below the socket's high-water mark, the drain timer can close a healthy idle reader.
+- **Error text can echo a whole short value.** A pack value under the 80-character cut appears in full in a 422 message. SQL classifier reasons quote matched pack text, and shell audit reasons record the raw command.
+- **Shutdown does not join admitted work.** Queued requests get 503, but the operation already holding a session's lock can resume after its follower and storage closed.
+- **Recovery withdraws more than the daemon's own inputs.** On reopen, every unsettled submission found by a harness-wide inspection is withdrawn once the root is idle, including a queued compaction summary or a child conversation's input. On the live path a withdrawal that storage rejects is ignored, so its note can keep the turn busy.
+- **Others.** Declared nonproduction identifiers are matched by substring, so a short key inside an unrelated workspace name can cause a false conflict denial. `entryToTranscriptMessage(entry)` without its predecessor gives standalone answers the same id. Any `stat` error on a session's SQLite file counts as "no stored session".
 
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 
