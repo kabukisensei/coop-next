@@ -69,7 +69,7 @@ const LEGIT_PACK = [
   "mcp:",
   "  fabric: { enabled: true }",
   "guardrails:",
-  '  committable_doc_paths: ["docs/", "data-docs/", "*.md", "*.txt", "*.rst"]',
+  '  committable_doc_paths: ["docs/", "data-docs/", "*.md", "*.mdx", "*.rst"]',
   '  production_targets: ["Acme-Prod"]',
   "",
 ].join("\n");
@@ -87,7 +87,7 @@ test("client pack: a legitimate multi-repository pack resolves, with only the fi
       path.join(repoRoot, "pbi", "model"),
       path.join(repoRoot, "docs"),
     ]);
-    assert.ok(scope.guardrails.committableDocPaths.includes("*.txt"));
+    assert.ok(scope.guardrails.committableDocPaths.includes("*.mdx"));
     assert.ok(scope.guardrails.committableDocPaths.includes("*.rst"));
     assert.ok(scope.guardrails.productionTargets.includes("Acme-Prod"));
 
@@ -179,7 +179,7 @@ test("client pack: committable_doc_paths can never make protected source or .coo
       await refused(tmp, repoRoot, /committable_doc_paths/, `rule ${rule}`);
     }
     // Rules the machine list already holds add nothing and stay accepted; harmless new rules too.
-    const ok = await writePack(tmp, "docs-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md", "*.txt", "*.rst"]\n');
+    const ok = await writePack(tmp, "docs-ok", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.md", "*.mdx", "*.rst"]\n');
     const scope = await open(tmp, ok);
     assert.ok(scope.guardrails.committableDocPaths.includes("*.rst"));
     assert.ok(!scope.guardrails.committableDocPaths.some((rule) => /sql|py$/i.test(rule)));
@@ -256,7 +256,7 @@ test("client pack: YAML is parsed strictly: no merge keys, aliases, duplicate ke
   });
 });
 
-test("client pack: committable_doc_paths is an allowlist: the default directories and five doc extensions only (N5)", async () => {
+test("client pack: committable_doc_paths is an allowlist: the default directories and four doc extensions only (N5)", async () => {
   await withTmp("coop-pack-allow-", async (tmp) => {
     const hostile = [
       "*.coop/hooks.json", // matches .coop/hooks.json through the `*.` suffix compare
@@ -288,7 +288,7 @@ test("client pack: committable_doc_paths is an allowlist: the default directorie
       await refused(tmp, repoRoot, new RegExp(`committable_doc_paths "${rule.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" is not an allowed rule`), `rule ${JSON.stringify(rule)}`);
     }
     // Every default and each doc extension still passes.
-    const allowed = ["docs/", "site/", "data-docs/", "data-docs-site/", "*.md", "*.mdx", "*.txt", "*.rst", "*.adoc"];
+    const allowed = ["docs/", "site/", "data-docs/", "data-docs-site/", "*.md", "*.mdx", "*.rst", "*.adoc"];
     const ok = await writePack(tmp, "allow-ok", `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ${JSON.stringify(allowed)}\n`);
     const scope = await open(tmp, ok);
     for (const rule of allowed) assert.ok(scope.guardrails.committableDocPaths.includes(rule), rule);
@@ -437,5 +437,21 @@ test("client pack: a repo rule is checked against the effective machine list, so
 
     // With no machine list the defaults apply, as before.
     assert.ok((await open(tmp, docs)).guardrails.committableDocPaths.includes("docs/"));
+  });
+});
+
+test("client pack: a repo pack may not add *.txt, which also matches build files; a machine list may hold it (m3)", async () => {
+  await withTmp("coop-pack-txt-", async (tmp) => {
+    const txt = await writePack(tmp, "txt", 'schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ["docs/", "*.txt"]\n');
+    await refused(tmp, txt, /committable_doc_paths "\*\.txt" is not an allowed rule/, "rule *.txt");
+    // A machine that holds *.txt itself: the repo may repeat it, a no-op.
+    const scope = resolveScope({
+      repoRoot: txt,
+      project: await loadProjectConfig(txt),
+      clientBaseDir: path.join(tmp, "clients"),
+      machineDir: path.join(tmp, "machine"),
+      machineGuardrails: { committableDocPaths: ["docs/", "*.md", "*.txt"] },
+    });
+    assert.deepEqual([...scope.guardrails.committableDocPaths].sort(), ["*.md", "*.txt", "docs/"]);
   });
 });
