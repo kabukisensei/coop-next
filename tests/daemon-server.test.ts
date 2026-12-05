@@ -68,6 +68,51 @@ function rawRequest(
   });
 }
 
+/** Opens a fresh SSE stream and returns its first snapshot frame's message count (reads only that far). */
+async function snapshotMessagesOnFreshStream(url: string, sessionId: string): Promise<number> {
+  const controller = new AbortController();
+  const res = await fetch(`${url}/v1/sessions/${sessionId}/stream`, { headers: { authorization: `Bearer ${TOKEN}` }, signal: controller.signal });
+  assert.equal(res.status, 200);
+  const reader = res.body!.getReader();
+  const chunks: Buffer[] = [];
+  let ends = 0; // frame ends ("\n\n") seen: hello, then the snapshot
+  let previous = 0;
+  while (ends < 2) {
+    const { done, value } = await reader.read();
+    if (done) throw new Error("the stream ended before its snapshot");
+    const chunk = Buffer.from(value);
+    for (const byte of chunk) {
+      if (byte === 10 && previous === 10) ends += 1;
+      previous = byte;
+    }
+    chunks.push(chunk);
+  }
+  controller.abort();
+  const frames = Buffer.concat(chunks).toString("utf8").split("\n\n");
+  const snapshot = JSON.parse(frames[1]!.replace(/^data: /, "")) as StreamFrame;
+  assert.equal(snapshot.type, "snapshot");
+  return snapshot.type === "snapshot" ? snapshot.snapshot.messages.length : -1;
+}
+
+/** An HTTP/1.0 request with no Host header at all; resolves with the status code. */
+function statusWithoutHost(port: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1", () => {
+      socket.write(`GET /v1/health HTTP/1.0\r\nAuthorization: Bearer ${TOKEN}\r\n\r\n`);
+    });
+    let head = "";
+    socket.on("data", (c) => {
+      head += c.toString("latin1");
+      const m = head.match(/^HTTP\/1\.[01] (\d{3})/);
+      if (m) {
+        resolve(Number(m[1]));
+        socket.destroy();
+      }
+    });
+    socket.on("error", reject);
+  });
+}
+
 test("daemon stream: a client that stops reading is dropped at the buffer cap and reconnects from a snapshot (S8)", async () => {
   const hub = new SessionHub();
   attach(hub, "sess_slow");
@@ -111,6 +156,8 @@ test("daemon stream: a client that stops reading is dropped at the buffer cap an
     assert.equal(res.status, 200);
     const snap = (await res.json()) as { messages: unknown[] };
     assert.ok(snap.messages.length >= 1);
+    // A fresh stream after the drop starts from a snapshot holding every one of the 60 messages.
+    assert.equal(await snapshotMessagesOnFreshStream(url, "sess_slow"), 60);
   } finally {
     socket.destroy();
     await server.stop();
@@ -197,6 +244,7 @@ test("daemon server: loopback Host only (421), bearer token compared whole and n
       const res = await rawRequest(port, { path: "/v1/health", host, token: TOKEN });
       assert.equal(res.status, 421, `Host ${JSON.stringify(host)}`);
     }
+    assert.equal(await statusWithoutHost(port), 421, "no Host header at all");
 
     for (const token of [TOKEN.slice(0, -1), `${TOKEN}x`, TOKEN.toUpperCase(), `${TOKEN.slice(0, -1)}é`, ""]) {
       assert.equal((await rawRequest(port, { path: "/v1/health", token })).status, 401, JSON.stringify(token));
