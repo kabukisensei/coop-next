@@ -1237,3 +1237,28 @@ test("git help/web/man/info, device paths and tail -f are not reads; the read pr
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("/proc/ paths are not reads: they reach stdin, devices and process environments (round 6 R6-1)", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r6-"));
+  try {
+    const scope = makeTempScope(tmpRoot);
+    const cls = (cmd: string) => classifyShellCommand(cmd, scope).effectiveCapability;
+    for (const cmd of [
+      "cat /proc/self/fd/0",
+      "cat /proc/self/root/dev/zero",
+      "cat /proc/1/environ",
+      "head -c1 /proc/self/environ",
+      "grep -f/proc/self/environ x",
+      "grep --file=/proc/self/environ x",
+      "cat //proc/self/environ",
+      "cat ../../proc/self/environ",
+    ]) {
+      assert.notEqual(cls(cmd), "read", cmd);
+    }
+    for (const cmd of ["cat docs/proc/readme.md", "ls proc"]) {
+      assert.equal(cls(cmd), "read", cmd);
+    }
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

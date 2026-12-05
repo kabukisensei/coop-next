@@ -67,8 +67,11 @@ const isUnsafeGitOption = (w: string): boolean => {
   return name.startsWith("output") || (name !== "" && GIT_UNSAFE_LONG_OPTIONS.some((o) => o.startsWith(name)));
 };
 
-/** A device path other than /dev/null (`/dev/zero`, `../../dev/stdin`, `-f/dev/tty`), and `tail -f` / `-F` / `--follow` / `+5f`: they never end. */
-const DEVICE_PATH = /(^|[=:@.]|^-[A-Za-z0-9]+)\/+dev\/(?!null$)/i;
+/**
+ * A device path other than /dev/null (`/dev/zero`, `../../dev/stdin`, `-f/dev/tty`), and `tail -f` / `-F` / `--follow` / `+5f`: they never end.
+ * A /proc/ path too: it reaches stdin (`/proc/self/fd/0`), devices (`/proc/self/root/dev/zero`) and other processes' environments.
+ */
+const DEVICE_PATH = /(^|[=:@.]|^-[A-Za-z0-9]+)\/+(?:dev\/(?!null$)|proc\/)/i;
 const TAIL_FOLLOW = /^(-[^-]*|\+.*)f|^--f/i;
 
 /**
