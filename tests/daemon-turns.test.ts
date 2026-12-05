@@ -1120,3 +1120,156 @@ test("daemon approvals: the approval note never repeats the model's arguments or
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Round 1 fixes: Windows paths and ids (W1), concurrent opens and shutdown (C3), SQLite handles (C4)
+// ---------------------------------------------------------------------------------------------
+
+async function startDaemonWith(fx: Fixture, options: Partial<ConstructorParameters<typeof SessionHub>[0] & object>): Promise<Daemon> {
+  const hub = new SessionHub({
+    clientBaseDir: fx.clientBaseDir,
+    machineDir: path.join(fx.tmp, "machine"),
+    modelFactory: () => ({ models: fx.models, model: fx.model }),
+    ...options,
+  });
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { url } = await server.start();
+  return {
+    hub,
+    server,
+    url,
+    async stop() {
+      await server.stop();
+      await hub.close();
+    },
+  };
+}
+
+/** Linux only: how many of this process's file descriptors point at `file`. */
+async function openHandlesTo(file: string): Promise<number> {
+  let count = 0;
+  for (const fd of await fs.readdir("/proc/self/fd")) {
+    const target = await fs.readlink(path.join("/proc/self/fd", fd)).catch(() => "");
+    if (target === file) count += 1;
+  }
+  return count;
+}
+
+test("daemon sessions: device names are refused; on Windows only drive paths; ids differing in case are one session where file names ignore case (W1)", async () => {
+  const fx = await makeFixture("coop-dt-win-");
+  const d = await startDaemon(fx);
+  const win = await startDaemonWith(fx, { platform: "win32" });
+  const mac = await startDaemonWith(fx, { platform: "darwin" });
+  try {
+    for (const sessionId of ["CON", "nul", "Com1", "LPT9", "aux", "prn"]) {
+      const res = await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot, sessionId });
+      assert.equal(res.status, 400, sessionId);
+      assert.match(res.json.error, /device name/);
+    }
+    assert.equal((await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot, sessionId: "console" })).status, 200);
+
+    // Windows: a UNC share, a device path or a drive-relative path is refused before anything is read.
+    for (const repoRoot of ["\\\\host\\share\\repo", "//host/share/repo", "\\\\?\\C:\\repo", "\\repo", "/tmp/repo", "C:repo"]) {
+      assert.equal((await call(win, "POST", "/v1/sessions", { repoRoot })).status, 400, repoRoot);
+    }
+    // A drive path passes the shape check (here it has no pack: 422).
+    assert.equal((await call(win, "POST", "/v1/sessions", { repoRoot: "C:\\work\\acme" })).status, 422);
+
+    // Case-insensitive file systems: "MySess" and "mysess" are one session over one SQLite file,
+    // also when both are opened at once.
+    const first = await createSession(mac, fx, "MySess");
+    const second = await createSession(mac, fx, "mysess");
+    assert.equal(second.sessionId, "MySess");
+    assert.equal(second.resumed, true);
+    assert.equal((await call(mac, "GET", "/v1/sessions/MYSESS/snapshot")).status, 200);
+    const [a, b] = await Promise.all([createSession(mac, fx, "Other"), createSession(mac, fx, "OTHER")]);
+    assert.equal(a.sessionId, b.sessionId);
+    const files = (await fs.readdir(path.join(fx.clientBaseDir, "acme", "sessions"))).filter((f) => f.endsWith(".sqlite"));
+    assert.deepEqual(files.filter((f) => /^(mysess|other)\.sqlite$/i.test(f)).sort(), ["mysess.sqlite", "other.sqlite"]);
+    assert.equal(first.sessionId, "MySess");
+
+    // The same repository reached through a link is the same repository, not a conflict.
+    const link = path.join(fx.tmp, "repo-link");
+    await fs.symlink(fx.repoRoot, link, process.platform === "win32" ? "junction" : "dir");
+    const viaLink = await call(d, "POST", "/v1/sessions", { repoRoot: link, sessionId: "console" });
+    assert.equal(viaLink.status, 200, JSON.stringify(viaLink.json));
+    assert.equal(viaLink.json.resumed, true);
+  } finally {
+    await win.stop();
+    await mac.stop();
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon sessions on Windows: a repoRoot spelled in another case is the same repository (W1)", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("needs a real case-insensitive NTFS path; the platform rule itself is covered on every OS above");
+    return;
+  }
+  const fx = await makeFixture("coop-dt-wincase-");
+  const d = await startDaemon(fx);
+  try {
+    await createSession(d, fx, "s_case");
+    const res = await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot.toUpperCase(), sessionId: "s_case" });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    assert.equal(res.json.resumed, true);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon sessions: an open in flight dedupes only for its own repository, and shutdown waits for it and closes its SQLite file (C3, C4)", async () => {
+  const fx = await makeFixture("coop-dt-opening-");
+  const otherRepo = path.join(fx.tmp, "other-repo");
+  await fs.mkdir(path.join(otherRepo, ".coop"), { recursive: true });
+  await fs.writeFile(path.join(otherRepo, ".coop", "project.yml"), PACK, "utf8");
+  let gate: ReturnType<typeof makeGate> | undefined;
+  const d = await startDaemonWith(fx, {
+    modelFactory: async () => {
+      await gate?.hold();
+      return { models: fx.models, model: fx.model };
+    },
+  });
+  let stopped = false;
+  try {
+    // 1. Same session id, other repository, while the first open is still in flight: 409.
+    gate = makeGate();
+    const opening = d.hub.openSession({ repoRoot: fx.repoRoot, sessionId: "s_open" });
+    await gate.entered;
+    const other = d.hub.openSession({ repoRoot: otherRepo, sessionId: "s_open" }).then(
+      () => 200,
+      (e: { status?: number }) => e.status,
+    );
+    const same = d.hub.openSession({ repoRoot: fx.repoRoot, sessionId: "s_open" });
+    gate.open();
+    gate = undefined;
+    assert.equal(await other, 409, "the in-flight open belongs to another repository");
+    assert.equal((await opening).sessionId, "s_open");
+    assert.equal((await same).sessionId, "s_open");
+
+    // 2. Shutdown while a session is opening: close() waits for it, the open fails, nothing stays open.
+    gate = makeGate();
+    const late = d.hub.openSession({ repoRoot: fx.repoRoot, sessionId: "s_late" });
+    const lateOutcome = late.then(
+      () => "opened",
+      (e: { status?: number }) => `refused ${e.status}`,
+    );
+    await gate.entered;
+    await d.server.stop();
+    const closing = d.hub.close();
+    stopped = true;
+    gate.open();
+    await closing;
+    assert.equal(await lateOutcome, "refused 503");
+    assert.equal(d.hub.getSnapshot("s_late"), undefined, "no session is attached after close()");
+    if (process.platform === "linux") {
+      const sqlite = await fs.realpath(path.join(fx.clientBaseDir, "acme", "sessions", "s_late.sqlite"));
+      assert.equal(await openHandlesTo(sqlite), 0, "the late session's SQLite file is closed");
+      const earlier = await fs.realpath(path.join(fx.clientBaseDir, "acme", "sessions", "s_open.sqlite"));
+      assert.equal(await openHandlesTo(earlier), 0, "every session's SQLite file is closed");
+    }
+  } finally {
+    if (stopped) await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    else await cleanup(d, fx);
+  }
+});

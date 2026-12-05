@@ -67,9 +67,20 @@ export interface SessionHubOptions {
    * the session's lock. A test can hold it to fire a racing request; a throw fails the submission.
    */
   beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
+  /**
+   * The platform whose path and file-name rules apply. Default `process.platform`. On win32 and
+   * darwin, session ids that differ only in case are one session (one SQLite file on a
+   * case-insensitive file system); on win32 repoRoot must be a drive path and compares ignoring case.
+   */
+  platform?: NodeJS.Platform;
 }
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/** Windows device names: a file named like one (any extension) opens the device, not a file. */
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+
+const CLOSING_MESSAGE = "The daemon is shutting down; open the session again once it is back.";
 
 const PROD_PERMIT_MESSAGE =
   "A production permit is never given through the daemon. It is a person's separate go-ahead, given outside this session; nothing was run.";
@@ -107,6 +118,8 @@ interface ManagedSession {
   coop?: CoopHarness | undefined;
   follower?: CoopFollower | undefined;
   repoRoot?: string;
+  /** `repoRoot` as sessions compare it (real path; case-folded on win32). */
+  repoKey?: string;
   turn?: ActiveTurn | undefined;
   seq: number;
   messages: TranscriptMessage[];
@@ -136,18 +149,34 @@ interface ManagedSession {
  * hello -> snapshot -> delta frames to TUI, Desktop, and CI clients.
  */
 export class SessionHub {
+  /** Open sessions by `sessionKey()`. */
   private readonly sessions = new Map<string, ManagedSession>();
-  private readonly opening = new Map<string, Promise<CreateSessionResponse>>();
+  /** Opens in flight by `sessionKey()`, with the canonical repository they open. */
+  private readonly opening = new Map<string, { repoKey: string; promise: Promise<CreateSessionResponse> }>();
+  private closed = false;
   private readonly modelFactory: SessionModelFactory;
   private readonly clientBaseDir: string;
   private readonly machineDir: string | undefined;
   private readonly beforeSubmit: SessionHubOptions["beforeSubmit"];
+  private readonly platform: NodeJS.Platform;
 
   constructor(options: SessionHubOptions = {}) {
+    this.platform = options.platform ?? process.platform;
     this.modelFactory = options.modelFactory ?? (() => createConfiguredModels());
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
     this.machineDir = options.machineDir;
     this.beforeSubmit = options.beforeSubmit;
+  }
+
+  /** The map key (and SQLite file name) of a session id: case-folded where file names ignore case. */
+  private sessionKey(sessionId: string): string {
+    return this.platform === "win32" || this.platform === "darwin" ? sessionId.toLowerCase() : sessionId;
+  }
+
+  /** The repository a session is bound to, compared after symlinks are resolved (and ignoring case on win32). */
+  private async repoKey(repoRoot: string): Promise<string> {
+    const real = await fs.realpath(repoRoot).catch(() => repoRoot);
+    return this.platform === "win32" ? real.toLowerCase() : real;
   }
 
   /** Runs `step` after every earlier locked step of this session has finished. */
@@ -166,30 +195,47 @@ export class SessionHub {
    * returned as it is.
    */
   async openSession(req: CreateSessionRequest): Promise<CreateSessionResponse> {
-    if (!req || typeof req.repoRoot !== "string" || !path.isAbsolute(req.repoRoot)) {
+    const win32 = this.platform === "win32";
+    if (!req || typeof req.repoRoot !== "string" || !(win32 ? path.win32 : path.posix).isAbsolute(req.repoRoot)) {
       throw new DaemonHttpError(400, "repoRoot must be an absolute path.");
     }
-    if (req.sessionId !== undefined && (typeof req.sessionId !== "string" || !SESSION_ID.test(req.sessionId))) {
-      throw new DaemonHttpError(400, "sessionId must be 1-64 letters, digits, '_' or '-'.");
+    // On Windows only a drive path: no UNC share (an SMB connection), device path, or drive-relative "\\repo".
+    if (win32 && !/^[A-Za-z]:[\\/]/.test(req.repoRoot)) {
+      throw new DaemonHttpError(400, "repoRoot must be a local drive path such as C:\\work\\repo.");
     }
+    if (
+      req.sessionId !== undefined &&
+      (typeof req.sessionId !== "string" || !SESSION_ID.test(req.sessionId) || WINDOWS_DEVICE_NAME.test(req.sessionId))
+    ) {
+      throw new DaemonHttpError(400, "sessionId must be 1-64 letters, digits, '_' or '-', and not a device name such as CON.");
+    }
+    if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
     const sessionId = req.sessionId ?? `s_${crypto.randomUUID()}`;
-    const attached = this.sessions.get(sessionId);
+    const key = this.sessionKey(sessionId);
+    const repoRoot = path.resolve(req.repoRoot);
+    const repoKey = await this.repoKey(repoRoot);
+    const conflict = () => new DaemonHttpError(409, `Session ${sessionId} is open for another repository.`);
+    const attached = this.sessions.get(key);
     if (attached) {
-      if (attached.repoRoot !== path.resolve(req.repoRoot)) {
-        throw new DaemonHttpError(409, `Session ${sessionId} is open for another repository.`);
-      }
-      return { sessionId, resumed: true, snapshot: this.buildSnapshot(attached) };
+      if (attached.repoKey !== repoKey) throw conflict();
+      return { sessionId: attached.runtime.sessionId, resumed: true, snapshot: this.buildSnapshot(attached) };
     }
-    const inFlight = this.opening.get(sessionId);
-    if (inFlight) return inFlight;
-    const opening = this.openHarnessSession(sessionId, path.resolve(req.repoRoot)).finally(() =>
-      this.opening.delete(sessionId),
-    );
-    this.opening.set(sessionId, opening);
-    return opening;
+    const inFlight = this.opening.get(key);
+    if (inFlight) {
+      if (inFlight.repoKey !== repoKey) throw conflict();
+      return inFlight.promise;
+    }
+    const promise = this.openHarnessSession(sessionId, key, repoRoot, repoKey).finally(() => this.opening.delete(key));
+    this.opening.set(key, { repoKey, promise });
+    return promise;
   }
 
-  private async openHarnessSession(sessionId: string, repoRoot: string): Promise<CreateSessionResponse> {
+  private async openHarnessSession(
+    sessionId: string,
+    key: string,
+    repoRoot: string,
+    repoKey: string,
+  ): Promise<CreateSessionResponse> {
     let scope: ResolvedScope;
     try {
       scope = resolveScope({
@@ -205,7 +251,7 @@ export class SessionHub {
       throw error;
     }
     // One SQLite file per session under the client directory: a session is its root conversation.
-    const sqlitePath = path.join(scope.paths.clientDir, "sessions", `${sessionId}.sqlite`);
+    const sqlitePath = path.join(scope.paths.clientDir, "sessions", `${key}.sqlite`);
     const resumed = await fs.stat(sqlitePath).then(
       () => true,
       () => false,
@@ -227,10 +273,11 @@ export class SessionHub {
       sqlitePath,
       onPolicyBlock: (block) => this.onPolicyBlock(sessionId, block),
     });
+    const managed = this.newManagedSession(runtime);
     try {
-      const managed = this.newManagedSession(runtime);
       managed.coop = coop;
       managed.repoRoot = repoRoot;
+      managed.repoKey = repoKey;
       managed.follower = await coop.follow((event) => this.onTurnEvent(managed, event));
       // The transcript and the requestIds already used come from the stored conversation, so a
       // restarted daemon shows every earlier message and still treats a retried request as a duplicate.
@@ -241,7 +288,9 @@ export class SessionHub {
       // Work a previous daemon left unfinished is this session's turn: busy, abortable, and it ends
       // with turn_ended like any other.
       const unfinished = await coop.unfinished();
-      this.sessions.set(sessionId, managed);
+      // The daemon began shutting down while this opened: close it here (its SQLite handle with it).
+      if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+      this.sessions.set(key, managed);
       if (unfinished) {
         const turn = newTurn();
         managed.turn = turn;
@@ -250,6 +299,7 @@ export class SessionHub {
       coop.resume(); // continue work a previous daemon left unfinished
       return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };
     } catch (error) {
+      await managed.follower?.stop().catch(() => undefined);
       await coop.close().catch(() => undefined);
       throw error;
     }
@@ -257,6 +307,9 @@ export class SessionHub {
 
   /** Stops every session's harness (the daemon is shutting down). */
   async close(): Promise<void> {
+    this.closed = true;
+    // Opens still in flight finish first; each sees `closed` and closes its own harness.
+    await Promise.allSettled([...this.opening.values()].map((o) => o.promise));
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     for (const s of sessions) {
@@ -321,12 +374,12 @@ export class SessionHub {
 
   attachRuntime(runtime: CoopSessionRuntime): SessionSnapshot {
     const managed = this.newManagedSession(runtime);
-    this.sessions.set(runtime.sessionId, managed);
+    this.sessions.set(this.sessionKey(runtime.sessionId), managed);
     return this.buildSnapshot(managed);
   }
 
   getSnapshot(sessionId: string): SessionSnapshot | undefined {
-    const s = this.sessions.get(sessionId);
+    const s = this.sessions.get(this.sessionKey(sessionId));
     return s ? this.buildSnapshot(s) : undefined;
   }
 
@@ -532,7 +585,7 @@ export class SessionHub {
 
   /** The policy hook held a model call for a person: show it as a pending approval. */
   private onPolicyBlock(sessionId: string, block: CoopPolicyBlock): void {
-    const s = this.sessions.get(sessionId);
+    const s = this.sessions.get(this.sessionKey(sessionId));
     if (!s) return;
     const approval: PendingApproval = {
       approvalId: `apr_${crypto.randomUUID().slice(0, 8)}`,
@@ -705,7 +758,7 @@ export class SessionHub {
   }
 
   private requireSession(sessionId: string): ManagedSession {
-    const s = this.sessions.get(sessionId);
+    const s = this.sessions.get(this.sessionKey(sessionId));
     if (!s) throw new DaemonHttpError(404, `Session not found: ${sessionId}`);
     return s;
   }
