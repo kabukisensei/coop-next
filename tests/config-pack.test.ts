@@ -320,3 +320,56 @@ test("client pack: a second YAML document is refused, not ignored (M4)", async (
     assert.equal((await open(tmp, marked)).clientId, "acme");
   });
 });
+
+test("client pack: .coop/ and .coop/project.yml must really be inside the repository (M3)", async (t) => {
+  await withTmp("coop-pack-link-", async (tmp) => {
+    const pack = "schema_version: 1\nclient_id: other-client\n";
+    const outsideDir = path.join(tmp, "outside", ".coop");
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.writeFile(path.join(outsideDir, "project.yml"), pack, "utf8");
+    const emptyOutside = path.join(tmp, "outside-empty");
+    await fs.mkdir(emptyOutside, { recursive: true });
+    const outsideMessage = /must be inside the repository/;
+
+    // .coop itself links out: refused whether or not the target holds a pack, so a link cannot probe
+    // what exists outside. (A directory junction on Windows: it needs no extra privilege.)
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    for (const [label, target] of [
+      ["to a pack", outsideDir],
+      ["to an empty directory", emptyOutside],
+    ] as const) {
+      const repoRoot = path.join(tmp, `coop-link-${label.replace(/\W/g, "-")}`);
+      await fs.mkdir(repoRoot, { recursive: true });
+      await fs.symlink(target, path.join(repoRoot, ".coop"), linkType);
+      await refused(tmp, repoRoot, outsideMessage, `.coop linked ${label}`);
+    }
+
+    await t.test("a project.yml symlink pointing out of the repository is refused", async (st) => {
+      if (process.platform === "win32") {
+        st.skip("file symlinks need Developer Mode or an elevated process on Windows; the .coop junction case above runs there");
+        return;
+      }
+      for (const [label, target] of [
+        ["to a pack", path.join(outsideDir, "project.yml")],
+        ["to nothing", path.join(tmp, "no-such-file.yml")],
+      ] as const) {
+        const repoRoot = path.join(tmp, `file-link-${label.replace(/\W/g, "-")}`);
+        await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
+        await fs.symlink(target, path.join(repoRoot, ".coop", "project.yml"));
+        await refused(tmp, repoRoot, outsideMessage, `project.yml linked ${label}`);
+      }
+      // A link that stays inside the repository is fine.
+      const inside = path.join(tmp, "file-link-inside");
+      await fs.mkdir(path.join(inside, ".coop"), { recursive: true });
+      await fs.mkdir(path.join(inside, "packs"), { recursive: true });
+      await fs.writeFile(path.join(inside, "packs", "acme.yml"), "schema_version: 1\nclient_id: acme\n", "utf8");
+      await fs.symlink(path.join("..", "packs", "acme.yml"), path.join(inside, ".coop", "project.yml"));
+      assert.equal((await open(tmp, inside)).clientId, "acme");
+    });
+
+    // A repository with no .coop/ at all is still "missing", not "outside".
+    const bare = path.join(tmp, "bare");
+    await fs.mkdir(bare, { recursive: true });
+    await assert.rejects(loadProjectConfig(bare), (error: unknown) => error instanceof ProjectConfigError && error.code === "missing");
+  });
+});

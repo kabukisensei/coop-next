@@ -148,20 +148,32 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
   return config;
 }
 
-/** Reads at most `MAX_PROJECT_FILE_BYTES` of a regular file; anything else (FIFO, device, directory, larger file) is refused. */
-async function readPackFile(file: string): Promise<string> {
+/**
+ * Reads at most `MAX_PROJECT_FILE_BYTES` of a regular file; anything else (FIFO, device, directory,
+ * larger file) is refused. `.coop/` and the file must really be inside `realRoot`: a link out of the
+ * repository would read another directory's file (another repository's pack, say).
+ */
+async function readPackFile(file: string, realRoot: string): Promise<string> {
+  // A dangling link counts as outside, so a link out reads the same whether or not its target exists.
+  const inside = await realPathOfNearest(file).then(
+    (real) => isInside(realRoot, real),
+    () => false,
+  );
+  const outside = () => invalid(file, ".coop/ and .coop/project.yml must be inside the repository; a link out of it is refused");
   let stat;
   try {
     stat = await fs.stat(file);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
+      if (!inside) throw outside();
       throw new ProjectConfigError("missing", `No client pack: ${file} does not exist.`);
     }
     throw new ProjectConfigError("invalid", `Cannot read client pack ${file}: ${(error as Error).message}`);
   }
   // A FIFO or device would block or never end: only a regular file is opened at all.
   if (!stat.isFile()) throw invalid(file, "it is not a regular file");
+  if (!inside) throw outside();
   if (stat.size > MAX_PROJECT_FILE_BYTES) throw invalid(file, `it is larger than ${MAX_PROJECT_FILE_BYTES} bytes`);
   // O_NONBLOCK (POSIX): if the path was swapped for a FIFO after the stat, opening it does not wait for a writer.
   const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)).catch((error: Error) => {
@@ -209,7 +221,8 @@ async function realPathOfNearest(p: string): Promise<string> {
 /** Reads and validates `<repoRoot>/.coop/project.yml`. */
 export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig> {
   const file = path.join(repoRoot, ".coop", "project.yml");
-  const text = await readPackFile(file);
+  const realRoot = await realPathOfNearest(repoRoot).catch(() => path.resolve(repoRoot));
+  const text = await readPackFile(file, realRoot);
   let raw: unknown;
   try {
     const doc = parseDocument(text, YAML_OPTIONS);
@@ -220,7 +233,6 @@ export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig
   }
   const config = validateProjectConfig(raw, file);
   // A repository path must really be inside the repository: a symlink in it may not point a write root elsewhere.
-  const realRoot = await realPathOfNearest(repoRoot).catch(() => path.resolve(repoRoot));
   for (const [i, repo] of config.repositories.entries()) {
     let real: string;
     try {
