@@ -1,5 +1,6 @@
 import path from "node:path";
 import os from "node:os";
+import { isInside } from "./inside.ts";
 import type {
   GuardrailConfig,
   ProjectConfig,
@@ -15,6 +16,9 @@ export const DEFAULT_COMMITTABLE_DOC_PATHS = [
   "data-docs-site/",
   "*.md",
 ];
+
+/** A client id is one directory name below the client base: no separators, no `.`/`..`, no trailing dot. */
+const CLIENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 export class ConfigSecurityError extends Error {
   constructor(message: string) {
@@ -51,7 +55,7 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
   const repoRoot = path.resolve(input.repoRoot);
   const { project } = input;
 
-  if (!project.client_id || !/^[a-zA-Z0-9._-]+$/.test(project.client_id)) {
+  if (!project.client_id || !CLIENT_ID.test(project.client_id) || project.client_id.endsWith(".")) {
     throw new ConfigSecurityError("Invalid or missing client_id in .coop/project.yml");
   }
 
@@ -68,9 +72,11 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
   }
 
   const machineDir = path.resolve(input.machineDir ?? defaultMachineDir());
-  const clientDir = path.resolve(
-    path.join(input.clientBaseDir ?? defaultClientBaseDir(), project.client_id),
-  );
+  const clientBaseDir = path.resolve(input.clientBaseDir ?? defaultClientBaseDir());
+  const clientDir = path.resolve(clientBaseDir, project.client_id);
+  if (clientDir === clientBaseDir || !isInside(clientBaseDir, clientDir)) {
+    throw new ConfigSecurityError(`client_id "${project.client_id}" does not name a directory inside the client base directory.`);
+  }
   const repoDir = path.join(repoRoot, ".coop");
 
   const paths: ThreePlacesPaths = {
