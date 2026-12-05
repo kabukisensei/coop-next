@@ -22,6 +22,12 @@ export interface DaemonServerOptions {
    */
   maxStreamBufferBytes?: number;
   /**
+   * How long an SSE stream may stay above `maxStreamBufferBytes` without draining (a large first
+   * snapshot to a client that stopped reading, say). Past it the stream is closed. Default
+   * `DEFAULT_STREAM_DRAIN_TIMEOUT_MS`.
+   */
+  streamDrainTimeoutMs?: number;
+  /**
    * Allow `host` to be an address other than loopback. Off by default: the daemon trusts the bearer
    * token alone, so a LAN or wildcard listener is refused unless the host asks for it explicitly.
    */
@@ -33,6 +39,9 @@ export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 
 /** Default cap on what an SSE stream buffers for a client that does not read. */
 export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+
+/** Default time an SSE stream may stay above its buffer cap before it is closed. */
+export const DEFAULT_STREAM_DRAIN_TIMEOUT_MS = 30_000;
 
 /** Whether `host` is a loopback bind address: 127.0.0.0/8, ::1 or localhost. */
 function isLoopbackBind(host: string): boolean {
@@ -112,6 +121,7 @@ export class CoopDaemonServer {
     this.port = opts.port ?? 0;
     const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     const maxStreamBuffer = opts.maxStreamBufferBytes ?? DEFAULT_MAX_STREAM_BUFFER_BYTES;
+    const drainTimeoutMs = opts.streamDrainTimeoutMs ?? DEFAULT_STREAM_DRAIN_TIMEOUT_MS;
     const expectedAuth = `Bearer ${opts.bearerToken}`;
 
     this.server = http.createServer(async (req, res) => {
@@ -159,9 +169,11 @@ export class CoopDaemonServer {
           });
           let unsub: (() => void) | undefined;
           let done = false;
+          let drainTimer: NodeJS.Timeout | undefined;
           const cleanup = () => {
             if (done) return;
             done = true;
+            if (drainTimer) clearTimeout(drainTimer);
             unsub?.();
           };
           res.on("close", cleanup);
@@ -177,6 +189,19 @@ export class CoopDaemonServer {
               return;
             }
             res.write(`data: ${JSON.stringify(frame)}\n\n`);
+            // Above the cap with no next frame to notice it (an idle session's large snapshot): the
+            // client must drain within the deadline, or the stream is closed and its buffer freed.
+            if (res.writableLength > maxStreamBuffer && drainTimer === undefined) {
+              drainTimer = setTimeout(() => {
+                cleanup();
+                res.destroy();
+              }, drainTimeoutMs);
+              drainTimer.unref();
+              res.once("drain", () => {
+                if (drainTimer) clearTimeout(drainTimer);
+                drainTimer = undefined;
+              });
+            }
           });
           if (done) unsub(); // closed while the first frames were written
           return;
@@ -192,6 +217,8 @@ export class CoopDaemonServer {
 
         const abortMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/abort$/);
         if (req.method === "POST" && abortMatch) {
+          // The body is not used, but the same limits apply before anything is aborted (413 first).
+          await readJsonBody<unknown>(req, maxBody);
           return sendJson(res, 200, await opts.hub.abortTurn(segment(abortMatch[1]!)));
         }
 

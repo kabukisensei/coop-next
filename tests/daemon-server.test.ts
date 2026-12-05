@@ -286,7 +286,7 @@ test("daemon server: bound to ::1, start() returns a usable bracketed URL (M5)",
 });
 
 // ---------------------------------------------------------------------------------------------
-// Review 4 minors: loopback bind, URL parsed after auth
+// Review 4 minors: loopback bind, URL parsed after auth, body policy on abort, idle SSE buffer
 // ---------------------------------------------------------------------------------------------
 
 test("daemon server: binds to loopback only unless the host explicitly allows another address (review 4 minor)", async () => {
@@ -312,6 +312,58 @@ test("daemon server: the request target is parsed only after the Host and bearer
     assert.equal(bad.status, 400, bad.body);
     assert.match(bad.body, /Malformed request target/);
   } finally {
+    await server.stop();
+  }
+});
+
+test("daemon server: an oversized abort body is 413 before anything is aborted (review 4 minor)", async () => {
+  const hub = new SessionHub();
+  attach(hub, "sess_abort_body");
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, maxBodyBytes: 1024 });
+  const { url } = await server.start();
+  try {
+    const big = await fetch(`${url}/v1/sessions/sess_abort_body/abort`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ pad: "x".repeat(4096) }),
+    });
+    assert.equal(big.status, 413, await big.text());
+    // Within the cap the route acts (this in-process session has no harness turn to abort: 409).
+    const small = await fetch(`${url}/v1/sessions/sess_abort_body/abort`, { method: "POST", headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(small.status, 409);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("daemon stream: an idle session's large first snapshot to a client that never reads is dropped after the drain deadline (review 4 minor)", async () => {
+  let unsubscribed = false;
+  class WatchedHub extends SessionHub {
+    override watch(sessionId: string, listener: (frame: StreamFrame) => void): () => void {
+      const unsub = super.watch(sessionId, listener);
+      return () => {
+        unsubscribed = true;
+        unsub();
+      };
+    }
+  }
+  const hub = new WatchedHub();
+  attach(hub, "sess_big_snapshot");
+  // About 9.6 MB of transcript, so the first snapshot alone is far above the cap and any socket buffer.
+  const text = "y".repeat(800 * 1024);
+  for (let i = 0; i < 12; i++) await hub.submitTurn("sess_big_snapshot", { requestId: `big-${i}`, text });
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, maxStreamBufferBytes: 256 * 1024, streamDrainTimeoutMs: 200 });
+  const { port } = await server.start();
+  const socket = net.connect(port, "127.0.0.1");
+  try {
+    await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+    socket.pause(); // never reads
+    socket.on("error", () => undefined);
+    socket.write(`GET /v1/sessions/sess_big_snapshot/stream HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${TOKEN}\r\n\r\n`);
+    // No further frame ever comes for this idle session: only the drain deadline can drop the stream.
+    await waitFor("the daemon to drop the stalled stream", () => unsubscribed, 10_000);
+  } finally {
+    socket.destroy();
     await server.stop();
   }
 });
