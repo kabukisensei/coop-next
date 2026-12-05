@@ -315,6 +315,8 @@ export class SessionHub {
       coop.resume(); // continue work a previous daemon left unfinished
       return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };
     } catch (error) {
+      // Registered already (a throw after sessions.set): a closed harness must not stay reachable.
+      if (this.sessions.get(key) === managed) this.sessions.delete(key);
       await managed.follower?.stop().catch(() => undefined);
       await coop.close().catch(() => undefined);
       throw error;
@@ -514,7 +516,11 @@ export class SessionHub {
         turn.inflight -= 1;
         turn.last = outcome;
         this.maybeEndTurn(s, turn);
-        this.afterRunSettled?.(s.runtime.sessionId);
+        try {
+          this.afterRunSettled?.(s.runtime.sessionId);
+        } catch {
+          // A test hook that throws must not become an unhandled rejection of the turn's run.
+        }
       });
     turn.settling.add(done);
     void done.finally(() => turn.settling.delete(done));

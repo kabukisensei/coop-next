@@ -23,6 +23,8 @@ import {
 } from "../packages/daemon/src/index.ts";
 import { loadProjectConfig, resolveScope } from "../packages/config/src/index.ts";
 import { openCoopHarness } from "../packages/runtime/src/index.ts";
+// The built module the daemon itself loads (through @coop/runtime), so a test can wrap what it opens.
+import { CoopSessionRuntime as DaemonCoopSessionRuntime } from "../packages/runtime/dist/index.js";
 
 const TOKEN = "test-token";
 
@@ -1728,6 +1730,76 @@ test("daemon lock: submitTurn and an approval decision release the session lock 
     }
     stream.close();
   } finally {
+    await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 5: a throwing afterRunSettled hook, and an open that fails once the session is registered (m6)
+// ---------------------------------------------------------------------------------------------
+
+test("daemon hooks: an afterRunSettled hook that throws leaves no unhandled rejection, and the session goes on (m6)", async () => {
+  const fx = await makeFixture("coop-dt-hook-throw-");
+  useFastModel(fx);
+  let hookCalls = 0;
+  const d = await startDaemonWith(fx, {
+    afterRunSettled: () => {
+      hookCalls += 1;
+      throw new Error("afterRunSettled hook failed");
+    },
+  });
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const seen = await unhandledRejectionsDuring(async () => {
+      for (const [i, text] of ["First.", "Second."].entries()) {
+        fx.faux.setResponses([fauxAssistantMessage(fauxText(text))]);
+        assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: `hook-${i}`, text: "Hi" })).status, 200, `turn ${i}`);
+        await waitFor(`turn ${i} ended`, () => opsOf(stream, "turn_ended")[i]);
+        await waitFor(`hook ${i} called`, () => hookCalls === i + 1);
+      }
+    });
+    assert.deepEqual(seen, [], "a throwing hook must not become an unhandled rejection");
+    assert.deepEqual(opsOf(stream, "turn_ended").map((op) => op.reason), ["answered", "answered"]);
+    assert.equal((await snapshotOf(d, sessionId)).busy, false);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon sessions: an open that fails after the session is registered leaves nothing reachable, and the next open works (m6)", async () => {
+  const fx = await makeFixture("coop-dt-open-fail-");
+  useFastModel(fx);
+  const d = await startDaemon(fx);
+  const proto = DaemonCoopSessionRuntime.prototype;
+  const realOpen = proto.openDurableHarness;
+  try {
+    // The one step after sessions.set that can throw is coop.resume() (pi-durable throws on an
+    // unusable harness). Make exactly one open's resume() throw; everything else is the real harness.
+    proto.openDurableHarness = async function (this: InstanceType<typeof DaemonCoopSessionRuntime>, ...args: Parameters<typeof realOpen>) {
+      const coop = await realOpen.apply(this, args);
+      return Object.assign(Object.create(coop) as typeof coop, {
+        resume(): void {
+          throw new Error("resume failed");
+        },
+      });
+    };
+    await assert.rejects(d.hub.openSession({ repoRoot: fx.repoRoot, sessionId: "s_fail" }), /resume failed/);
+    proto.openDurableHarness = realOpen;
+    assert.equal(d.hub.getSnapshot("s_fail"), undefined, "a session whose open failed must not stay registered");
+    assert.equal((await call(d, "GET", "/v1/sessions/s_fail/snapshot")).status, 404);
+
+    // Opening it again opens a fresh harness over the same file, and a turn runs on it.
+    const again = await createSession(d, fx, "s_fail");
+    assert.equal(again.resumed, true);
+    const stream = await openStream(d, "s_fail");
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Working."))]);
+    assert.equal((await call(d, "POST", "/v1/sessions/s_fail/turns", { requestId: "after-fail", text: "Hi" })).status, 200);
+    assert.equal((await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0])).reason, "answered");
+    stream.close();
+  } finally {
+    proto.openDurableHarness = realOpen;
     await cleanup(d, fx);
   }
 });
