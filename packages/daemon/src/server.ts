@@ -1,8 +1,9 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import type { SessionHub } from "./session-hub.ts";
+import { DaemonHttpError, type SessionHub } from "./session-hub.ts";
 import type {
   ApprovalDecisionBody,
+  CreateSessionRequest,
   QuestionAnswerBody,
   SubmitTurnRequest,
 } from "./protocol.ts";
@@ -20,7 +21,11 @@ async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
-  return (raw ? JSON.parse(raw) : {}) as T;
+  try {
+    return (raw ? JSON.parse(raw) : {}) as T;
+  } catch {
+    throw new DaemonHttpError(400, "Request body is not valid JSON.");
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
@@ -51,6 +56,11 @@ export class CoopDaemonServer {
 
         if (req.method === "GET" && url.pathname === "/v1/health") {
           return sendJson(res, 200, { ok: true, service: "coop-daemon" });
+        }
+
+        if (req.method === "POST" && url.pathname === "/v1/sessions") {
+          const body = await readJsonBody<CreateSessionRequest>(req);
+          return sendJson(res, 200, await opts.hub.openSession(body));
         }
 
         const snapMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshot$/);
@@ -105,6 +115,9 @@ export class CoopDaemonServer {
 
         return sendJson(res, 404, { error: "Route not found" });
       } catch (err) {
+        if (err instanceof DaemonHttpError) {
+          return sendJson(res, err.status, { error: err.message });
+        }
         return sendJson(res, 500, {
           error: err instanceof Error ? err.message : String(err),
         });

@@ -1,8 +1,28 @@
 import crypto from "node:crypto";
-import type { CoopSessionRuntime } from "@coop/runtime";
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  ConfigSecurityError,
+  defaultClientBaseDir,
+  loadProjectConfig,
+  ProjectConfigError,
+  resolveScope,
+  type ResolvedScope,
+} from "@coop/config";
+import type { ExecutionEnv } from "@coop/policy";
+import {
+  CoopSessionRuntime,
+  createConfiguredModels,
+  type CoopFollower,
+  type CoopHarness,
+  type CoopTurnEvent,
+  type OpenCoopHarnessOptions,
+} from "@coop/runtime";
 import type { UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 import type {
   ApprovalDecisionBody,
+  CreateSessionRequest,
+  CreateSessionResponse,
   PendingApproval,
   QuestionAnswerBody,
   SessionSnapshot,
@@ -11,8 +31,51 @@ import type {
   TranscriptMessage,
 } from "./protocol.ts";
 
+/** An error with the HTTP status the server answers it with. */
+export class DaemonHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "DaemonHttpError";
+    this.status = status;
+  }
+}
+
+/** The models a session's harness runs with. */
+export interface SessionModelChoice {
+  models: OpenCoopHarnessOptions["models"];
+  model?: { provider: string; modelId: string };
+}
+
+/** Picks the models for a new or resumed session. Default: the configured provider (`createConfiguredModels`). */
+export type SessionModelFactory = (session: {
+  sessionId: string;
+  scope: ResolvedScope;
+}) => SessionModelChoice | Promise<SessionModelChoice>;
+
+export interface SessionHubOptions {
+  modelFactory?: SessionModelFactory;
+  /** Where client directories (and their session storage) live. Default `~/.coop/clients`. */
+  clientBaseDir?: string;
+  machineDir?: string;
+}
+
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/** Daemon sessions run tools only through the durable harness; the in-process tool path is closed. */
+const NO_IN_PROCESS_ENV: ExecutionEnv = {
+  readFile: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
+  writeFile: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
+  exec: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
+};
+
 interface ManagedSession {
   runtime: CoopSessionRuntime;
+  /** Set for sessions the daemon opened on a durable harness (`openSession`). */
+  coop?: CoopHarness;
+  follower?: CoopFollower;
+  repoRoot?: string;
   seq: number;
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
@@ -34,6 +97,132 @@ interface ManagedSession {
  */
 export class SessionHub {
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly opening = new Map<string, Promise<CreateSessionResponse>>();
+  private readonly modelFactory: SessionModelFactory;
+  private readonly clientBaseDir: string;
+  private readonly machineDir: string | undefined;
+
+  constructor(options: SessionHubOptions = {}) {
+    this.modelFactory = options.modelFactory ?? (() => createConfiguredModels());
+    this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
+    this.machineDir = options.machineDir;
+  }
+
+  /**
+   * Opens a session on a durable harness: resolves the client pack under `repoRoot`, opens the
+   * session's SQLite storage (resuming it when it exists) and attaches it. An attached session is
+   * returned as it is.
+   */
+  async openSession(req: CreateSessionRequest): Promise<CreateSessionResponse> {
+    if (!req || typeof req.repoRoot !== "string" || !path.isAbsolute(req.repoRoot)) {
+      throw new DaemonHttpError(400, "repoRoot must be an absolute path.");
+    }
+    if (req.sessionId !== undefined && (typeof req.sessionId !== "string" || !SESSION_ID.test(req.sessionId))) {
+      throw new DaemonHttpError(400, "sessionId must be 1-64 letters, digits, '_' or '-'.");
+    }
+    const sessionId = req.sessionId ?? `s_${crypto.randomUUID()}`;
+    const attached = this.sessions.get(sessionId);
+    if (attached) {
+      if (attached.repoRoot !== path.resolve(req.repoRoot)) {
+        throw new DaemonHttpError(409, `Session ${sessionId} is open for another repository.`);
+      }
+      return { sessionId, resumed: true, snapshot: this.buildSnapshot(attached) };
+    }
+    const inFlight = this.opening.get(sessionId);
+    if (inFlight) return inFlight;
+    const opening = this.openHarnessSession(sessionId, path.resolve(req.repoRoot)).finally(() =>
+      this.opening.delete(sessionId),
+    );
+    this.opening.set(sessionId, opening);
+    return opening;
+  }
+
+  private async openHarnessSession(sessionId: string, repoRoot: string): Promise<CreateSessionResponse> {
+    let scope: ResolvedScope;
+    try {
+      scope = resolveScope({
+        repoRoot,
+        project: await loadProjectConfig(repoRoot),
+        clientBaseDir: this.clientBaseDir,
+        ...(this.machineDir ? { machineDir: this.machineDir } : {}),
+      });
+    } catch (error) {
+      if (error instanceof ProjectConfigError || error instanceof ConfigSecurityError) {
+        throw new DaemonHttpError(422, error.message);
+      }
+      throw error;
+    }
+    // One SQLite file per session under the client directory: a session is its root conversation.
+    const sqlitePath = path.join(scope.paths.clientDir, "sessions", `${sessionId}.sqlite`);
+    const resumed = await fs.stat(sqlitePath).then(
+      () => true,
+      () => false,
+    );
+    await fs.mkdir(path.dirname(sqlitePath), { recursive: true });
+    const { models, model } = await this.modelFactory({ sessionId, scope });
+
+    const runtime = new CoopSessionRuntime({
+      sessionId,
+      scope,
+      rawEnv: NO_IN_PROCESS_ENV,
+      cwd: repoRoot,
+      modelCandidates: [],
+      requestUserDecision: this.createQuestionHandler(sessionId),
+    });
+    const coop = await runtime.openDurableHarness({
+      models,
+      ...(model ? { model } : {}),
+      sqlitePath,
+    });
+    try {
+      const managed = this.newManagedSession(runtime);
+      managed.coop = coop;
+      managed.repoRoot = repoRoot;
+      managed.follower = await coop.follow((event) => this.onTurnEvent(managed, event));
+      managed.messages = [...managed.follower.messages];
+      this.sessions.set(sessionId, managed);
+      coop.resume(); // continue work a previous daemon left unfinished
+      return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };
+    } catch (error) {
+      await coop.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Stops every session's harness (the daemon is shutting down). */
+  async close(): Promise<void> {
+    const sessions = [...this.sessions.values()];
+    this.sessions.clear();
+    for (const s of sessions) {
+      await s.follower?.stop().catch(() => undefined);
+      await s.coop?.close().catch(() => undefined);
+    }
+  }
+
+  private onTurnEvent(s: ManagedSession, event: CoopTurnEvent): void {
+    if (event.kind === "message") {
+      const message: TranscriptMessage = {
+        id: event.message.id,
+        ts: event.message.ts,
+        role: event.message.role,
+        text: event.message.text,
+      };
+      s.messages.push(message);
+      this.emitDelta(s, { kind: "message_added", message });
+    }
+  }
+
+  private newManagedSession(runtime: CoopSessionRuntime): ManagedSession {
+    return {
+      runtime,
+      seq: 0,
+      messages: [],
+      seenRequestIds: new Set(),
+      pendingApprovals: new Map(),
+      pendingQuestions: new Map(),
+      subscribers: new Set(),
+    };
+  }
 
   attachRuntime(runtime: CoopSessionRuntime): SessionSnapshot {
     const managed: ManagedSession = {
@@ -209,7 +398,7 @@ export class SessionHub {
 
   private requireSession(sessionId: string): ManagedSession {
     const s = this.sessions.get(sessionId);
-    if (!s) throw new Error(`Session not found: ${sessionId}`);
+    if (!s) throw new DaemonHttpError(404, `Session not found: ${sessionId}`);
     return s;
   }
 

@@ -45,7 +45,11 @@ importers:
         specifier: ~1.5.2
         version: 1.5.2
 
-  packages/config: {}
+  packages/config:
+    dependencies:
+      yaml:
+        specifier: ^2.7.0
+        version: 2.9.1
 
   packages/daemon:
     dependencies:

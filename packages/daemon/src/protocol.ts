@@ -43,6 +43,20 @@ export type StreamFrame =
         | { kind: "question_resolved"; response: UserDecisionResponse };
     };
 
+export interface CreateSessionRequest {
+  /** Absolute path of a repository holding the client pack `.coop/project.yml`. */
+  repoRoot: string;
+  /** Resume this session when it exists in the client's storage; create it under this ID otherwise. */
+  sessionId?: string;
+}
+
+export interface CreateSessionResponse {
+  sessionId: string;
+  /** True when the session already existed (in this daemon or in storage). */
+  resumed: boolean;
+  snapshot: SessionSnapshot;
+}
+
 export interface SubmitTurnRequest {
   requestId: string;
   text: string;

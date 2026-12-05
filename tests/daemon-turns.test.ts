@@ -1,0 +1,228 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxToolCall,
+  type FauxProviderHandle,
+  type FauxResponseStep,
+} from "@earendil-works/pi-ai";
+
+import {
+  CoopDaemonServer,
+  SessionHub,
+  type SessionSnapshot,
+  type StreamFrame,
+} from "../packages/daemon/src/index.ts";
+
+const TOKEN = "test-token";
+
+const PACK = [
+  "schema_version: 1",
+  'client_id: "acme"',
+  "repositories:",
+  "  - name: docs",
+  '    path: "./docs"',
+  "    role: docs",
+  "",
+].join("\n");
+
+interface Daemon {
+  hub: SessionHub;
+  server: CoopDaemonServer;
+  url: string;
+  stop(): Promise<void>;
+}
+
+interface Fixture {
+  tmp: string;
+  repoRoot: string;
+  clientBaseDir: string;
+  faux: FauxProviderHandle;
+  models: ReturnType<typeof createModels>;
+  model: { provider: string; modelId: string };
+}
+
+/** A repository with a client pack, a client directory, and a faux model that streams slowly enough to be seen. */
+async function makeFixture(prefix: string): Promise<Fixture> {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const repoRoot = path.join(tmp, "acme-repo");
+  await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
+  await fs.mkdir(path.join(repoRoot, "docs"), { recursive: true });
+  await fs.writeFile(path.join(repoRoot, ".coop", "project.yml"), PACK, "utf8");
+  // 4-character tokens at 50 tokens/s: about 200 characters a second, with partials every ~100 ms.
+  const faux = fauxProvider({ tokensPerSecond: 50, tokenSize: { min: 4, max: 4 } });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const m = faux.getModel();
+  return { tmp, repoRoot, clientBaseDir: path.join(tmp, "clients"), faux, models, model: { provider: m.provider, modelId: m.id } };
+}
+
+async function startDaemon(fx: Fixture): Promise<Daemon> {
+  const hub = new SessionHub({
+    clientBaseDir: fx.clientBaseDir,
+    machineDir: path.join(fx.tmp, "machine"),
+    modelFactory: () => ({ models: fx.models, model: fx.model }),
+  });
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { url } = await server.start();
+  return {
+    hub,
+    server,
+    url,
+    async stop() {
+      await server.stop();
+      await hub.close();
+    },
+  };
+}
+
+async function call(
+  d: Daemon,
+  method: string,
+  route: string,
+  body?: unknown,
+  token = TOKEN,
+): Promise<{ status: number; json: any }> {
+  const res = await fetch(`${d.url}${route}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
+  });
+  const text = await res.text();
+  return { status: res.status, json: text ? JSON.parse(text) : undefined };
+}
+
+/** Polls `check` until it returns a value (not undefined/false), or fails after `ms`. */
+async function waitFor<T>(label: string, check: () => T | undefined | false, ms = 15_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = check();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+interface Stream {
+  frames: StreamFrame[];
+  close(): void;
+}
+
+/** A real SSE client on the daemon's stream route. */
+async function openStream(d: Daemon, sessionId: string): Promise<Stream> {
+  const controller = new AbortController();
+  const res = await fetch(`${d.url}/v1/sessions/${sessionId}/stream`, {
+    headers: { authorization: `Bearer ${TOKEN}` },
+    signal: controller.signal,
+  });
+  assert.equal(res.status, 200);
+  const frames: StreamFrame[] = [];
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  void (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        buffer += decoder.decode(value, { stream: true });
+        let cut: number;
+        while ((cut = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, cut);
+          buffer = buffer.slice(cut + 2);
+          for (const line of block.split("\n")) {
+            if (line.startsWith("data: ")) frames.push(JSON.parse(line.slice(6)) as StreamFrame);
+          }
+        }
+      }
+    } catch {
+      // aborted by close()
+    }
+  })();
+  await waitFor("snapshot frame", () => frames.some((f) => f.type === "snapshot"));
+  return { frames, close: () => controller.abort() };
+}
+
+type DeltaOp = Extract<StreamFrame, { type: "delta" }>["op"];
+
+function ops(stream: Stream): DeltaOp[] {
+  return stream.frames.flatMap((f) => (f.type === "delta" ? [f.op] : []));
+}
+
+function opsOf<K extends DeltaOp["kind"]>(stream: Stream, kind: K): Extract<DeltaOp, { kind: K }>[] {
+  return ops(stream).filter((op): op is Extract<DeltaOp, { kind: K }> => op.kind === kind);
+}
+
+async function createSession(d: Daemon, fx: Fixture, sessionId?: string): Promise<{ sessionId: string; resumed: boolean; snapshot: SessionSnapshot }> {
+  const res = await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot, ...(sessionId ? { sessionId } : {}) });
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  return res.json;
+}
+
+async function cleanup(d: Daemon | undefined, fx: Fixture): Promise<void> {
+  await d?.stop();
+  await fs.rm(fx.tmp, { recursive: true, force: true });
+}
+
+test("daemon sessions: POST /v1/sessions resolves the client pack, opens a durable session, and rejects bad input", async () => {
+  const fx = await makeFixture("coop-dt-open-");
+  const d = await startDaemon(fx);
+  try {
+    // Bearer token stays mandatory.
+    const unauth = await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot }, "wrong-token");
+    assert.equal(unauth.status, 401);
+
+    // repoRoot must be an absolute path to a repository with a valid pack.
+    assert.equal((await call(d, "POST", "/v1/sessions", { repoRoot: "relative/repo" })).status, 400);
+    assert.equal((await call(d, "POST", "/v1/sessions", {})).status, 400);
+    assert.equal((await call(d, "POST", "/v1/sessions", "{not json")).status, 400);
+    const noPack = await call(d, "POST", "/v1/sessions", { repoRoot: path.join(fx.tmp, "elsewhere") });
+    assert.equal(noPack.status, 422);
+    assert.match(noPack.json.error, /No client pack/);
+
+    const badRepo = path.join(fx.tmp, "bad-repo");
+    await fs.mkdir(path.join(badRepo, ".coop"), { recursive: true });
+    await fs.writeFile(path.join(badRepo, ".coop", "project.yml"), "schema_version: 2\nclient_id: acme\n", "utf8");
+    const badPack = await call(d, "POST", "/v1/sessions", { repoRoot: badRepo });
+    assert.equal(badPack.status, 422);
+    assert.match(badPack.json.error, /schema_version/);
+    await fs.writeFile(
+      path.join(badRepo, ".coop", "project.yml"),
+      "schema_version: 1\nclient_id: acme\nrepositories: []\nguardrails:\n  require_out_of_repo_backup: false\n",
+      "utf8",
+    );
+    const relaxed = await call(d, "POST", "/v1/sessions", { repoRoot: badRepo });
+    assert.equal(relaxed.status, 422);
+    assert.match(relaxed.json.error, /cannot disable require_out_of_repo_backup/);
+    assert.equal((await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot, sessionId: "../x" })).status, 400);
+
+    // A good pack opens a session on the client's SQLite storage.
+    const created = await createSession(d, fx);
+    assert.match(created.sessionId, /^s_/);
+    assert.equal(created.resumed, false);
+    assert.equal(created.snapshot.clientId, "acme");
+    assert.deepEqual(created.snapshot.messages, []);
+    await fs.access(path.join(fx.clientBaseDir, "acme", "sessions", `${created.sessionId}.sqlite`));
+    const snap = await call(d, "GET", `/v1/sessions/${created.sessionId}/snapshot`);
+    assert.equal(snap.status, 200);
+    assert.equal(snap.json.sessionId, created.sessionId);
+
+    // Opening it again returns the same session.
+    const again = await createSession(d, fx, created.sessionId);
+    assert.equal(again.sessionId, created.sessionId);
+    assert.equal(again.resumed, true);
+
+    // Unknown sessions and routes stay 404.
+    assert.equal((await call(d, "GET", "/v1/sessions/nope/snapshot")).status, 404);
+    assert.equal((await call(d, "GET", "/v1/nowhere")).status, 404);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
