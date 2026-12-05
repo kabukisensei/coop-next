@@ -1572,3 +1572,57 @@ test("daemon sessions: a shutdown that starts while an open resolves its reposit
     await cleanup(undefined, fx);
   }
 });
+
+test("daemon lock: submitTurn and an approval decision release the session lock before the transcript flush (M1)", async () => {
+  const fx = await makeFixture("coop-dt-flush-lock-");
+  useFastModel(fx);
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    // When the request's own message frame goes out, a request that needs the session's lock is
+    // fired: it must be able to finish before the first request returns, which waits for the flush.
+    const lockProbe = (order: string[]) => {
+      void d.hub.answerQuestion(sessionId, "no-such-question", {}).then(() => order.push("lock free"));
+    };
+    for (let round = 0; round < 5; round++) {
+      const order: string[] = [];
+      let fired = false;
+      const unsub = d.hub.watch(sessionId, (f) => {
+        if (!fired && f.type === "delta" && f.op.kind === "message_added" && f.op.message.role === "user") {
+          fired = true;
+          lockProbe(order);
+        }
+      });
+      fx.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: `R=${round}` }), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxText("Need approval.")),
+        fauxAssistantMessage(fauxText("Fine, not writing it.")),
+      ]);
+      await d.hub.submitTurn(sessionId, { requestId: `flush-${round}`, text: "Write .env" });
+      order.push("submitTurn returned");
+      unsub();
+      assert.deepEqual(order, ["lock free", "submitTurn returned"], `round ${round}: submitTurn`);
+
+      const ask = await waitFor(`round ${round} approval`, () => opsOf(stream, "approval_requested")[round]?.approval);
+      await waitFor(`round ${round} answer`, () => opsOf(stream, "message_added").filter((op) => op.message.text === "Need approval.").length === round + 1);
+      const decided: string[] = [];
+      let noted = false;
+      const unsubNote = d.hub.watch(sessionId, (f) => {
+        if (!noted && f.type === "delta" && f.op.kind === "message_added" && f.op.message.role === "system") {
+          noted = true;
+          lockProbe(decided);
+        }
+      });
+      const res = await d.hub.resolveApproval(sessionId, ask.approvalId, { approved: false });
+      decided.push("decision returned");
+      unsubNote();
+      assert.equal(res.ok, true);
+      assert.deepEqual(decided, ["lock free", "decision returned"], `round ${round}: approval decision`);
+      await waitFor(`round ${round} turn_ended`, () => opsOf(stream, "turn_ended")[round]);
+    }
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

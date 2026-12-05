@@ -438,7 +438,12 @@ export class SessionHub {
       throw new DaemonHttpError(400, "requestId and text must be strings (requestId non-empty).");
     }
     const coop = s.coop;
-    if (coop) return this.locked(s, () => this.submitHarnessTurn(s, coop, req));
+    if (coop) {
+      const result = await this.locked(s, () => this.submitHarnessTurn(s, coop, req));
+      // Outside the lock: an abort need not wait while the transcript catches up.
+      if (!result.duplicate) await s.follower?.flush(); // the stored user message is in the snapshot before we answer
+      return result;
+    }
     if (s.seenRequestIds.has(req.requestId)) {
       return { accepted: true, duplicate: true };
     }
@@ -486,7 +491,6 @@ export class SessionHub {
     }
     this.trackRun(s, turn, submitted.settled);
     await this.abortIfAbandoned(s, coop, turn);
-    await s.follower?.flush(); // the stored user message is in the snapshot before we answer
     return { accepted: true, duplicate: false, messageId };
   }
 
@@ -638,7 +642,10 @@ export class SessionHub {
     approvalId: string,
     body: ApprovalDecisionBody,
   ): Promise<{ ok: boolean; status?: number; error?: string }> {
-    return this.locked(s, () => this.decideHarnessApproval(s, coop, approvalId, body));
+    return this.locked(s, () => this.decideHarnessApproval(s, coop, approvalId, body)).then(async (result) => {
+      if (result.ok) await s.follower?.flush(); // outside the lock, like submitTurn
+      return result;
+    });
   }
 
   private async decideHarnessApproval(
@@ -695,7 +702,6 @@ export class SessionHub {
     this.trackRun(s, turn, settled);
     turn.inflight -= 1; // the note's run now holds the turn
     await this.abortIfAbandoned(s, coop, turn);
-    await s.follower?.flush();
     return { ok: true };
   }
 
