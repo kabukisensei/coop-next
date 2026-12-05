@@ -400,3 +400,42 @@ test("client pack: a directory rule is accepted only if it is a machine default,
     await hub.close();
   });
 });
+
+test("client pack: a repo rule is checked against the effective machine list, so a narrowed machine list stays narrow (m2)", async () => {
+  await withTmp("coop-pack-machine-", async (tmp) => {
+    const withRules = (name: string, rules: string[]) =>
+      writePack(tmp, name, `schema_version: 1\nclient_id: acme\nguardrails:\n  committable_doc_paths: ${JSON.stringify(rules)}\n`);
+    const openWith = async (repoRoot: string, machineDocPaths: string[]) =>
+      resolveScope({
+        repoRoot,
+        project: await loadProjectConfig(repoRoot),
+        clientBaseDir: path.join(tmp, "clients"),
+        machineDir: path.join(tmp, "machine"),
+        machineGuardrails: { committableDocPaths: machineDocPaths },
+      });
+
+    // A machine that allows *.md only: a repo cannot add a default directory back.
+    for (const rule of ["docs/", "site/", "data-docs/", "data-docs-site/"]) {
+      const repoRoot = await withRules(`narrow-${rule.replace(/\W/g, "_")}`, [rule]);
+      await assert.rejects(
+        openWith(repoRoot, ["*.md"]),
+        (error: unknown) =>
+          error instanceof ConfigSecurityError &&
+          error.message.includes(`committable_doc_paths "${rule}" is not an allowed rule: a directory rule must be one of the machine defaults (none)`),
+        `rule ${rule} on a *.md-only machine`,
+      );
+    }
+    // The doc extensions are still allowed, and the resolved list stays as narrow as the machine's.
+    const ext = await withRules("narrow-ext", ["*.md", "*.rst"]);
+    assert.deepEqual([...(await openWith(ext, ["*.md"])).guardrails.committableDocPaths].sort(), ["*.md", "*.rst"]);
+
+    // A machine list with its own directory: the repo may repeat it (a no-op), not a default it left out.
+    const wiki = await withRules("machine-wiki", ["wiki/", "*.md"]);
+    assert.deepEqual([...(await openWith(wiki, ["wiki/", "*.md"])).guardrails.committableDocPaths].sort(), ["*.md", "wiki/"]);
+    const docs = await withRules("machine-wiki-docs", ["docs/"]);
+    await assert.rejects(openWith(docs, ["wiki/", "*.md"]), /"docs\/" is not an allowed rule: a directory rule must be one of the machine defaults \(wiki\/\)/);
+
+    // With no machine list the defaults apply, as before.
+    assert.ok((await open(tmp, docs)).guardrails.committableDocPaths.includes("docs/"));
+  });
+});

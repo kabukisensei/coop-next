@@ -29,17 +29,22 @@ export const REPO_DOC_EXTENSION_RULES: readonly string[] = ["*.md", "*.mdx", "*.
 /**
  * Why a repo-supplied `committable_doc_paths` rule is refused, or undefined when it is acceptable.
  * An allowlist: the repo pack lives inside the repository the agent edits, so a rule is accepted
- * only if it is exactly one of `REPO_DOC_EXTENSION_RULES` or exactly one of the machine defaults
- * (`DEFAULT_COMMITTABLE_DOC_PATHS`). Any other directory rule (`sql/`, `src/`, `docs/other/`) is
+ * only if it is exactly one of `REPO_DOC_EXTENSION_RULES` or exactly one of the machine's own list
+ * (`machineDocPaths`: the machine guardrails' list, else `DEFAULT_COMMITTABLE_DOC_PATHS`). Any other
+ * directory rule (`sql/`, `src/`, `docs/other/`, or a default the machine list leaves out) is
  * refused: it would make every file under it committable, source included. Everything else
  * (exact paths, other extensions, wildcards) is refused too.
  */
-export function committableRuleProblem(rule: string): string | undefined {
-  if (DEFAULT_COMMITTABLE_DOC_PATHS.includes(rule) || REPO_DOC_EXTENSION_RULES.includes(rule)) return undefined;
+export function committableRuleProblem(
+  rule: string,
+  machineDocPaths: readonly string[] = DEFAULT_COMMITTABLE_DOC_PATHS,
+): string | undefined {
+  if (machineDocPaths.includes(rule) || REPO_DOC_EXTENSION_RULES.includes(rule)) return undefined;
+  const directories = machineDocPaths.filter((r) => r.endsWith("/")).join(", ") || "none";
   if (rule.endsWith("/") || rule.endsWith("\\")) {
-    return `is not an allowed rule: a directory rule must be one of the machine defaults (${DEFAULT_COMMITTABLE_DOC_PATHS.filter((r) => r.endsWith("/")).join(", ")}), because it would make every file under it committable, source included`;
+    return `is not an allowed rule: a directory rule must be one of the machine defaults (${directories}), because it would make every file under it committable, source included`;
   }
-  return `is not an allowed rule: only one of the machine default directories (${DEFAULT_COMMITTABLE_DOC_PATHS.filter((r) => r.endsWith("/")).join(", ")}) or exactly one of ${REPO_DOC_EXTENSION_RULES.join(", ")}`;
+  return `is not an allowed rule: only one of the machine default directories (${directories}) or exactly one of ${REPO_DOC_EXTENSION_RULES.join(", ")}`;
 }
 
 export class ConfigSecurityError extends Error {
@@ -145,7 +150,7 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
 
   const baseDocPaths = input.machineGuardrails?.committableDocPaths ?? DEFAULT_COMMITTABLE_DOC_PATHS;
   for (const rule of project.guardrails?.committable_doc_paths ?? []) {
-    const problem = committableRuleProblem(rule);
+    const problem = committableRuleProblem(rule, baseDocPaths);
     if (problem) {
       throw new ConfigSecurityError(
         `guardrails.committable_doc_paths "${rule}" ${problem}; a repo pack may never make source or .coop/ committable.`,
