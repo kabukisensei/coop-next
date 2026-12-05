@@ -16,10 +16,11 @@ import {
   fauxText,
   fauxToolCall,
   type FauxProviderHandle,
+  InMemoryCredentialStore,
 } from "@earendil-works/pi-ai";
 
 import { CoopDaemonServer, SessionHub, type SessionSnapshot, type StreamFrame } from "../packages/daemon/src/index.ts";
-import { ApprovalLedger } from "../packages/runtime/src/index.ts";
+import { ApprovalLedger, createConfiguredModels, SIGN_IN_MESSAGE } from "../packages/runtime/src/index.ts";
 
 const TOKEN = "review4-test-token";
 
@@ -568,6 +569,88 @@ test("daemon stream: an answer retried after its visible text was stored gets a 
     d = await startDaemon(fx);
     const resumed = await createSession(d, fx.repoRoot, "s_retry");
     assert.deepEqual(resumed.snapshot.messages.map((m) => [m.id, m.text]), before.messages.map((m) => [m.id, m.text]));
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Finding 2: the default model factory signs requests from the host's credential store
+// ---------------------------------------------------------------------------------------------
+
+/** Replaces fetch for the test: loopback requests (the test's own client) go through, anything else is recorded and refused. */
+function refuseNetwork(t: { mock: { method: (o: object, name: string, impl: (...a: any[]) => unknown) => unknown } }): string[] {
+  const external: string[] = [];
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: unknown, init?: unknown) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(url)) {
+      external.push(url);
+      return Promise.reject(new Error("no network in this test"));
+    }
+    return realFetch(input as RequestInfo, init as RequestInit);
+  });
+  return external;
+}
+
+test("configured models: a login stored in the host's credential store authenticates requests, with no network (finding 2)", async (t) => {
+  const external = refuseNetwork(t);
+  const store = new InMemoryCredentialStore();
+  await store.modify("openai-codex", async () => ({
+    type: "oauth",
+    access: "fake-access-token",
+    refresh: "fake-refresh-token",
+    expires: Date.now() + 60 * 60_000, // valid for an hour: no refresh
+  }));
+  const signedIn = createConfiguredModels({}, { credentials: store });
+  assert.equal(signedIn.model.provider, "openai-codex");
+  const auth = await signedIn.models.getAuth(signedIn.model.provider);
+  assert.equal(auth?.auth.apiKey, "fake-access-token", "the stored login signs the request");
+  assert.equal(await signedIn.signInProblem?.(), undefined);
+
+  // Without the host's store: nobody is signed in, and the factory says so.
+  const anonymous = createConfiguredModels();
+  assert.equal(await anonymous.models.getAuth(anonymous.model.provider), undefined);
+  assert.equal(await anonymous.signInProblem?.(), SIGN_IN_MESSAGE);
+  assert.deepEqual(external, [], "nothing went to the network");
+});
+
+test("daemon turns: with the default model factory and no stored login, the turn ends model_error with a one-line sign-in message, and nothing goes to the network (finding 2)", async (t) => {
+  const external = refuseNetwork(t);
+  const fx = await makeFixture("coop-r4-signin-");
+  const reads: string[] = [];
+  const store = new InMemoryCredentialStore();
+  const spy = {
+    read: (id: string, o?: { signal?: AbortSignal }) => (reads.push(id), store.read(id, o)),
+    list: (o?: { signal?: AbortSignal }) => store.list(o),
+    modify: store.modify.bind(store),
+    delete: store.delete.bind(store),
+  };
+  // No modelFactory: the daemon's default, wired to the host's (empty) credential store.
+  const hub = new SessionHub({ clientBaseDir: fx.clientBaseDir, machineDir: path.join(fx.tmp, "machine"), credentials: spy });
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
+  const { url } = await server.start();
+  const d: Daemon = {
+    hub,
+    server,
+    url,
+    async stop() {
+      await server.stop();
+      await hub.close();
+    },
+  };
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "s1", text: "Hello" })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "model_error");
+    assert.equal(ended.message, SIGN_IN_MESSAGE);
+    assert.ok(!ended.message!.includes("\n"), "one line");
+    assert.ok(reads.includes("openai-codex"), "the daemon read the host's credential store");
+    assert.deepEqual(external, [], "nothing went to the network");
+    assert.equal((await snapshotOf(d, sessionId)).busy, false, "the session takes the next turn");
+    stream.close();
   } finally {
     await cleanup(d, fx);
   }

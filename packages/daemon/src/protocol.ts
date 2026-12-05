@@ -48,7 +48,8 @@ export interface SessionSnapshot {
  * - `tool_status`: a tool call's progress: `running`, then `done` or `error` with a one-line `summary`
  *   (a call blocked by the policy is an `error` whose summary carries the policy decision).
  * - `turn_ended`: the turn started by `POST .../turns` is over (`reason`: `answered`, `aborted`, or why
- *   the run failed, e.g. `model_error`); the session accepts a new turn.
+ *   the run failed, e.g. `model_error`); the session accepts a new turn. `message`, when present, is one
+ *   line for the person about what to do (e.g. sign in after a `model_error` with no stored login).
  */
 export type StreamFrame =
   | { type: "hello"; protocolVersion: 1; sessionId: string; serverTime: string }
@@ -71,7 +72,7 @@ export type StreamFrame =
             status: "running" | "done" | "error";
             summary: string;
           }
-        | { kind: "turn_ended"; reason: string };
+        | { kind: "turn_ended"; reason: string; message?: string };
     };
 
 export interface CreateSessionRequest {

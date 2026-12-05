@@ -14,6 +14,7 @@ import {
   CoopConversationBusyError,
   CoopSessionRuntime,
   createConfiguredModels,
+  type CoopCredentialStore,
   type CoopFollower,
   type CoopPolicyBlock,
   type CoopRuntimeOptions,
@@ -50,6 +51,8 @@ export class DaemonHttpError extends Error {
 export interface SessionModelChoice {
   models: OpenCoopHarnessOptions["models"];
   model?: { provider: string; modelId: string };
+  /** After a model error: the message to show when the cause may be a missing sign-in, else undefined. */
+  signInProblem?: () => Promise<string | undefined>;
 }
 
 /** Picks the models for a new or resumed session. Default: the configured provider (`createConfiguredModels`). */
@@ -60,6 +63,11 @@ export type SessionModelFactory = (session: {
 
 export interface SessionHubOptions {
   modelFactory?: SessionModelFactory;
+  /**
+   * The host's credential store the default model factory signs requests from (pi-ai's
+   * `CredentialStore`). Default: none stored, so a turn ends `model_error` with a sign-in message.
+   */
+  credentials?: CoopCredentialStore;
   /** Where client directories (and their session storage) live. Default `~/.coop/clients`. */
   clientBaseDir?: string;
   machineDir?: string;
@@ -103,6 +111,8 @@ interface ActiveTurn {
   aborted: boolean;
   settling: Set<Promise<void>>;
   last?: CoopRunOutcome | undefined;
+  /** One line for the person, sent with turn_ended (a model error with no stored sign-in, say). */
+  message?: string | undefined;
 }
 
 function newTurn(): ActiveTurn {
@@ -157,6 +167,8 @@ interface ManagedSession {
   /** `repoRoot` as sessions compare it (real path; case-folded on win32). */
   repoKey?: string;
   turn?: ActiveTurn | undefined;
+  /** From the session's model choice: why a model error may be a missing sign-in. */
+  signInProblem?: (() => Promise<string | undefined>) | undefined;
   seq: number;
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
@@ -200,7 +212,8 @@ export class SessionHub {
 
   constructor(options: SessionHubOptions = {}) {
     this.platform = options.platform ?? process.platform;
-    this.modelFactory = options.modelFactory ?? (() => createConfiguredModels());
+    const credentials = options.credentials;
+    this.modelFactory = options.modelFactory ?? (() => createConfiguredModels({}, credentials ? { credentials } : {}));
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
     this.machineDir = options.machineDir;
     this.beforeSubmit = options.beforeSubmit;
@@ -306,7 +319,7 @@ export class SessionHub {
     const bound = resumed ? await readRepoBinding(bindingPath) : undefined;
     if (bound !== undefined && bound !== repoKey) throw repoConflict(sessionId);
     if (!resumed) await writeRepoBinding(bindingPath, repoKey);
-    const { models, model } = await this.modelFactory({ sessionId, scope });
+    const { models, model, signInProblem } = await this.modelFactory({ sessionId, scope });
 
     const runtime = new CoopSessionRuntime({
       sessionId,
@@ -337,6 +350,7 @@ export class SessionHub {
         await writeRepoBinding(bindingPath, repoKey);
       }
       managed.coop = coop;
+      managed.signInProblem = signInProblem;
       managed.repoRoot = repoRoot;
       managed.repoKey = repoKey;
       managed.follower = await coop.follow((event) => this.onTurnEvent(managed, event));
@@ -568,6 +582,9 @@ export class SessionHub {
       .catch((): CoopRunOutcome => ({ status: "unanswered", reason: "faulted" }))
       .then(async (outcome) => {
         if (note && outcome.status !== "done") note.onUnanswered();
+        if (outcome.reason === "model_error" && s.signInProblem && turn.message === undefined) {
+          turn.message = await s.signInProblem().catch(() => undefined);
+        }
         await s.follower?.flush(); // every stored message is out before the turn ends
         turn.inflight -= 1;
         // A note withdrawn behind a failed run keeps that run's reason (model_error, say), not run_failed.
@@ -594,7 +611,8 @@ export class SessionHub {
       : turn.last?.status === "done"
         ? "answered"
         : (turn.last?.reason ?? "failed");
-    this.emitDelta(s, { kind: "turn_ended", reason });
+    const message = reason === "model_error" ? turn.message : undefined;
+    this.emitDelta(s, { kind: "turn_ended", reason, ...(message ? { message } : {}) });
   }
 
   /** Queues a PolicyKernel-paused tool call as a durable PendingApproval. */
