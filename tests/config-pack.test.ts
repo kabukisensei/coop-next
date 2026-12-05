@@ -308,3 +308,15 @@ test("client pack: client_id may not be a Windows device name, bare or with an e
     }
   });
 });
+
+test("client pack: a second YAML document is refused, not ignored (M4)", async () => {
+  await withTmp("coop-pack-docs2-", async (tmp) => {
+    const two = await writePack(tmp, "two-docs", "schema_version: 1\nclient_id: acme\n---\nclient_id: evil\n");
+    await refused(tmp, two, /not valid YAML.*multiple documents/i, "a second document");
+    const trailing = await writePack(tmp, "trailing-doc", "schema_version: 1\nclient_id: acme\n---\n");
+    await refused(tmp, trailing, /not valid YAML/, "an empty second document");
+    // A single document with a start marker and an end marker is still one document.
+    const marked = await writePack(tmp, "marked", "---\nschema_version: 1\nclient_id: acme\n...\n");
+    assert.equal((await open(tmp, marked)).clientId, "acme");
+  });
+});

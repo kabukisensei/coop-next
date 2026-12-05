@@ -10,16 +10,17 @@ export const MAX_PROJECT_FILE_BYTES = 256 * 1024;
 
 /**
  * YAML 1.2 core schema only: no `<<` merge keys (also not after a `%YAML 1.1` directive), no
- * aliases, no tags that build Dates/Maps/Sets/binary, duplicate keys are an error, and nothing is
- * logged. `logLevel: "silent"` would also hide errors from `parse()`, so the document's errors are
- * checked explicitly.
+ * aliases, no tags that build Dates/Maps/Sets/binary, duplicate keys are an error, and a second
+ * document is an error. `logLevel: "error"`, not "silent": "silent" drops the MULTIPLE_DOCS error,
+ * so a trailing `---` document would be ignored. Warnings are not logged at "error", and the
+ * document's errors are checked explicitly.
  */
 const YAML_OPTIONS: ParseOptions & DocumentOptions & SchemaOptions & ToJSOptions = {
   schema: "core",
   merge: false,
   resolveKnownTags: false,
   maxAliasCount: 0,
-  logLevel: "silent",
+  logLevel: "error",
   uniqueKeys: true,
   strict: true,
 };
