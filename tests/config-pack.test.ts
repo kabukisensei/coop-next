@@ -535,3 +535,51 @@ test("client pack: an environment tier must be the string nonprod or production;
     await hub.close();
   });
 });
+
+test("client pack: a UNC, device or other non-local repository path is refused from its text, before any filesystem call on it, on every OS (finding 5)", async (t) => {
+  await withTmp("coop-pack-unc-", async (tmp) => {
+    // Every path the loader hands to the filesystem while the test watches.
+    const touched: string[] = [];
+    for (const name of ["realpath", "lstat", "stat", "open", "readFile", "access", "opendir", "readdir"] as const) {
+      const real = (fs as any)[name].bind(fs);
+      t.mock.method(fs, name, (p: unknown, ...rest: unknown[]) => {
+        touched.push(String(p));
+        return real(p, ...rest);
+      });
+    }
+    const hostile: [string, string][] = [
+      ["UNC", "\\\\host\\share\\x"],
+      ["UNC, forward slashes", "//host/share/x"],
+      ["UNC, mixed", "\\/host/share/x"],
+      ["device path", "\\\\?\\C:\\x"],
+      ["device namespace", "\\\\.\\pipe\\x"],
+      ["drive-relative", "C:x"],
+      ["alternate data stream", "docs:stream"],
+      ["URL", "file://host/share/x"],
+    ];
+    for (const [label, repoPath] of hostile) {
+      const repoRoot = await writePack(
+        tmp,
+        `repo-${label.replace(/\W+/g, "-")}`,
+        `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ${JSON.stringify(repoPath)}, role: other }]\n`,
+      );
+      touched.length = 0;
+      await refused(tmp, repoRoot, /repositories\[0\]\.path .*(network \(UNC\) or device path|only after a leading drive letter|must be inside)/, label);
+      const file = path.join(repoRoot, ".coop", "project.yml");
+      const others = touched.filter((p) => p !== repoRoot && p !== file);
+      assert.deepEqual(others, [], `${label}: only the repository root and its pack were touched, never the entry`);
+    }
+
+    // Legitimate entries still get the physical check: their real path is resolved.
+    const repoRoot = await writePack(
+      tmp,
+      "legit",
+      `schema_version: 1\nclient_id: acme\nrepositories:\n  - { name: a, path: ./sql, role: tsql }\n  - { name: b, path: ${JSON.stringify(path.join(tmp, "legit", "docs"))}, role: docs }\n`,
+    );
+    touched.length = 0;
+    const config = await loadProjectConfig(repoRoot);
+    assert.equal(config.repositories.length, 2);
+    assert.ok(touched.includes(path.join(repoRoot, "sql")), "the in-repository entry was resolved physically");
+    assert.ok(touched.includes(path.join(repoRoot, "docs")), "the absolute in-repository entry was resolved physically");
+  });
+});

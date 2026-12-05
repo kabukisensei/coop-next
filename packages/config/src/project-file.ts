@@ -220,6 +220,25 @@ async function realPathOfNearest(p: string): Promise<string> {
   }
 }
 
+/**
+ * Why a pack's repository path is refused from its text alone, or undefined. The same rules on every
+ * OS, because a pack written anywhere may be opened on Windows: no UNC or device path (two leading
+ * slashes or backslashes, either way round), no `:` except a leading drive letter followed by a
+ * separator (so no drive-relative path, URL or alternate data stream), and the path resolved against
+ * the repository must stay inside it.
+ */
+function lexicalRepositoryPathProblem(p: string, repoRoot: string): string | undefined {
+  if (/^[\\/]{2}/.test(p)) return "is a network (UNC) or device path; a repository path must be inside the repository that holds .coop/";
+  if (/:/.test(p.replace(/^[A-Za-z]:(?=[\\/])/, ""))) {
+    return "may hold ':' only after a leading drive letter; a repository path must be inside the repository that holds .coop/";
+  }
+  const resolved = path.resolve(repoRoot, p);
+  if (resolved === path.parse(resolved).root || !isInside(path.resolve(repoRoot), resolved)) {
+    return "must be inside the repository that holds .coop/";
+  }
+  return undefined;
+}
+
 /** Reads and validates `<repoRoot>/.coop/project.yml`. */
 export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig> {
   const file = path.join(repoRoot, ".coop", "project.yml");
@@ -236,6 +255,11 @@ export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig
   const config = validateProjectConfig(raw, file);
   // A repository path must really be inside the repository: a symlink in it may not point a write root elsewhere.
   for (const [i, repo] of config.repositories.entries()) {
+    // Lexically first, before any filesystem call on the entry: on Windows, resolving a UNC path
+    // (`\\host\share`) opens an SMB connection, and may send the person's credentials, before any
+    // check could refuse it.
+    const lexical = lexicalRepositoryPathProblem(repo.path, repoRoot);
+    if (lexical) throw invalid(file, `repositories[${i}].path ${JSON.stringify(repo.path).slice(0, 80)} ${lexical}`);
     let real: string;
     try {
       real = await realPathOfNearest(path.resolve(repoRoot, repo.path));
