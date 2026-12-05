@@ -167,7 +167,23 @@ function unresolvable(p: string, error: unknown): GuardedEnvError {
  * ENOENT/ENOTDIR (EACCES, ELOOP, …) throws GuardedEnvError instead of guessing.
  */
 export async function realPathOfNearestAncestor(p: string): Promise<string> {
-  const abs = path.resolve(p);
+  return walkRealPath(path.resolve(p), p);
+}
+
+/**
+ * The path a process opening `p` from `cwd` really reaches, by the OS's own rule for `..`. POSIX
+ * applies `..` to the directory a link led to (`dirlink/../x` is next to dirlink's target, not to
+ * dirlink), so `p` is not normalised by its text first: `realpath` and the walk of
+ * `realPathOfNearestAncestor` resolve each `..` after the links before it. Windows removes `..` from
+ * the name before opening it, so there it is `realPathOfNearestAncestor(path.resolve(cwd, p))`.
+ */
+export async function realPathAsOpened(p: string, cwd: string): Promise<string> {
+  if (process.platform === "win32") return realPathOfNearestAncestor(path.resolve(cwd, p));
+  return walkRealPath(path.isAbsolute(p) ? p : `${path.resolve(cwd)}/${p}`, p);
+}
+
+/** `realPathOfNearestAncestor` on an absolute path taken as spelled (`..` and `.` still in it). */
+async function walkRealPath(abs: string, p: string): Promise<string> {
   try {
     return await fs.realpath(abs);
   } catch (error) {

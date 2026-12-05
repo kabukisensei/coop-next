@@ -274,3 +274,69 @@ test("daemon: a model's CLI call with a network or device file argument is denie
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Item 2: a declared CLI file argument is judged, shown, bound and handed to the CLI as one physical path
+// ---------------------------------------------------------------------------------------------
+
+test(
+  "daemon: a CLI file argument `dirlink/../report.pbir` is resolved physically once; the person is shown that path and the CLI receives exactly it (item 2)",
+  {
+    skip:
+      process.platform === "win32"
+        ? "Windows removes `..` from a path by its text before opening it, so `junction\\..\\x` names the same file for the judge and the CLI; the physical rule this tests is POSIX's"
+        : false,
+  },
+  async () => {
+    const fx = await makeFixture("coop-r7-dotdot-");
+    const d = await startDaemon(fx);
+    const savedPath = process.env.PATH;
+    try {
+      // A stand-in for the report CLI that records the arguments it is given, one per line, per run.
+      const bin = path.join(fx.tmp, "bin");
+      const argvLog = path.join(fx.tmp, "argv.log");
+      await fs.mkdir(bin);
+      await fs.writeFile(
+        path.join(bin, "powerbi-report-author"),
+        `#!/bin/sh\n{ echo '--- run'; for a in "$@"; do printf '%s\\n' "$a"; done; } >> '${argvLog}'\necho ok\n`,
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
+
+      // `dirlink/..` is `deep`, not the repository: POSIX follows the link before applying `..`.
+      const deep = path.join(fx.repoRoot, "deep");
+      await fs.mkdir(path.join(deep, "inner"), { recursive: true });
+      await fs.symlink(path.join(deep, "inner"), path.join(fx.repoRoot, "dirlink"), "dir");
+      await fs.writeFile(path.join(deep, "report.pbir"), "{}\n", "utf8");
+      await fs.writeFile(path.join(fx.repoRoot, "report.pbir"), "{}\n", "utf8");
+      const physical = path.join(deep, "report.pbir");
+
+      const { sessionId } = await createSession(d, fx.repoRoot, "s_dotdot");
+      const stream = await openStream(d, sessionId);
+      const mutate = { subcommand: "scaffold", reportPath: "dirlink/../report.pbir", host: "service" };
+      fx.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("pbi_report_mutate", mutate), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxText("Waiting for approval.")),
+        fauxAssistantMessage(fauxToolCall("pbi_report_mutate", mutate), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxText("Done.")),
+      ]);
+      assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "p1", text: "Scaffold the report" })).status, 200);
+      const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+      assert.equal(ask.decision.action, "require_approval");
+      assert.ok(ask.decision.targets?.includes(physical), `the person is shown the file the CLI will open: ${JSON.stringify(ask.decision.targets)}`);
+      assert.ok(!ask.decision.targets?.includes(path.join(fx.repoRoot, "report.pbir")), "not the lexical spelling's file");
+      assert.equal(ask.args.reportPath, physical, "the approved arguments carry the physical path");
+      await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+
+      assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+      assert.equal((await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0])).reason, "answered");
+      const runs = (await readOrNull(argvLog)) ?? "";
+      assert.equal(runs, `--- run\nscaffold\n${physical}\n--host\nservice\n`, "the CLI ran once, on exactly the approved path");
+      assert.equal(opsOf(stream, "approval_requested").length, 1);
+      stream.close();
+    } finally {
+      process.env.PATH = savedPath;
+      await cleanup(d, fx);
+    }
+  },
+);

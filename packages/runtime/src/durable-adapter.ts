@@ -66,6 +66,7 @@ import {
   GuardedEnvError,
   namesIgnoreCase,
   PolicyKernel,
+  realPathAsOpened,
   realPathOfNearestAncestor,
   sanitizeExecEnv,
   type CapabilityClass,
@@ -637,22 +638,41 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
  * `keys`: the arguments that name paths (default `path`, `file_path`; a tool's `pathArgs` add more);
  * a relative value is relative to `cwd`. A declared file argument (any key other than `path` /
  * `file_path`) must be a plain local path by its text (`localPathProblem`), checked for every such
- * argument before any filesystem call: PathArgumentError otherwise. Throws GuardedEnvError when a
- * path cannot be resolved (loop, EACCES).
+ * argument before any filesystem call: PathArgumentError otherwise. Such an argument is resolved as
+ * the OS opens it from `cwd` (`realPathAsOpened`: on POSIX `dirlink/../x` follows the link before `..`),
+ * not by `path.resolve`. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
  */
 export async function realPathTargets(
   args: Record<string, unknown>,
   cwd: string,
   keys: readonly string[] = PATH_ARG_KEYS,
 ): Promise<{ aliases: string[]; realPaths: Record<string, string> }> {
+  const { aliases, realPaths } = await resolvePathArgs(args, cwd, keys);
+  return { aliases, realPaths };
+}
+
+/**
+ * `realPathTargets`, plus `args` with each declared file argument replaced by the one physical path
+ * resolved for it, wherever the spelling would name another path: the policy hook judges, shows and
+ * binds that path, and hands exactly it to the CLI, so the file approved is the file opened. `path` /
+ * `file_path` are left as given (the hook has already normalised them to the absolute path the coding
+ * tool opens).
+ */
+async function resolvePathArgs(
+  args: Record<string, unknown>,
+  cwd: string,
+  keys: readonly string[],
+): Promise<{ args: Record<string, unknown>; aliases: string[]; realPaths: Record<string, string> }> {
+  const isFileArg = (key: string) => !(PATH_ARG_KEYS as readonly string[]).includes(key);
   // Lexically first: on Windows, resolving a UNC path (`\\host\share`) opens an SMB connection, and
   // may send the person's credentials, before the kernel or a person has judged the call.
   for (const key of keys) {
     const v = args[key];
-    if ((PATH_ARG_KEYS as readonly string[]).includes(key) || typeof v !== "string" || v === "") continue;
+    if (!isFileArg(key) || typeof v !== "string" || v === "") continue;
     const problem = localPathProblem(v);
     if (problem) throw new PathArgumentError(`${key} ${problem}; a file argument must be a local path`);
   }
+  let out = args;
   const aliases: string[] = [];
   const realPaths: Record<string, string> = {};
   let realCwd: string | undefined;
@@ -660,14 +680,19 @@ export async function realPathTargets(
     const v = args[key];
     if (typeof v !== "string" || v === "") continue;
     const p = path.resolve(cwd, v);
-    const real = await realPathOfNearestAncestor(p);
-    const spelled = await physicalSpelling(p, cwd, (realCwd ??= await realPathOfNearestAncestor(cwd)));
+    realCwd ??= await realPathOfNearestAncestor(cwd);
+    // Resolved once; for a declared file argument this is also the path the CLI is given, unless the
+    // argument as spelled already names exactly it from the physical working directory (no link, no
+    // `..` after a link): then the CLI opens the same file through the same directories either way.
+    const real = isFileArg(key) ? await realPathAsOpened(v, cwd) : await realPathOfNearestAncestor(p);
+    if (isFileArg(key) && real !== path.resolve(realCwd, v)) out = { ...out, [key]: real };
+    const spelled = await physicalSpelling(p, cwd, realCwd);
     if (real === spelled) continue;
     if (real.toLowerCase() === spelled.toLowerCase() && (await namesIgnoreCase(await nearestExisting(path.dirname(real))))) continue;
     realPaths[key] = real;
     if (!aliases.includes(real)) aliases.push(real);
   }
-  return { aliases, realPaths };
+  return { args: out, aliases, realPaths };
 }
 
 /**
@@ -968,9 +993,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           const raw = (call.arguments ?? {}) as Record<string, unknown>;
           const conversation = await harness.conversation(api.conversationId, context);
           const cwd = (conversation ? (await conversation.agent(context)).cwd : undefined) ?? opts.cwd;
-          // Judge the paths the tool will really open, and run the tool on exactly those.
-          const args = normalizePathArgs(raw, cwd);
-          const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
+          const normalized = normalizePathArgs(raw, cwd);
           // A deny decided here, before the kernel: recorded and audited like one from the kernel.
           const denyBeforeKernel = async (effectiveCapability: CapabilityClass, reason: string) => {
             decisions.set(call.id, { action: "deny", effectiveCapability, replay: "unsafe", reason });
@@ -990,12 +1013,16 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             await denyBeforeKernel(registry.get(call.name)?.capability ?? "destructive", nestedBlock);
             return { block: nestedBlock };
           }
+          // Judge the paths the tool will really open, and run the tool on exactly those: `path` /
+          // `file_path` normalised as the coding tools open them, a declared file argument replaced by
+          // its physical path.
+          let args: Record<string, unknown>;
           let pathAliases: string[];
           let realPaths: Record<string, string>;
           try {
             // `path` / `file_path`, and the file arguments the tool declares (a CLI tool's modelPath, reportPath).
             const keys = [...PATH_ARG_KEYS, ...(registry.get(call.name)?.pathArgs ?? [])];
-            ({ aliases: pathAliases, realPaths } = await realPathTargets(args, cwd, keys));
+            ({ args, aliases: pathAliases, realPaths } = await resolvePathArgs(normalized, cwd, keys));
           } catch (error) {
             const reason =
               error instanceof PathArgumentError
@@ -1004,6 +1031,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             await denyBeforeKernel("destructive", reason);
             return { block: `[coop-policy:deny] ${reason}` };
           }
+          const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
           const decision = await kernel.evaluate(call.name, args, {
             sessionId: opts.sessionId,
             turnId: call.id,
