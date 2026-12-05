@@ -214,16 +214,35 @@ export class SessionHub {
     }
   }
 
+  /** Harness events become frames: completed messages, the streamed answer, tool status. */
   private onTurnEvent(s: ManagedSession, event: CoopTurnEvent): void {
-    if (event.kind === "message") {
-      const message: TranscriptMessage = {
-        id: event.message.id,
-        ts: event.message.ts,
-        role: event.message.role,
-        text: event.message.text,
-      };
-      s.messages.push(message);
-      this.emitDelta(s, { kind: "message_added", message });
+    switch (event.kind) {
+      case "message": {
+        const message: TranscriptMessage = {
+          id: event.message.id,
+          ts: event.message.ts,
+          role: event.message.role,
+          text: event.message.text,
+        };
+        if (message.role === "assistant") {
+          this.emitDelta(s, { kind: "assistant_text", messageId: message.id, text: message.text, final: true });
+        }
+        s.messages.push(message);
+        this.emitDelta(s, { kind: "message_added", message });
+        return;
+      }
+      case "assistant_partial":
+        this.emitDelta(s, { kind: "assistant_text", messageId: event.messageId, text: event.text, final: false });
+        return;
+      case "tool_status":
+        this.emitDelta(s, {
+          kind: "tool_status",
+          callId: event.callId,
+          tool: event.tool,
+          status: event.status,
+          summary: event.summary,
+        });
+        return;
     }
   }
 
@@ -349,6 +368,12 @@ export class SessionHub {
   private maybeEndTurn(s: ManagedSession, turn: ActiveTurn): void {
     if (s.turn !== turn || turn.inflight > 0 || s.pendingApprovals.size > 0) return;
     s.turn = undefined;
+    const reason = turn.aborted
+      ? "aborted"
+      : turn.last?.status === "done"
+        ? "answered"
+        : (turn.last?.reason ?? "failed");
+    this.emitDelta(s, { kind: "turn_ended", reason });
   }
 
   /** Queues a PolicyKernel-paused tool call as a durable PendingApproval. */
@@ -475,6 +500,7 @@ export class SessionHub {
       seq: s.seq,
       workflow: s.runtime.getWorkflowState(),
       messages: [...s.messages],
+      busy: s.turn !== undefined,
       pendingApprovals: Array.from(s.pendingApprovals.values()),
       pendingQuestions: Array.from(s.pendingQuestions.values()).map((q) => q.req),
     };

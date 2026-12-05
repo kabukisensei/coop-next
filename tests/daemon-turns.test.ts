@@ -323,3 +323,74 @@ test("daemon turns: one turn at a time; a second turn while busy is 409 and the 
     await cleanup(d, fx);
   }
 });
+
+test("daemon stream: the answer arrives as ordered assistant_text deltas ending with final, and the snapshot equals the streamed result", async () => {
+  const fx = await makeFixture("coop-dt-stream-");
+  await fs.writeFile(path.join(fx.repoRoot, "docs", "readme.md"), "# Orders\n", "utf8");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    assert.equal(stream.frames[0]?.type, "hello");
+    assert.equal(stream.frames[0]?.type === "hello" && stream.frames[0].protocolVersion, 1);
+
+    const answer = "The orders table has one row per order line. ".repeat(6); // ~270 characters
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("read", { path: "docs/readme.md" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText(answer)),
+    ]);
+    const turn = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-s", text: "Describe orders" });
+    assert.equal(turn.status, 200);
+    assert.equal((await snapshotOf(d, sessionId)).busy, true);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+
+    // Deltas: partials that only grow, then exactly one final frame with the whole answer.
+    const texts = opsOf(stream, "assistant_text");
+    assert.ok(texts.length >= 2, `expected streamed partials, got ${texts.length} frame(s)`);
+    assert.equal(new Set(texts.map((t) => t.messageId)).size, 1, "one stable messageId");
+    assert.ok(texts.slice(0, -1).every((t) => !t.final), "only the last frame is final");
+    assert.equal(texts.at(-1)!.final, true);
+    assert.equal(texts.at(-1)!.text, answer);
+    for (let i = 1; i < texts.length; i++) {
+      assert.ok(texts[i]!.text.startsWith(texts[i - 1]!.text), "each delta extends the previous text");
+    }
+
+    // Order: user message, tool status, answer deltas, the completed answer, then the turn's end.
+    const kinds = ops(stream).map((op) => op.kind);
+    const userAt = kinds.indexOf("message_added");
+    const toolAt = kinds.indexOf("tool_status");
+    const firstText = kinds.indexOf("assistant_text");
+    const answerAt = kinds.lastIndexOf("message_added");
+    assert.ok(userAt < toolAt && toolAt < firstText && firstText < answerAt, kinds.join(","));
+    assert.equal(kinds.at(-1), "turn_ended");
+    assert.equal(opsOf(stream, "turn_ended")[0]!.reason, "answered");
+    const seqs = stream.frames.flatMap((f) => (f.type === "delta" ? [f.seq] : []));
+    assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), "seq increases");
+
+    const tool = opsOf(stream, "tool_status").filter((t) => t.status !== "running");
+    assert.equal(tool.length, 1);
+    assert.equal(tool[0]!.tool, "read");
+    assert.equal(tool[0]!.status, "done");
+
+    // The streamed result and the snapshot agree, also for a client that connects now.
+    const streamed = opsOf(stream, "message_added").map((op) => op.message);
+    assert.equal(streamed.at(-1)!.id, texts.at(-1)!.messageId);
+    const snap = await snapshotOf(d, sessionId);
+    assert.deepEqual(snap.messages, streamed);
+    assert.deepEqual(
+      snap.messages.map((m) => [m.role, m.text]),
+      [
+        ["user", "Describe orders"],
+        ["assistant", answer],
+      ],
+    );
+    assert.equal(snap.busy, false);
+    const late = await openStream(d, sessionId);
+    const lateSnap = late.frames.find((f) => f.type === "snapshot");
+    assert.deepEqual(lateSnap?.type === "snapshot" && lateSnap.snapshot.messages, streamed);
+    late.close();
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

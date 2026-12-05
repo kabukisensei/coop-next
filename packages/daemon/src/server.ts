@@ -134,8 +134,10 @@ export class CoopDaemonServer {
   }
 
   async stop(): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
+    const closed = new Promise<void>((resolve, reject) => {
       this.server.close((err) => (err ? reject(err) : resolve()));
     });
+    this.server.closeAllConnections(); // open SSE streams would otherwise keep the server alive
+    await closed;
   }
 }
