@@ -8,6 +8,8 @@ import { resolveScope } from "../packages/config/src/index.ts";
 import { CoopToolRegistry, PolicyKernel } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv, WorkflowState } from "../packages/policy/src/types.ts";
 import { registerAllCoopCliTools } from "../packages/tools-coop/src/index.ts";
+import { containmentRoots } from "../packages/policy/src/index.ts";
+import { dirWithinRoots } from "../packages/tools-coop/src/validate.ts";
 
 function makeScope() {
   return resolveScope({
@@ -400,5 +402,26 @@ test("sqlsc deploy classifies both environment and target: production in either 
     const decision = await evaluate(args);
     assert.equal(decision.action, "require_approval", JSON.stringify(args));
     assert.equal(decision.environment, "nonprod", JSON.stringify(args));
+  }
+});
+
+test("dirWithinRoots: a declared repository subdirectory replaced by a link is no root of its own; the enclosing repository decides (finding 6)", async () => {
+  const tmp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-subroot-")));
+  try {
+    const repo = path.join(tmp, "repo");
+    const outside = path.join(tmp, "outside");
+    await fs.mkdir(path.join(repo, "docs"), { recursive: true });
+    await fs.mkdir(outside, { recursive: true });
+    const roots = [repo, path.join(repo, "docs")];
+    // A plain subdirectory: inside, as before.
+    assert.equal(await dirWithinRoots("docs/out", repo, roots, "outputDir"), path.join(repo, "docs", "out"));
+    // The subdirectory becomes a link out (a junction on Windows: no extra privilege needed).
+    await fs.rm(path.join(repo, "docs"), { recursive: true });
+    await fs.symlink(outside, path.join(repo, "docs"), process.platform === "win32" ? "junction" : "dir");
+    await assert.rejects(dirWithinRoots("docs/out", repo, roots, "outputDir"), /must be inside the repository roots/);
+    // A root that is not inside another one still counts on its own.
+    assert.deepEqual(containmentRoots([repo, path.join(repo, "docs"), outside, repo]), [repo, outside]);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

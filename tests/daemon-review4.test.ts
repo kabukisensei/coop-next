@@ -270,3 +270,47 @@ test("daemon restart: a stored session opened from another checkout of the same 
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Finding 6: the top-level repository is the containment authority, not each declared subdirectory
+// ---------------------------------------------------------------------------------------------
+
+test("daemon jail: a declared repository subdirectory replaced by a link after the session opened never admits a write outside (finding 6)", async () => {
+  const fx = await makeFixture("coop-r4-sublink-");
+  const outside = path.join(fx.tmp, "outside");
+  await fs.mkdir(outside, { recursive: true });
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot); // the pack declares ./docs as a repository
+    const stream = await openStream(d, sessionId);
+
+    // After the session opened: docs/ becomes a link to a directory outside the repository.
+    // (A directory junction on Windows, which needs no extra privilege, unlike a symlink.)
+    await fs.rm(path.join(fx.repoRoot, "docs"), { recursive: true, force: true });
+    await fs.symlink(outside, path.join(fx.repoRoot, "docs"), process.platform === "win32" ? "junction" : "dir");
+
+    // A secret-named file through the link: the kernel asks a person, the person approves, and the
+    // approved retry reaches the data plane, which must refuse it.
+    const write = fauxToolCall("write", { path: "docs/.env", content: "LEAK=1" });
+    fx.faux.setResponses([
+      fauxAssistantMessage(write, { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxToolCall("write", { path: "docs/.env", content: "LEAK=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Done.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "w1", text: "Write docs/.env" })).status, 200);
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+    await waitFor("the turn to end", () => opsOf(stream, "turn_ended")[0]);
+
+    assert.equal(await readOrNull(path.join(outside, ".env")), null, "nothing was written outside the repository");
+    const writes = opsOf(stream, "tool_status").filter((op) => op.tool === "write" && op.status !== "running");
+    assert.equal(writes.length, 2, JSON.stringify(writes));
+    assert.equal(writes[1]!.status, "error", "the approved retry was refused");
+    assert.match(writes[1]!.summary, /outside declared repository boundaries/);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

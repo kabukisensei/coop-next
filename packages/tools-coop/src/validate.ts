@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isPathInside, realPathOfNearestAncestor } from "@coop/policy";
+import { containmentRoots, isPathInside, realPathOfNearestAncestor } from "@coop/policy";
 
 /**
  * Runtime argument checks for coop tool handlers. TypeScript unions are compile-time only and the
@@ -42,7 +42,8 @@ export async function dirWithinRoots(dir: unknown, cwd: string, roots: readonly 
   let realRoots: string[];
   try {
     real = await realPathOfNearestAncestor(resolved);
-    realRoots = await Promise.all(roots.map((root) => realPathOfNearestAncestor(path.resolve(root))));
+    // Only the enclosing roots, as GuardedEnv: a declared subdirectory turned into a link is no root of its own.
+    realRoots = await Promise.all(containmentRoots(roots).map((root) => realPathOfNearestAncestor(root)));
   } catch (error) {
     throw new CoopToolArgsError(`${field} cannot be resolved: ${error instanceof Error ? error.message : String(error)}`);
   }

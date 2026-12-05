@@ -27,6 +27,17 @@ export function isPathInside(root: string, target: string, p: path.PlatformPath 
 }
 
 /**
+ * The roots that decide containment: every root that is not (lexically) inside another root. A root
+ * inside another one (a declared repository subdirectory below the repository that holds .coop/) can
+ * add nothing while it is a plain directory, and once it is replaced by a link, resolving it on its
+ * own would admit the link's outside target. So it stays metadata; the enclosing root decides.
+ */
+export function containmentRoots(roots: readonly string[], p: path.PlatformPath = path): string[] {
+  const resolved = [...new Set(roots.map((r) => p.resolve(r)))];
+  return resolved.filter((r) => !resolved.some((other) => other !== r && isPathInside(other, r, p)));
+}
+
+/**
  * Where a backup of `resolved` goes below `<backups>/<stamp>/`: its path relative to the first
  * allowed root that contains it. Never absolute and never `..`-relative (on Windows `relative()`
  * across drives returns an absolute `D:\\…`, which is illegal mid-path): without a containing root
@@ -170,7 +181,8 @@ export class GuardedEnv implements ExecutionEnv {
   async assertWithinAllowedRoots(filePath: string): Promise<string> {
     const resolved = path.resolve(filePath);
     const real = await realPathOfNearestAncestor(resolved);
-    const roots = await Promise.all(this.scope.allowedWriteRoots.map((r) => realPathOfNearestAncestor(path.resolve(r))));
+    // Only the enclosing roots: a declared subdirectory turned into a link must not become a root of its own.
+    const roots = await Promise.all(containmentRoots(this.scope.allowedWriteRoots).map((r) => realPathOfNearestAncestor(r)));
     const allowed = roots.some((root) => isPathInside(root, real));
     if (!allowed) {
       throw new GuardedEnvError(
