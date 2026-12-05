@@ -15,6 +15,7 @@ import {
   CoopSessionRuntime,
   createConfiguredModels,
   type CoopFollower,
+  type CoopPolicyBlock,
   type CoopRunOutcome,
   type CoopHarness,
   type CoopTurnEvent,
@@ -65,6 +66,9 @@ export interface SessionHubOptions {
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+const PROD_PERMIT_MESSAGE =
+  "A production permit is never given through the daemon. It is a person's separate go-ahead, given outside this session; nothing was run.";
+
 const BUSY_MESSAGE =
   "Session is busy: a turn is running or waiting for an approval. Wait for it to end, or abort it, then submit again.";
 
@@ -95,6 +99,8 @@ interface ManagedSession {
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
   pendingApprovals: Map<string, PendingApproval>;
+  /** Where the grant for a harness approval applies (conversation and cwd of the blocked call). */
+  approvalScopes: Map<string, { conversationId: number; cwd: string }>;
   pendingQuestions: Map<
     string,
     {
@@ -188,6 +194,7 @@ export class SessionHub {
       models,
       ...(model ? { model } : {}),
       sqlitePath,
+      onPolicyBlock: (block) => this.onPolicyBlock(sessionId, block),
     });
     try {
       const managed = this.newManagedSession(runtime);
@@ -253,6 +260,7 @@ export class SessionHub {
       messages: [],
       seenRequestIds: new Set(),
       pendingApprovals: new Map(),
+      approvalScopes: new Map(),
       pendingQuestions: new Map(),
       subscribers: new Set(),
     };
@@ -265,6 +273,7 @@ export class SessionHub {
       messages: [],
       seenRequestIds: new Set(),
       pendingApprovals: new Map(),
+      approvalScopes: new Map(),
       pendingQuestions: new Map(),
       subscribers: new Set(),
     };
@@ -411,13 +420,85 @@ export class SessionHub {
     return { executed: false };
   }
 
+  /** The policy hook held a model call for a person: show it as a pending approval. */
+  private onPolicyBlock(sessionId: string, block: CoopPolicyBlock): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const approval: PendingApproval = {
+      approvalId: `apr_${crypto.randomUUID().slice(0, 8)}`,
+      sessionId,
+      turnId: block.callId,
+      toolName: block.toolName,
+      args: block.args,
+      decision: block.decision,
+      createdAt: new Date().toISOString(),
+    };
+    s.pendingApprovals.set(approval.approvalId, approval);
+    s.approvalScopes.set(approval.approvalId, { conversationId: block.conversationId, cwd: block.cwd });
+    this.emitDelta(s, { kind: "approval_requested", approval });
+  }
+
+  /**
+   * Harness sessions: approval is block-then-retry. Approving records a one-shot grant for the exact
+   * call in the ApprovalLedger and tells the model to retry that identical call; declining tells the
+   * model it was declined. A production permit is never satisfied here (403, nothing runs).
+   */
+  private async resolveHarnessApproval(
+    s: ManagedSession,
+    coop: CoopHarness,
+    approvalId: string,
+    body: ApprovalDecisionBody,
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    const pending = s.pendingApprovals.get(approvalId);
+    const scope = s.approvalScopes.get(approvalId);
+    if (!pending || !scope) return { ok: false, status: 404, error: `Unknown approvalId: ${approvalId}` };
+    if (body?.typedPermit !== undefined || (body?.approved === true && pending.decision.action === "require_prod_permit")) {
+      return { ok: false, status: 403, error: PROD_PERMIT_MESSAGE };
+    }
+    if (typeof body?.approved !== "boolean") {
+      return { ok: false, status: 400, error: "approved must be true or false." };
+    }
+    s.pendingApprovals.delete(approvalId);
+    s.approvalScopes.delete(approvalId);
+    if (body.approved) coop.approvals.grant(pending.toolName, pending.args, scope);
+    this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: body.approved });
+
+    const call = `"${pending.toolName}" call (${pending.turnId})`;
+    const note = body.approved
+      ? {
+          model: `[coop] A person approved your blocked ${call}. Retry exactly the same call now, with these arguments: ${JSON.stringify(pending.args)}. A call with any other arguments is blocked again.`,
+          display: `Approved: ${pending.toolName}`,
+        }
+      : {
+          model: `[coop] A person declined your blocked ${call}. Do not retry it; continue without it, or ask the person how to proceed.`,
+          display: `Declined: ${pending.toolName}`,
+        };
+    let turn = s.turn;
+    if (!turn) {
+      turn = { inflight: 0, aborted: false, settling: new Set() };
+      s.turn = turn;
+    }
+    try {
+      const { settled } = await coop.submit(note.model, {
+        display: { role: "system", messageId: `note_${crypto.randomUUID().slice(0, 8)}`, text: note.display },
+      });
+      this.trackRun(s, turn, settled);
+      await s.follower?.flush();
+    } catch (error) {
+      this.maybeEndTurn(s, turn);
+      throw error;
+    }
+    return { ok: true };
+  }
+
   /** Resolves a pending approval (validating typedPermit for production mutations). */
   async resolveApproval(
     sessionId: string,
     approvalId: string,
     body: ApprovalDecisionBody,
-  ): Promise<{ ok: boolean; error?: string; result?: unknown }> {
+  ): Promise<{ ok: boolean; status?: number; error?: string; result?: unknown }> {
     const s = this.requireSession(sessionId);
+    if (s.coop) return this.resolveHarnessApproval(s, s.coop, approvalId, body);
     const pending = s.pendingApprovals.get(approvalId);
     if (!pending) {
       return { ok: false, error: `Unknown approvalId: ${approvalId}` };

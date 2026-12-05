@@ -11,7 +11,7 @@ import {
   fauxText,
   fauxToolCall,
   type FauxProviderHandle,
-  type FauxResponseStep,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
 
 import {
@@ -30,6 +30,9 @@ const PACK = [
   "  - name: docs",
   '    path: "./docs"',
   "    role: docs",
+  "fabric:",
+  "  environments:",
+  "    prod: { workspace: Acme-Prod, tier: production }",
   "",
 ].join("\n");
 
@@ -389,6 +392,179 @@ test("daemon stream: the answer arrives as ordered assistant_text deltas ending 
     const lateSnap = late.frames.find((f) => f.type === "snapshot");
     assert.deepEqual(lateSnap?.type === "snapshot" && lateSnap.snapshot.messages, streamed);
     late.close();
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+function lastUserText(context: TranscriptContext): string {
+  const last = [...context.messages].reverse().find((m) => m.role === "user");
+  const content = last?.content;
+  if (typeof content === "string") return content;
+  return (content ?? []).map((c) => (c.type === "text" ? c.text : "")).join("");
+}
+
+async function readOrNull(file: string): Promise<string | null> {
+  return fs.readFile(file, "utf8").catch(() => null);
+}
+
+test("daemon approvals: a write before a plan is blocked; after approve only the exactly granted retry runs, a mismatched one is blocked again", async () => {
+  const fx = await makeFixture("coop-dt-appr-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+    const notes = path.join(fx.repoRoot, "docs", "notes.md");
+    const turnsEnded = () => opsOf(stream, "turn_ended").length;
+    const seenByModel: string[] = [];
+
+    // 1. A plain write before a plan: the kernel denies it (Plan-before-edit). A deny is not approvable,
+    //    so no approval is offered and the turn ends.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: "docs/notes.md", content: "x" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("The plan rule blocked that.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "t1", text: "Write notes" });
+    await waitFor("turn 1 to end", () => turnsEnded() === 1);
+    const denied = opsOf(stream, "tool_status").find((t) => t.status === "error");
+    assert.match(denied?.summary ?? "", /coop-policy:deny.*Plan-before-edit/);
+    assert.equal(opsOf(stream, "approval_requested").length, 0);
+    assert.equal(await readOrNull(notes), null);
+
+    // 2. A write the kernel holds for a person (a secret-named file, gated before any plan check).
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("I need a person's approval to write .env.")),
+      // After the approval note: first a retry with other arguments, then the identical call.
+      (context) => {
+        seenByModel.push(lastUserText(context));
+        return fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=2" }), { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+      // After the decline note.
+      (context) => {
+        seenByModel.push(lastUserText(context));
+        return fauxAssistantMessage(fauxText("Understood, leaving it."));
+      },
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "t2", text: "Set A=1 in .env" });
+    const first = await waitFor("approval_requested", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.equal(first.toolName, "write");
+    assert.equal(first.decision.action, "require_approval");
+    assert.match(first.decision.reason, /Secret file/);
+    assert.equal(first.args.content, "A=1");
+    // The run answers, but the turn waits for the person: still busy, no turn_ended, a new turn is 409.
+    await waitForAsync("the waiting answer", async () =>
+      (await snapshotOf(d, sessionId)).messages.find((m) => /approval to write/.test(m.text)),
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(turnsEnded(), 1);
+    const waiting = await snapshotOf(d, sessionId);
+    assert.equal(waiting.busy, true);
+    assert.deepEqual(waiting.pendingApprovals.map((a) => a.approvalId), [first.approvalId]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "t3", text: "x" })).status, 409);
+    assert.equal(await readOrNull(env), null);
+
+    const approved = await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${first.approvalId}`, { approved: true });
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    const resolved = await waitFor("approval_resolved", () => opsOf(stream, "approval_resolved")[0]);
+    assert.deepEqual([resolved.approvalId, resolved.approved], [first.approvalId, true]);
+    // The mismatched retry (A=2) is blocked and asks again; the identical retry (A=1) runs once.
+    const second = await waitFor("the second approval", () => opsOf(stream, "approval_requested")[1]?.approval);
+    assert.equal(second.args.content, "A=2");
+    await waitForAsync("the approved write", async () => (await readOrNull(env)) === "A=1");
+    await waitFor("the answer after the write", () =>
+      opsOf(stream, "message_added").find((op) => op.message.text === "Written."),
+    );
+    assert.match(seenByModel[0] ?? "", /approved your blocked "write" call.*Retry exactly the same call/);
+    const writes = opsOf(stream, "tool_status").filter((t) => t.tool === "write" && t.status !== "running");
+    assert.deepEqual(writes.map((t) => t.status), ["error", "error", "error", "done"]);
+    // Still waiting on the second approval.
+    assert.equal(turnsEnded(), 1);
+    assert.equal((await snapshotOf(d, sessionId)).busy, true);
+
+    const declined = await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${second.approvalId}`, { approved: false });
+    assert.equal(declined.status, 200);
+    await waitFor("turn 2 to end", () => turnsEnded() === 2);
+    assert.equal(opsOf(stream, "turn_ended")[1]!.reason, "answered");
+    assert.match(seenByModel[1] ?? "", /declined your blocked "write" call/);
+    assert.equal(await readOrNull(env), "A=1", "the declined call never ran");
+    const finalSnap = await snapshotOf(d, sessionId);
+    assert.equal(finalSnap.busy, false);
+    assert.deepEqual(finalSnap.pendingApprovals, []);
+    assert.deepEqual(
+      finalSnap.messages.filter((m) => m.role === "system").map((m) => m.text),
+      ["Approved: write", "Declined: write"],
+    );
+    // An approval cannot be resolved twice.
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${first.approvalId}`, { approved: true })).status, 404);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon approvals: a typedPermit, or approving a production permit, is 403 and nothing runs", async () => {
+  const fx = await makeFixture("coop-dt-permit-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const stream = await openStream(d, sessionId);
+    const env = path.join(fx.repoRoot, ".env");
+
+    // An ordinary approval answered with a typed permit.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "S=1" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxText("Declined, fine.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "p1", text: "Write .env" });
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    await waitForAsync("the waiting answer", async () =>
+      (await snapshotOf(d, sessionId)).messages.find((m) => m.text === "Waiting for approval."),
+    );
+    const calls = fx.faux.state.callCount;
+    const withPermit = await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, {
+      approved: true,
+      typedPermit: "PERMIT PROD Acme-Prod",
+    });
+    assert.equal(withPermit.status, 403);
+    assert.match(withPermit.json.error, /never given through the daemon.*outside this session/);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(fx.faux.state.callCount, calls, "no note, no retry");
+    assert.equal(opsOf(stream, "approval_resolved").length, 0);
+    assert.equal((await snapshotOf(d, sessionId)).pendingApprovals.length, 1, "still pending");
+    assert.equal(await readOrNull(env), null);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: false })).status, 200);
+    await waitFor("turn to end", () => opsOf(stream, "turn_ended").length === 1);
+
+    // A production deploy: the kernel asks for a typed permit; the daemon never accepts one, exact or not.
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("sqlsc_mutate", { subcommand: "deploy", environment: "Acme-Prod" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("This needs a production permit.")),
+      fauxAssistantMessage(fauxText("Not deploying.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "p2", text: "Deploy to prod" });
+    const prod = await waitFor("prod approval", () => opsOf(stream, "approval_requested")[1]?.approval);
+    assert.equal(prod.decision.action, "require_prod_permit");
+    await waitFor("the prod answer", () =>
+      opsOf(stream, "message_added").find((op) => op.message.text === "This needs a production permit."),
+    );
+    const prodCalls = fx.faux.state.callCount;
+    for (const body of [{ approved: true, typedPermit: prod.decision.requiredPermitPhrase }, { approved: true }]) {
+      const res = await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${prod.approvalId}`, body);
+      assert.equal(res.status, 403, JSON.stringify(body));
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(fx.faux.state.callCount, prodCalls);
+    assert.equal(opsOf(stream, "approval_resolved").length, 1, "only the earlier decline");
+    assert.deepEqual((await snapshotOf(d, sessionId)).workflow.activeProdPermits, []);
+    const tools = opsOf(stream, "tool_status").filter((t) => t.tool === "sqlsc_mutate" && t.status !== "running");
+    assert.deepEqual(tools.map((t) => t.status), ["error"]);
+    assert.match(tools[0]!.summary, /require_prod_permit/);
     stream.close();
   } finally {
     await cleanup(d, fx);

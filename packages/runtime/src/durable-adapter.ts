@@ -1085,7 +1085,16 @@ export function entryToTranscriptMessage(entry: EntryRecord): CoopTranscriptMess
 function toolResultOf(entry: EntryRecord): CoopTurnEvent | undefined {
   const msg = entry.model?.[0] as ModelMessageLike | undefined;
   if (msg?.role !== "toolResult" || typeof msg.toolCallId !== "string") return undefined;
-  const firstLine = textOfContent(msg.content).split(/\r?\n/)[0] ?? "";
+  // A result the Harness wrote itself (blocked, interrupted, ...) carries its diagnostic in `data`;
+  // its text wraps the same message in `<harness>` tags.
+  const diagnostics = (entry.data as { diagnostics?: { message?: unknown }[] } | undefined)?.diagnostics;
+  const diagnostic = Array.isArray(diagnostics) ? diagnostics.find((x) => typeof x?.message === "string")?.message : undefined;
+  const firstLine =
+    typeof diagnostic === "string"
+      ? diagnostic
+      : (textOfContent(msg.content)
+          .split(/\r?\n/)
+          .find((line) => line.trim() !== "" && !/^<\/?[a-z-]+>$/.test(line.trim())) ?? "");
   return {
     kind: "tool_status",
     callId: msg.toolCallId,

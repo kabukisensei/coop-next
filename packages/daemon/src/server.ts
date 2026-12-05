@@ -100,8 +100,8 @@ export class CoopDaemonServer {
           const sessionId = decodeURIComponent(apprMatch[1]!);
           const approvalId = decodeURIComponent(apprMatch[2]!);
           const body = await readJsonBody<ApprovalDecisionBody>(req);
-          const result = await opts.hub.resolveApproval(sessionId, approvalId, body);
-          return sendJson(res, result.ok ? 200 : 403, result);
+          const { status, ...result } = await opts.hub.resolveApproval(sessionId, approvalId, body);
+          return sendJson(res, status ?? (result.ok ? 200 : 403), result);
         }
 
         const qMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/questions\/([^/]+)$/);
