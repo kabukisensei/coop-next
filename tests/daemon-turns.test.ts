@@ -189,7 +189,8 @@ async function createSession(d: Daemon, fx: Fixture, sessionId?: string): Promis
 
 async function cleanup(d: Daemon | undefined, fx: Fixture): Promise<void> {
   await d?.stop();
-  await fs.rm(fx.tmp, { recursive: true, force: true });
+  // Windows may still hold a just-closed SQLite/WAL file for a moment: retry instead of failing.
+  await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
 
 test("daemon sessions: POST /v1/sessions resolves the client pack, opens a durable session, and rejects bad input", async () => {
@@ -754,10 +755,12 @@ test("daemon questions: ask_user in a harness turn round-trips over the question
     fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", ask), { stopReason: "toolUse" })]);
     await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "ask-2", text: "Again" });
     const open = await waitFor("second question", () => opsOf(stream, "question_requested")[1]?.question);
+    let abortTimer: NodeJS.Timeout | undefined;
     const aborted = await Promise.race([
       call(d, "POST", `/v1/sessions/${sessionId}/abort`),
-      new Promise<"hung">((r) => setTimeout(() => r("hung"), 5_000)),
+      new Promise<"hung">((r) => (abortTimer = setTimeout(() => r("hung"), 5_000))),
     ]);
+    clearTimeout(abortTimer);
     assert.notEqual(aborted, "hung", "abort must not wait forever on an open question");
     assert.equal(aborted !== "hung" && aborted.json.aborted, true);
     await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[1]);
@@ -795,10 +798,12 @@ test("daemon restart: stopping the daemon while a question is open does not hang
     await waitFor("question_requested", () => opsOf(stream, "question_requested")[0]);
     stream.close();
 
+    let stopTimer: NodeJS.Timeout | undefined;
     const stopped = await Promise.race([
       d.stop().then(() => "stopped" as const),
-      new Promise<"hung">((r) => setTimeout(() => r("hung"), 5_000)),
+      new Promise<"hung">((r) => (stopTimer = setTimeout(() => r("hung"), 5_000))),
     ]);
+    clearTimeout(stopTimer);
     if (stopped === "hung") d = undefined; // cleanup must not wait on it a second time
     assert.equal(stopped, "stopped", "stopping the daemon must not wait for a person");
 
