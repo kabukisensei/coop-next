@@ -110,6 +110,23 @@ async function waitFor<T>(label: string, check: () => T | undefined | false, ms 
   }
 }
 
+/** Like waitFor, for checks that call the daemon. */
+async function waitForAsync<T>(label: string, check: () => Promise<T | undefined | false>, ms = 15_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function snapshotOf(d: Daemon, sessionId: string): Promise<SessionSnapshot> {
+  const res = await call(d, "GET", `/v1/sessions/${sessionId}/snapshot`);
+  assert.equal(res.status, 200);
+  return res.json;
+}
+
 interface Stream {
   frames: StreamFrame[];
   close(): void;
@@ -222,6 +239,86 @@ test("daemon sessions: POST /v1/sessions resolves the client pack, opens a durab
     // Unknown sessions and routes stay 404.
     assert.equal((await call(d, "GET", "/v1/sessions/nope/snapshot")).status, 404);
     assert.equal((await call(d, "GET", "/v1/nowhere")).status, 404);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon turns: a turn runs the model in the background, and a duplicate requestId never runs a second turn", async () => {
+  const fx = await makeFixture("coop-dt-dup-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    const answer = "First answer. ".repeat(20); // ~280 characters: streams for over a second
+    fx.faux.setResponses([fauxAssistantMessage(fauxText(answer))]);
+
+    const first = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-1", text: "Hello" });
+    assert.equal(first.status, 200);
+    assert.equal(first.json.duplicate, false);
+    assert.match(first.json.messageId, /^msg_/);
+    // The response does not wait for the model: the user message is stored, the answer is not there yet.
+    const early = await snapshotOf(d, sessionId);
+    assert.deepEqual(
+      early.messages.map((m) => [m.id, m.role, m.text]),
+      [[first.json.messageId, "user", "Hello"]],
+    );
+
+    const done = await waitForAsync("the answer", async () =>
+      (await snapshotOf(d, sessionId)).messages.find((m) => m.role === "assistant"),
+    );
+    assert.equal(done.text, answer);
+    assert.equal(fx.faux.state.callCount, 1);
+
+    // The same requestId again, with the same or other text: no second turn, no second message.
+    const dup = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-1", text: "Hello" });
+    const dupOther = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-1", text: "Other" });
+    assert.equal(dup.status, 200);
+    assert.equal(dup.json.duplicate, true);
+    assert.equal(dupOther.json.duplicate, true);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(fx.faux.state.callCount, 1, "a duplicate must not call the model");
+    assert.equal((await snapshotOf(d, sessionId)).messages.length, 2);
+    assert.equal(fx.faux.getPendingResponseCount(), 0);
+
+    // A malformed turn is rejected.
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { text: "no id" })).status, 400);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon turns: one turn at a time; a second turn while busy is 409 and the session is free once it ends", async () => {
+  const fx = await makeFixture("coop-dt-busy-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx);
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxText("Working on it. ".repeat(25))), // ~375 characters
+      fauxAssistantMessage(fauxText("Second answer.")),
+    ]);
+    const first = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-a", text: "Long task" });
+    assert.equal(first.status, 200);
+
+    const busy = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-b", text: "Next" });
+    assert.equal(busy.status, 409);
+    assert.match(busy.json.error, /busy/i);
+    // A retry of the running turn's own requestId is still just a duplicate.
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-a", text: "Long task" })).json.duplicate, true);
+
+    // Once the first turn ends, the refused requestId is accepted and runs.
+    const second = await waitForAsync("the session to be free", async () => {
+      const res = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "req-b", text: "Next" });
+      return res.status === 200 ? res : undefined;
+    });
+    assert.equal(second.json.duplicate, false);
+    await waitForAsync("the second answer", async () =>
+      (await snapshotOf(d, sessionId)).messages.find((m) => m.text === "Second answer."),
+    );
+    assert.equal(fx.faux.state.callCount, 2);
+    assert.deepEqual(
+      (await snapshotOf(d, sessionId)).messages.map((m) => m.role),
+      ["user", "assistant", "user", "assistant"],
+    );
   } finally {
     await cleanup(d, fx);
   }

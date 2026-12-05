@@ -91,7 +91,7 @@ export class CoopDaemonServer {
         if (req.method === "POST" && turnMatch) {
           const sessionId = decodeURIComponent(turnMatch[1]!);
           const body = await readJsonBody<SubmitTurnRequest>(req);
-          const result = opts.hub.submitTurn(sessionId, body);
+          const result = await opts.hub.submitTurn(sessionId, body);
           return sendJson(res, 200, result);
         }
 

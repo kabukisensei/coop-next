@@ -11,9 +11,11 @@ import {
 } from "@coop/config";
 import type { ExecutionEnv } from "@coop/policy";
 import {
+  CoopConversationBusyError,
   CoopSessionRuntime,
   createConfiguredModels,
   type CoopFollower,
+  type CoopRunOutcome,
   type CoopHarness,
   type CoopTurnEvent,
   type OpenCoopHarnessOptions,
@@ -63,6 +65,18 @@ export interface SessionHubOptions {
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+const BUSY_MESSAGE =
+  "Session is busy: a turn is running or waiting for an approval. Wait for it to end, or abort it, then submit again.";
+
+/** The daemon's turn: from an accepted submitTurn until its runs settled and no approval waits. */
+interface ActiveTurn {
+  /** Runs of this turn not settled yet (the input, then approval notes). */
+  inflight: number;
+  aborted: boolean;
+  settling: Set<Promise<void>>;
+  last?: CoopRunOutcome | undefined;
+}
+
 /** Daemon sessions run tools only through the durable harness; the in-process tool path is closed. */
 const NO_IN_PROCESS_ENV: ExecutionEnv = {
   readFile: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
@@ -73,9 +87,10 @@ const NO_IN_PROCESS_ENV: ExecutionEnv = {
 interface ManagedSession {
   runtime: CoopSessionRuntime;
   /** Set for sessions the daemon opened on a durable harness (`openSession`). */
-  coop?: CoopHarness;
-  follower?: CoopFollower;
+  coop?: CoopHarness | undefined;
+  follower?: CoopFollower | undefined;
   repoRoot?: string;
+  turn?: ActiveTurn | undefined;
   seq: number;
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
@@ -263,19 +278,50 @@ export class SessionHub {
     };
   }
 
-  /** Idempotent turn submission: duplicate requestIds are ignored cleanly. */
-  submitTurn(
+  /**
+   * Idempotent turn submission: duplicate requestIds are ignored cleanly. On a harness session the
+   * user message is stored, then the model turn runs in the background; the call returns once the
+   * input is admitted. One turn at a time: a second turn while one runs (or waits for an approval)
+   * is refused with 409, not queued.
+   */
+  async submitTurn(
     sessionId: string,
     req: SubmitTurnRequest,
-  ): { accepted: boolean; duplicate: boolean; messageId?: string } {
+  ): Promise<{ accepted: boolean; duplicate: boolean; messageId?: string }> {
     const s = this.requireSession(sessionId);
+    if (!req || typeof req.requestId !== "string" || req.requestId === "" || typeof req.text !== "string") {
+      throw new DaemonHttpError(400, "requestId and text must be strings (requestId non-empty).");
+    }
     if (s.seenRequestIds.has(req.requestId)) {
       return { accepted: true, duplicate: true };
+    }
+    const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+    if (s.coop) {
+      if (s.turn) throw new DaemonHttpError(409, BUSY_MESSAGE);
+      s.seenRequestIds.add(req.requestId);
+      const turn: ActiveTurn = { inflight: 0, aborted: false, settling: new Set() };
+      s.turn = turn;
+      let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
+      try {
+        submitted = await s.coop.submit(req.text, {
+          requestId: req.requestId,
+          whenBusy: "reject",
+          display: { role: "user", messageId },
+        });
+      } catch (error) {
+        s.turn = undefined;
+        s.seenRequestIds.delete(req.requestId);
+        if (error instanceof CoopConversationBusyError) throw new DaemonHttpError(409, BUSY_MESSAGE);
+        throw error;
+      }
+      this.trackRun(s, turn, submitted.settled);
+      await s.follower?.flush(); // the stored user message is in the snapshot before we answer
+      return { accepted: true, duplicate: false, messageId };
     }
     s.seenRequestIds.add(req.requestId);
 
     const message: TranscriptMessage = {
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      id: messageId,
       ts: new Date().toISOString(),
       role: "user",
       text: req.text,
@@ -283,6 +329,26 @@ export class SessionHub {
     s.messages.push(message);
     this.emitDelta(s, { kind: "message_added", message });
     return { accepted: true, duplicate: false, messageId: message.id };
+  }
+
+  /** Counts a run of the turn until it settles; the turn ends when nothing runs and nothing waits. */
+  private trackRun(s: ManagedSession, turn: ActiveTurn, settled: Promise<CoopRunOutcome>): void {
+    turn.inflight += 1;
+    const done = settled
+      .catch((): CoopRunOutcome => ({ status: "unanswered", reason: "faulted" }))
+      .then(async (outcome) => {
+        await s.follower?.flush(); // every stored message is out before the turn ends
+        turn.inflight -= 1;
+        turn.last = outcome;
+        this.maybeEndTurn(s, turn);
+      });
+    turn.settling.add(done);
+    void done.finally(() => turn.settling.delete(done));
+  }
+
+  private maybeEndTurn(s: ManagedSession, turn: ActiveTurn): void {
+    if (s.turn !== turn || turn.inflight > 0 || s.pendingApprovals.size > 0) return;
+    s.turn = undefined;
   }
 
   /** Queues a PolicyKernel-paused tool call as a durable PendingApproval. */
