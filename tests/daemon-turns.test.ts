@@ -1166,7 +1166,8 @@ test("daemon sessions: device names are refused; on Windows only drive paths; id
   const fx = await makeFixture("coop-dt-win-");
   const d = await startDaemon(fx);
   const win = await startDaemonWith(fx, { platform: "win32" });
-  const mac = await startDaemonWith(fx, { platform: "darwin" });
+  // Case-insensitive file names with the host's own path syntax: on Windows "win32" (a drive path), elsewhere "darwin".
+  const mac = await startDaemonWith(fx, { platform: process.platform === "win32" ? "win32" : "darwin" });
   try {
     for (const sessionId of ["CON", "nul", "Com1", "LPT9", "aux", "prn"]) {
       const res = await call(d, "POST", "/v1/sessions", { repoRoot: fx.repoRoot, sessionId });
