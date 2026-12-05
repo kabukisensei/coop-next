@@ -198,14 +198,18 @@ function decodeFileUrlPath(url: string): string | undefined {
 /**
  * The first word of a simple command that names a secret file, judged like the file tools' path
  * argument: as written, without a leading `@`, decoded from a `file:` URL, and also the value after
- * `=` (`--file=.env`), after a short option (`-f.env`) or after a `:` (`git show HEAD:.env`). Only literal names are seen: globs,
+ * `=` (`--file=.env`), after short options (`-f.env`, `-Ff.env`) or after a `:` (`git show HEAD:.env`). Only literal names are seen: globs,
  * `grep -r`, and a symlink to a secret remain the known limits of an unsandboxed shell.
  */
 function secretWord(words: readonly string[]): string | undefined {
   return words.find((w) => {
     const names = [w, w.replace(/^@/, "")];
     if (w.includes("=")) names.push(w.slice(w.indexOf("=") + 1));
-    if (/^-[A-Za-z]./.test(w)) names.push(w.slice(2));
+    // Bundled short options (`-Ff.env`, `-oX.env`): the value may start after any option letter. A
+    // bundle longer than 32 is not provably harmless (and bounds the work to linear time).
+    const bundle = /^-[A-Za-z0-9]*/.exec(w)?.[0].length ?? 0;
+    if (bundle > 32) return true;
+    for (let k = 2; k <= bundle && k < w.length; k++) names.push(w.slice(k));
     if (w.includes(":")) names.push(w.slice(w.lastIndexOf(":") + 1));
     for (const n of [...names]) {
       if (/^file:/i.test(n)) {

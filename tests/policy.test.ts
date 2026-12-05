@@ -1056,3 +1056,29 @@ test("the docs-only commit approval and the probe denials keep the command's own
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("a secret file after bundled short options is seen, and a long bundle fails closed in linear time (round 5 M2)", () => {
+  const scope = makeTempScope(os.tmpdir());
+  const cls = (command: string) => classifyShellCommand(command, scope);
+  for (const cmd of [
+    "grep -Ff.env docs/readme.md",
+    "grep -if.env docs/readme.md",
+    "grep -Ef.env docs/readme.md",
+    "grep -5f.env docs/readme.md",
+    "grep -vFfid_rsa docs/readme.md",
+    "git ls-files -oX.env",
+    "grep -Ffcredentials docs/readme.md",
+    `grep -${"i".repeat(40)}f.env docs/readme.md`,
+  ]) {
+    const res = cls(cmd);
+    assert.notEqual(res.effectiveCapability, "read", cmd);
+    assert.match(res.reason, /secret file/, cmd);
+  }
+  // Bundles that name no secret stay reads.
+  for (const cmd of ["grep -rn TODO docs", "ls -la", "head -5 docs/readme.md", "grep -Ffpatterns.txt docs/readme.md"]) {
+    assert.equal(cls(cmd).effectiveCapability, "read", cmd);
+  }
+  const started = performance.now();
+  cls(`grep -${"a".repeat(50_000)} docs/readme.md`);
+  assert.ok(performance.now() - started < 100, "a long option bundle is judged in linear time");
+});
