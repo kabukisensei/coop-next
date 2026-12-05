@@ -1,8 +1,10 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import type { SessionHub } from "./session-hub.ts";
+import { DaemonHttpError, type SessionHub } from "./session-hub.ts";
 import type {
   ApprovalDecisionBody,
+  CreateSessionRequest,
   QuestionAnswerBody,
   SubmitTurnRequest,
 } from "./protocol.ts";
@@ -12,18 +14,89 @@ export interface DaemonServerOptions {
   bearerToken: string;
   host?: string;
   port?: number;
+  /** Largest request body accepted; larger ones are answered 413. Default `DEFAULT_MAX_BODY_BYTES`. */
+  maxBodyBytes?: number;
+  /**
+   * Most bytes an SSE stream may have waiting for a slow client. Past it the stream is closed; the
+   * client reconnects and starts again from a fresh snapshot. Default `DEFAULT_MAX_STREAM_BUFFER_BYTES`.
+   */
+  maxStreamBufferBytes?: number;
+  /**
+   * How long an SSE stream may stay above `maxStreamBufferBytes` without draining (a large first
+   * snapshot to a client that stopped reading, say). Past it the stream is closed. Default
+   * `DEFAULT_STREAM_DRAIN_TIMEOUT_MS`.
+   */
+  streamDrainTimeoutMs?: number;
+  /**
+   * Allow `host` to be an address other than loopback. Off by default: the daemon trusts the bearer
+   * token alone, so a LAN or wildcard listener is refused unless the host asks for it explicitly.
+   */
+  allowNonLoopbackBind?: boolean;
 }
 
-async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+/** Default cap on a request body: far above any turn, approval or session request. */
+export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
+
+/** Default cap on what an SSE stream buffers for a client that does not read. */
+export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+
+/** Default time an SSE stream may stay above its buffer cap before it is closed. */
+export const DEFAULT_STREAM_DRAIN_TIMEOUT_MS = 30_000;
+
+/** Whether `host` is a loopback bind address: 127.0.0.0/8, ::1 or localhost. */
+function isLoopbackBind(host: string): boolean {
+  return /^(?:localhost|::1|\[::1\]|127(?:\.\d{1,3}){3}|::ffff:127(?:\.\d{1,3}){3})$/i.test(host);
+}
+
+/** Host headers a loopback daemon answers: anything else is a rebound DNS name (421). */
+const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+/** Compares two secrets in time independent of where they differ (hashing makes the lengths equal). */
+function sameSecret(given: string, expected: string): boolean {
+  const a = crypto.createHash("sha256").update(given, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+/** A path segment, percent-decoded; malformed encoding is the client's error (400), not ours. */
+function segment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new DaemonHttpError(400, "Malformed percent-encoding in the URL.");
   }
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Promise<T> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let tooLarge = Number(req.headers["content-length"]) > maxBytes;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    if (size > maxBytes) tooLarge = true;
+    // Drain a moderately oversized body so the client reads the 413; drop the connection past that.
+    if (size > maxBytes * 16) {
+      req.destroy();
+      break;
+    }
+    if (!tooLarge) chunks.push(buf);
+  }
+  if (tooLarge) throw new DaemonHttpError(413, `Request body is larger than ${maxBytes} bytes.`);
   const raw = Buffer.concat(chunks).toString("utf8").trim();
-  return (raw ? JSON.parse(raw) : {}) as T;
+  try {
+    return (raw ? JSON.parse(raw) : {}) as T;
+  } catch {
+    throw new DaemonHttpError(400, "Request body is not valid JSON.");
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.headersSent) {
+    // A stream already answered 200: no JSON can follow. End it; the client reconnects.
+    if (!res.writableEnded) res.end();
+    return;
+  }
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
 }
@@ -38,30 +111,54 @@ export class CoopDaemonServer {
   private readonly port: number;
 
   constructor(opts: DaemonServerOptions) {
+    if (typeof opts.bearerToken !== "string" || opts.bearerToken === "") {
+      throw new Error("CoopDaemonServer needs a non-empty bearerToken.");
+    }
     this.host = opts.host ?? "127.0.0.1";
+    if (!isLoopbackBind(this.host) && opts.allowNonLoopbackBind !== true) {
+      throw new Error("CoopDaemonServer binds to a loopback address only (127.0.0.1, ::1 or localhost); set allowNonLoopbackBind to bind elsewhere.");
+    }
     this.port = opts.port ?? 0;
+    const maxBody = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    const maxStreamBuffer = opts.maxStreamBufferBytes ?? DEFAULT_MAX_STREAM_BUFFER_BYTES;
+    const drainTimeoutMs = opts.streamDrainTimeoutMs ?? DEFAULT_STREAM_DRAIN_TIMEOUT_MS;
+    const expectedAuth = `Bearer ${opts.bearerToken}`;
 
     this.server = http.createServer(async (req, res) => {
       try {
-        const url = new URL(req.url ?? "/", `http://${this.host}`);
-        const auth = req.headers.authorization;
-        if (auth !== `Bearer ${opts.bearerToken}`) {
+        if (!LOOPBACK_HOST.test(req.headers.host ?? "") && !this.boundHost(req.headers.host)) {
+          return sendJson(res, 421, { error: "Misdirected request: this daemon answers loopback hosts only." });
+        }
+        if (!sameSecret(req.headers.authorization ?? "", expectedAuth)) {
           return sendJson(res, 401, { error: "Unauthorized" });
+        }
+        // Parsed only after the Host and bearer checks. Only the path is used; a fixed base keeps an
+        // IPv6 bind address from breaking URL parsing.
+        let url: URL;
+        try {
+          url = new URL(req.url ?? "/", "http://localhost");
+        } catch {
+          return sendJson(res, 400, { error: "Malformed request target." });
         }
 
         if (req.method === "GET" && url.pathname === "/v1/health") {
           return sendJson(res, 200, { ok: true, service: "coop-daemon" });
         }
 
+        if (req.method === "POST" && url.pathname === "/v1/sessions") {
+          const body = await readJsonBody<CreateSessionRequest>(req, maxBody);
+          return sendJson(res, 200, await opts.hub.openSession(body));
+        }
+
         const snapMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshot$/);
         if (req.method === "GET" && snapMatch) {
-          const snap = opts.hub.getSnapshot(decodeURIComponent(snapMatch[1]!));
+          const snap = opts.hub.getSnapshot(segment(snapMatch[1]!));
           return snap ? sendJson(res, 200, snap) : sendJson(res, 404, { error: "Not found" });
         }
 
         const streamMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/stream$/);
         if (req.method === "GET" && streamMatch) {
-          const sessionId = decodeURIComponent(streamMatch[1]!);
+          const sessionId = segment(streamMatch[1]!);
           if (!opts.hub.getSnapshot(sessionId)) {
             return sendJson(res, 404, { error: "Session not found" });
           }
@@ -70,59 +167,126 @@ export class CoopDaemonServer {
             "cache-control": "no-cache",
             connection: "keep-alive",
           });
-          const unsub = opts.hub.watch(sessionId, (frame) => {
+          let unsub: (() => void) | undefined;
+          let done = false;
+          let drainTimer: NodeJS.Timeout | undefined;
+          const cleanup = () => {
+            if (done) return;
+            done = true;
+            if (drainTimer) clearTimeout(drainTimer);
+            unsub?.();
+          };
+          res.on("close", cleanup);
+          res.on("error", cleanup);
+          req.on("close", cleanup);
+          unsub = opts.hub.watch(sessionId, (frame) => {
+            if (done || res.destroyed || res.writableEnded) return cleanup();
+            // A client that does not read must not grow the daemon: once more than the cap waits for
+            // it, drop it (it reconnects from a snapshot). One frame always goes out, however large.
+            if (res.writableLength > maxStreamBuffer) {
+              cleanup();
+              res.destroy();
+              return;
+            }
             res.write(`data: ${JSON.stringify(frame)}\n\n`);
+            // Above the cap with no next frame to notice it (an idle session's large snapshot): the
+            // client must drain within the deadline, or the stream is closed and its buffer freed.
+            if (res.writableLength > maxStreamBuffer && drainTimer === undefined) {
+              drainTimer = setTimeout(() => {
+                cleanup();
+                res.destroy();
+              }, drainTimeoutMs);
+              drainTimer.unref();
+              res.once("drain", () => {
+                if (drainTimer) clearTimeout(drainTimer);
+                drainTimer = undefined;
+              });
+            }
           });
-          req.on("close", () => unsub());
+          if (done) unsub(); // closed while the first frames were written
           return;
         }
 
         const turnMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/turns$/);
         if (req.method === "POST" && turnMatch) {
-          const sessionId = decodeURIComponent(turnMatch[1]!);
-          const body = await readJsonBody<SubmitTurnRequest>(req);
-          const result = opts.hub.submitTurn(sessionId, body);
+          const sessionId = segment(turnMatch[1]!);
+          const body = await readJsonBody<SubmitTurnRequest>(req, maxBody);
+          const result = await opts.hub.submitTurn(sessionId, body);
           return sendJson(res, 200, result);
+        }
+
+        const abortMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/abort$/);
+        if (req.method === "POST" && abortMatch) {
+          // The body is not used, but the same limits apply before anything is aborted (413 first).
+          await readJsonBody<unknown>(req, maxBody);
+          return sendJson(res, 200, await opts.hub.abortTurn(segment(abortMatch[1]!)));
         }
 
         const apprMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/approvals\/([^/]+)$/);
         if (req.method === "POST" && apprMatch) {
-          const sessionId = decodeURIComponent(apprMatch[1]!);
-          const approvalId = decodeURIComponent(apprMatch[2]!);
-          const body = await readJsonBody<ApprovalDecisionBody>(req);
-          const result = await opts.hub.resolveApproval(sessionId, approvalId, body);
-          return sendJson(res, result.ok ? 200 : 403, result);
+          const sessionId = segment(apprMatch[1]!);
+          const approvalId = segment(apprMatch[2]!);
+          const body = await readJsonBody<ApprovalDecisionBody>(req, maxBody);
+          const { status, ...result } = await opts.hub.resolveApproval(sessionId, approvalId, body);
+          return sendJson(res, status ?? (result.ok ? 200 : 403), result);
         }
 
         const qMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/questions\/([^/]+)$/);
         if (req.method === "POST" && qMatch) {
-          const sessionId = decodeURIComponent(qMatch[1]!);
-          const questionId = decodeURIComponent(qMatch[2]!);
-          const body = await readJsonBody<QuestionAnswerBody>(req);
-          const result = opts.hub.answerQuestion(sessionId, questionId, body);
+          const sessionId = segment(qMatch[1]!);
+          const questionId = segment(qMatch[2]!);
+          const body = await readJsonBody<QuestionAnswerBody>(req, maxBody);
+          const result = await opts.hub.answerQuestion(sessionId, questionId, body);
           return sendJson(res, result.ok ? 200 : 404, result);
         }
 
         return sendJson(res, 404, { error: "Route not found" });
       } catch (err) {
-        return sendJson(res, 500, {
-          error: err instanceof Error ? err.message : String(err),
-        });
+        try {
+          if (err instanceof DaemonHttpError) {
+            return sendJson(res, err.status, { error: err.message });
+          }
+          // Unexpected: a generic text. The error's own message can name the daemon's private storage paths.
+          return sendJson(res, 500, { error: "Internal error in the daemon; the request may not have completed." });
+        } catch {
+          res.destroy(); // nothing more can be said on this connection
+        }
       }
     });
   }
 
+  /**
+   * Whether a Host header names the loopback address this server is bound to (127.0.0.2, say), so the
+   * URL `start()` returns is one the server answers. Only for a loopback bind.
+   */
+  private boundHost(header: string | undefined): boolean {
+    if (header === undefined || !isLoopbackBind(this.host) || /^localhost$/i.test(this.host)) return false;
+    const bound = this.host.includes(":") ? `[${this.host.replace(/^\[|\]$/g, "")}]` : this.host;
+    const port = (this.server.address() as AddressInfo | null)?.port;
+    return header.toLowerCase() === bound.toLowerCase() || header.toLowerCase() === `${bound}:${port}`.toLowerCase();
+  }
+
   async start(): Promise<{ url: string; port: number }> {
-    await new Promise<void>((resolve) => {
-      this.server.listen(this.port, this.host, () => resolve());
+    await new Promise<void>((resolve, reject) => {
+      // A listen error (port in use, an address the machine does not have) rejects instead of being
+      // thrown as an unhandled 'error' event.
+      const onError = (error: Error) => reject(error);
+      this.server.once("error", onError);
+      this.server.listen(this.port, this.host, () => {
+        this.server.off("error", onError);
+        resolve();
+      });
     });
     const addr = this.server.address() as AddressInfo;
-    return { url: `http://${this.host}:${addr.port}`, port: addr.port };
+    const host = this.host.includes(":") ? `[${this.host}]` : this.host; // an IPv6 address is bracketed in a URL
+    return { url: `http://${host}:${addr.port}`, port: addr.port };
   }
 
   async stop(): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
+    const closed = new Promise<void>((resolve, reject) => {
       this.server.close((err) => (err ? reject(err) : resolve()));
     });
+    this.server.closeAllConnections(); // open SSE streams would otherwise keep the server alive
+    await closed;
   }
 }

@@ -29,6 +29,11 @@ export interface CoopToolContract<TArgs = Record<string, unknown>> {
   requiresLineageCheck?: boolean;
   /** Who may call the tool; default from `allowedCallers()` (only plain reads are callable by tools). */
   callers?: readonly ToolCaller[];
+  /**
+   * Arguments (besides `path` / `file_path`) that name a file or directory the tool opens, relative to
+   * the working directory or absolute. A grant binds each one's full real path, and the person is shown it.
+   */
+  pathArgs?: readonly string[];
 }
 
 /** `model`: the model's own tool calls. `tools`: nested calls a running tool makes (e.g. code mode). */

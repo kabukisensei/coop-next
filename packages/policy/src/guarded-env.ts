@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ResolvedScope } from "@coop/config";
+import type { ResolvedScope, VerifiedRoot } from "@coop/config";
 import type { ExecutionEnv } from "./types.ts";
 
 export class GuardedEnvError extends Error {
@@ -26,6 +26,84 @@ export function isPathInside(root: string, target: string, p: path.PlatformPath 
   return rel === "" || (!p.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${p.sep}`));
 }
 
+function pathComponents(s: string, p: path.PlatformPath = path): string[] {
+  return p.resolve(s).split(p.sep).filter(Boolean);
+}
+
+/**
+ * Where `target` sits relative to `root`, by name alone: `"exact"` (inside, the root's components spelled
+ * the same), `"case-only"` (inside only if case is ignored: the caller must establish that it is the same
+ * directory), or `"outside"`. `p` is injectable so win32 paths are testable on any OS.
+ */
+export function rootContainment(root: string, target: string, p: path.PlatformPath = path): "exact" | "case-only" | "outside" {
+  const r = pathComponents(root, p);
+  const t = pathComponents(target, p);
+  if (t.length < r.length) return "outside";
+  if (r.every((c, i) => c === t[i])) return "exact";
+  if (r.every((c, i) => c.toLowerCase() === t[i]!.toLowerCase())) return "case-only";
+  return "outside";
+}
+
+/**
+ * The roots that decide containment: every root that is not (lexically) inside another root. A root
+ * inside another one (a declared repository subdirectory below the repository that holds .coop/) can
+ * add nothing while it is a plain directory, and once it is replaced by a link, resolving it on its
+ * own would admit the link's outside target. So it stays metadata; the enclosing root decides.
+ */
+export function containmentRoots(roots: readonly string[], p: path.PlatformPath = path): string[] {
+  // Shortest first, and a root is kept only if no kept root holds it: two spellings of one directory
+  // (C:\Repo, C:\repo) keep the first, where comparing each with every other would drop both.
+  const resolved = roots.map((r) => p.resolve(r)).sort((a, b) => a.length - b.length);
+  const kept: string[] = [];
+  for (const r of resolved) if (!kept.some((k) => isPathInside(k, r, p))) kept.push(r);
+  return kept;
+}
+
+/**
+ * Throws GuardedEnvError unless the verified root still is what it was verified as: its path resolves
+ * to itself (no link put in its place or above it) and names the same directory (device and inode, when
+ * the file system reports them). Moving the checkout, or replacing it by a junction or another
+ * directory, stops every write instead of following it.
+ */
+export async function assertRootUnchanged(root: VerifiedRoot): Promise<void> {
+  let real: string;
+  let stat: { dev: bigint; ino: bigint };
+  try {
+    real = await fs.realpath(root.path);
+    stat = await fs.stat(root.path, { bigint: true });
+  } catch (error) {
+    throw new GuardedEnvError(`The repository root can no longer be resolved (${errorCode(error) ?? String(error)}); refusing the write.`);
+  }
+  const sameIdentity = root.ino === undefined || (String(stat.dev) === root.dev && String(stat.ino) === root.ino);
+  // A case-only rename of the same directory (same identity, new canonical spelling) is still the root.
+  const renamedCase = root.ino !== undefined && real.toLowerCase() === root.path.toLowerCase();
+  if ((real !== root.path && !renamedCase) || !sameIdentity) {
+    throw new GuardedEnvError("The repository root changed since the session opened (moved, or replaced by a link or another directory); refusing the write.");
+  }
+}
+
+/**
+ * Whether the real path `real` is inside the write authority: the verified root when the scope has one
+ * (checked unchanged first), else the enclosing roots of `roots`, each resolved now.
+ */
+export async function insideWriteRoots(real: string, roots: readonly string[], authority: VerifiedRoot | undefined): Promise<boolean> {
+  if (authority) {
+    await assertRootUnchanged(authority);
+    const by = rootContainment(authority.path, real);
+    if (by !== "case-only") return by === "exact";
+    // Inside only when case is ignored. Names need not ignore case everywhere (a case-sensitive Windows
+    // directory can hold Repo and repo side by side), so the directory at the root's depth must be the
+    // verified root itself, by identity. No identity, or no such directory: refused.
+    let at = real;
+    while (pathComponents(at).length > pathComponents(authority.path).length) at = path.dirname(at);
+    if (authority.ino === undefined) return false;
+    const stat = await fs.stat(at, { bigint: true }).catch(() => undefined);
+    return stat !== undefined && String(stat.dev) === authority.dev && String(stat.ino) === authority.ino;
+  }
+  const realRoots = await Promise.all(containmentRoots(roots).map((r) => realPathOfNearestAncestor(r)));
+  return realRoots.some((root) => isPathInside(root, real));
+}
+
 /**
  * Where a backup of `resolved` goes below `<backups>/<stamp>/`: its path relative to the first
  * allowed root that contains it. Never absolute and never `..`-relative (on Windows `relative()`
@@ -45,6 +123,22 @@ export function backupRelativePath(
   const { root: fsRoot } = p.parse(resolved);
   const head = fsRoot.replace(/[:\\/]+/g, "_").replace(/^_+|_+$/g, "") || "root";
   return p.join(head, resolved.slice(fsRoot.length));
+}
+
+/**
+ * Whether file names ignore case in existing directory `dir` (a real path): the same path with every
+ * letter's case swapped reaches the same directory (same device and inode). A path with no letters,
+ * or a file system that reports no identity, counts as case-sensitive, so nothing is folded then.
+ */
+export async function namesIgnoreCase(dir: string): Promise<boolean> {
+  const swapped = [...dir].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
+  if (swapped === dir) return false;
+  try {
+    const [a, b] = await Promise.all([fs.stat(dir, { bigint: true }), fs.stat(swapped, { bigint: true })]);
+    return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false; // the other spelling does not exist: case matters here
+  }
 }
 
 const MAX_SYMLINK_HOPS = 40;
@@ -73,7 +167,23 @@ function unresolvable(p: string, error: unknown): GuardedEnvError {
  * ENOENT/ENOTDIR (EACCES, ELOOP, …) throws GuardedEnvError instead of guessing.
  */
 export async function realPathOfNearestAncestor(p: string): Promise<string> {
-  const abs = path.resolve(p);
+  return walkRealPath(path.resolve(p), p);
+}
+
+/**
+ * The path a process opening `p` from `cwd` really reaches, by the OS's own rule for `..`. POSIX
+ * applies `..` to the directory a link led to (`dirlink/../x` is next to dirlink's target, not to
+ * dirlink), so `p` is not normalised by its text first: `realpath` and the walk of
+ * `realPathOfNearestAncestor` resolve each `..` after the links before it. Windows removes `..` from
+ * the name before opening it, so there it is `realPathOfNearestAncestor(path.resolve(cwd, p))`.
+ */
+export async function realPathAsOpened(p: string, cwd: string): Promise<string> {
+  if (process.platform === "win32") return realPathOfNearestAncestor(path.resolve(cwd, p));
+  return walkRealPath(path.isAbsolute(p) ? p : `${path.resolve(cwd)}/${p}`, p);
+}
+
+/** `realPathOfNearestAncestor` on an absolute path taken as spelled (`..` and `.` still in it). */
+async function walkRealPath(abs: string, p: string): Promise<string> {
   try {
     return await fs.realpath(abs);
   } catch (error) {
@@ -163,15 +273,18 @@ export class GuardedEnv implements ExecutionEnv {
   }
 
   /**
-   * Throws GuardedEnvError unless `filePath` is inside an allowed root, judged on real paths: the
-   * nearest existing ancestor (of the target and of each root) goes through `realpath`, so a
-   * symlink inside the repository cannot point a write outside it.
+   * Throws GuardedEnvError unless `filePath` is inside the write authority, judged on real paths: the
+   * target's nearest existing ancestor goes through `realpath`, so a symlink inside the repository
+   * cannot point a write outside it. With `scope.writeAuthority`, the target is compared with that
+   * verified root, which must still be the same directory; without one, with the enclosing roots of
+   * `allowedWriteRoots`, resolved now.
    */
   async assertWithinAllowedRoots(filePath: string): Promise<string> {
     const resolved = path.resolve(filePath);
     const real = await realPathOfNearestAncestor(resolved);
-    const roots = await Promise.all(this.scope.allowedWriteRoots.map((r) => realPathOfNearestAncestor(path.resolve(r))));
-    const allowed = roots.some((root) => isPathInside(root, real));
+    // One authority: the root verified when the scope was resolved (else only the enclosing roots, so a
+    // declared subdirectory turned into a link never becomes a root of its own).
+    const allowed = await insideWriteRoots(real, this.scope.allowedWriteRoots, this.scope.writeAuthority);
     if (!allowed) {
       throw new GuardedEnvError(
         `Write blocked outside declared repository boundaries: ${resolved}`,

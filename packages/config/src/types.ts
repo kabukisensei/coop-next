@@ -28,6 +28,12 @@ export interface GuardrailConfig {
   requireLineageBeforePlan: boolean;
   /** Explicit production workspace/database identifiers. */
   productionTargets: string[];
+  /**
+   * Environment keys and workspaces the pack explicitly marks `tier: nonprod`. Used only to spot a
+   * call naming one of these together with a production target (refused as ambiguous); never as
+   * evidence that some other, undeclared destination is non-production.
+   */
+  nonproductionTargets?: string[];
 }
 
 export interface ProjectConfig {
@@ -63,11 +69,28 @@ export interface ThreePlacesPaths {
   proposedLearningsPath: string;
 }
 
+/**
+ * A repository root verified once: its real path, and the directory's identity (device and inode as
+ * decimal strings) when the file system reports one. Writes compare against this, not a fresh lookup.
+ */
+export interface VerifiedRoot {
+  path: string;
+  dev?: string;
+  ino?: string;
+}
+
 export interface ResolvedScope {
   clientId: string;
   paths: ThreePlacesPaths;
   repositories: RepoEntry[];
+  /** The repository root, then every declared repository path: metadata; only the first one is a write root. */
   allowedWriteRoots: string[];
+  /**
+   * The one directory writes must stay inside, verified when the scope was resolved (`resolveScope`
+   * with `verifiedRoot`). Every write checks that this path still reaches the same directory. Unset:
+   * the write guard resolves `allowedWriteRoots` on each write (hosts that verify no root).
+   */
+  writeAuthority?: VerifiedRoot;
   guardrails: GuardrailConfig;
   userProfile: UserProfile | null;
   fabricTenantId?: string;

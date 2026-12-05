@@ -6,6 +6,9 @@ import { optCliArg, oneOf } from "./validate.ts";
 export const SQLSC_READ_SUBCOMMANDS = ["status", "diff"] as const;
 export const SQLSC_MUTATE_SUBCOMMANDS = ["checkout", "checkin", "commit", "data-add", "deploy"] as const;
 
+/** Words that name a non-production environment (the same words the fabric-cicd classifier reads). */
+const EXPLICIT_NON_PROD = /\b(?:dev|test|qa|uat|sandbox|nonprod|non-prod)\b/i;
+
 export interface SqlscReadArgs {
   subcommand: (typeof SQLSC_READ_SUBCOMMANDS)[number];
   target?: string;
@@ -45,8 +48,27 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
       requiresLineageCheck: true,
       classifyArgs(args, scope) {
         if (args.subcommand === "deploy") {
-          const envText = args.environment ?? args.target ?? "";
-          const prodMatch = matchesProductionTarget(envText, scope);
+          // The executor passes both `target` and `--env`, so both name where the deploy goes: each
+          // is classified, and production in either one decides.
+          const fields = [args.environment, args.target].filter((v): v is string => typeof v === "string" && v !== "");
+          const matches = fields.map((text) => matchesProductionTarget(text, scope));
+          const prodMatch = matches.find((m) => m !== undefined);
+          // One field names production and the other names a non-production environment: the
+          // destination is ambiguous, so the call is refused outright rather than offered for approval.
+          // Non-production by its wording, or by the pack's explicit `tier: nonprod` designation.
+          const declaredNonProd = (text: string) =>
+            (scope.guardrails.nonproductionTargets ?? []).some((t) => t !== "" && text.toLowerCase().includes(t.toLowerCase()));
+          const nonProdField = fields.find(
+            (text, i) => matches[i] === undefined && (EXPLICIT_NON_PROD.test(text) || declaredNonProd(text)),
+          );
+          if (prodMatch && nonProdField !== undefined) {
+            return {
+              action: "deny",
+              effectiveCapability: "prod_mutation",
+              environment: "production",
+              reason: `sqlsc deploy names a production destination (${prodMatch}) and a non-production one in its environment and target; name one destination.`,
+            };
+          }
           if (prodMatch) {
             return {
               effectiveCapability: "prod_mutation",

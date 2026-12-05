@@ -87,6 +87,7 @@ export function createTabularEditorMutateTool(
       capability: "write_local",
       replay: "unsafe",
       requiresLineageCheck: true,
+      pathArgs: ["modelPath", "scriptPath"],
       classifyArgs(args, scope) {
         if (args.mode === "deploy") {
           const targetDesc = `${args.targetServer ?? ""} ${args.targetDatabase ?? ""}`.trim();

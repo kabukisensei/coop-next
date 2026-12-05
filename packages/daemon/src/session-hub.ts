@@ -1,8 +1,35 @@
 import crypto from "node:crypto";
-import type { CoopSessionRuntime } from "@coop/runtime";
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  ConfigSecurityError,
+  defaultClientBaseDir,
+  loadProjectConfig,
+  ProjectConfigError,
+  resolveScope,
+  verifyRepositoryRoot,
+  type ResolvedScope,
+  type VerifiedRoot,
+} from "@coop/config";
+import { namesIgnoreCase, type ExecutionEnv } from "@coop/policy";
+import {
+  CoopConversationBusyError,
+  CoopSessionRuntime,
+  createConfiguredModels,
+  type CoopCredentialStore,
+  type CoopFollower,
+  type CoopPolicyBlock,
+  type CoopRuntimeOptions,
+  type CoopRunOutcome,
+  type CoopHarness,
+  type CoopTurnEvent,
+  type OpenCoopHarnessOptions,
+} from "@coop/runtime";
 import type { UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 import type {
   ApprovalDecisionBody,
+  CreateSessionRequest,
+  CreateSessionResponse,
   PendingApproval,
   QuestionAnswerBody,
   SessionSnapshot,
@@ -11,20 +38,199 @@ import type {
   TranscriptMessage,
 } from "./protocol.ts";
 
+/** An error with the HTTP status the server answers it with. */
+export class DaemonHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "DaemonHttpError";
+    this.status = status;
+  }
+}
+
+/** The models a session's harness runs with. */
+export interface SessionModelChoice {
+  models: OpenCoopHarnessOptions["models"];
+  model?: { provider: string; modelId: string };
+  /** After a model error: the message to show when the cause may be a missing sign-in, else undefined. */
+  signInProblem?: () => Promise<string | undefined>;
+}
+
+/** Picks the models for a new or resumed session. Default: the configured provider (`createConfiguredModels`). */
+export type SessionModelFactory = (session: {
+  sessionId: string;
+  scope: ResolvedScope;
+}) => SessionModelChoice | Promise<SessionModelChoice>;
+
+export interface SessionHubOptions {
+  modelFactory?: SessionModelFactory;
+  /**
+   * The host's credential store the default model factory signs requests from (pi-ai's
+   * `CredentialStore`). Default: none stored, so a turn ends `model_error` with a sign-in message.
+   */
+  credentials?: CoopCredentialStore;
+  /** Where client directories (and their session storage) live. Default `~/.coop/clients`. */
+  clientBaseDir?: string;
+  machineDir?: string;
+  /**
+   * For tests: runs just before a turn's input or an approval note is submitted to the harness, inside
+   * the session's lock. A test can hold it to fire a racing request; a throw fails the submission.
+   */
+  beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
+  /**
+   * For tests: runs just before submitTurn or an approval decision waits for the transcript flush,
+   * after the session's lock was released. A test can hold it to show the lock is free meanwhile.
+   */
+  beforeFlush?: (sessionId: string) => Promise<void> | void;
+  /**
+   * For tests: called each time one of a turn's runs has settled, after the turn ended if it could. A
+   * throw, or a returned promise that rejects, is ignored.
+   */
+  afterRunSettled?: (sessionId: string) => void | Promise<void>;
+  /**
+   * Probes the policy kernel calls while it judges a call (git staged files, Power BI Desktop status).
+   * Default none: a git commit is then refused fail-closed, as before.
+   */
+  probes?: CoopRuntimeOptions["probes"];
+  /**
+   * The platform whose path and file-name rules apply. Default `process.platform`. On win32 and
+   * darwin, session ids that differ only in case are one session (one SQLite file on a
+   * case-insensitive file system); on win32 repoRoot must be a drive path. repoRoot itself compares by
+   * its real path, ignoring case only where that directory's file system does.
+   */
+  platform?: NodeJS.Platform;
+}
+
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/** Windows device names: a file named like one (any extension) opens the device, not a file. */
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+
+const CLOSING_MESSAGE = "The daemon is shutting down; open the session again once it is back.";
+
+const PROD_PERMIT_MESSAGE =
+  "A production permit is never given through the daemon. It is a person's separate go-ahead, given outside this session; nothing was run.";
+
+const BUSY_MESSAGE =
+  "Session is busy: a turn is running or waiting for an approval. Wait for it to end, or abort it, then submit again.";
+
+/** The daemon's turn: from an accepted submitTurn until its runs settled and no approval waits. */
+interface ActiveTurn {
+  /** Runs of this turn not settled yet (the input, then approval notes). */
+  inflight: number;
+  aborted: boolean;
+  settling: Set<Promise<void>>;
+  last?: CoopRunOutcome | undefined;
+  /** One line for the person, sent with turn_ended (a model error with no stored sign-in, say). */
+  message?: string | undefined;
+  /** Withdraw handles of this turn's approval notes not settled yet (a note may still be queued). */
+  notes: Set<() => Promise<boolean>>;
+}
+
+function newTurn(): ActiveTurn {
+  return { inflight: 0, aborted: false, settling: new Set(), notes: new Set() };
+}
+
+function abortedAnswer(questionId: string): UserDecisionResponse {
+  return { questionId, freeText: "[coop] The person aborted the turn; no answer was given.", answeredAt: new Date().toISOString() };
+}
+
+/** Daemon sessions run tools only through the durable harness; the in-process tool path is closed. */
+const NO_IN_PROCESS_ENV: ExecutionEnv = {
+  readFile: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
+  writeFile: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
+  exec: () => Promise.reject(new Error("Daemon sessions run tools through the durable harness only.")),
+};
+
+/** A session's repository: its verified physical directory, and how sessions compare it. */
+interface PhysicalRoot {
+  path: string;
+  /** `path`, case-folded where its file system ignores case. */
+  key: string;
+  foldsCase: boolean;
+  verified: VerifiedRoot;
+}
+
+function repoConflict(sessionId: string): DaemonHttpError {
+  return new DaemonHttpError(409, `Session ${sessionId} belongs to another repository.`);
+}
+
+/** The canonical repository a stored session was created for, or undefined when no binding was stored. */
+async function readRepoBinding(file: string): Promise<string | undefined> {
+  const text = await fs.readFile(file, "utf8").catch(() => undefined);
+  if (text === undefined) return undefined;
+  try {
+    const value = (JSON.parse(text) as { repoKey?: unknown }).repoKey;
+    return typeof value === "string" && value !== "" ? value : undefined;
+  } catch {
+    return undefined; // unreadable: the stored root working directory decides instead
+  }
+}
+
+/**
+ * How a stored binding names this repository: `"current"` (this build's key), `"round6"` (the key an
+ * earlier build wrote: the real path, lower-cased on Windows only, so on macOS a mixed-case spelling),
+ * or undefined (another repository: 409). A `"round6"` match is only a candidate: the caller checks the
+ * stored working directory before it rewrites the binding in the current format.
+ */
+export function repoBindingFormat(
+  bound: string,
+  root: { path: string; key: string; foldsCase: boolean },
+  platform: NodeJS.Platform,
+): "current" | "round6" | undefined {
+  if (bound === root.key) return "current";
+  // Where names ignore case, any case spelling of the real path is this directory.
+  if (root.foldsCase && bound.toLowerCase() === root.key) return "round6";
+  if (platform === "win32" && bound === root.path.toLowerCase()) return "round6";
+  return undefined;
+}
+
+/** Stores the session's canonical repository next to its SQLite file (write, then rename: never half written). */
+async function writeRepoBinding(file: string, repoKey: string): Promise<void> {
+  const tmp = `${file}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify({ repoKey }), "utf8");
+  try {
+    await fs.rename(tmp, file);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 interface ManagedSession {
   runtime: CoopSessionRuntime;
+  /** Set for sessions the daemon opened on a durable harness (`openSession`). */
+  coop?: CoopHarness | undefined;
+  follower?: CoopFollower | undefined;
+  repoRoot?: string;
+  /** `repoRoot` as sessions compare it (real path; case-folded where its file system ignores case). */
+  repoKey?: string;
+  turn?: ActiveTurn | undefined;
+  /** From the session's model choice: why a model error may be a missing sign-in. */
+  signInProblem?: (() => Promise<string | undefined>) | undefined;
   seq: number;
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
   pendingApprovals: Map<string, PendingApproval>;
+  /** Where the grant for a harness approval applies (conversation and cwd of the blocked call, and the real files shown). */
+  approvalScopes: Map<string, { conversationId: number; cwd: string; aliases: string[]; realPaths: Record<string, string> }>;
   pendingQuestions: Map<
     string,
     {
       req: UserDecisionRequest;
       resolve: (res: UserDecisionResponse) => void;
+      reject: (error: Error) => void;
     }
   >;
   subscribers: Set<(frame: StreamFrame) => void>;
+  /**
+   * Tail of the session's lock: submitTurn, approval decisions, abortTurn and answerQuestion run one
+   * at a time, so an abort never lands between "a run is launched" and "the turn owns that run".
+   */
+  lock: Promise<void>;
+  /** Set by close() before it awaits anything: a step still queued on the lock is refused (503). */
+  closing: boolean;
 }
 
 /**
@@ -33,60 +239,365 @@ interface ManagedSession {
  * hello -> snapshot -> delta frames to TUI, Desktop, and CI clients.
  */
 export class SessionHub {
+  /** Open sessions by `sessionKey()`. */
   private readonly sessions = new Map<string, ManagedSession>();
+  /** Opens in flight by `sessionKey()`, with the canonical repository they open. */
+  private readonly opening = new Map<string, { repoKey: string; promise: Promise<CreateSessionResponse> }>();
+  private closed = false;
+  private readonly modelFactory: SessionModelFactory;
+  private readonly clientBaseDir: string;
+  private readonly machineDir: string | undefined;
+  private readonly beforeSubmit: SessionHubOptions["beforeSubmit"];
+  private readonly beforeFlush: SessionHubOptions["beforeFlush"];
+  private readonly afterRunSettled: SessionHubOptions["afterRunSettled"];
+  private readonly probes: SessionHubOptions["probes"];
+  private readonly platform: NodeJS.Platform;
 
-  attachRuntime(runtime: CoopSessionRuntime): SessionSnapshot {
-    const managed: ManagedSession = {
+  constructor(options: SessionHubOptions = {}) {
+    this.platform = options.platform ?? process.platform;
+    const credentials = options.credentials;
+    this.modelFactory = options.modelFactory ?? (() => createConfiguredModels({}, credentials ? { credentials } : {}));
+    this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
+    this.machineDir = options.machineDir;
+    this.beforeSubmit = options.beforeSubmit;
+    this.beforeFlush = options.beforeFlush;
+    this.afterRunSettled = options.afterRunSettled;
+    this.probes = options.probes;
+  }
+
+  /** The map key (and SQLite file name) of a session id: case-folded where file names ignore case. */
+  private sessionKey(sessionId: string): string {
+    return this.platform === "win32" || this.platform === "darwin" ? sessionId.toLowerCase() : sessionId;
+  }
+
+  /**
+   * The one physical directory a session works in: `repoRoot`'s real path, used for the pack, the
+   * scope and the harness cwd alike. A path that cannot be resolved, or is no directory, is refused
+   * (422): never a fallback to the spelling given. `key` is how sessions compare it: the real path,
+   * case-folded only where that directory's file system ignores case.
+   */
+  private async physicalRoot(repoRoot: string): Promise<PhysicalRoot> {
+    let verified: VerifiedRoot;
+    try {
+      verified = await verifyRepositoryRoot(repoRoot);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+      // Nothing there (or a link to nothing): no pack either, as the loader would say.
+      if (code === "ENOENT") throw new DaemonHttpError(422, "No client pack: .coop/project.yml does not exist.");
+      throw new DaemonHttpError(422, `repoRoot cannot be resolved to an existing directory (${code}).`);
+    }
+    const real = verified.path;
+    const foldsCase = await namesIgnoreCase(real);
+    return { path: real, key: foldsCase ? real.toLowerCase() : real, foldsCase, verified };
+  }
+
+  /**
+   * Runs `step` after every earlier locked step of this session has finished. A step whose turn comes
+   * once the daemon is shutting down is refused (503) instead of acting on storage being closed.
+   */
+  private locked<T>(s: ManagedSession, step: () => Promise<T> | T): Promise<T> {
+    const run = s.lock.then(() => {
+      if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+      return step();
+    });
+    s.lock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * Opens a session on a durable harness: resolves the client pack under `repoRoot`, opens the
+   * session's SQLite storage (resuming it when it exists) and attaches it. An attached session is
+   * returned as it is.
+   */
+  async openSession(req: CreateSessionRequest): Promise<CreateSessionResponse> {
+    const win32 = this.platform === "win32";
+    if (!req || typeof req.repoRoot !== "string" || !(win32 ? path.win32 : path.posix).isAbsolute(req.repoRoot)) {
+      throw new DaemonHttpError(400, "repoRoot must be an absolute path.");
+    }
+    // On Windows only a drive path: no UNC share (an SMB connection), device path, or drive-relative "\\repo".
+    if (win32 && !/^[A-Za-z]:[\\/]/.test(req.repoRoot)) {
+      throw new DaemonHttpError(400, "repoRoot must be a local drive path such as C:\\work\\repo.");
+    }
+    if (
+      req.sessionId !== undefined &&
+      (typeof req.sessionId !== "string" || !SESSION_ID.test(req.sessionId) || WINDOWS_DEVICE_NAME.test(req.sessionId))
+    ) {
+      throw new DaemonHttpError(400, "sessionId must be 1-64 letters, digits, '_' or '-', and not a device name such as CON.");
+    }
+    if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+    const sessionId = req.sessionId ?? `s_${crypto.randomUUID()}`;
+    const key = this.sessionKey(sessionId);
+    const root = await this.physicalRoot(path.resolve(req.repoRoot));
+    const repoKey = root.key;
+    // close() may have begun during that await; it only waits for opens already in `opening`.
+    if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+    const conflict = () => new DaemonHttpError(409, `Session ${sessionId} is open for another repository.`);
+    const attached = this.sessions.get(key);
+    if (attached) {
+      if (attached.repoKey !== repoKey) throw conflict();
+      return { sessionId: attached.runtime.sessionId, resumed: true, snapshot: this.buildSnapshot(attached) };
+    }
+    const inFlight = this.opening.get(key);
+    if (inFlight) {
+      if (inFlight.repoKey !== repoKey) throw conflict();
+      return inFlight.promise;
+    }
+    const promise = this.openHarnessSession(sessionId, key, root).finally(() => this.opening.delete(key));
+    this.opening.set(key, { repoKey, promise });
+    return promise;
+  }
+
+  private async openHarnessSession(
+    sessionId: string,
+    key: string,
+    root: PhysicalRoot,
+  ): Promise<CreateSessionResponse> {
+    // One verified physical directory for the pack, the scope and the harness cwd: a link spelling
+    // given in the request is never stored, so moving that link later changes nothing here.
+    const repoRoot = root.path;
+    const repoKey = root.key;
+    const samePlace = (stored: string) => {
+      const p = path.resolve(stored);
+      return root.foldsCase ? p.toLowerCase() === repoKey : p === repoRoot;
+    };
+    let scope: ResolvedScope;
+    try {
+      scope = resolveScope({
+        repoRoot,
+        // The write authority: writes stay inside this directory, and stop if it is moved or replaced.
+        verifiedRoot: root.verified,
+        project: await loadProjectConfig(repoRoot),
+        clientBaseDir: this.clientBaseDir,
+        ...(this.machineDir ? { machineDir: this.machineDir } : {}),
+      });
+    } catch (error) {
+      if (error instanceof ProjectConfigError || error instanceof ConfigSecurityError) {
+        throw new DaemonHttpError(422, error.message);
+      }
+      throw error;
+    }
+    // One SQLite file per session under the client directory: a session is its root conversation.
+    const sqlitePath = path.join(scope.paths.clientDir, "sessions", `${key}.sqlite`);
+    const bindingPath = path.join(scope.paths.clientDir, "sessions", `${key}.repo.json`);
+    const resumed = await fs.stat(sqlitePath).then(
+      () => true,
+      () => false,
+    );
+    await fs.mkdir(path.dirname(sqlitePath), { recursive: true });
+    // A stored session belongs to the repository that created it. Two checkouts of one client share
+    // the client directory, so the same (client_id, sessionId) from another repository is refused
+    // before anything of the stored session is read or run.
+    const bound = resumed ? await readRepoBinding(bindingPath) : undefined;
+    const boundFormat = bound === undefined ? undefined : repoBindingFormat(bound, root, this.platform);
+    if (bound !== undefined && boundFormat === undefined) throw repoConflict(sessionId);
+    if (!resumed) await writeRepoBinding(bindingPath, repoKey);
+    const { models, model, signInProblem } = await this.modelFactory({ sessionId, scope });
+
+    const runtime = new CoopSessionRuntime({
+      sessionId,
+      scope,
+      rawEnv: NO_IN_PROCESS_ENV,
+      cwd: repoRoot,
+      modelCandidates: [],
+      requestUserDecision: this.createQuestionHandler(sessionId),
+      ...(this.probes ? { probes: this.probes } : {}),
+    });
+    const coop = await runtime.openDurableHarness({
+      models,
+      ...(model ? { model } : {}),
+      sqlitePath,
+      // Only approval notes are ever queued (turn inputs are refused while busy). If the run they wait
+      // behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.
+      afterFailedRun: "withdraw",
+      onPolicyBlock: (block) => this.onPolicyBlock(sessionId, block),
+    });
+    const managed = this.newManagedSession(runtime);
+    try {
+      if (resumed) {
+        // The harness keeps the working directory the root conversation was created with, and runs
+        // tools there. It must be this physical directory, spelled as it is now, whether or not a
+        // binding file exists: a link spelling stored by an older daemon may lead elsewhere today
+        // (ambiguous), so it is refused rather than resolved again. Checked before anything is read.
+        // No root conversation yet: nothing was stored, so there is nothing to protect.
+        const storedCwd = await coop.rootCwd();
+        if (storedCwd !== undefined && !samePlace(storedCwd)) throw repoConflict(sessionId);
+        // Verified: write the binding (none yet), or migrate an earlier build's key to this format.
+        if (boundFormat !== "current") await writeRepoBinding(bindingPath, repoKey);
+      }
+      managed.coop = coop;
+      managed.signInProblem = signInProblem;
+      managed.repoRoot = repoRoot;
+      managed.repoKey = repoKey;
+      managed.follower = await coop.follow((event) => this.onTurnEvent(managed, event));
+      // The transcript and the requestIds already used come from the stored conversation, so a
+      // restarted daemon shows every earlier message and still treats a retried request as a duplicate.
+      for (const m of managed.follower.messages) {
+        managed.messages.push({ id: m.id, ts: m.ts, role: m.role, text: m.text });
+        if (m.requestId) managed.seenRequestIds.add(m.requestId);
+      }
+      // Work a previous daemon left unfinished is this session's turn: busy, abortable, and it ends
+      // with turn_ended like any other. Inspected only; nothing runs before the session is attached.
+      const unfinished = await coop.unfinished();
+      // The daemon began shutting down while this opened: close it here (its SQLite handle with it).
+      if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+      this.sessions.set(key, managed);
+      if (unfinished) {
+        const turn = newTurn();
+        managed.turn = turn;
+        // Adopted only now: its policy blocks and questions find the session and its turn.
+        this.trackRun(managed, turn, unfinished.adopt());
+      }
+      coop.resume(); // continue work a previous daemon left unfinished
+      return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };
+    } catch (error) {
+      // Registered already (a throw after sessions.set): a closed harness must not stay reachable.
+      if (this.sessions.get(key) === managed) this.sessions.delete(key);
+      await managed.follower?.stop().catch(() => undefined);
+      await coop.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Stops every session's harness (the daemon is shutting down). */
+  async close(): Promise<void> {
+    this.closed = true;
+    // Before the first await: requests already queued on a session's lock find it closing.
+    for (const s of this.sessions.values()) s.closing = true;
+    // Opens still in flight finish first; each sees `closed` and closes its own harness.
+    await Promise.allSettled([...this.opening.values()].map((o) => o.promise));
+    const sessions = [...this.sessions.values()];
+    this.sessions.clear();
+    for (const s of sessions) {
+      if (s.turn) s.turn.aborted = true; // a submission still landing must not leave a run behind
+      // An open question holds its tool call, and the harness waits for running tools on close: fail
+      // the call so the close can finish instead of waiting for a person forever. ask_user is
+      // replay-unsafe, so the resumed run reports the call as interrupted.
+      for (const entry of s.pendingQuestions.values()) {
+        entry.reject(new Error("The daemon stopped before a person answered this question; ask again if it still matters."));
+      }
+      s.pendingQuestions.clear();
+      await s.follower?.stop().catch(() => undefined);
+      await s.coop?.close().catch(() => undefined);
+    }
+  }
+
+  /** Harness events become frames: completed messages, the streamed answer, tool status. */
+  private onTurnEvent(s: ManagedSession, event: CoopTurnEvent): void {
+    switch (event.kind) {
+      case "message": {
+        const message: TranscriptMessage = {
+          id: event.message.id,
+          ts: event.message.ts,
+          role: event.message.role,
+          text: event.message.text,
+        };
+        if (message.role === "assistant") {
+          this.emitDelta(s, { kind: "assistant_text", messageId: message.id, text: message.text, final: true });
+        }
+        s.messages.push(message);
+        this.emitDelta(s, { kind: "message_added", message });
+        return;
+      }
+      case "assistant_partial":
+        this.emitDelta(s, { kind: "assistant_text", messageId: event.messageId, text: event.text, final: false });
+        return;
+      case "tool_status":
+        this.emitDelta(s, {
+          kind: "tool_status",
+          callId: event.callId,
+          tool: event.tool,
+          status: event.status,
+          summary: event.summary,
+        });
+        return;
+    }
+  }
+
+  private newManagedSession(runtime: CoopSessionRuntime): ManagedSession {
+    return {
       runtime,
       seq: 0,
       messages: [],
       seenRequestIds: new Set(),
       pendingApprovals: new Map(),
+      approvalScopes: new Map(),
       pendingQuestions: new Map(),
       subscribers: new Set(),
+      lock: Promise.resolve(),
+      closing: false,
     };
-    this.sessions.set(runtime.sessionId, managed);
+  }
+
+  attachRuntime(runtime: CoopSessionRuntime): SessionSnapshot {
+    const managed = this.newManagedSession(runtime);
+    this.sessions.set(this.sessionKey(runtime.sessionId), managed);
     return this.buildSnapshot(managed);
   }
 
   getSnapshot(sessionId: string): SessionSnapshot | undefined {
-    const s = this.sessions.get(sessionId);
+    const s = this.sessions.get(this.sessionKey(sessionId));
     return s ? this.buildSnapshot(s) : undefined;
   }
 
   watch(sessionId: string, listener: (frame: StreamFrame) => void): () => void {
     const s = this.requireSession(sessionId);
     s.subscribers.add(listener);
-
-    listener({
-      type: "hello",
-      protocolVersion: 1,
-      sessionId,
-      serverTime: new Date().toISOString(),
-    });
-    listener({
-      type: "snapshot",
-      snapshot: this.buildSnapshot(s),
-    });
+    try {
+      listener({
+        type: "hello",
+        protocolVersion: 1,
+        sessionId,
+        serverTime: new Date().toISOString(),
+      });
+      listener({
+        type: "snapshot",
+        snapshot: this.buildSnapshot(s),
+      });
+    } catch (error) {
+      s.subscribers.delete(listener);
+      throw error;
+    }
 
     return () => {
       s.subscribers.delete(listener);
     };
   }
 
-  /** Idempotent turn submission: duplicate requestIds are ignored cleanly. */
-  submitTurn(
+  /**
+   * Idempotent turn submission: duplicate requestIds are ignored cleanly. On a harness session the
+   * user message is stored, then the model turn runs in the background; the call returns once the
+   * input is admitted. One turn at a time: a second turn while one runs (or waits for an approval)
+   * is refused with 409, not queued.
+   */
+  async submitTurn(
     sessionId: string,
     req: SubmitTurnRequest,
-  ): { accepted: boolean; duplicate: boolean; messageId?: string } {
+  ): Promise<{ accepted: boolean; duplicate: boolean; messageId?: string }> {
     const s = this.requireSession(sessionId);
+    if (!req || typeof req.requestId !== "string" || req.requestId === "" || typeof req.text !== "string") {
+      throw new DaemonHttpError(400, "requestId and text must be strings (requestId non-empty).");
+    }
+    const coop = s.coop;
+    if (coop) {
+      const result = await this.locked(s, () => this.submitHarnessTurn(s, coop, req));
+      // Outside the lock: an abort need not wait while the transcript catches up.
+      if (!result.duplicate) {
+        await this.beforeFlush?.(sessionId);
+        await s.follower?.flush(); // the stored user message is in the snapshot before we answer
+      }
+      return result;
+    }
     if (s.seenRequestIds.has(req.requestId)) {
       return { accepted: true, duplicate: true };
     }
+    const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
     s.seenRequestIds.add(req.requestId);
 
     const message: TranscriptMessage = {
-      id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+      id: messageId,
       ts: new Date().toISOString(),
       role: "user",
       text: req.text,
@@ -94,6 +605,111 @@ export class SessionHub {
     s.messages.push(message);
     this.emitDelta(s, { kind: "message_added", message });
     return { accepted: true, duplicate: false, messageId: message.id };
+  }
+
+  /** submitTurn on a harness session; runs under the session's lock. */
+  private async submitHarnessTurn(
+    s: ManagedSession,
+    coop: CoopHarness,
+    req: SubmitTurnRequest,
+  ): Promise<{ accepted: boolean; duplicate: boolean; messageId?: string }> {
+    if (s.seenRequestIds.has(req.requestId)) {
+      return { accepted: true, duplicate: true };
+    }
+    if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE);
+    const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+    s.seenRequestIds.add(req.requestId);
+    const turn = newTurn();
+    s.turn = turn;
+    let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
+    try {
+      await this.beforeSubmit?.(s.runtime.sessionId, "turn");
+      submitted = await coop.submit(req.text, {
+        requestId: req.requestId,
+        whenBusy: "reject",
+        display: { role: "user", messageId },
+      });
+    } catch (error) {
+      if (s.turn === turn) s.turn = undefined;
+      s.seenRequestIds.delete(req.requestId);
+      if (error instanceof CoopConversationBusyError) throw new DaemonHttpError(409, BUSY_MESSAGE);
+      throw error;
+    }
+    this.trackRun(s, turn, submitted.settled);
+    await this.abortIfAbandoned(s, coop, turn);
+    return { accepted: true, duplicate: false, messageId };
+  }
+
+  /**
+   * After a run was launched: if its turn was aborted or replaced meanwhile (the lock rules that out for
+   * requests; a daemon shutdown does not take it), nothing may run on: withdraw grants and abort.
+   */
+  private async abortIfAbandoned(s: ManagedSession, coop: CoopHarness, turn: ActiveTurn): Promise<void> {
+    if (!turn.aborted && s.turn === turn) return;
+    coop.approvals.clear();
+    await coop.abort().catch(() => undefined);
+  }
+
+  /**
+   * Counts a run of the turn until it settles; the turn ends when nothing runs and nothing waits.
+   * `note` marks an approval note's run: if it ends without an answer (withdrawn because the run it
+   * waited behind failed, say), `onUnanswered` runs, and its outcome does not hide that run's reason.
+   */
+  private trackRun(
+    s: ManagedSession,
+    turn: ActiveTurn,
+    settled: Promise<CoopRunOutcome>,
+    note?: { onUnanswered: () => void; withdraw: () => Promise<boolean> },
+  ): void {
+    if (note) turn.notes.add(note.withdraw);
+    turn.inflight += 1;
+    const done = settled
+      .catch((): CoopRunOutcome => ({ status: "unanswered", reason: "faulted" }))
+      .then(async (outcome) => {
+        if (note) turn.notes.delete(note.withdraw);
+        if (note && outcome.status !== "done") note.onUnanswered();
+        if (outcome.status !== "done") {
+          // A run that ended unanswered leaves no live run to place a note still queued behind it: a
+          // failed run withdraws its queued inputs, but a scheduler fault (or an orphaned task) does
+          // not. Withdraw such notes, so their grants are revoked and the turn can end.
+          await Promise.allSettled([...turn.notes].map((withdraw) => withdraw()));
+        }
+        if (outcome.reason === "model_error" && s.signInProblem && turn.message === undefined) {
+          // A host callback that throws before returning its promise is caught too: the turn must end.
+          const signInProblem = s.signInProblem;
+          turn.message = await Promise.resolve()
+            .then(() => signInProblem())
+            .catch(() => undefined);
+        }
+        await s.follower?.flush(); // every stored message is out before the turn ends
+        turn.inflight -= 1;
+        // A note withdrawn behind a failed run keeps that run's reason (model_error, say), not run_failed.
+        const keepEarlierFailure = note && outcome.status !== "done" && turn.last !== undefined && turn.last.status !== "done";
+        if (!keepEarlierFailure) turn.last = outcome;
+        this.maybeEndTurn(s, turn);
+        try {
+          // An async hook's rejection is observed here too, not left unhandled.
+          void Promise.resolve(this.afterRunSettled?.(s.runtime.sessionId)).catch(() => undefined);
+        } catch {
+          // A test hook that throws must not become an unhandled rejection of the turn's run.
+        }
+      });
+    turn.settling.add(done);
+    void done.finally(() => turn.settling.delete(done));
+  }
+
+  private maybeEndTurn(s: ManagedSession, turn: ActiveTurn): void {
+    if (s.turn !== turn || turn.inflight > 0 || s.pendingApprovals.size > 0) return;
+    s.turn = undefined;
+    // A grant the model did not use dies with its turn: a later turn can never consume it.
+    s.coop?.approvals.clear();
+    const reason = turn.aborted
+      ? "aborted"
+      : turn.last?.status === "done"
+        ? "answered"
+        : (turn.last?.reason ?? "failed");
+    const message = reason === "model_error" ? turn.message : undefined;
+    this.emitDelta(s, { kind: "turn_ended", reason, ...(message ? { message } : {}) });
   }
 
   /** Queues a PolicyKernel-paused tool call as a durable PendingApproval. */
@@ -131,16 +747,182 @@ export class SessionHub {
     return { executed: false };
   }
 
-  /** Resolves a pending approval (validating typedPermit for production mutations). */
+  /**
+   * Aborts the session's turn through pi-durable's abort: the running work stops, approvals and
+   * questions that waited for a person are withdrawn, and `turn_ended` (reason `aborted`) follows. Idempotent: with
+   * no turn running it changes nothing and reports `aborted: false`.
+   */
+  async abortTurn(sessionId: string): Promise<{ ok: true; aborted: boolean }> {
+    const s = this.requireSession(sessionId);
+    const coop = s.coop;
+    if (!coop) throw new DaemonHttpError(409, "This session has no durable harness; there is no turn to abort.");
+    return this.locked(s, () => this.abortHarnessTurn(s, coop));
+  }
+
+  private async abortHarnessTurn(s: ManagedSession, coop: CoopHarness): Promise<{ ok: true; aborted: boolean }> {
+    const turn = s.turn;
+    if (turn) turn.aborted = true;
+    coop.approvals.clear(); // an approved call not retried yet must not run after the abort
+    this.withdrawApprovals(s);
+    // An open ask_user question holds its tool call, and pi-durable's abort waits for running tools:
+    // close the question as unanswered first, or the abort would wait for a person forever.
+    for (const [questionId, entry] of [...s.pendingQuestions]) {
+      const response = abortedAnswer(questionId);
+      s.pendingQuestions.delete(questionId);
+      this.emitDelta(s, { kind: "question_resolved", response });
+      entry.resolve(response);
+    }
+    await coop.abort();
+    // Defence in depth: nothing that arrived while the work stopped may keep the session waiting.
+    this.withdrawApprovals(s);
+    if (!turn) return { ok: true, aborted: false };
+    await Promise.allSettled([...turn.settling]);
+    this.maybeEndTurn(s, turn);
+    return { ok: true, aborted: true };
+  }
+
+  /** Withdraws every pending approval (`approval_resolved approved:false`). */
+  private withdrawApprovals(s: ManagedSession): void {
+    for (const approvalId of [...s.pendingApprovals.keys()]) {
+      s.pendingApprovals.delete(approvalId);
+      s.approvalScopes.delete(approvalId);
+      this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
+    }
+  }
+
+  /** The policy hook held a model call for a person: show it as a pending approval. */
+  private onPolicyBlock(sessionId: string, block: CoopPolicyBlock): void {
+    const s = this.sessions.get(this.sessionKey(sessionId));
+    // A block that lands while its turn is being aborted asks no person: the call stays blocked.
+    if (!s || s.turn?.aborted) return;
+    const approval: PendingApproval = {
+      approvalId: `apr_${crypto.randomUUID().slice(0, 8)}`,
+      sessionId,
+      turnId: block.callId,
+      toolName: block.toolName,
+      args: block.args,
+      decision: block.decision,
+      createdAt: new Date().toISOString(),
+    };
+    s.turn ??= newTurn(); // a pending approval always has an owning turn: the session stays busy
+    s.pendingApprovals.set(approval.approvalId, approval);
+    // The grant binds to the real files the person is shown, per argument: a link (the file's own, or a
+    // directory above it inside the repository) changed before the retry asks again.
+    s.approvalScopes.set(approval.approvalId, {
+      conversationId: block.conversationId,
+      cwd: block.cwd,
+      aliases: block.aliases,
+      realPaths: block.realPaths,
+    });
+    this.emitDelta(s, { kind: "approval_requested", approval });
+  }
+
+  /**
+   * Harness sessions: approval is block-then-retry. Approving records a one-shot grant for the exact
+   * call in the ApprovalLedger and tells the model to retry that identical call; declining tells the
+   * model it was declined. A production permit is never satisfied here (403, nothing runs).
+   */
+  private resolveHarnessApproval(
+    s: ManagedSession,
+    coop: CoopHarness,
+    approvalId: string,
+    body: ApprovalDecisionBody,
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    return this.locked(s, () => this.decideHarnessApproval(s, coop, approvalId, body)).then(async (result) => {
+      if (result.ok) {
+        await this.beforeFlush?.(s.runtime.sessionId);
+        await s.follower?.flush(); // outside the lock, like submitTurn
+      }
+      return result;
+    });
+  }
+
+  private async decideHarnessApproval(
+    s: ManagedSession,
+    coop: CoopHarness,
+    approvalId: string,
+    body: ApprovalDecisionBody,
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    const pending = s.pendingApprovals.get(approvalId);
+    const scope = s.approvalScopes.get(approvalId);
+    if (!pending || !scope) return { ok: false, status: 404, error: `Unknown approvalId: ${approvalId}` };
+    if (body?.typedPermit !== undefined || (body?.approved === true && pending.decision.action === "require_prod_permit")) {
+      return { ok: false, status: 403, error: PROD_PERMIT_MESSAGE };
+    }
+    if (typeof body?.approved !== "boolean") {
+      return { ok: false, status: 400, error: "approved must be true or false." };
+    }
+    // Hold the turn open from here until the note's run is tracked: the blocking run may settle while
+    // the note is submitted, and with no approval pending it would end the turn (and drop the grant).
+    const turn = (s.turn ??= newTurn());
+    turn.inflight += 1;
+    s.pendingApprovals.delete(approvalId);
+    s.approvalScopes.delete(approvalId);
+    // The handle revokes this grant only: an identical call approved separately keeps its own grant.
+    const grant = body.approved ? coop.approvals.grant(pending.toolName, pending.args, scope) : undefined;
+    this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: body.approved });
+
+    // Fixed text only: the tool name and call id are echoed when they are plain identifiers; the
+    // model-chosen arguments are never repeated (the blocked call already holds them).
+    const tool = /^[A-Za-z0-9_.-]{1,64}$/.test(pending.toolName) ? pending.toolName : "tool";
+    const callId = /^[A-Za-z0-9_.:-]{1,64}$/.test(pending.turnId) ? ` (${pending.turnId})` : "";
+    const call = `"${tool}" call${callId}`;
+    const note = body.approved
+      ? {
+          model: `[coop] A person approved your blocked ${call}. Retry exactly the same call now, with the same arguments as the blocked call. A call with any other arguments is blocked again.`,
+          display: `Approved: ${pending.toolName}`,
+        }
+      : {
+          model: `[coop] A person declined your blocked ${call}. Do not retry it; continue without it, or ask the person how to proceed.`,
+          display: `Declined: ${pending.toolName}`,
+        };
+    let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
+    try {
+      await this.beforeSubmit?.(s.runtime.sessionId, "note");
+      submitted = await coop.submit(note.model, {
+        display: { role: "system", messageId: `note_${crypto.randomUUID().slice(0, 8)}`, text: note.display },
+      });
+    } catch (error) {
+      // The model never hears of the approval, so the grant must not outlive this failure.
+      grant?.revoke();
+      turn.inflight -= 1;
+      this.maybeEndTurn(s, turn);
+      throw error;
+    }
+    this.trackRun(s, turn, submitted.settled, {
+      // The model never got to retry: the grant must not outlive the note (another approval may keep the turn open).
+      onUnanswered: () => grant?.revoke(),
+      withdraw: submitted.withdraw,
+    });
+    turn.inflight -= 1; // the note's run now holds the turn
+    await this.abortIfAbandoned(s, coop, turn);
+    return { ok: true };
+  }
+
+  /**
+   * Resolves a pending approval. A production permit is never given here, for any kind of session:
+   * a `typedPermit`, or approving a `require_prod_permit` decision, is 403 before either kind of
+   * session sees the request. No permit is created and nothing runs.
+   */
   async resolveApproval(
     sessionId: string,
     approvalId: string,
     body: ApprovalDecisionBody,
-  ): Promise<{ ok: boolean; error?: string; result?: unknown }> {
+  ): Promise<{ ok: boolean; status?: number; error?: string; result?: unknown }> {
     const s = this.requireSession(sessionId);
+    if (
+      body?.typedPermit !== undefined ||
+      (body?.approved === true && s.pendingApprovals.get(approvalId)?.decision.action === "require_prod_permit")
+    ) {
+      return { ok: false, status: 403, error: PROD_PERMIT_MESSAGE };
+    }
+    if (s.coop) return this.resolveHarnessApproval(s, s.coop, approvalId, body);
     const pending = s.pendingApprovals.get(approvalId);
     if (!pending) {
-      return { ok: false, error: `Unknown approvalId: ${approvalId}` };
+      return { ok: false, status: 404, error: `Unknown approvalId: ${approvalId}` };
+    }
+    if (typeof body?.approved !== "boolean") {
+      return { ok: false, status: 400, error: "approved must be true or false." };
     }
 
     if (!body.approved) {
@@ -149,20 +931,7 @@ export class SessionHub {
       return { ok: true };
     }
 
-    if (pending.decision.action === "require_prod_permit") {
-      const expected = pending.decision.requiredPermitPhrase ?? "";
-      if (!body.typedPermit || body.typedPermit.trim() !== expected) {
-        return {
-          ok: false,
-          error: `Production permit mismatch. Expected exact phrase: "${expected}"`,
-        };
-      }
-      const target = expected.replace(/^PERMIT PROD\s+/i, "").trim() || "production";
-      s.runtime.grantProdPermit(target);
-    }
-
     s.pendingApprovals.delete(approvalId);
-    this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: true });
 
     const outcome = await s.runtime.invokeTool(
       pending.turnId,
@@ -170,6 +939,20 @@ export class SessionHub {
       pending.args,
       true,
     );
+    if (!outcome.executed) {
+      // The decision made now is stricter than the one the person saw (say, the production
+      // authorization expired while they decided). Nothing ran, and the approval is closed.
+      this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
+      return {
+        ok: false,
+        status: 403,
+        error:
+          outcome.decision.action === "require_prod_permit"
+            ? PROD_PERMIT_MESSAGE
+            : "The policy no longer allows this call as approved; nothing was run.",
+      };
+    }
+    this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: true });
     this.emitDelta(s, { kind: "workflow_updated", workflow: s.runtime.getWorkflowState() });
     return { ok: true, result: outcome.result };
   }
@@ -178,8 +961,11 @@ export class SessionHub {
   createQuestionHandler(sessionId: string) {
     return (req: UserDecisionRequest): Promise<UserDecisionResponse> => {
       const s = this.requireSession(sessionId);
-      return new Promise<UserDecisionResponse>((resolve) => {
-        s.pendingQuestions.set(req.questionId, { req, resolve });
+      // A question asked while its turn is being aborted gets no person: answer it at once, or the
+      // abort (which waits for running tools) would wait for it forever.
+      if (s.turn?.aborted) return Promise.resolve(abortedAnswer(req.questionId));
+      return new Promise<UserDecisionResponse>((resolve, reject) => {
+        s.pendingQuestions.set(req.questionId, { req, resolve, reject });
         this.emitDelta(s, { kind: "question_requested", question: req });
       });
     };
@@ -189,8 +975,16 @@ export class SessionHub {
     sessionId: string,
     questionId: string,
     body: QuestionAnswerBody,
-  ): { ok: boolean; error?: string; response?: UserDecisionResponse } {
+  ): Promise<{ ok: boolean; error?: string; response?: UserDecisionResponse }> {
     const s = this.requireSession(sessionId);
+    return this.locked(s, () => this.answerOpenQuestion(s, questionId, body));
+  }
+
+  private answerOpenQuestion(
+    s: ManagedSession,
+    questionId: string,
+    body: QuestionAnswerBody,
+  ): { ok: boolean; error?: string; response?: UserDecisionResponse } {
     const entry = s.pendingQuestions.get(questionId);
     if (!entry) {
       return { ok: false, error: `Unknown questionId: ${questionId}` };
@@ -208,8 +1002,8 @@ export class SessionHub {
   }
 
   private requireSession(sessionId: string): ManagedSession {
-    const s = this.sessions.get(sessionId);
-    if (!s) throw new Error(`Session not found: ${sessionId}`);
+    const s = this.sessions.get(this.sessionKey(sessionId));
+    if (!s) throw new DaemonHttpError(404, `Session not found: ${sessionId}`);
     return s;
   }
 
@@ -220,6 +1014,7 @@ export class SessionHub {
       seq: s.seq,
       workflow: s.runtime.getWorkflowState(),
       messages: [...s.messages],
+      busy: s.turn !== undefined,
       pendingApprovals: Array.from(s.pendingApprovals.values()),
       pendingQuestions: Array.from(s.pendingQuestions.values()).map((q) => q.req),
     };
@@ -231,8 +1026,13 @@ export class SessionHub {
   ): void {
     s.seq += 1;
     const frame: StreamFrame = { type: "delta", seq: s.seq, op };
-    for (const sub of s.subscribers) {
-      sub(frame);
+    for (const sub of [...s.subscribers]) {
+      try {
+        sub(frame);
+      } catch {
+        // One broken subscriber must not stop the others, nor the request that changed the state.
+        s.subscribers.delete(sub);
+      }
     }
   }
 }

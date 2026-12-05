@@ -9,12 +9,14 @@
  * - data plane: `env: () => GuardedDurableEnv`, which routes every file mutation through the
  *   coop `GuardedEnv` jail + out-of-repo backup and strips credentials from subprocesses.
  */
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import {
+  ConversationBusy,
   createRegistry,
   defineExtension,
   defineTool,
@@ -24,7 +26,9 @@ import {
   ROOT_CONVERSATION_ID,
   ToolTask,
   type Conversation,
+  type EntryRecord,
   type JsonObject,
+  type LiveState,
   type Report,
   type SettledSubmissionRecord,
   type ToolRegistration,
@@ -53,14 +57,16 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type { ResolvedScope } from "@coop/config";
+import { localPathProblem, type ResolvedScope } from "@coop/config";
 import {
   allowedCallers,
   appendAuditEntry,
   CoopToolRegistry,
   GuardedEnv,
   GuardedEnvError,
+  namesIgnoreCase,
   PolicyKernel,
+  realPathAsOpened,
   realPathOfNearestAncestor,
   sanitizeExecEnv,
   type CapabilityClass,
@@ -147,6 +153,20 @@ export interface ApprovalScope {
   /** A pi-durable conversation ID (`Conversation.id`). */
   conversationId?: number;
   cwd?: string;
+  /**
+   * The real files behind symlinked path arguments when the call was judged and shown to the person
+   * (`CoopPolicyBlock.aliases`; default none). The grant holds only while a retry resolves to the same
+   * files: a link changed meanwhile asks for a fresh decision.
+   */
+  aliases?: readonly string[];
+  /**
+   * The full physical path of each path argument, by argument name (`CoopPolicyBlock.realPaths`; default
+   * none). The policy hook binds here every path argument not spelled below the working directory, even
+   * when its physical path adds nothing to what the person is shown, and every one reached through a
+   * link inside the repository. Compared exactly on a retry: a junction, or the checkout alias the path
+   * is spelled through, moved between two directories asks again.
+   */
+  realPaths?: Readonly<Record<string, string>>;
 }
 
 export interface ApprovalLedgerOptions {
@@ -159,6 +179,11 @@ export interface ApprovalLedgerOptions {
 }
 
 const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
+
+/** One issued grant: `revoke()` withdraws this grant only, never another grant for the same call. */
+export interface ApprovalGrant {
+  revoke(): void;
+}
 
 /**
  * Approvals a person granted for one exact call: conversation + cwd + tool name + arguments.
@@ -174,8 +199,8 @@ const DEFAULT_APPROVAL_TTL_MS = 15 * 60_000;
  * is in workflow state.
  */
 export class ApprovalLedger {
-  /** key -> expiry times (ms) of the unused grants for that exact call. */
-  private readonly grants = new Map<string, number[]>();
+  /** key -> the unused grants for that exact call (each its own object, so one can be revoked alone). */
+  private readonly grants = new Map<string, { expiresAt: number }[]>();
   private readonly defaultCwd: string;
   private readonly ttlMs: number;
   private readonly now: () => number;
@@ -186,22 +211,40 @@ export class ApprovalLedger {
     this.now = options.now ?? Date.now;
   }
 
-  private key(toolName: string, args: Record<string, unknown>, conversation: number, cwd: string | undefined): string {
+  private key(
+    toolName: string,
+    args: Record<string, unknown>,
+    conversation: number,
+    cwd: string | undefined,
+    aliases: readonly string[] = [],
+    realPaths: Readonly<Record<string, string>> = {},
+  ): string {
+    const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
     const dir = path.resolve(cwd ?? this.defaultCwd);
     const normalized = normalizePathArgs(args, dir);
-    return [String(conversation), process.platform === "win32" ? dir.toLowerCase() : dir, toolName, stableJson(normalized)].join(
-      "\u0000",
-    );
+    const realTargets = [...new Set(aliases.map((a) => fold(path.resolve(a))))].sort();
+    // Real paths compare exactly: realpath gives an existing name in its stored case, so folding would
+    // only merge distinct files of a case-sensitive directory.
+    return [String(conversation), fold(dir), toolName, stableJson(normalized), stableJson(realTargets), stableJson(realPaths)].join("\u0000");
   }
 
-  grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
-    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd);
-    this.grants.set(k, [...(this.grants.get(k) ?? []), this.now() + this.ttlMs]);
+  /** Records one grant; the handle revokes exactly this grant (two identical approvals are two grants). */
+  grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): ApprovalGrant {
+    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases, scope.realPaths);
+    const issued = { expiresAt: this.now() + this.ttlMs };
+    this.grants.set(k, [...(this.grants.get(k) ?? []), issued]);
+    return {
+      revoke: () => {
+        const left = (this.grants.get(k) ?? []).filter((g) => g !== issued);
+        if (left.length === 0) this.grants.delete(k);
+        else this.grants.set(k, left);
+      },
+    };
   }
 
   /** Withdraws every unused grant for this exact call. */
   revoke(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
-    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd));
+    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases, scope.realPaths));
   }
 
   /** Withdraws every unused grant. */
@@ -217,11 +260,18 @@ export class ApprovalLedger {
   consume(
     toolName: string,
     args: Record<string, unknown>,
-    call: { conversationId: number; cwd: string; isRoot?: boolean; nested: boolean },
+    call: {
+      conversationId: number;
+      cwd: string;
+      isRoot?: boolean;
+      nested: boolean;
+      aliases?: readonly string[];
+      realPaths?: Readonly<Record<string, string>>;
+    },
   ): boolean {
     if (call.nested) return false;
-    const k = this.key(toolName, args, call.conversationId, call.cwd);
-    const live = (this.grants.get(k) ?? []).filter((expiresAt) => expiresAt > this.now());
+    const k = this.key(toolName, args, call.conversationId, call.cwd, call.aliases, call.realPaths);
+    const live = (this.grants.get(k) ?? []).filter((g) => g.expiresAt > this.now());
     if (live.length === 0) {
       this.grants.delete(k);
       return false;
@@ -557,6 +607,14 @@ export function normalizeToolPathArg(p: string, cwd: string): string {
 
 const PATH_ARG_KEYS = ["path", "file_path"] as const;
 
+/** A declared file argument refused from its text, before any filesystem call (`realPathTargets`). */
+export class PathArgumentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PathArgumentError";
+  }
+}
+
 /** `args` with every path-style argument normalised; the same object when nothing changed. */
 function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<string, unknown> {
   let out = args;
@@ -570,22 +628,112 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
 }
 
 /**
- * The real files behind the path arguments whose last component is a symlink (`docs/readme.txt ->
- * ../.env`): the tools follow such links, so the kernel judges the target's name as well. A path
- * that is only reached through symlinked directories (macOS `/var` -> `/private/var`) keeps its
- * own name and adds nothing. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
+ * Where each path argument really leads, for the person and for the grant. `realPaths`: the full real
+ * path (parent directories included) of each argument whose real path differs from the path as spelled
+ * below the working directory's own real path, so a link inside the repository is involved: the file
+ * itself (`docs/readme.txt -> ../.env`) or a directory above it (`current -> d1`). `aliases`: those real
+ * paths once each, which the kernel judges and shows as targets. Links above the working directory
+ * (macOS `/var` -> `/private/var`, a link spelling of the repository) add nothing; the session's root is
+ * verified on its own. A spelling that differs only in case adds nothing where the directory ignores
+ * case. An absolute path through another spelling of the working directory (the alias the checkout was
+ * opened through) is compared as its physical spelling, so links inside the repository still count.
+ * `keys`: the arguments that name paths (default `path`, `file_path`; a tool's `pathArgs` add more);
+ * a relative value is relative to `cwd`. A declared file argument (any key other than `path` /
+ * `file_path`) must be a plain local path by its text (`localPathProblem`), checked for every such
+ * argument before any filesystem call: PathArgumentError otherwise. Such an argument is resolved as
+ * the OS opens it from `cwd` (`realPathAsOpened`: on POSIX `dirlink/../x` follows the link before `..`),
+ * not by `path.resolve`. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
  */
-export async function symlinkAliases(args: Record<string, unknown>): Promise<string[]> {
-  const aliases: string[] = [];
-  for (const key of PATH_ARG_KEYS) {
-    const p = args[key];
-    if (typeof p !== "string") continue;
-    const real = await realPathOfNearestAncestor(p);
-    const viaParent = path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
-    const same = path.sep === "\\" ? real.toLowerCase() === viaParent.toLowerCase() : real === viaParent;
-    if (!same) aliases.push(real);
+export async function realPathTargets(
+  args: Record<string, unknown>,
+  cwd: string,
+  keys: readonly string[] = PATH_ARG_KEYS,
+): Promise<{ aliases: string[]; realPaths: Record<string, string> }> {
+  const { aliases, realPaths } = await resolvePathArgs(args, cwd, keys);
+  return { aliases, realPaths };
+}
+
+/**
+ * `realPathTargets`, plus `args` with each declared file argument replaced by the one physical path
+ * resolved for it, wherever the spelling would name another path: the policy hook judges, shows and
+ * binds that path, and hands exactly it to the CLI, so the file approved is the file opened. `path` /
+ * `file_path` are left as given (the hook has already normalised them to the absolute path the coding
+ * tool opens). `bound`: what a grant binds, per argument, whether or not it adds anything to the
+ * display (`aliases` is deduplicated; the binding never is). An argument spelled below the working
+ * directory is identified by that spelling (the session's working directory is its physical, verified
+ * root) plus its `realPaths` entry when a link inside the repository is involved. Any other spelling (an
+ * alias of the checkout, any other absolute path) always has its physical path bound, so the alias
+ * itself moved before the retry asks again.
+ */
+async function resolvePathArgs(
+  args: Record<string, unknown>,
+  cwd: string,
+  keys: readonly string[],
+): Promise<{ args: Record<string, unknown>; aliases: string[]; realPaths: Record<string, string>; bound: Record<string, string> }> {
+  const isFileArg = (key: string) => !(PATH_ARG_KEYS as readonly string[]).includes(key);
+  // Lexically first: on Windows, resolving a UNC path (`\\host\share`) opens an SMB connection, and
+  // may send the person's credentials, before the kernel or a person has judged the call.
+  for (const key of keys) {
+    const v = args[key];
+    if (!isFileArg(key) || typeof v !== "string" || v === "") continue;
+    const problem = localPathProblem(v);
+    if (problem) throw new PathArgumentError(`${key} ${problem}; a file argument must be a local path`);
   }
-  return aliases;
+  let out = args;
+  const aliases: string[] = [];
+  const realPaths: Record<string, string> = {};
+  const bound: Record<string, string> = {};
+  let realCwd: string | undefined;
+  for (const key of keys) {
+    const v = args[key];
+    if (typeof v !== "string" || v === "") continue;
+    const p = path.resolve(cwd, v);
+    realCwd ??= await realPathOfNearestAncestor(cwd);
+    // Resolved once; for a declared file argument this is also the path the CLI is given, unless the
+    // argument as spelled already names exactly it from the physical working directory (no link, no
+    // `..` after a link): then the CLI opens the same file through the same directories either way.
+    const real = isFileArg(key) ? await realPathAsOpened(v, cwd) : await realPathOfNearestAncestor(p);
+    if (isFileArg(key) && real !== path.resolve(realCwd, v)) out = { ...out, [key]: real };
+    if (!isBelow(cwd, p)) bound[key] = real;
+    const spelled = await physicalSpelling(p, cwd, realCwd);
+    if (real === spelled) continue;
+    if (real.toLowerCase() === spelled.toLowerCase() && (await namesIgnoreCase(await nearestExisting(path.dirname(real))))) continue;
+    realPaths[key] = real;
+    bound[key] = real;
+    if (!aliases.includes(real)) aliases.push(real);
+  }
+  return { args: out, aliases, realPaths, bound };
+}
+
+/**
+ * `p` as spelled below the working directory's real path, its links inside the repository left in
+ * place. Below `cwd` lexically: `realCwd` + the rest. Otherwise the nearest ancestor that resolves to
+ * the working directory itself (an alias of the checkout) is replaced by `realCwd`. Outside the
+ * repository altogether only the last component's own link counts.
+ */
+async function physicalSpelling(p: string, cwd: string, realCwd: string): Promise<string> {
+  const below = (from: string) => (isBelow(from, p) ? path.relative(from, p) : undefined);
+  const rel = below(cwd);
+  if (rel !== undefined) return path.join(realCwd, rel);
+  for (let at = p; ; at = path.dirname(at)) {
+    if ((await realPathOfNearestAncestor(at)) === realCwd) return path.join(realCwd, below(at)!);
+    if (path.dirname(at) === at) break;
+  }
+  return path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
+}
+
+/** Whether `p` is spelled as `dir` or below it (lexically). */
+function isBelow(dir: string, p: string): boolean {
+  const rel = path.relative(dir, p);
+  return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`));
+}
+
+/** `p` or its nearest existing ancestor (a directory, when `p` is one or does not exist). */
+async function nearestExisting(p: string): Promise<string> {
+  for (let at = p; ; at = path.dirname(at)) {
+    if (await fsp.stat(at).then(() => true, () => false)) return at;
+    if (path.dirname(at) === at) return at;
+  }
 }
 
 /**
@@ -640,7 +788,82 @@ export interface OpenCoopHarnessOptions {
   /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
+  /**
+   * What happens to inputs queued behind a run that fails (model error, crash, turn limit): pi-durable's
+   * `settings.afterFailedRun`. Default pi-durable's "keep": they wait for the next input. "withdraw"
+   * settles them unanswered (reason `run_failed`); "continue" starts the next run with them.
+   */
+  afterFailedRun?: "keep" | "continue" | "withdraw";
   onReport?: (report: Report) => void;
+  /**
+   * Called when the policy hook blocks a model-issued call with `require_approval` or
+   * `require_prod_permit` and no grant covered it. Informational: the call is blocked either way.
+   */
+  onPolicyBlock?: (block: CoopPolicyBlock) => void;
+}
+
+/** A model-issued call the policy hook blocked pending a person (see `onPolicyBlock`). */
+export interface CoopPolicyBlock {
+  callId: string;
+  toolName: string;
+  /** The arguments as the hook judged them (path arguments normalised): what a grant must match. */
+  args: Record<string, unknown>;
+  decision: PolicyDecision;
+  /** Where a grant for this call applies (`ApprovalLedger.grant(..., { conversationId, cwd, aliases })`). */
+  conversationId: number;
+  cwd: string;
+  /** The real files behind linked path arguments, as the kernel judged (and the decision shows) them. */
+  aliases: string[];
+  /** The physical path of each path argument the grant binds, by argument (see `ApprovalScope.realPaths`). */
+  realPaths: Record<string, string>;
+}
+
+/** Thrown by `CoopHarness.submit()` with `whenBusy: "reject"` while a run is working. */
+export class CoopConversationBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CoopConversationBusyError";
+  }
+}
+
+/** One completed transcript message, as hosts show it. Built only from stored entries. */
+export interface CoopTranscriptMessage {
+  /** Stable across restarts: an input's host-given ID, or `a<entry>` for an answer attempt (`entry`: the entry stored just before it). */
+  id: string;
+  ts: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  /** The `requestId` a user input was submitted with. */
+  requestId?: string;
+}
+
+/** What `CoopHarness.follow()` reports, in commit order. */
+export type CoopTurnEvent =
+  | { kind: "message"; message: CoopTranscriptMessage }
+  /** The whole text so far of an answer being streamed; `messageId` is the final message's ID. */
+  | { kind: "assistant_partial"; messageId: string; text: string }
+  | { kind: "tool_status"; callId: string; tool: string; status: "running" | "done" | "error"; summary: string };
+
+/** How a submitted input's run ended. `reason` (for `unanswered`) is pi-durable's, e.g. `aborted`. */
+export interface CoopRunOutcome {
+  status: "done" | "unanswered";
+  reason?: string;
+}
+
+export interface CoopFollower {
+  /** The stored transcript when `follow()` attached, oldest first. */
+  readonly messages: CoopTranscriptMessage[];
+  /** Report every entry stored so far that has not been reported yet. */
+  flush(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+/** How an input is shown in the transcript; the model always sees the submitted text as a user message. */
+export interface CoopInputDisplay {
+  role: "user" | "system";
+  messageId: string;
+  /** Shown instead of the submitted text (system notes). */
+  text?: string;
 }
 
 export interface CoopHarness {
@@ -657,8 +880,42 @@ export interface CoopHarness {
   /** The guarded environment the Harness gives tools for `cwd` (default: the root cwd). */
   env(cwd?: string): DurableExecutionEnv;
   root(): Promise<Conversation>;
+  /**
+   * The working directory stored with the root conversation, or undefined when storage holds no root
+   * yet. Reads only: unlike `root()` it never creates the root, and it reads no entries.
+   */
+  rootCwd(): Promise<string | undefined>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
+  /**
+   * Durably admit input to the root conversation and return without waiting for the run; `settled`
+   * resolves when it is answered or ends unanswered. `whenBusy: "reject"` throws
+   * `CoopConversationBusyError` while a run is working (default: queue as a follow-up).
+   * `withdraw()` settles the input unanswered (reason `aborted`) if it is still queued, and resolves
+   * true then; false when a run already placed it or it settled.
+   */
+  submit(
+    text: string,
+    options?: { requestId?: string; whenBusy?: "reject"; display?: CoopInputDisplay },
+  ): Promise<{ settled: Promise<CoopRunOutcome>; withdraw(): Promise<boolean> }>;
+  /**
+   * The root conversation's stored transcript, then its changes as `CoopTurnEvent`s: completed
+   * messages, the streamed partial answer, and tool call status. Events come one at a time, in order.
+   */
+  follow(listener: (event: CoopTurnEvent) => void): Promise<CoopFollower>;
+  /** Abort the root conversation's current work; resolves once it is idle. Idempotent. */
+  abort(): Promise<void>;
+  /**
+   * Work a previous process left unfinished (live tasks or unsettled submissions), or undefined when
+   * nothing is. Only inspects: no task runs until `adopt()` or `resume()`. `adopt()` starts waiting
+   * for that work (pi-durable's waits resume tasks themselves) and resolves once the root
+   * conversation is idle again, with the outcome of the newest unsettled submission when there was
+   * one; it rejects if the harness closes first. Call it when the host is ready to see the work run.
+   * Calling `adopt()` again returns the same promise. With `afterFailedRun: "withdraw"`, inputs still
+   * queued once the conversation is idle (behind a run a scheduler fault ended, which withdraws
+   * nothing) are withdrawn: no live run can place them. The newest one then ends `run_failed`.
+   */
+  unfinished(): Promise<{ adopt(): Promise<CoopRunOutcome> } | undefined>;
   /** Continue work a previous process left unfinished (crash recovery). */
   resume(): void;
   waitForIdle(): Promise<void>;
@@ -749,9 +1006,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           const raw = (call.arguments ?? {}) as Record<string, unknown>;
           const conversation = await harness.conversation(api.conversationId, context);
           const cwd = (conversation ? (await conversation.agent(context)).cwd : undefined) ?? opts.cwd;
-          // Judge the paths the tool will really open, and run the tool on exactly those.
-          const args = normalizePathArgs(raw, cwd);
-          const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
+          const normalized = normalizePathArgs(raw, cwd);
           // A deny decided here, before the kernel: recorded and audited like one from the kernel.
           const denyBeforeKernel = async (effectiveCapability: CapabilityClass, reason: string) => {
             decisions.set(call.id, { action: "deny", effectiveCapability, replay: "unsafe", reason });
@@ -771,14 +1026,26 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             await denyBeforeKernel(registry.get(call.name)?.capability ?? "destructive", nestedBlock);
             return { block: nestedBlock };
           }
+          // Judge the paths the tool will really open, and run the tool on exactly those: `path` /
+          // `file_path` normalised as the coding tools open them, a declared file argument replaced by
+          // its physical path.
+          let args: Record<string, unknown>;
           let pathAliases: string[];
+          let realPaths: Record<string, string>;
           try {
-            pathAliases = await symlinkAliases(args);
+            // `path` / `file_path`, and the file arguments the tool declares (a CLI tool's modelPath, reportPath).
+            const keys = [...PATH_ARG_KEYS, ...(registry.get(call.name)?.pathArgs ?? [])];
+            // The grant binds `bound`, per argument, not the deduplicated display (`pathAliases`).
+            ({ args, aliases: pathAliases, bound: realPaths } = await resolvePathArgs(normalized, cwd, keys));
           } catch (error) {
-            const reason = `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
+            const reason =
+              error instanceof PathArgumentError
+                ? `Refused a file argument before any lookup: ${error.message}`
+                : `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
             await denyBeforeKernel("destructive", reason);
             return { block: `[coop-policy:deny] ${reason}` };
           }
+          const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
           const decision = await kernel.evaluate(call.name, args, {
             sessionId: opts.sessionId,
             turnId: call.id,
@@ -795,6 +1062,9 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               conversationId: api.conversationId,
               cwd,
               nested: call.parent !== undefined,
+              // The real files the person was shown must still be the ones this call reaches, per argument.
+              aliases: pathAliases,
+              realPaths,
             })
           ) {
             const approved: PolicyDecision = {
@@ -817,6 +1087,26 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               ...(decision.targets ? { targets: decision.targets } : {}),
             });
             return rewritten;
+          }
+          if (
+            opts.onPolicyBlock &&
+            call.parent === undefined &&
+            (decision.action === "require_approval" || decision.action === "require_prod_permit")
+          ) {
+            try {
+              opts.onPolicyBlock({
+                callId: call.id,
+                toolName: call.name,
+                args,
+                decision,
+                conversationId: api.conversationId,
+                cwd,
+                aliases: pathAliases,
+                realPaths,
+              });
+            } catch {
+              // A host error must never turn a block into anything else.
+            }
           }
           const suffix =
             decision.action === "require_prod_permit" && decision.requiredPermitPhrase
@@ -845,7 +1135,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       models: opts.models,
       registry: durableRegistry,
       env: ({ cwd }) => envFor(cwd),
-      ...(opts.toolExecution ? { settings: { toolExecution: opts.toolExecution } } : {}),
+      ...(opts.toolExecution || opts.afterFailedRun
+        ? {
+            settings: {
+              ...(opts.toolExecution ? { toolExecution: opts.toolExecution } : {}),
+              ...(opts.afterFailedRun ? { afterFailedRun: opts.afterFailedRun } : {}),
+            },
+          }
+        : {}),
       ...(opts.onReport ? { onReport: opts.onReport } : {}),
     },
     context,
@@ -866,6 +1163,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     context,
     env: (cwd) => envFor(cwd),
     root,
+    async rootCwd() {
+      const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
+      return conversation ? (await conversation.agent(context)).cwd : undefined;
+    },
     async prompt(text, options) {
       const conversation = await root();
       const submission = await conversation.submit(
@@ -874,8 +1175,306 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       );
       return submission.wait(context);
     },
+    async submit(text, options) {
+      const conversation = await root();
+      const display = options?.display;
+      const entry = display
+        ? display.role === "user"
+          ? { kind: USER_INPUT_KIND, data: { messageId: display.messageId, ...(options?.requestId ? { requestId: options.requestId } : {}) } }
+          : { kind: NOTE_INPUT_KIND, data: { messageId: display.messageId, text: display.text ?? text } }
+        : undefined;
+      let submission;
+      try {
+        submission = await conversation.submit(
+          {
+            type: "input",
+            content: text,
+            ...(options?.requestId ? { requestId: options.requestId } : {}),
+            ...(options?.whenBusy ? { whenBusy: options.whenBusy } : {}),
+            ...(entry ? { entry } : {}),
+          },
+          context,
+        );
+      } catch (error) {
+        if (error instanceof ConversationBusy) throw new CoopConversationBusyError(error.message);
+        throw error;
+      }
+      const handle = submission;
+      return {
+        settled: handle.wait(context).then(runOutcome),
+        withdraw: async () => (await handle.abort(context)) === "aborted",
+      };
+    },
+    follow: async (listener) => followConversation(await root(), context, listener),
+    async abort() {
+      await (await root()).abort(context);
+    },
+    async unfinished() {
+      const inspection = await harness.inspect(context);
+      if (inspection.tasks.length === 0 && inspection.submissions.length === 0) return undefined;
+      const conversation = await root();
+      const newest = inspection.submissions.at(-1);
+      // Handles only: submission.wait() and waitForIdle() resume tasks, so neither is called here.
+      const submission = newest ? await harness.submission(newest.id, context) : undefined;
+      const unsettled = inspection.submissions.map((s) => s.id);
+      let adopted: Promise<CoopRunOutcome> | undefined;
+      const adopt = async (): Promise<CoopRunOutcome> => {
+        await conversation.waitForIdle(context);
+        // Idle, yet an input is still queued: no live run can place it (a scheduler fault ended the run
+        // it waited behind, which withdraws nothing). Withdrawn as a failed run's queued inputs are.
+        let stranded = false;
+        if (opts.afterFailedRun === "withdraw") {
+          for (const id of unsettled) {
+            const result = await harness.abortSubmission(id, context);
+            if (id === newest?.id && result === "aborted") stranded = true;
+          }
+        }
+        if (stranded) {
+          await submission?.wait(context).catch(() => undefined);
+          return { status: "unanswered", reason: "run_failed" };
+        }
+        return submission ? submission.wait(context).then(runOutcome) : { status: "done" };
+      };
+      return {
+        // Memoised: a second call returns the same promise instead of starting a second, unobserved wait.
+        adopt: () => (adopted ??= adopt()),
+      };
+    },
     resume: () => harness.resume(),
     waitForIdle: () => harness.waitForIdle(context),
     close: () => harness.close(context),
+  };
+}
+
+function runOutcome(record: SettledSubmissionRecord): CoopRunOutcome {
+  const reason = (record as { reason?: unknown }).reason;
+  return { status: record.status, ...(typeof reason === "string" ? { reason } : {}) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host view of the root conversation: stored entries and `pi.live` mapped to coop shapes
+// ---------------------------------------------------------------------------------------------
+
+/** Entry kinds the adapter places inputs as, so their transcript IDs survive a restart. */
+const USER_INPUT_KIND = "coop.user";
+const NOTE_INPUT_KIND = "coop.note";
+const ENTRY_PAGE = 200;
+const SUMMARY_CHARS = 200;
+
+type ModelMessageLike = {
+  role?: string;
+  content?: unknown;
+  timestamp?: number;
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+};
+
+function textOfContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part && typeof part === "object" && (part as { type?: unknown }).type === "text" ? String((part as { text?: unknown }).text ?? "") : ""))
+    .join("");
+}
+
+function dataField(entry: EntryRecord, key: string): string | undefined {
+  const data = entry.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const value = (data as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * The transcript ID of an answer attempt: `a<previous>`, where `previous` is the ID of the newest entry
+ * stored before the attempt. A streamed partial takes it from the view that carries the partial (that
+ * view's newest entry); the stored attempt from the entry before it. Both are durable and need no task:
+ * an attempt the scheduler stores itself after a fault has no `byTaskId`, and still gets the ID its
+ * partials streamed under. Every stored attempt (a failed one, its retry) has an ID of its own.
+ */
+function answerId(previous: unknown): string {
+  return `a${String(previous ?? 0)}`;
+}
+
+/**
+ * The message a stored entry shows as, if any (tool results, system prompts and the like show none).
+ * `previous`: the ID of the entry stored just before it (it names an assistant entry's attempt).
+ */
+export function entryToTranscriptMessage(entry: EntryRecord, previous?: EntryRecord["id"]): CoopTranscriptMessage | undefined {
+  const msg = entry.model?.[0] as ModelMessageLike | undefined;
+  const ts = new Date(typeof msg?.timestamp === "number" ? msg.timestamp : Date.now()).toISOString();
+  switch (entry.kind) {
+    case USER_INPUT_KIND: {
+      const requestId = dataField(entry, "requestId");
+      return {
+        id: dataField(entry, "messageId") ?? `u${String(entry.id)}`,
+        ts,
+        role: "user",
+        text: textOfContent(msg?.content),
+        ...(requestId ? { requestId } : {}),
+      };
+    }
+    case "pi.user":
+      return { id: `u${String(entry.id)}`, ts, role: "user", text: textOfContent(msg?.content) };
+    case NOTE_INPUT_KIND:
+      return {
+        id: dataField(entry, "messageId") ?? `n${String(entry.id)}`,
+        ts,
+        role: "system",
+        text: dataField(entry, "text") ?? textOfContent(msg?.content),
+      };
+    case "pi.assistant": {
+      const text = textOfContent(msg?.content);
+      if (!text) return undefined; // a tool-calling turn without prose
+      return { id: answerId(previous), ts, role: "assistant", text };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function toolResultOf(entry: EntryRecord): CoopTurnEvent | undefined {
+  const msg = entry.model?.[0] as ModelMessageLike | undefined;
+  if (msg?.role !== "toolResult" || typeof msg.toolCallId !== "string") return undefined;
+  // A result the Harness wrote itself (blocked, interrupted, ...) carries its diagnostic in `data`;
+  // its text wraps the same message in `<harness>` tags.
+  const diagnostics = (entry.data as { diagnostics?: { message?: unknown }[] } | undefined)?.diagnostics;
+  const diagnostic = Array.isArray(diagnostics) ? diagnostics.find((x) => typeof x?.message === "string")?.message : undefined;
+  const firstLine =
+    typeof diagnostic === "string"
+      ? diagnostic
+      : (textOfContent(msg.content)
+          .split(/\r?\n/)
+          .find((line) => line.trim() !== "" && !/^<\/?[a-z-]+>$/.test(line.trim())) ?? "");
+  return {
+    kind: "tool_status",
+    callId: msg.toolCallId,
+    tool: msg.toolName ?? "",
+    status: msg.isError ? "error" : "done",
+    summary: firstLine.length > SUMMARY_CHARS ? `${firstLine.slice(0, SUMMARY_CHARS - 1)}…` : firstLine,
+  };
+}
+
+async function readEntriesAfter(
+  conversation: Conversation,
+  context: Context,
+  after: EntryRecord["id"] | undefined,
+): Promise<EntryRecord[]> {
+  const out: EntryRecord[] = [];
+  let cursor: Parameters<Conversation["entries"]>[2];
+  do {
+    const page = await conversation.entries(
+      { order: "ascending", ...(after !== undefined ? { minEntryId: after } : {}) },
+      ENTRY_PAGE,
+      cursor,
+      context,
+    );
+    for (const e of page.items) if (after === undefined || e.id > after) out.push(e);
+    cursor = page.next;
+  } while (cursor !== undefined);
+  return out;
+}
+
+/**
+ * Reads the whole stored transcript, then watches the conversation. Entries are reported once each,
+ * in ID order, from storage or from the watch, whichever sees them first; a gap the watch window
+ * skipped is read back from storage. Partials and tool slots come from `pi.live`. Exported for tests
+ * and hosts that hold a pi-durable `Conversation`; `CoopHarness.follow()` is the usual entry point.
+ */
+export async function followConversation(
+  conversation: Conversation,
+  context: Context,
+  listener: (event: CoopTurnEvent) => void,
+): Promise<CoopFollower> {
+  const watch = await conversation.watch(context);
+  const stored = await readEntriesAfter(conversation, context, undefined);
+  const messages: CoopTranscriptMessage[] = [];
+  // The newest entry reported so far. Entries are taken in ID order with no gap, so it is also the
+  // entry just before the next one taken, which names that entry's answer attempt (`answerId`).
+  let last: EntryRecord["id"] | undefined;
+  for (const e of stored) {
+    const m = entryToTranscriptMessage(e, last);
+    if (m) messages.push(m);
+    last = e.id;
+  }
+
+  const finished = new Set<string>(); // answers (and tool calls) already reported complete (ids only)
+  const partials = new Map<string, string>(); // answers still streaming: their latest partial text
+  const running = new Set<string>(); // tool calls reported running and not finished yet
+  const emit = (event: CoopTurnEvent) => {
+    try {
+      listener(event);
+    } catch {
+      // A listener error must not stop the follower.
+    }
+  };
+  const take = (entries: readonly EntryRecord[]) => {
+    for (const e of entries) {
+      if (last !== undefined && e.id <= last) continue;
+      const previous = last;
+      last = e.id;
+      const tool = toolResultOf(e);
+      if (tool && tool.kind === "tool_status") {
+        finished.add(`tool:${tool.callId}`);
+        running.delete(`tool:${tool.callId}`);
+        emit(tool);
+        continue;
+      }
+      const message = entryToTranscriptMessage(e, previous);
+      if (!message) continue;
+      if (message.role === "assistant") {
+        finished.add(message.id);
+        partials.delete(message.id); // only answers still streaming keep their partial text
+      }
+      emit({ kind: "message", message });
+    }
+  };
+  /** `head`: the newest entry of the view `state` came with; the attempt streaming in it comes right after. */
+  const live = (state: LiveState | undefined, head: EntryRecord["id"] | undefined) => {
+    // A view older than the entries already taken (a flush or gap read went past it) shows a partial
+    // whose attempt may be stored by now: it is skipped, and a newer view follows with current state.
+    if (head !== undefined && last !== undefined && head < last) return;
+    const run = state?.run;
+    const partial = textOfContent(state?.generation?.message?.content);
+    if (run && partial) {
+      const id = answerId(head);
+      if (!finished.has(id) && partials.get(id) !== partial) {
+        partials.set(id, partial);
+        emit({ kind: "assistant_partial", messageId: id, text: partial });
+      }
+    }
+    for (const slot of state?.tools ?? []) {
+      const key = `tool:${slot.callId}`;
+      if (slot.status === "running" && !finished.has(key) && !running.has(key)) {
+        running.add(key);
+        emit({ kind: "tool_status", callId: slot.callId, tool: slot.name, status: "running", summary: "" });
+      }
+    }
+  };
+
+  // Watch callbacks and flushes run one at a time, in order.
+  let chain: Promise<void> = Promise.resolve();
+  const enqueue = (step: () => Promise<void> | void): Promise<void> => {
+    chain = chain.then(step).catch(() => undefined);
+    return chain;
+  };
+  watch.start(async (call) => {
+    if (call.kind !== "value") return;
+    const view = call.value;
+    await enqueue(async () => {
+      if (view.before !== undefined && (last === undefined || view.before > last)) {
+        take(await readEntriesAfter(conversation, context, last));
+      }
+      take(view.entries);
+      live(view.docs["pi.live"] as unknown as LiveState | undefined, view.entries.at(-1)?.id ?? view.before);
+    });
+  });
+
+  return {
+    messages,
+    flush: () => enqueue(async () => take(await readEntriesAfter(conversation, context, last))),
+    stop: async () => {
+      await watch.stop();
+    },
   };
 }

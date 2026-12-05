@@ -173,10 +173,10 @@ export class CoopSessionRuntime {
       ...(this.probes ? { probes: this.probes } : {}),
     });
 
+    // A person's ordinary approval answers only a fresh `require_approval`. If the fresh decision is
+    // stricter (a production authorization expired since the approval was asked, or a deny), it stands.
     const canRun =
-      decision.action === "allow" ||
-      (approvedByHuman &&
-        (decision.action === "require_approval" || decision.action === "require_prod_permit"));
+      decision.action === "allow" || (approvedByHuman && decision.action === "require_approval");
 
     if (!canRun) {
       return { decision, executed: false };

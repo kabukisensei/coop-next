@@ -150,6 +150,42 @@ The Slice 1 kernel and `GuardedEnv` stop a model that follows its tools. They ar
 - **Windows and macOS CI were unverified at the time of writing.** Win32 path logic is unit-tested with `path.win32` on Linux; symlink tests skip visibly where the OS refuses links.
 - **The read allowlist will widen.** It is deliberately short (`cat`, `echo`, `grep`, `head`, `ls`, `pwd`, `tail`, `wc`, `which`, and a few `git` reads). We expect to add programs as we learn which read-only commands people actually run, each only after checking that no option of it runs a program, writes a file, or reaches the network.
 
+### 4.5 Before wiring a real probe
+
+The daemon has no real kernel probe yet: `SessionHubOptions.probes` defaults to none, so a `git commit` is refused fail-closed. Two rules apply before a host passes a real one, such as a `getStagedFiles()` that runs `git`:
+
+- **Probes are per session.** The option takes the form `(session: { sessionId, scope, cwd }) => Probes`, not one shared `Probes` object. `getStagedFiles()` takes no session or directory, so a probe closed over one repository would judge a commit in another session's repository by the wrong staged list.
+- **Every probe call has a timeout.** The policy check awaits the probe, and an abort takes the session lock and then waits for the running policy check. A probe that hangs therefore holds the abort, and with it the session lock, for good. On timeout a probe answers "unknown" (for `getStagedFiles()`, `null`), which the kernel already refuses fail-closed.
+
+### 4.6 Known limits (Slice 1b)
+
+The daemon slice adds these to §4.4. They are deliberate limits, not open bugs:
+
+- **Execution reopens a lexical path after the last check (TOCTOU).** The policy hook resolves real paths, then awaits the kernel and the audit log. The data plane checks again (repository root unchanged, destination inside it), then the env opens the path by name. A link or directory swapped after that last check redirects the operation.
+- **Hard links share content across canonical names.** Each link has its own real path, so a grant for one name does not cover another, but an in-place write through one changes them all. There is no policy for multiply linked files yet. Handle-based verification and I/O (open once, check the handle, write through it) is future work for this and the TOCTOU above.
+- **One daemon per client directory.** Two daemons sharing `<client base>/<client_id>/` are not supported. Creating a session and its binding file is not atomic across processes, and each daemon keeps its own locks and memory.
+- **A moved checkout is identified by path.** A session is bound to its repository's physical path. During a session, writes through the coding tools also check the directory's identity (device and inode), so a checkout moved away and replaced stops those writes, with three exceptions:
+  - a file system that reports inode 0 has no identity to check, and the root is then checked by path only;
+  - the CLI wrappers (Tabular Editor, the report CLI, SQL source control) run a subprocess that never checks the root's identity;
+  - the exact target is checked by the policy hook before the awaited kernel and audit, while the final coding-write gate checks only containment, so a link inside the root redirected in between takes effect before that gate (see the TOCTOU limit above).
+
+  Reads are not gated: they delegate directly to the env. On reopen only the path is compared: another checkout created at the old path inherits the session.
+- **Case-sensitive directories on Windows are only partly handled.** This covers per-directory case sensitivity, as WSL sets it. Repository roots, and the real paths a grant binds, fold case only where a probe shows the directory ignores case. A write whose path matches the verified root only when case is ignored is admitted only if that directory is the root by identity. Session ids, a grant's working directory and its aliases still fold case on every win32 path. A grant's normalised lexical arguments and its per-argument physical paths keep their case, so a retry that spells the same file in another case may ask the person again.
+- **Approvals and grants are memory-only.** A restart loses pending approvals and unused grants. The blocked call stays blocked, and a person is asked again only if the model tries the tool again; nothing asks on its own after the restart.
+- **The credential store belongs to the first runnable host.** That host chooses which persistent store the daemon reads, and how an OAuth refresh is locked across processes (a refresh rotates the token).
+- **The pack's declaration is not trusted evidence of non-production.** A destination the pack does not mark production is not thereby known to be non-production. `tier: nonprod` designations only sharpen the deploy conflict check. An untrusted pack can simply omit a neutrally named production destination: SQL source control then classifies it as non-production, and an ordinary approval runs the deploy, with no production permit. This stays true until the host supplies trusted destination data, which must happen before the first runnable host.
+- **The permit label is chosen from the whole argument object.** For a production mutation the kernel picks the permit label by searching the serialized arguments (`JSON.stringify(args)`) and takes the first configured production destination found as a substring. The classifier, by contrast, judges the destination fields. With two recognised production destinations, an unrelated mention of the first one anywhere in the arguments (a message, a file name) selects the first destination's permit while the CLI deploys to the second. A live permit for the first destination then lets the call through with an ordinary approval. This must be closed before the first runnable host: carry the classified destination into the permit check and refuse ambiguous destinations.
+- **The unsandboxed shell limits of Slice 1 remain** (§4.4). In particular, an allowlisted recursive read (`grep -r`, a glob) can return an existing secret in the checkout without naming the file, and so without asking anyone ("Shell file readers can read secrets by a non-literal name", §4.4).
+
+Smaller limits from the last review, deferred:
+
+- **Bind address checks are textual.** `localhost` is passed to the OS resolver unvalidated, the loopback pattern accepts out-of-range octets, a bracketed IPv6 address goes to `listen` as written, and a client may spell an IPv4-mapped IPv6 address in a form the Host check refuses.
+- **No backpressure for large snapshots.** A snapshot is serialized whole and handed to one `write`. With a stream buffer cap below the socket's high-water mark, the drain timer can close a healthy idle reader.
+- **Error text can echo a whole short value.** A pack value under the 80-character cut appears in full in a 422 message. SQL classifier reasons quote matched pack text, and shell audit reasons record the raw command.
+- **Shutdown does not join admitted work.** Queued requests get 503, but the operation already holding a session's lock can resume after its follower and storage closed.
+- **Recovery withdraws more than the daemon's own inputs.** On reopen, every unsettled submission found by a harness-wide inspection is withdrawn once the root is idle, including a queued compaction summary or a child conversation's input. On the live path a withdrawal that storage rejects is ignored, so its note can keep the turn busy.
+- **Others.** Declared nonproduction identifiers are matched by substring, so a short key inside an unrelated workspace name can cause a false conflict denial. `entryToTranscriptMessage(entry)` without its predecessor gives standalone answers the same id. Any `stat` error on a session's SQLite file counts as "no stored session".
+
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 
 ### 5.1 Tool Inventory & Safety Mapping
