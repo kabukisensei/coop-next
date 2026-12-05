@@ -9,6 +9,7 @@
  * - data plane: `env: () => GuardedDurableEnv`, which routes every file mutation through the
  *   coop `GuardedEnv` jail + out-of-repo backup and strips credentials from subprocesses.
  */
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +64,7 @@ import {
   CoopToolRegistry,
   GuardedEnv,
   GuardedEnvError,
+  namesIgnoreCase,
   PolicyKernel,
   realPathOfNearestAncestor,
   sanitizeExecEnv,
@@ -156,6 +158,12 @@ export interface ApprovalScope {
    * files: a link changed meanwhile asks for a fresh decision.
    */
   aliases?: readonly string[];
+  /**
+   * The full real path of each path argument the call reaches through a link inside the repository (a
+   * parent directory or the file itself), by argument name (`CoopPolicyBlock.realPaths`; default none).
+   * Compared exactly on a retry: a junction moved between two directories asks again.
+   */
+  realPaths?: Readonly<Record<string, string>>;
 }
 
 export interface ApprovalLedgerOptions {
@@ -206,17 +214,20 @@ export class ApprovalLedger {
     conversation: number,
     cwd: string | undefined,
     aliases: readonly string[] = [],
+    realPaths: Readonly<Record<string, string>> = {},
   ): string {
     const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
     const dir = path.resolve(cwd ?? this.defaultCwd);
     const normalized = normalizePathArgs(args, dir);
     const realTargets = [...new Set(aliases.map((a) => fold(path.resolve(a))))].sort();
-    return [String(conversation), fold(dir), toolName, stableJson(normalized), stableJson(realTargets)].join("\u0000");
+    // Real paths compare exactly: realpath gives an existing name in its stored case, so folding would
+    // only merge distinct files of a case-sensitive directory.
+    return [String(conversation), fold(dir), toolName, stableJson(normalized), stableJson(realTargets), stableJson(realPaths)].join("\u0000");
   }
 
   /** Records one grant; the handle revokes exactly this grant (two identical approvals are two grants). */
   grant(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): ApprovalGrant {
-    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases);
+    const k = this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases, scope.realPaths);
     const issued = { expiresAt: this.now() + this.ttlMs };
     this.grants.set(k, [...(this.grants.get(k) ?? []), issued]);
     return {
@@ -230,7 +241,7 @@ export class ApprovalLedger {
 
   /** Withdraws every unused grant for this exact call. */
   revoke(toolName: string, args: Record<string, unknown>, scope: ApprovalScope = {}): void {
-    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases));
+    this.grants.delete(this.key(toolName, args, scope.conversationId ?? ROOT_CONVERSATION_ID, scope.cwd, scope.aliases, scope.realPaths));
   }
 
   /** Withdraws every unused grant. */
@@ -246,10 +257,17 @@ export class ApprovalLedger {
   consume(
     toolName: string,
     args: Record<string, unknown>,
-    call: { conversationId: number; cwd: string; isRoot?: boolean; nested: boolean; aliases?: readonly string[] },
+    call: {
+      conversationId: number;
+      cwd: string;
+      isRoot?: boolean;
+      nested: boolean;
+      aliases?: readonly string[];
+      realPaths?: Readonly<Record<string, string>>;
+    },
   ): boolean {
     if (call.nested) return false;
-    const k = this.key(toolName, args, call.conversationId, call.cwd, call.aliases);
+    const k = this.key(toolName, args, call.conversationId, call.cwd, call.aliases, call.realPaths);
     const live = (this.grants.get(k) ?? []).filter((g) => g.expiresAt > this.now());
     if (live.length === 0) {
       this.grants.delete(k);
@@ -599,22 +617,46 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
 }
 
 /**
- * The real files behind the path arguments whose last component is a symlink (`docs/readme.txt ->
- * ../.env`): the tools follow such links, so the kernel judges the target's name as well. A path
- * that is only reached through symlinked directories (macOS `/var` -> `/private/var`) keeps its
- * own name and adds nothing. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
+ * Where each path argument really leads, for the person and for the grant. `realPaths`: the full real
+ * path (parent directories included) of each argument whose real path differs from the path as spelled
+ * below the working directory's own real path, so a link inside the repository is involved: the file
+ * itself (`docs/readme.txt -> ../.env`) or a directory above it (`current -> d1`). `aliases`: those real
+ * paths once each, which the kernel judges and shows as targets. Links above the working directory
+ * (macOS `/var` -> `/private/var`, a link spelling of the repository) add nothing; the session's root is
+ * verified on its own. A spelling that differs only in case adds nothing where the directory ignores
+ * case. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
  */
-export async function symlinkAliases(args: Record<string, unknown>): Promise<string[]> {
+export async function realPathTargets(
+  args: Record<string, unknown>,
+  cwd: string,
+): Promise<{ aliases: string[]; realPaths: Record<string, string> }> {
   const aliases: string[] = [];
+  const realPaths: Record<string, string> = {};
+  let realCwd: string | undefined;
   for (const key of PATH_ARG_KEYS) {
     const p = args[key];
     if (typeof p !== "string") continue;
     const real = await realPathOfNearestAncestor(p);
-    const viaParent = path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
-    const same = path.sep === "\\" ? real.toLowerCase() === viaParent.toLowerCase() : real === viaParent;
-    if (!same) aliases.push(real);
+    const rel = path.relative(cwd, p);
+    const below = rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`));
+    // Outside the working directory only the last component's own link counts, as before.
+    const spelled = below
+      ? path.join((realCwd ??= await realPathOfNearestAncestor(cwd)), rel)
+      : path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
+    if (real === spelled) continue;
+    if (real.toLowerCase() === spelled.toLowerCase() && (await namesIgnoreCase(await nearestExisting(path.dirname(real))))) continue;
+    realPaths[key] = real;
+    if (!aliases.includes(real)) aliases.push(real);
   }
-  return aliases;
+  return { aliases, realPaths };
+}
+
+/** `p` or its nearest existing ancestor (a directory, when `p` is one or does not exist). */
+async function nearestExisting(p: string): Promise<string> {
+  for (let at = p; ; at = path.dirname(at)) {
+    if (await fsp.stat(at).then(() => true, () => false)) return at;
+    if (path.dirname(at) === at) return at;
+  }
 }
 
 /**
@@ -693,8 +735,10 @@ export interface CoopPolicyBlock {
   /** Where a grant for this call applies (`ApprovalLedger.grant(..., { conversationId, cwd, aliases })`). */
   conversationId: number;
   cwd: string;
-  /** The real files behind symlinked path arguments, as the kernel judged (and the decision shows) them. */
+  /** The real files behind linked path arguments, as the kernel judged (and the decision shows) them. */
   aliases: string[];
+  /** The full real path of each path argument reached through a link inside the repository, by argument (`realPathTargets`). */
+  realPaths: Record<string, string>;
 }
 
 /** Thrown by `CoopHarness.submit()` with `whenBusy: "reject"` while a run is working. */
@@ -908,8 +952,9 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             return { block: nestedBlock };
           }
           let pathAliases: string[];
+          let realPaths: Record<string, string>;
           try {
-            pathAliases = await symlinkAliases(args);
+            ({ aliases: pathAliases, realPaths } = await realPathTargets(args, cwd));
           } catch (error) {
             const reason = `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
             await denyBeforeKernel("destructive", reason);
@@ -931,8 +976,9 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               conversationId: api.conversationId,
               cwd,
               nested: call.parent !== undefined,
-              // The real files the person was shown must still be the ones this call reaches.
+              // The real files the person was shown must still be the ones this call reaches, per argument.
               aliases: pathAliases,
+              realPaths,
             })
           ) {
             const approved: PolicyDecision = {
@@ -970,6 +1016,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
                 conversationId: api.conversationId,
                 cwd,
                 aliases: pathAliases,
+                realPaths,
               });
             } catch {
               // A host error must never turn a block into anything else.

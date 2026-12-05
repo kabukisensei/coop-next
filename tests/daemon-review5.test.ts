@@ -24,7 +24,7 @@ import { loadProjectConfig, resolveScope, verifyRepositoryRoot } from "../packag
 import { containmentRoots, GuardedEnv } from "../packages/policy/src/index.ts";
 import { dirWithinRoots } from "../packages/tools-coop/src/index.ts";
 import { CoopDaemonServer, SessionHub, type SessionSnapshot, type StreamFrame } from "../packages/daemon/src/index.ts";
-import { openCoopHarness } from "../packages/runtime/src/index.ts";
+import { ApprovalLedger, openCoopHarness, realPathTargets } from "../packages/runtime/src/index.ts";
 
 // The daemon works on physical paths (it resolves repoRoot once). Fixtures live under the temp
 // directory's physical path, so the paths a test builds compare equal to the ones the daemon shows
@@ -699,6 +699,110 @@ test("GuardedEnv on Windows: a scope listing its root in two case spellings stil
       allowedWriteRoots: [repoRoot, repoRoot.toUpperCase()],
     });
     assert.equal(await env.assertWithinAllowedRoots(path.join(repoRoot, "docs", "a.md")), path.join(repoRoot, "docs", "a.md"));
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Finding 7: the grant binds the full real path of each path argument, parent directories included
+// ---------------------------------------------------------------------------------------------
+
+test("daemon approvals: a parent directory junction moved between two directories of the repository while the person decides asks again; the old grant never writes the new file (finding 7)", async () => {
+  const fx = await makeFixture("coop-r5-parentlink-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    const d1 = path.join(fx.repoRoot, "d1");
+    const d2 = path.join(fx.repoRoot, "d2");
+    await fs.mkdir(d1);
+    await fs.mkdir(d2);
+    await fs.writeFile(path.join(d1, ".env"), "ONE=1\n", "utf8");
+    await fs.writeFile(path.join(d2, ".env"), "TWO=2\n", "utf8");
+    const current = path.join(fx.repoRoot, "current");
+    await relink(current, d1); // a directory junction on Windows: no privilege needed
+
+    const write = { path: "current/.env", content: "X=1\n" };
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Blocked again.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+    ]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "p1", text: "Update the current env" });
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.ok(ask.decision.targets?.includes(path.join(d1, ".env")), `the person is shown the real file: ${JSON.stringify(ask.decision.targets)}`);
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+
+    // While the person decides, the junction is moved to the other directory.
+    await relink(current, d2);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+
+    const again = await waitFor("a fresh approval for the new file", () => opsOf(stream, "approval_requested")[1]?.approval);
+    assert.ok(again.decision.targets?.includes(path.join(d2, ".env")), `the fresh decision shows d2: ${JSON.stringify(again.decision.targets)}`);
+    assert.equal(await readOrNull(path.join(d2, ".env")), "TWO=2\n", "the old grant did not write the new file");
+    assert.equal(await readOrNull(path.join(d1, ".env")), "ONE=1\n");
+
+    // Approving what is shown now, with the junction left as it is: the retry runs.
+    await waitFor("the second waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Blocked again."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${again.approvalId}`, { approved: true })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "answered");
+    assert.equal(await readOrNull(path.join(d2, ".env")), "X=1\n", "the grant for the shown file was used");
+    assert.equal(await readOrNull(path.join(d1, ".env")), "ONE=1\n");
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("approval ledger: a grant holds only while each path argument reaches the real path it was shown with, argument by argument (finding 7)", () => {
+  const cwd = path.resolve(os.tmpdir(), "coop-ledger5-repo");
+  const args = { path: "current/.env", content: "X=1" };
+  const one = { path: path.join(cwd, "d1", ".env") };
+  const two = { path: path.join(cwd, "d2", ".env") };
+  const call = (realPaths?: Record<string, string>) => ({ conversationId: 0, cwd, nested: false, ...(realPaths ? { realPaths } : {}) });
+
+  const ledger = new ApprovalLedger({ defaultCwd: cwd });
+  ledger.grant("write", args, { conversationId: 0, cwd, realPaths: one });
+  assert.equal(ledger.consume("write", args, call(two)), false, "the junction now leads to d2: no grant");
+  assert.equal(ledger.consume("write", args, call()), false, "no link at all now: no grant either");
+  assert.equal(ledger.consume("write", args, call({ file_path: one.path })), false, "the same real path under another argument is another binding");
+  assert.equal(ledger.consume("write", args, call(one)), true, "the same real path: the grant is used");
+  assert.equal(ledger.consume("write", args, call(one)), false, "one shot");
+
+  // A call through no link binds to no real path, as before.
+  ledger.grant("write", { path: ".env", content: "A=1" }, { conversationId: 0, cwd });
+  assert.equal(ledger.consume("write", { path: ".env", content: "A=1" }, call({})), true);
+});
+
+test("realPathTargets: a link inside the repository binds its full real path; a spelling differing only in case binds nothing where the directory ignores case (finding 7)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r5-targets-"));
+  try {
+    const repo = path.join(tmp, "repo");
+    await fs.mkdir(path.join(repo, "Docs"), { recursive: true });
+    await fs.mkdir(path.join(repo, "d1"));
+    await relink(path.join(repo, "current"), path.join(repo, "d1"));
+
+    // A parent link inside the repository: bound, for that argument.
+    const viaLink = await realPathTargets({ path: path.join(repo, "current", ".env") }, repo);
+    assert.deepEqual(viaLink.realPaths, { path: path.join(repo, "d1", ".env") });
+    assert.deepEqual(viaLink.aliases, [path.join(repo, "d1", ".env")]);
+    // No link: nothing bound, so grants made from the raw call still match.
+    assert.deepEqual(await realPathTargets({ path: path.join(repo, "Docs", "a.md") }, repo), { aliases: [], realPaths: {} });
+
+    // DOCS next to Docs: on a case-sensitive file system it can only be a link (here: to Docs), which is bound;
+    // where names ignore case it is the same directory under another spelling, which binds nothing.
+    const caseSensitive = await fs.symlink(path.join(repo, "Docs"), path.join(repo, "DOCS"), process.platform === "win32" ? "junction" : "dir").then(
+      () => true,
+      () => false, // EEXIST: DOCS already names Docs
+    );
+    const spelled = await realPathTargets({ path: path.join(repo, "DOCS", "a.md") }, repo);
+    if (caseSensitive) assert.deepEqual(spelled.realPaths, { path: path.join(repo, "Docs", "a.md") });
+    else assert.deepEqual(spelled, { aliases: [], realPaths: {} });
   } finally {
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

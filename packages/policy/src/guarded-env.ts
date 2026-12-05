@@ -96,6 +96,22 @@ export function backupRelativePath(
   return p.join(head, resolved.slice(fsRoot.length));
 }
 
+/**
+ * Whether file names ignore case in existing directory `dir` (a real path): the same path with every
+ * letter's case swapped reaches the same directory (same device and inode). A path with no letters,
+ * or a file system that reports no identity, counts as case-sensitive, so nothing is folded then.
+ */
+export async function namesIgnoreCase(dir: string): Promise<boolean> {
+  const swapped = [...dir].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
+  if (swapped === dir) return false;
+  try {
+    const [a, b] = await Promise.all([fs.stat(dir, { bigint: true }), fs.stat(swapped, { bigint: true })]);
+    return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false; // the other spelling does not exist: case matters here
+  }
+}
+
 const MAX_SYMLINK_HOPS = 40;
 
 function errorCode(error: unknown): string | undefined {

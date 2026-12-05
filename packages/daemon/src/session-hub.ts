@@ -11,7 +11,7 @@ import {
   type ResolvedScope,
   type VerifiedRoot,
 } from "@coop/config";
-import type { ExecutionEnv } from "@coop/policy";
+import { namesIgnoreCase, type ExecutionEnv } from "@coop/policy";
 import {
   CoopConversationBusyError,
   CoopSessionRuntime,
@@ -151,22 +151,6 @@ function repoConflict(sessionId: string): DaemonHttpError {
   return new DaemonHttpError(409, `Session ${sessionId} belongs to another repository.`);
 }
 
-/**
- * Whether names in directory `dir` (an existing real path) ignore case: the same path with every letter's
- * case swapped reaches the same directory (same device and inode). A path with no letters, or an
- * identity the file system does not report, counts as case-sensitive: nothing is folded then.
- */
-async function ignoresCase(dir: string): Promise<boolean> {
-  const swapped = [...dir].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
-  if (swapped === dir) return false;
-  try {
-    const [a, b] = await Promise.all([fs.stat(dir, { bigint: true }), fs.stat(swapped, { bigint: true })]);
-    return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
-  } catch {
-    return false; // the other spelling does not exist: case matters here
-  }
-}
-
 /** The canonical repository a stored session was created for, or undefined when no binding was stored. */
 async function readRepoBinding(file: string): Promise<string | undefined> {
   const text = await fs.readFile(file, "utf8").catch(() => undefined);
@@ -207,7 +191,7 @@ interface ManagedSession {
   seenRequestIds: Set<string>;
   pendingApprovals: Map<string, PendingApproval>;
   /** Where the grant for a harness approval applies (conversation and cwd of the blocked call, and the real files shown). */
-  approvalScopes: Map<string, { conversationId: number; cwd: string; aliases: string[] }>;
+  approvalScopes: Map<string, { conversationId: number; cwd: string; aliases: string[]; realPaths: Record<string, string> }>;
   pendingQuestions: Map<
     string,
     {
@@ -278,7 +262,7 @@ export class SessionHub {
       throw new DaemonHttpError(422, `repoRoot cannot be resolved to an existing directory (${code}).`);
     }
     const real = verified.path;
-    const foldsCase = await ignoresCase(real);
+    const foldsCase = await namesIgnoreCase(real);
     return { path: real, key: foldsCase ? real.toLowerCase() : real, foldsCase, verified };
   }
 
@@ -788,8 +772,14 @@ export class SessionHub {
     };
     s.turn ??= newTurn(); // a pending approval always has an owning turn: the session stays busy
     s.pendingApprovals.set(approval.approvalId, approval);
-    // The grant binds to the real files the person is shown, too: a link changed before the retry asks again.
-    s.approvalScopes.set(approval.approvalId, { conversationId: block.conversationId, cwd: block.cwd, aliases: block.aliases });
+    // The grant binds to the real files the person is shown, per argument: a link (the file's own, or a
+    // directory above it inside the repository) changed before the retry asks again.
+    s.approvalScopes.set(approval.approvalId, {
+      conversationId: block.conversationId,
+      cwd: block.cwd,
+      aliases: block.aliases,
+      realPaths: block.realPaths,
+    });
     this.emitDelta(s, { kind: "approval_requested", approval });
   }
 
