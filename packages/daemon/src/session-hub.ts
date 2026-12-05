@@ -163,6 +163,24 @@ async function readRepoBinding(file: string): Promise<string | undefined> {
   }
 }
 
+/**
+ * How a stored binding names this repository: `"current"` (this build's key), `"round6"` (the key an
+ * earlier build wrote: the real path, lower-cased on Windows only, so on macOS a mixed-case spelling),
+ * or undefined (another repository: 409). A `"round6"` match is only a candidate: the caller checks the
+ * stored working directory before it rewrites the binding in the current format.
+ */
+export function repoBindingFormat(
+  bound: string,
+  root: { path: string; key: string; foldsCase: boolean },
+  platform: NodeJS.Platform,
+): "current" | "round6" | undefined {
+  if (bound === root.key) return "current";
+  // Where names ignore case, any case spelling of the real path is this directory.
+  if (root.foldsCase && bound.toLowerCase() === root.key) return "round6";
+  if (platform === "win32" && bound === root.path.toLowerCase()) return "round6";
+  return undefined;
+}
+
 /** Stores the session's canonical repository next to its SQLite file (write, then rename: never half written). */
 async function writeRepoBinding(file: string, repoKey: string): Promise<void> {
   const tmp = `${file}.${crypto.randomUUID().slice(0, 8)}.tmp`;
@@ -366,7 +384,8 @@ export class SessionHub {
     // the client directory, so the same (client_id, sessionId) from another repository is refused
     // before anything of the stored session is read or run.
     const bound = resumed ? await readRepoBinding(bindingPath) : undefined;
-    if (bound !== undefined && bound !== repoKey) throw repoConflict(sessionId);
+    const boundFormat = bound === undefined ? undefined : repoBindingFormat(bound, root, this.platform);
+    if (bound !== undefined && boundFormat === undefined) throw repoConflict(sessionId);
     if (!resumed) await writeRepoBinding(bindingPath, repoKey);
     const { models, model, signInProblem } = await this.modelFactory({ sessionId, scope });
 
@@ -398,7 +417,8 @@ export class SessionHub {
         // No root conversation yet: nothing was stored, so there is nothing to protect.
         const storedCwd = await coop.rootCwd();
         if (storedCwd !== undefined && !samePlace(storedCwd)) throw repoConflict(sessionId);
-        if (bound === undefined) await writeRepoBinding(bindingPath, repoKey);
+        // Verified: write the binding (none yet), or migrate an earlier build's key to this format.
+        if (boundFormat !== "current") await writeRepoBinding(bindingPath, repoKey);
       }
       managed.coop = coop;
       managed.signInProblem = signInProblem;
