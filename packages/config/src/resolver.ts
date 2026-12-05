@@ -20,6 +20,9 @@ export const DEFAULT_COMMITTABLE_DOC_PATHS = [
 /** A client id is one directory name below the client base: no separators, no `.`/`..`, no trailing dot. */
 const CLIENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
+/** Windows device names, bare or with any extension (`NUL`, `CON.v1`): such a "directory" opens the device. */
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+
 /** The extension rules a repo pack may add: documentation formats only. */
 export const REPO_DOC_EXTENSION_RULES: readonly string[] = ["*.md", "*.mdx", "*.txt", "*.rst", "*.adoc"];
 
@@ -78,6 +81,9 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
 
   if (!project.client_id || !CLIENT_ID.test(project.client_id) || project.client_id.endsWith(".")) {
     throw new ConfigSecurityError("Invalid or missing client_id in .coop/project.yml");
+  }
+  if (WINDOWS_DEVICE_NAME.test(project.client_id)) {
+    throw new ConfigSecurityError(`client_id "${project.client_id}" is a Windows device name; choose another client_id.`);
   }
 
   // Guardrail monotonicity: repo config may never relax non-negotiable protections

@@ -294,3 +294,17 @@ test("client pack: committable_doc_paths is an allowlist: plain directory prefix
     for (const rule of allowed) assert.ok(scope.guardrails.committableDocPaths.includes(rule), rule);
   });
 });
+
+test("client pack: client_id may not be a Windows device name, bare or with an extension (N6)", async () => {
+  await withTmp("coop-pack-dev-", async (tmp) => {
+    for (const id of ["NUL", "CON.v1", "com1", "con", "Prn", "AUX.acme", "lpt9", "COM0.x.y", "nul.v2"]) {
+      const repoRoot = await writePack(tmp, `dev-${id.replace(/\./g, "_")}`, `schema_version: 1\nclient_id: ${JSON.stringify(id)}\n`);
+      await refused(tmp, repoRoot, /client_id .*device name/, `client_id ${id}`);
+    }
+    // Names that only start like a device are ordinary client ids.
+    for (const id of ["console", "auxiliary", "com10", "lpt", "nullable", "acme-con"]) {
+      const repoRoot = await writePack(tmp, `nodev-${id}`, `schema_version: 1\nclient_id: ${JSON.stringify(id)}\n`);
+      assert.equal((await open(tmp, repoRoot)).clientId, id);
+    }
+  });
+});
