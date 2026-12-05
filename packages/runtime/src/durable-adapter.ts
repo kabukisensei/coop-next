@@ -1163,9 +1163,9 @@ async function followConversation(
     last = e.id;
   }
 
-  const finished = new Set<string>(); // answers (and tool calls) already reported complete
-  const partials = new Map<string, string>();
-  const running = new Set<string>();
+  const finished = new Set<string>(); // answers (and tool calls) already reported complete (ids only)
+  const partials = new Map<string, string>(); // answers still streaming: their latest partial text
+  const running = new Set<string>(); // tool calls reported running and not finished yet
   const emit = (event: CoopTurnEvent) => {
     try {
       listener(event);
@@ -1180,12 +1180,16 @@ async function followConversation(
       const tool = toolResultOf(e);
       if (tool && tool.kind === "tool_status") {
         finished.add(`tool:${tool.callId}`);
+        running.delete(`tool:${tool.callId}`);
         emit(tool);
         continue;
       }
       const message = entryToTranscriptMessage(e);
       if (!message) continue;
-      if (message.role === "assistant") finished.add(message.id);
+      if (message.role === "assistant") {
+        finished.add(message.id);
+        partials.delete(message.id); // only answers still streaming keep their partial text
+      }
       emit({ kind: "message", message });
     }
   };
