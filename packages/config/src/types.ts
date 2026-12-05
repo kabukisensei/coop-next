@@ -28,6 +28,12 @@ export interface GuardrailConfig {
   requireLineageBeforePlan: boolean;
   /** Explicit production workspace/database identifiers. */
   productionTargets: string[];
+  /**
+   * Environment keys and workspaces the pack explicitly marks `tier: nonprod`. Used only to spot a
+   * call naming one of these together with a production target (refused as ambiguous); never as
+   * evidence that some other, undeclared destination is non-production.
+   */
+  nonproductionTargets?: string[];
 }
 
 export interface ProjectConfig {

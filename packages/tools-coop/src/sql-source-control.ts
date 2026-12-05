@@ -55,7 +55,12 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
           const prodMatch = matches.find((m) => m !== undefined);
           // One field names production and the other names a non-production environment: the
           // destination is ambiguous, so the call is refused outright rather than offered for approval.
-          const nonProdField = fields.find((text, i) => matches[i] === undefined && EXPLICIT_NON_PROD.test(text));
+          // Non-production by its wording, or by the pack's explicit `tier: nonprod` designation.
+          const declaredNonProd = (text: string) =>
+            (scope.guardrails.nonproductionTargets ?? []).some((t) => t !== "" && text.toLowerCase().includes(t.toLowerCase()));
+          const nonProdField = fields.find(
+            (text, i) => matches[i] === undefined && (EXPLICIT_NON_PROD.test(text) || declaredNonProd(text)),
+          );
           if (prodMatch && nonProdField !== undefined) {
             return {
               action: "deny",

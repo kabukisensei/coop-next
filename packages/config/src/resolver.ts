@@ -152,6 +152,16 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     .filter(([, env]) => env.tier === "production")
     .flatMap(([key, env]) => [key, env.workspace]);
 
+  // Explicit non-production designations are kept too: a call naming one of them alongside a
+  // production target is ambiguous, whatever the non-production one is called.
+  const nonproductionTargets = Array.from(
+    new Set(
+      Object.entries(project.fabric?.environments ?? {})
+        .filter(([, env]) => env.tier === "nonprod")
+        .flatMap(([key, env]) => [key, env.workspace]),
+    ),
+  );
+
   const productionTargets = Array.from(
     new Set([
       ...(input.machineGuardrails?.productionTargets ?? []),
@@ -186,6 +196,7 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     blockSourceCommits: true,
     requireLineageBeforePlan,
     productionTargets,
+    ...(nonproductionTargets.length > 0 ? { nonproductionTargets } : {}),
   };
 
   return {

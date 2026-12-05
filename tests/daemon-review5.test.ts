@@ -22,7 +22,7 @@ import {
 
 import { loadProjectConfig, resolveScope, verifyRepositoryRoot } from "../packages/config/src/index.ts";
 import { containmentRoots, GuardedEnv } from "../packages/policy/src/index.ts";
-import { dirWithinRoots } from "../packages/tools-coop/src/index.ts";
+import { createSqlscMutateTool, dirWithinRoots } from "../packages/tools-coop/src/index.ts";
 import { CoopDaemonServer, SessionHub, type SessionSnapshot, type StreamFrame } from "../packages/daemon/src/index.ts";
 import { ApprovalLedger, openCoopHarness, realPathTargets } from "../packages/runtime/src/index.ts";
 
@@ -803,6 +803,48 @@ test("realPathTargets: a link inside the repository binds its full real path; a 
     const spelled = await realPathTargets({ path: path.join(repo, "DOCS", "a.md") }, repo);
     if (caseSensitive) assert.deepEqual(spelled.realPaths, { path: path.join(repo, "Docs", "a.md") });
     else assert.deepEqual(spelled, { aliases: [], realPaths: {} });
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Finding 8: an explicitly non-production destination with a neutral name, paired with production, is refused
+// ---------------------------------------------------------------------------------------------
+
+test("sqlsc deploy: a workspace the pack marks nonprod, neutral in name, paired with a production target is refused as ambiguous (finding 8)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r5-nonprod-"));
+  try {
+    const pack = [
+      "schema_version: 1",
+      'client_id: "acme"',
+      "repositories: []",
+      "fabric:",
+      "  environments:",
+      "    prod: { workspace: Acme-Prod, tier: production }",
+      "    analytics: { workspace: Acme-Analytics, tier: nonprod }",
+      "",
+    ].join("\n");
+    const repoRoot = await makeCheckout(path.join(tmp, "repo"), pack);
+    const scope = resolveScope({ repoRoot, project: await loadProjectConfig(repoRoot), clientBaseDir: path.join(tmp, "clients"), machineDir: path.join(tmp, "machine") });
+    assert.deepEqual(scope.guardrails.nonproductionTargets, ["analytics", "Acme-Analytics"]);
+    const classify = createSqlscMutateTool().contract.classifyArgs!;
+    for (const [environment, target] of [
+      ["Acme-Analytics", "Acme-Prod"],
+      ["Acme-Prod", "Acme-Analytics"],
+      ["analytics", "prod"],
+    ] as const) {
+      const res = classify({ subcommand: "deploy", environment, target }, scope);
+      assert.equal(res.action, "deny", `${environment} + ${target}: ${JSON.stringify(res)}`);
+      assert.equal(res.effectiveCapability, "prod_mutation");
+    }
+    // An undeclared, neutral destination with production is no evidence of non-production: it still needs a typed permit.
+    const undeclared = classify({ subcommand: "deploy", environment: "Acme-Other", target: "Acme-Prod" }, scope);
+    assert.equal(undeclared.action, undefined);
+    assert.equal(undeclared.effectiveCapability, "prod_mutation");
+    // The declared non-production workspace on its own is an ordinary non-production deploy.
+    const alone = classify({ subcommand: "deploy", environment: "Acme-Analytics" }, scope);
+    assert.equal(alone.effectiveCapability, "write_external");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
