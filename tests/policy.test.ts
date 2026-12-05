@@ -1125,3 +1125,19 @@ test("--HOST service is external in any case, and a bare .exe Power BI program m
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("file: URL words are judged as secret files by their decoded path, and the decoder drops a query or fragment (round 5 M4)", async () => {
+  const { decodeFileUrlPath } = await import("../packages/policy/src/classifiers.ts");
+  const res = (command: string) => classifyShellCommand(command, makeTempScope(os.tmpdir()));
+  for (const word of ["file:///repo/%2eenv", "file:///C:/repo/%2eenv", "file://localhost/repo/%2Eenv", "file:///repo/%zz"]) {
+    const r = res(`cat ${word}`);
+    assert.notEqual(r.effectiveCapability, "read", word);
+    assert.match(r.reason, /secret file/, word);
+  }
+  // `?` and `#` never reach the decoder from the shell (simpleWords rejects them); the decoder still drops them.
+  assert.match(res("cat file:///repo/.env?x=1").reason, /not a simple allowlisted read/);
+  assert.equal(decodeFileUrlPath("file:///repo/.env?x=1"), "/repo/.env");
+  assert.equal(decodeFileUrlPath("file:///repo/%2eenv#frag"), "/repo/.env");
+  assert.equal(decodeFileUrlPath("file://localhost/C:/repo/a%20b.md"), "/C:/repo/a b.md");
+  assert.equal(decodeFileUrlPath("file:///repo/%zz"), undefined);
+});

@@ -187,7 +187,7 @@ export function requiresLineageTarget(filePath: string, p: path.PlatformPath = p
  * Windows it throws for a URL without a drive letter (`file:///repo/%2eenv`), which would leave the
  * word looking harmless. Undefined when a percent escape is malformed.
  */
-function decodeFileUrlPath(url: string): string | undefined {
+export function decodeFileUrlPath(url: string): string | undefined {
   const rest = url.replace(/^file:/i, "").replace(/^\/\/[^/]*/, "");
   try {
     return decodeURIComponent(rest.split(/[?#]/)[0] ?? "");
