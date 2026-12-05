@@ -83,7 +83,8 @@ export class PolicyKernel {
         const res = contract.classifyArgs(args, ctx.scope);
         effectiveCapability = maxCapability(effectiveCapability, res.effectiveCapability);
         reason = res.reason;
-        if (res.targetPaths) targets = res.targetPaths;
+        // The real files behind the arguments (ctx.pathAliases) are shown beside the classifier's spelling.
+        if (res.targetPaths) targets = [...res.targetPaths, ...(ctx.pathAliases ?? []).filter((a) => !res.targetPaths!.includes(a))];
         if (res.environment) environment = res.environment;
         if (res.action === "deny") {
           return await this.finalize(toolName, ctx, {

@@ -15,13 +15,14 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxText,
+  fauxToolCall,
   type FauxProviderHandle,
 } from "@earendil-works/pi-ai";
 
 import { resolveScope } from "../packages/config/src/index.ts";
 import { namesIgnoreCase } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
-import { CoopSessionRuntime } from "../packages/runtime/src/index.ts";
+import { CoopSessionRuntime, realPathTargets } from "../packages/runtime/src/index.ts";
 import {
   CoopDaemonServer,
   repoBindingFormat,
@@ -118,6 +119,64 @@ async function oneTurn(d: Daemon, fx: Fixture, sessionId: string, answer: string
 async function cleanup(d: Daemon | undefined, fx: Fixture): Promise<void> {
   await d?.stop();
   await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+interface Stream {
+  frames: StreamFrame[];
+  close(): void;
+}
+
+async function openStream(d: Daemon, sessionId: string): Promise<Stream> {
+  const controller = new AbortController();
+  const res = await fetch(`${d.url}/v1/sessions/${sessionId}/stream`, {
+    headers: { authorization: `Bearer ${TOKEN}` },
+    signal: controller.signal,
+  });
+  assert.equal(res.status, 200);
+  const frames: StreamFrame[] = [];
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  void (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        buffer += decoder.decode(value, { stream: true });
+        let cut: number;
+        while ((cut = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, cut);
+          buffer = buffer.slice(cut + 2);
+          for (const line of block.split("\n")) {
+            if (line.startsWith("data: ")) frames.push(JSON.parse(line.slice(6)) as StreamFrame);
+          }
+        }
+      }
+    } catch {
+      // aborted by close()
+    }
+  })();
+  await waitFor("snapshot frame", () => frames.some((f) => f.type === "snapshot"));
+  return { frames, close: () => controller.abort() };
+}
+
+type DeltaOp = Extract<StreamFrame, { type: "delta" }>["op"];
+
+function opsOf<K extends DeltaOp["kind"]>(stream: Stream, kind: K): Extract<DeltaOp, { kind: K }>[] {
+  return stream.frames.flatMap((f) => (f.type === "delta" && f.op.kind === kind ? [f.op as Extract<DeltaOp, { kind: K }>] : []));
+}
+
+async function readOrNull(file: string): Promise<string | null> {
+  return fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+}
+
+/** Points `link` at `target`: a directory junction on Windows (no privilege needed), a symlink elsewhere. */
+async function relink(link: string, target: string): Promise<void> {
+  await fs.rm(link, { force: true }).catch(() => fs.rmdir(link));
+  await fs.symlink(target, link, process.platform === "win32" ? "junction" : "dir");
 }
 
 async function waitForAsync<T>(label: string, check: () => Promise<T | undefined | false>, ms = 15_000): Promise<T> {
@@ -330,6 +389,142 @@ test("daemon sessions: a session stored with the round-6 binding key reopens and
       await d.stop();
       d = undefined;
     });
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Finding 7: the approved target is resolved through the checkout's physical directory; CLI file arguments are bound too
+// ---------------------------------------------------------------------------------------------
+
+test("realPathTargets: an absolute path through the checkout's alias keeps its interior link; a tool's declared file arguments are bound too (finding 7)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r6-targets-"));
+  try {
+    const repo = path.join(tmp, "repo");
+    await fs.mkdir(path.join(repo, "d1"), { recursive: true });
+    await fs.mkdir(path.join(repo, "plain"));
+    await relink(path.join(repo, "current"), path.join(repo, "d1"));
+    const alias = path.join(tmp, "alias");
+    await relink(alias, repo);
+
+    // Spelled through the alias the checkout was opened with: the interior link `current` is bound.
+    const viaAlias = await realPathTargets({ path: path.join(alias, "current", ".env") }, repo);
+    assert.deepEqual(viaAlias.realPaths, { path: path.join(repo, "d1", ".env") });
+    assert.deepEqual(viaAlias.aliases, [path.join(repo, "d1", ".env")]);
+    // Through the alias but no link inside the repository: nothing to bind.
+    assert.deepEqual(await realPathTargets({ path: path.join(alias, "plain", "a.md") }, repo), { aliases: [], realPaths: {} });
+
+    // A CLI tool's file argument, relative to the working directory: bound when the tool declares it.
+    const cli = { reportPath: path.join("current", "report.pbir"), modelPath: path.join(alias, "current", "model.tmdl") };
+    assert.deepEqual(await realPathTargets(cli, repo), { aliases: [], realPaths: {} }, "undeclared arguments are not paths");
+    assert.deepEqual((await realPathTargets(cli, repo, ["reportPath", "modelPath"])).realPaths, {
+      reportPath: path.join(repo, "d1", "report.pbir"),
+      modelPath: path.join(repo, "d1", "model.tmdl"),
+    });
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("daemon approvals: an absolute path spelled through the checkout's alias, its interior junction moved while the person decides, asks again (finding 7)", async () => {
+  const fx = await makeFixture("coop-r6-aliaslink-");
+  const d = await startDaemon(fx);
+  try {
+    const alias = path.join(fx.tmp, "alias");
+    await relink(alias, fx.repoRoot);
+    const { sessionId } = await createSession(d, alias, "s_alias");
+    const stream = await openStream(d, sessionId);
+    const d1 = path.join(fx.repoRoot, "d1");
+    const d2 = path.join(fx.repoRoot, "d2");
+    await fs.mkdir(d1);
+    await fs.mkdir(d2);
+    await fs.writeFile(path.join(d1, ".env"), "ONE=1\n", "utf8");
+    await fs.writeFile(path.join(d2, ".env"), "TWO=2\n", "utf8");
+    const current = path.join(fx.repoRoot, "current");
+    await relink(current, d1);
+
+    // The model spells the file through the alias the person opened the checkout with.
+    const write = { path: path.join(alias, "current", ".env"), content: "X=1\n" };
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Blocked again.")),
+      fauxAssistantMessage(fauxToolCall("write", write), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Written.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "a1", text: "Update the current env" })).status, 200);
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.ok(ask.decision.targets?.includes(path.join(d1, ".env")), `the person is shown the real file: ${JSON.stringify(ask.decision.targets)}`);
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+
+    await relink(current, d2);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+    const again = await waitFor("a fresh approval for the new file", () => opsOf(stream, "approval_requested")[1]?.approval);
+    assert.ok(again.decision.targets?.includes(path.join(d2, ".env")), `the fresh decision shows d2: ${JSON.stringify(again.decision.targets)}`);
+    assert.equal(await readOrNull(path.join(d2, ".env")), "TWO=2\n", "the old grant did not write the new file");
+    assert.equal(await readOrNull(path.join(d1, ".env")), "ONE=1\n");
+
+    // Positive control: approving what is shown now writes it.
+    await waitFor("the second waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Blocked again."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${again.approvalId}`, { approved: true })).status, 200);
+    assert.equal((await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0])).reason, "answered");
+    assert.equal(await readOrNull(path.join(d2, ".env")), "X=1\n");
+    assert.equal(await readOrNull(path.join(d1, ".env")), "ONE=1\n");
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon approvals: a CLI tool's file argument (pbi_report_mutate reportPath) is shown and bound by its real path; a junction moved while the person decides asks again (finding 7)", async () => {
+  const fx = await makeFixture("coop-r6-cliarg-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot, "s_cli");
+    const stream = await openStream(d, sessionId);
+    const d1 = path.join(fx.repoRoot, "d1");
+    const d2 = path.join(fx.repoRoot, "d2");
+    await fs.mkdir(d1);
+    await fs.mkdir(d2);
+    const current = path.join(fx.repoRoot, "current");
+    await relink(current, d1);
+
+    // `--host service` makes this an external write, which asks for an ordinary approval.
+    const mutate = { subcommand: "scaffold", reportPath: "current/report.pbir", host: "service" };
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("pbi_report_mutate", mutate), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for approval.")),
+      fauxAssistantMessage(fauxToolCall("pbi_report_mutate", mutate), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Blocked again.")),
+      fauxAssistantMessage(fauxToolCall("pbi_report_mutate", mutate), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Done.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "c1", text: "Scaffold the report" })).status, 200);
+    const ask = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.equal(ask.decision.action, "require_approval");
+    assert.ok(ask.decision.targets?.includes(path.join(d1, "report.pbir")), `the person is shown the real file: ${JSON.stringify(ask.decision.targets)}`);
+    await waitFor("the waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Waiting for approval."));
+
+    await relink(current, d2);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${ask.approvalId}`, { approved: true })).status, 200);
+    const again = await waitFor("a fresh approval for the other report", () => opsOf(stream, "approval_requested")[1]?.approval);
+    assert.ok(again.decision.targets?.includes(path.join(d2, "report.pbir")), `the fresh decision shows d2: ${JSON.stringify(again.decision.targets)}`);
+    assert.equal(
+      opsOf(stream, "tool_status").some((op) => op.tool === "pbi_report_mutate" && op.status === "running"),
+      false,
+      "the old grant ran nothing",
+    );
+
+    // Positive control: approving what is shown now lets the call run (the CLI itself is not installed here,
+    // so it ends as a tool error); nothing is asked a third time.
+    await waitFor("the second waiting answer", () => opsOf(stream, "message_added").find((op) => op.message.text === "Blocked again."));
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/approvals/${again.approvalId}`, { approved: true })).status, 200);
+    assert.equal((await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0])).reason, "answered");
+    assert.ok(opsOf(stream, "tool_status").some((op) => op.tool === "pbi_report_mutate" && op.status === "running"), "the approved call ran");
+    assert.equal(opsOf(stream, "approval_requested").length, 2);
+    stream.close();
   } finally {
     await cleanup(d, fx);
   }

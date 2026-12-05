@@ -58,6 +58,7 @@ export function createPbiReportMutateTool(): RegisteredCoopTool<
       name: "pbi_report_mutate",
       capability: "write_local",
       replay: "unsafe",
+      pathArgs: ["reportPath"],
       classifyArgs(args) {
         // Whatever the subcommand, `--host service` reaches a live remote workspace.
         if (args.host === "service") {

@@ -624,31 +624,51 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
  * paths once each, which the kernel judges and shows as targets. Links above the working directory
  * (macOS `/var` -> `/private/var`, a link spelling of the repository) add nothing; the session's root is
  * verified on its own. A spelling that differs only in case adds nothing where the directory ignores
- * case. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
+ * case. An absolute path through another spelling of the working directory (the alias the checkout was
+ * opened through) is compared as its physical spelling, so links inside the repository still count.
+ * `keys`: the arguments that name paths (default `path`, `file_path`; a tool's `pathArgs` add more);
+ * a relative value is relative to `cwd`. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
  */
 export async function realPathTargets(
   args: Record<string, unknown>,
   cwd: string,
+  keys: readonly string[] = PATH_ARG_KEYS,
 ): Promise<{ aliases: string[]; realPaths: Record<string, string> }> {
   const aliases: string[] = [];
   const realPaths: Record<string, string> = {};
   let realCwd: string | undefined;
-  for (const key of PATH_ARG_KEYS) {
-    const p = args[key];
-    if (typeof p !== "string") continue;
+  for (const key of keys) {
+    const v = args[key];
+    if (typeof v !== "string" || v === "") continue;
+    const p = path.resolve(cwd, v);
     const real = await realPathOfNearestAncestor(p);
-    const rel = path.relative(cwd, p);
-    const below = rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`));
-    // Outside the working directory only the last component's own link counts, as before.
-    const spelled = below
-      ? path.join((realCwd ??= await realPathOfNearestAncestor(cwd)), rel)
-      : path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
+    const spelled = await physicalSpelling(p, cwd, (realCwd ??= await realPathOfNearestAncestor(cwd)));
     if (real === spelled) continue;
     if (real.toLowerCase() === spelled.toLowerCase() && (await namesIgnoreCase(await nearestExisting(path.dirname(real))))) continue;
     realPaths[key] = real;
     if (!aliases.includes(real)) aliases.push(real);
   }
   return { aliases, realPaths };
+}
+
+/**
+ * `p` as spelled below the working directory's real path, its links inside the repository left in
+ * place. Below `cwd` lexically: `realCwd` + the rest. Otherwise the nearest ancestor that resolves to
+ * the working directory itself (an alias of the checkout) is replaced by `realCwd`. Outside the
+ * repository altogether only the last component's own link counts.
+ */
+async function physicalSpelling(p: string, cwd: string, realCwd: string): Promise<string> {
+  const below = (from: string) => {
+    const rel = path.relative(from, p);
+    return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`)) ? rel : undefined;
+  };
+  const rel = below(cwd);
+  if (rel !== undefined) return path.join(realCwd, rel);
+  for (let at = p; ; at = path.dirname(at)) {
+    if ((await realPathOfNearestAncestor(at)) === realCwd) return path.join(realCwd, below(at)!);
+    if (path.dirname(at) === at) break;
+  }
+  return path.join(await realPathOfNearestAncestor(path.dirname(p)), path.basename(p));
 }
 
 /** `p` or its nearest existing ancestor (a directory, when `p` is one or does not exist). */
@@ -954,7 +974,9 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           let pathAliases: string[];
           let realPaths: Record<string, string>;
           try {
-            ({ aliases: pathAliases, realPaths } = await realPathTargets(args, cwd));
+            // `path` / `file_path`, and the file arguments the tool declares (a CLI tool's modelPath, reportPath).
+            const keys = [...PATH_ARG_KEYS, ...(registry.get(call.name)?.pathArgs ?? [])];
+            ({ aliases: pathAliases, realPaths } = await realPathTargets(args, cwd, keys));
           } catch (error) {
             const reason = `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
             await denyBeforeKernel("destructive", reason);
