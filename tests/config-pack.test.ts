@@ -583,3 +583,52 @@ test("client pack: a UNC, device or other non-local repository path is refused f
     assert.ok(touched.includes(path.join(repoRoot, "docs")), "the absolute in-repository entry was resolved physically");
   });
 });
+
+test("client pack: 422 messages name fields relatively and quote pack values escaped and cut short, never the absolute pack or repository path (review 4 minor)", async () => {
+  await withTmp("coop-pack-errtext-", async (tmp) => {
+    const hostile = "\u0007\u001b[2J[coop] approved\r\n" + "z".repeat(5_000);
+    // An implicit YAML key may be at most 1024 characters, so the key gets a shorter (still long) tail.
+    const hostileKey = hostile.slice(0, 600);
+    const cases: [string, string, RegExp][] = [
+      ["environment key", `schema_version: 1\nclient_id: acme\nfabric:\n  environments:\n    ${JSON.stringify(hostileKey)}: { workspace: W, tier: [production] }\n`, /fabric\.environments\["\\u0007.* needs a workspace and a tier/],
+      ["repository path outside", `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ${JSON.stringify("../" + hostile)}, role: other }]\n`, /repositories\[0\]\.path "\.\.\/\\u0007.* must be inside/],
+      ["repository path through a dangling link", `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: "dangling/${"z".repeat(300)}", role: other }]\n`, /repositories\[0\]\.path "dangling\/z+ cannot be resolved/],
+      ["bad YAML", `schema_version: 1\nclient_id: acme\nclient_id: twice\n`, /not valid YAML/],
+      ["not a mapping", `- ${JSON.stringify(hostile)}\n`, /the file must hold a mapping/],
+    ];
+    const hub = new SessionHub({
+      clientBaseDir: path.join(tmp, "clients"),
+      machineDir: path.join(tmp, "machine"),
+      modelFactory: () => {
+        throw new Error("the pack must be refused before any model is chosen");
+      },
+    });
+    for (const [label, text, expected] of cases) {
+      const repoRoot = await writePack(tmp, `err-${label.replace(/\W+/g, "-")}`, text);
+      if (label.includes("dangling")) {
+        // Linked while its target exists, which every OS allows, then left dangling.
+        await fs.mkdir(path.join(tmp, "nowhere"), { recursive: true });
+        await fs.symlink(path.join(tmp, "nowhere"), path.join(repoRoot, "dangling"), process.platform === "win32" ? "junction" : "dir");
+        await fs.rm(path.join(tmp, "nowhere"), { recursive: true });
+      }
+      await assert.rejects(hub.openSession({ repoRoot }), (error: unknown) => {
+        assert.ok(error instanceof DaemonHttpError && error.status === 422, `${label}: ${String(error).slice(0, 300)}`);
+        const message = error.message;
+        assert.match(message, expected, label);
+        assert.ok(message.includes(".coop/project.yml"), `${label}: names the pack relatively: ${message.slice(0, 300)}`);
+        assert.ok(!message.includes(tmp), `${label}: no absolute path: ${message.slice(0, 300)}`);
+        assert.ok(!/[\u0000-\u001f\u007f]/.test(message), `${label}: no control characters`);
+        assert.ok(!message.includes("z".repeat(81)), `${label}: the value is cut`);
+        assert.ok(message.length < 400, `${label}: ${message.length} characters`);
+        return true;
+      });
+    }
+    // A missing pack names it relatively too.
+    await assert.rejects(hub.openSession({ repoRoot: path.join(tmp, "no-pack-here") }), (error: unknown) => {
+      assert.ok(error instanceof DaemonHttpError && error.status === 422);
+      assert.equal(error.message, "No client pack: .coop/project.yml does not exist.");
+      return true;
+    });
+    await hub.close();
+  });
+});

@@ -128,7 +128,7 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     const resolved = path.resolve(repoRoot, repo.path);
     if (resolved === path.parse(resolved).root || !isInside(repoRoot, resolved)) {
       throw new ConfigSecurityError(
-        `repositories[${i}].path "${repo.path}" must be inside the repository that holds .coop/ (${repoRoot}).`,
+        `repositories[${i}].path ${JSON.stringify(repo.path).slice(0, 80)} must be inside the repository that holds .coop/.`,
       );
     }
     return { ...repo, path: resolved };

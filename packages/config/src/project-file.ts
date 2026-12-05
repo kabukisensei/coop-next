@@ -43,8 +43,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** How messages name the pack: relative, so no 4xx answer discloses where a repository or the daemon's files live. */
+const PACK_NAME = ".coop/project.yml";
+
 function invalid(file: string, detail: string): ProjectConfigError {
   return new ProjectConfigError("invalid", `Invalid client pack ${file}: ${detail}`);
+}
+
+/** A pack value echoed in a message: JSON-quoted (control characters escaped) and cut to 80 characters. */
+function shown(value: string): string {
+  return JSON.stringify(value).slice(0, 80);
+}
+
+/** A mapping key as a field name: `.key` when it is a plain name, else a bounded quoted form. */
+function fieldKey(key: string): string {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(key) ? `.${key}` : `[${shown(key)}]`;
 }
 
 function optionalStringList(value: unknown, file: string, field: string): string[] | undefined {
@@ -101,7 +114,7 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
           // A string, then the enum: `String(["production"])` is "production", but the resolver compares
           // the stored value strictly, so a one-element sequence would silently lose the production mark.
           if (!isRecord(env) || typeof env.workspace !== "string" || typeof env.tier !== "string" || !TIERS.has(env.tier)) {
-            throw invalid(file, `fabric.environments.${key} needs a workspace and a tier (nonprod or production)`);
+            throw invalid(file, `fabric.environments${fieldKey(key)} needs a workspace and a tier (nonprod or production)`);
           }
           return [key, { workspace: env.workspace, tier: env.tier as FabricEnvironment["tier"] }];
         }),
@@ -161,7 +174,7 @@ async function readPackFile(file: string, realRoot: string): Promise<string> {
     (real) => isInside(realRoot, real),
     () => false,
   );
-  const outside = () => invalid(file, ".coop/ and .coop/project.yml must be inside the repository; a link out of it is refused");
+  const outside = () => invalid(PACK_NAME, ".coop/ and .coop/project.yml must be inside the repository; a link out of it is refused");
   let stat;
   try {
     stat = await fs.stat(file);
@@ -169,27 +182,27 @@ async function readPackFile(file: string, realRoot: string): Promise<string> {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
       if (!inside) throw outside();
-      throw new ProjectConfigError("missing", `No client pack: ${file} does not exist.`);
+      throw new ProjectConfigError("missing", `No client pack: ${PACK_NAME} does not exist.`);
     }
-    throw new ProjectConfigError("invalid", `Cannot read client pack ${file}: ${(error as Error).message}`);
+    throw new ProjectConfigError("invalid", `Cannot read client pack ${PACK_NAME} (${code ?? "unreadable"}).`);
   }
   // A FIFO or device would block or never end: only a regular file is opened at all.
-  if (!stat.isFile()) throw invalid(file, "it is not a regular file");
+  if (!stat.isFile()) throw invalid(PACK_NAME, "it is not a regular file");
   if (!inside) throw outside();
-  if (stat.size > MAX_PROJECT_FILE_BYTES) throw invalid(file, `it is larger than ${MAX_PROJECT_FILE_BYTES} bytes`);
+  if (stat.size > MAX_PROJECT_FILE_BYTES) throw invalid(PACK_NAME, `it is larger than ${MAX_PROJECT_FILE_BYTES} bytes`);
   // O_NONBLOCK (POSIX): if the path was swapped for a FIFO after the stat, opening it does not wait for a writer.
-  const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)).catch((error: Error) => {
-    throw new ProjectConfigError("invalid", `Cannot read client pack ${file}: ${error.message}`);
+  const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)).catch((error: NodeJS.ErrnoException) => {
+    throw new ProjectConfigError("invalid", `Cannot read client pack ${PACK_NAME} (${error.code ?? "unreadable"}).`);
   });
   try {
-    if (!(await handle.stat()).isFile()) throw invalid(file, "it is not a regular file");
+    if (!(await handle.stat()).isFile()) throw invalid(PACK_NAME, "it is not a regular file");
     const buf = Buffer.alloc(MAX_PROJECT_FILE_BYTES + 1);
     let total = 0;
     for (;;) {
       const { bytesRead } = await handle.read(buf, total, buf.length - total, null);
       if (bytesRead === 0) break;
       total += bytesRead;
-      if (total > MAX_PROJECT_FILE_BYTES) throw invalid(file, `it is larger than ${MAX_PROJECT_FILE_BYTES} bytes`);
+      if (total > MAX_PROJECT_FILE_BYTES) throw invalid(PACK_NAME, `it is larger than ${MAX_PROJECT_FILE_BYTES} bytes`);
     }
     return buf.subarray(0, total).toString("utf8");
   } finally {
@@ -250,24 +263,25 @@ export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig
     if (doc.errors.length > 0) throw doc.errors[0]!;
     raw = doc.toJS(YAML_OPTIONS);
   } catch (error) {
-    throw invalid(file, `not valid YAML (${(error as Error).message.split("\n")[0]})`);
+    throw invalid(PACK_NAME, `not valid YAML (${shown((error as Error).message.split("\n")[0] ?? "").slice(1, -1)})`);
   }
-  const config = validateProjectConfig(raw, file);
+  const config = validateProjectConfig(raw, PACK_NAME);
   // A repository path must really be inside the repository: a symlink in it may not point a write root elsewhere.
   for (const [i, repo] of config.repositories.entries()) {
     // Lexically first, before any filesystem call on the entry: on Windows, resolving a UNC path
     // (`\\host\share`) opens an SMB connection, and may send the person's credentials, before any
     // check could refuse it.
     const lexical = lexicalRepositoryPathProblem(repo.path, repoRoot);
-    if (lexical) throw invalid(file, `repositories[${i}].path ${JSON.stringify(repo.path).slice(0, 80)} ${lexical}`);
+    if (lexical) throw invalid(PACK_NAME, `repositories[${i}].path ${shown(repo.path)} ${lexical}`);
     let real: string;
     try {
       real = await realPathOfNearest(path.resolve(repoRoot, repo.path));
     } catch (error) {
-      throw invalid(file, `repositories[${i}].path cannot be resolved (${(error as Error).message})`);
+      const code = (error as NodeJS.ErrnoException).code;
+      throw invalid(PACK_NAME, `repositories[${i}].path ${shown(repo.path)} cannot be resolved (${code ?? "a link to nothing"})`);
     }
     if (real === path.parse(real).root || !isInside(realRoot, real)) {
-      throw invalid(file, `repositories[${i}].path "${repo.path}" must be inside the repository that holds .coop/`);
+      throw invalid(PACK_NAME, `repositories[${i}].path ${shown(repo.path)} must be inside the repository that holds .coop/`);
     }
   }
   return config;

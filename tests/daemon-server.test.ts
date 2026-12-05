@@ -367,3 +367,20 @@ test("daemon stream: an idle session's large first snapshot to a client that nev
     await server.stop();
   }
 });
+
+test("daemon server: an unexpected error is a generic 500; its own message, which can name private paths, is not sent (review 4 minor)", async () => {
+  class FailingHub extends SessionHub {
+    override getSnapshot(): never {
+      throw new Error("EACCES: permission denied, open '/home/someone/.coop/clients/acme/sessions/x.sqlite'");
+    }
+  }
+  const server = new CoopDaemonServer({ hub: new FailingHub(), bearerToken: TOKEN });
+  const { port } = await server.start();
+  try {
+    const res = await rawRequest(port, { path: "/v1/sessions/x/snapshot", token: TOKEN });
+    assert.equal(res.status, 500);
+    assert.deepEqual(JSON.parse(res.body), { error: "Internal error in the daemon; the request may not have completed." });
+  } finally {
+    await server.stop();
+  }
+});
