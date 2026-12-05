@@ -20,7 +20,7 @@ import {
   type FauxProviderHandle,
 } from "@earendil-works/pi-ai";
 
-import { loadProjectConfig, resolveScope, verifyRepositoryRoot } from "../packages/config/src/index.ts";
+import { loadProjectConfig, ProjectConfigError, resolveScope, verifyRepositoryRoot } from "../packages/config/src/index.ts";
 import { GuardedEnv, namesIgnoreCase, rootContainment } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
 import { CoopSessionRuntime, realPathTargets } from "../packages/runtime/src/index.ts";
@@ -700,5 +700,46 @@ test("daemon lock: while submitTurn's and an approval decision's transcript flus
     unsub();
   } finally {
     await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Review 5 minor (finding 5 residual): a relative repository path naming a DOS device is refused before any lookup
+// ---------------------------------------------------------------------------------------------
+
+test("client pack: a repository path with a component naming a Windows device (CON, nul.txt, COM1.log) is refused from its text, before any filesystem call on it (review 5 minor)", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r6-device-"));
+  try {
+    // Every path the loader hands to the filesystem while the test watches; an entry path is never forwarded.
+    const touched: string[] = [];
+    for (const name of ["realpath", "lstat", "stat", "open", "readFile", "access", "opendir", "readdir"] as const) {
+      const real = (fs as any)[name].bind(fs);
+      t.mock.method(fs, name, (p: unknown, ...rest: unknown[]) => {
+        touched.push(String(p));
+        return real(p, ...rest);
+      });
+    }
+    const hostile = ["CON", "docs/CON.txt", "nul", "sub\\NUL.md", "COM1.log", "lpt9", "aux.", "CON .txt", "conin$", "data/com¹.csv", "a/b/Prn.x.y"];
+    for (const [i, repoPath] of hostile.entries()) {
+      const repoRoot = path.join(tmp, `device-${i}`);
+      await makeCheckout(repoRoot, `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ${JSON.stringify(repoPath)}, role: other }]\n`);
+      touched.length = 0;
+      await assert.rejects(loadProjectConfig(repoRoot), (error: unknown) => {
+        assert.ok(error instanceof ProjectConfigError, `${repoPath}: ${String(error)}`);
+        assert.match(error.message, /repositories\[0\]\.path .* names a Windows device/, repoPath);
+        return true;
+      });
+      const pack = path.join(repoRoot, ".coop", "project.yml");
+      assert.deepEqual(touched.filter((p) => p !== repoRoot && p !== pack), [], `${repoPath}: only the repository root and its pack were touched, never the entry`);
+    }
+
+    // Names that only start like a device are ordinary directories.
+    for (const repoPath of ["console", "docs/nullable", "com10", "lpt", "auxiliary/x", "CONFIG.txt", "sub/con-tracts"]) {
+      const repoRoot = path.join(tmp, `ok-${repoPath.replace(/\W+/g, "-")}`);
+      await makeCheckout(repoRoot, `schema_version: 1\nclient_id: acme\nrepositories: [{ name: x, path: ${JSON.stringify(repoPath)}, role: other }]\n`);
+      assert.equal((await loadProjectConfig(repoRoot)).repositories[0]?.path, repoPath);
+    }
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
