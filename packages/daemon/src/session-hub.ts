@@ -226,6 +226,8 @@ export class SessionHub {
     const key = this.sessionKey(sessionId);
     const repoRoot = path.resolve(req.repoRoot);
     const repoKey = await this.repoKey(repoRoot);
+    // close() may have begun during that await; it only waits for opens already in `opening`.
+    if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
     const conflict = () => new DaemonHttpError(409, `Session ${sessionId} is open for another repository.`);
     const attached = this.sessions.get(key);
     if (attached) {

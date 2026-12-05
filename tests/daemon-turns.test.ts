@@ -1546,3 +1546,29 @@ test("daemon abort: a policy block that lands while the abort runs is ignored; t
     await cleanup(d, fx);
   }
 });
+
+test("daemon sessions: a shutdown that starts while an open resolves its repository refuses the open before any work (M2)", async () => {
+  const fx = await makeFixture("coop-dt-close-early-");
+  let factoryCalls = 0;
+  const hub = new SessionHub({
+    clientBaseDir: fx.clientBaseDir,
+    machineDir: path.join(fx.tmp, "machine"),
+    modelFactory: () => {
+      factoryCalls += 1;
+      return { models: fx.models, model: fx.model };
+    },
+  });
+  try {
+    // openSession runs up to its first await (the repository's real path); close() starts there.
+    const opening = hub.openSession({ repoRoot: fx.repoRoot, sessionId: "s_early" }).then(
+      () => "opened",
+      (e: { status?: number }) => `refused ${e.status}`,
+    );
+    await hub.close();
+    assert.equal(await opening, "refused 503");
+    assert.equal(factoryCalls, 0, "no model was chosen for a session opened after shutdown began");
+    await assert.rejects(fs.access(path.join(fx.clientBaseDir, "acme", "sessions")), /ENOENT/, "no session storage was created");
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
