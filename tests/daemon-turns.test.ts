@@ -637,3 +637,57 @@ test("daemon abort: aborting mid-turn ends the turn at once and frees the sessio
     await cleanup(d, fx);
   }
 });
+
+test("daemon restart: a new daemon over the same SQLite file resumes the session with every earlier message", async () => {
+  const fx = await makeFixture("coop-dt-restart-");
+  let d: Daemon | undefined = await startDaemon(fx);
+  try {
+    const sessionId = "s_restart";
+    const created = await createSession(d, fx, sessionId);
+    assert.equal(created.resumed, false);
+    const stream = await openStream(d, sessionId);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Remembered answer."))]);
+    const first = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "before-restart", text: "Remember this" });
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    const before = await snapshotOf(d, sessionId);
+    assert.deepEqual(
+      before.messages.map((m) => [m.id, m.role, m.text]),
+      [
+        [first.json.messageId, "user", "Remember this"],
+        [before.messages[1]!.id, "assistant", "Remembered answer."],
+      ],
+    );
+    stream.close();
+
+    // "Kill" the daemon: close the server and the storage, then start a new hub over the same files.
+    await d.stop();
+    d = await startDaemon(fx);
+    assert.equal((await call(d, "GET", `/v1/sessions/${sessionId}/snapshot`)).status, 404, "nothing in memory");
+
+    const resumed = await createSession(d, fx, sessionId);
+    assert.equal(resumed.resumed, true);
+    assert.deepEqual(resumed.snapshot.messages, before.messages);
+    assert.deepEqual((await snapshotOf(d, sessionId)).messages, before.messages);
+    const again = await openStream(d, sessionId);
+    const snapFrame = again.frames.find((f) => f.type === "snapshot");
+    assert.deepEqual(snapFrame?.type === "snapshot" && snapFrame.snapshot.messages, before.messages);
+
+    // The stored requestId is still a duplicate after the restart; a new turn appends to the history.
+    const calls = fx.faux.state.callCount;
+    const dup = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "before-restart", text: "Remember this" });
+    assert.equal(dup.json.duplicate, true);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Still here."))]);
+    await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "after-restart", text: "Are you there?" });
+    await waitFor("turn_ended", () => opsOf(again, "turn_ended")[0]);
+    assert.equal(fx.faux.state.callCount, calls + 1);
+    const after = await snapshotOf(d, sessionId);
+    assert.deepEqual(after.messages.slice(0, 2), before.messages);
+    assert.deepEqual(after.messages.slice(2).map((m) => [m.role, m.text]), [
+      ["user", "Are you there?"],
+      ["assistant", "Still here."],
+    ]);
+    again.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});

@@ -201,7 +201,12 @@ export class SessionHub {
       managed.coop = coop;
       managed.repoRoot = repoRoot;
       managed.follower = await coop.follow((event) => this.onTurnEvent(managed, event));
-      managed.messages = [...managed.follower.messages];
+      // The transcript and the requestIds already used come from the stored conversation, so a
+      // restarted daemon shows every earlier message and still treats a retried request as a duplicate.
+      for (const m of managed.follower.messages) {
+        managed.messages.push({ id: m.id, ts: m.ts, role: m.role, text: m.text });
+        if (m.requestId) managed.seenRequestIds.add(m.requestId);
+      }
       this.sessions.set(sessionId, managed);
       coop.resume(); // continue work a previous daemon left unfinished
       return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };
