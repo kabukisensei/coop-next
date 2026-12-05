@@ -210,3 +210,29 @@ test("daemon server: loopback Host only (421), bearer token compared whole and n
     await server.stop();
   }
 });
+
+/** Whether this host can listen on the IPv6 loopback address (some CI hosts have no ::1). */
+async function hasIpv6Loopback(): Promise<boolean> {
+  const probe = net.createServer();
+  return new Promise((resolve) => {
+    probe.once("error", () => resolve(false));
+    probe.listen(0, "::1", () => probe.close(() => resolve(true)));
+  });
+}
+
+test("daemon server: bound to ::1, start() returns a usable bracketed URL (M5)", async (t) => {
+  if (!(await hasIpv6Loopback())) {
+    t.skip("this host has no IPv6 loopback address");
+    return;
+  }
+  const hub = new SessionHub();
+  const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, host: "::1" });
+  const { url, port } = await server.start();
+  try {
+    assert.equal(url, `http://[::1]:${port}`);
+    const res = await fetch(`${url}/v1/health`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.equal(res.status, 200);
+  } finally {
+    await server.stop();
+  }
+});

@@ -215,7 +215,8 @@ export class CoopDaemonServer {
       this.server.listen(this.port, this.host, () => resolve());
     });
     const addr = this.server.address() as AddressInfo;
-    return { url: `http://${this.host}:${addr.port}`, port: addr.port };
+    const host = this.host.includes(":") ? `[${this.host}]` : this.host; // an IPv6 address is bracketed in a URL
+    return { url: `http://${host}:${addr.port}`, port: addr.port };
   }
 
   async stop(): Promise<void> {
