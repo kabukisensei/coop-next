@@ -88,6 +88,13 @@ test("Daemon streams hello->snapshot->deltas, deduplicates requestId, enforces p
     assert.equal(viewState.snapshot?.messages.length, 1);
 
     // 3. Prod deploy queues PendingApproval -> wrong permit rejected (403) -> exact permit succeeds (200)
+    // Count every tool invocation from here: a refused permit must run nothing.
+    let execCalls = 0;
+    const realExec = fakeEnv.exec;
+    fakeEnv.exec = async (...args) => {
+      execCalls += 1;
+      return realExec(...args);
+    };
     const req = await hub.requestToolExecution("sess_live", "turn_2", "sqlsc_mutate", {
       subcommand: "deploy",
       environment: "Acme-Prod",
@@ -117,7 +124,28 @@ test("Daemon streams hello->snapshot->deltas, deduplicates requestId, enforces p
         }),
       },
     );
-    assert.equal(goodPermit.status, 200);
+    assert.equal(goodPermit.status, 403);
+    // Even the exact phrase: a production permit is never given over HTTP, for any session kind.
+    assert.match(((await goodPermit.json()) as { error: string }).error, /never given through the daemon.*outside this session/);
+    assert.deepEqual(rt.getWorkflowState().activeProdPermits, [], "no permit was created");
+    assert.equal(execCalls, 0, "the deploy was not invoked");
+    assert.equal(viewState.snapshot?.pendingApprovals.length, 1, "still pending after the refusal");
+    // Approving it without a permit is refused the same way; declining it is the only way to clear it.
+    const bareApprove = await fetch(`${url}/v1/sessions/sess_live/approvals/${req.approval!.approvalId}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ approved: true }),
+    });
+    assert.equal(bareApprove.status, 403);
+    assert.equal(execCalls, 0, "the deploy was not invoked");
+    const decline = await fetch(`${url}/v1/sessions/sess_live/approvals/${req.approval!.approvalId}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ approved: false }),
+    });
+    assert.equal(decline.status, 200);
+    assert.deepEqual(rt.getWorkflowState().activeProdPermits, [], "no permit was created");
+    assert.equal(execCalls, 0, "the deploy was not invoked");
     assert.equal(viewState.snapshot?.pendingApprovals.length, 0);
 
     // 4. ask_user pauses cleanly and resolves over HTTP

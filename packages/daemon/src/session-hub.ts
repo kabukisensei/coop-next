@@ -711,35 +711,36 @@ export class SessionHub {
     return { ok: true };
   }
 
-  /** Resolves a pending approval (validating typedPermit for production mutations). */
+  /**
+   * Resolves a pending approval. A production permit is never given here, for any kind of session:
+   * a `typedPermit`, or approving a `require_prod_permit` decision, is 403 before either kind of
+   * session sees the request. No permit is created and nothing runs.
+   */
   async resolveApproval(
     sessionId: string,
     approvalId: string,
     body: ApprovalDecisionBody,
   ): Promise<{ ok: boolean; status?: number; error?: string; result?: unknown }> {
     const s = this.requireSession(sessionId);
+    if (
+      body?.typedPermit !== undefined ||
+      (body?.approved === true && s.pendingApprovals.get(approvalId)?.decision.action === "require_prod_permit")
+    ) {
+      return { ok: false, status: 403, error: PROD_PERMIT_MESSAGE };
+    }
     if (s.coop) return this.resolveHarnessApproval(s, s.coop, approvalId, body);
     const pending = s.pendingApprovals.get(approvalId);
     if (!pending) {
-      return { ok: false, error: `Unknown approvalId: ${approvalId}` };
+      return { ok: false, status: 404, error: `Unknown approvalId: ${approvalId}` };
+    }
+    if (typeof body?.approved !== "boolean") {
+      return { ok: false, status: 400, error: "approved must be true or false." };
     }
 
     if (!body.approved) {
       s.pendingApprovals.delete(approvalId);
       this.emitDelta(s, { kind: "approval_resolved", approvalId, approved: false });
       return { ok: true };
-    }
-
-    if (pending.decision.action === "require_prod_permit") {
-      const expected = pending.decision.requiredPermitPhrase ?? "";
-      if (!body.typedPermit || body.typedPermit.trim() !== expected) {
-        return {
-          ok: false,
-          error: `Production permit mismatch. Expected exact phrase: "${expected}"`,
-        };
-      }
-      const target = expected.replace(/^PERMIT PROD\s+/i, "").trim() || "production";
-      s.runtime.grantProdPermit(target);
     }
 
     s.pendingApprovals.delete(approvalId);
