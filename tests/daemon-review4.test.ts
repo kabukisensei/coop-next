@@ -521,3 +521,54 @@ test("daemon approvals: a file link retargeted while the person decides gets a f
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Finding 9: each stored answer attempt has its own message id, live and after a restart
+// ---------------------------------------------------------------------------------------------
+
+test("daemon stream: an answer retried after its visible text was stored gets a new message id for its partials and final, durably (finding 9)", async () => {
+  const fx = await makeFixture("coop-r4-retry-");
+  useSlowModel(fx);
+  let d: Daemon | undefined = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot, "s_retry");
+    const stream = await openStream(d, sessionId);
+    // The first attempt streams visible text, then the provider fails in a way pi-durable retries
+    // (after about 2 s); the second attempt answers.
+    const failedText = "Here is what I found so far. ".repeat(6);
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxText(failedText), { stopReason: "error", errorMessage: "503 Service Unavailable" }),
+      fauxAssistantMessage(fauxText("The retried answer, complete.")),
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "r1", text: "Tell me" })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0], 30_000);
+    assert.equal(ended.reason, "answered");
+    assert.equal(fx.faux.state.callCount, 2, "the failed attempt was retried once");
+
+    const assistants = opsOf(stream, "message_added").map((op) => op.message).filter((m) => m.role === "assistant");
+    assert.deepEqual(assistants.map((m) => m.text), [failedText, "The retried answer, complete."]);
+    const [failedId, retriedId] = assistants.map((m) => m.id);
+    assert.notEqual(failedId, retriedId, "two stored attempts, two message ids");
+
+    // Live frames: the retry's partials stream under the retry's own id, and each id ends with one final frame.
+    const texts = opsOf(stream, "assistant_text");
+    assert.ok(texts.some((op) => op.messageId === retriedId && !op.final), "the retry streamed partials of its own");
+    assert.equal(texts.filter((op) => op.messageId === failedId && op.final).length, 1);
+    assert.equal(texts.filter((op) => op.messageId === retriedId && op.final).length, 1);
+    assert.ok(texts.filter((op) => op.messageId === retriedId).every((op) => "The retried answer, complete.".startsWith(op.text)), "no partial of the failed attempt is shown under the retry's id");
+    assert.ok(texts.filter((op) => op.messageId === failedId).every((op) => failedText.startsWith(op.text)), "no partial of the retry is shown under the failed attempt's id");
+
+    const before = await snapshotOf(d, sessionId);
+    const ids = before.messages.map((m) => m.id);
+    assert.equal(new Set(ids).size, ids.length, `snapshot ids are unique: ${ids.join(", ")}`);
+    stream.close();
+
+    // Rebuilt from SQLite by a new daemon: the same ids.
+    await d.stop();
+    d = await startDaemon(fx);
+    const resumed = await createSession(d, fx.repoRoot, "s_retry");
+    assert.deepEqual(resumed.snapshot.messages.map((m) => [m.id, m.text]), before.messages.map((m) => [m.id, m.text]));
+  } finally {
+    await cleanup(d, fx);
+  }
+});

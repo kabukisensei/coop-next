@@ -1117,13 +1117,21 @@ function dataField(entry: EntryRecord, key: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-/** The transcript ID of the answer a generation task writes (and streams before it is written). */
-function answerId(taskId: unknown): string {
-  return `a${String(taskId)}`;
+/**
+ * The transcript ID of an answer attempt a generation task writes (and streams before it is written).
+ * A task stores one assistant entry per attempt: a failed or interrupted attempt is stored before the
+ * task retries. Its first attempt is `a<task>`, a later one `a<task>.<n>` (n = earlier attempts stored),
+ * so every stored attempt keeps an ID of its own, live and when rebuilt from storage.
+ */
+function answerId(taskId: unknown, attempt = 0): string {
+  return attempt === 0 ? `a${String(taskId)}` : `a${String(taskId)}.${attempt}`;
 }
 
-/** The message a stored entry shows as, if any (tool results, system prompts and the like show none). */
-export function entryToTranscriptMessage(entry: EntryRecord): CoopTranscriptMessage | undefined {
+/**
+ * The message a stored entry shows as, if any (tool results, system prompts and the like show none).
+ * `attempt`: for an assistant entry, how many assistant entries its generation task stored before it.
+ */
+export function entryToTranscriptMessage(entry: EntryRecord, attempt = 0): CoopTranscriptMessage | undefined {
   const msg = entry.model?.[0] as ModelMessageLike | undefined;
   const ts = new Date(typeof msg?.timestamp === "number" ? msg.timestamp : Date.now()).toISOString();
   switch (entry.kind) {
@@ -1149,7 +1157,7 @@ export function entryToTranscriptMessage(entry: EntryRecord): CoopTranscriptMess
     case "pi.assistant": {
       const text = textOfContent(msg?.content);
       if (!text) return undefined; // a tool-calling turn without prose
-      return { id: answerId(entry.byTaskId ?? `e${String(entry.id)}`), ts, role: "assistant", text };
+      return { id: answerId(entry.byTaskId ?? `e${String(entry.id)}`, attempt), ts, role: "assistant", text };
     }
     default:
       return undefined;
@@ -1210,10 +1218,19 @@ async function followConversation(
 ): Promise<CoopFollower> {
   const watch = await conversation.watch(context);
   const stored = await readEntriesAfter(conversation, context, undefined);
+  // Assistant entries stored so far per generation task: the next one (stored or streaming) is that attempt.
+  const attempts = new Map<string, number>();
+  const toMessage = (e: EntryRecord): CoopTranscriptMessage | undefined => {
+    if (e.kind !== "pi.assistant" || e.byTaskId === undefined) return entryToTranscriptMessage(e);
+    const task = String(e.byTaskId);
+    const attempt = attempts.get(task) ?? 0;
+    attempts.set(task, attempt + 1); // counted even when the entry shows no text (a tool call, an empty failure)
+    return entryToTranscriptMessage(e, attempt);
+  };
   const messages: CoopTranscriptMessage[] = [];
   let last: EntryRecord["id"] | undefined;
   for (const e of stored) {
-    const m = entryToTranscriptMessage(e);
+    const m = toMessage(e);
     if (m) messages.push(m);
     last = e.id;
   }
@@ -1239,7 +1256,7 @@ async function followConversation(
         emit(tool);
         continue;
       }
-      const message = entryToTranscriptMessage(e);
+      const message = toMessage(e);
       if (!message) continue;
       if (message.role === "assistant") {
         finished.add(message.id);
@@ -1252,7 +1269,8 @@ async function followConversation(
     const run = state?.run;
     const partial = textOfContent(state?.generation?.message?.content);
     if (run && partial) {
-      const id = answerId(run.taskId);
+      // The attempt streaming now comes after every attempt this task already stored.
+      const id = answerId(run.taskId, attempts.get(String(run.taskId)) ?? 0);
       if (!finished.has(id) && partials.get(id) !== partial) {
         partials.set(id, partial);
         emit({ kind: "assistant_partial", messageId: id, text: partial });
