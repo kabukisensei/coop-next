@@ -558,6 +558,9 @@ test("daemon stream: an answer retried after its visible text was stored gets a 
     assert.equal(texts.filter((op) => op.messageId === retriedId && op.final).length, 1);
     assert.ok(texts.filter((op) => op.messageId === retriedId).every((op) => "The retried answer, complete.".startsWith(op.text)), "no partial of the failed attempt is shown under the retry's id");
     assert.ok(texts.filter((op) => op.messageId === failedId).every((op) => failedText.startsWith(op.text)), "no partial of the retry is shown under the failed attempt's id");
+    assert.ok(texts.some((op) => op.messageId === failedId && !op.final), "the first attempt streamed partials of its own");
+    const finalIds = new Set(texts.filter((op) => op.final).map((op) => op.messageId));
+    assert.ok(texts.every((op) => finalIds.has(op.messageId)), "every id a frame streamed under ended with a final frame");
 
     const before = await snapshotOf(d, sessionId);
     const ids = before.messages.map((m) => m.id);

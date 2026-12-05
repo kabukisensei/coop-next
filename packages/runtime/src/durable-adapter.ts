@@ -707,7 +707,7 @@ export class CoopConversationBusyError extends Error {
 
 /** One completed transcript message, as hosts show it. Built only from stored entries. */
 export interface CoopTranscriptMessage {
-  /** Stable across restarts: an input's host-given ID, or `a<task>` for the generation that answered. */
+  /** Stable across restarts: an input's host-given ID, or `a<entry>` for an answer attempt (`entry`: the entry stored just before it). */
   id: string;
   ts: string;
   role: "user" | "assistant" | "system";
@@ -1153,20 +1153,21 @@ function dataField(entry: EntryRecord, key: string): string | undefined {
 }
 
 /**
- * The transcript ID of an answer attempt a generation task writes (and streams before it is written).
- * A task stores one assistant entry per attempt: a failed or interrupted attempt is stored before the
- * task retries. Its first attempt is `a<task>`, a later one `a<task>.<n>` (n = earlier attempts stored),
- * so every stored attempt keeps an ID of its own, live and when rebuilt from storage.
+ * The transcript ID of an answer attempt: `a<previous>`, where `previous` is the ID of the newest entry
+ * stored before the attempt. A streamed partial takes it from the view that carries the partial (that
+ * view's newest entry); the stored attempt from the entry before it. Both are durable and need no task:
+ * an attempt the scheduler stores itself after a fault has no `byTaskId`, and still gets the ID its
+ * partials streamed under. Every stored attempt (a failed one, its retry) has an ID of its own.
  */
-function answerId(taskId: unknown, attempt = 0): string {
-  return attempt === 0 ? `a${String(taskId)}` : `a${String(taskId)}.${attempt}`;
+function answerId(previous: unknown): string {
+  return `a${String(previous ?? 0)}`;
 }
 
 /**
  * The message a stored entry shows as, if any (tool results, system prompts and the like show none).
- * `attempt`: for an assistant entry, how many assistant entries its generation task stored before it.
+ * `previous`: the ID of the entry stored just before it (it names an assistant entry's attempt).
  */
-export function entryToTranscriptMessage(entry: EntryRecord, attempt = 0): CoopTranscriptMessage | undefined {
+export function entryToTranscriptMessage(entry: EntryRecord, previous?: EntryRecord["id"]): CoopTranscriptMessage | undefined {
   const msg = entry.model?.[0] as ModelMessageLike | undefined;
   const ts = new Date(typeof msg?.timestamp === "number" ? msg.timestamp : Date.now()).toISOString();
   switch (entry.kind) {
@@ -1192,7 +1193,7 @@ export function entryToTranscriptMessage(entry: EntryRecord, attempt = 0): CoopT
     case "pi.assistant": {
       const text = textOfContent(msg?.content);
       if (!text) return undefined; // a tool-calling turn without prose
-      return { id: answerId(entry.byTaskId ?? `e${String(entry.id)}`, attempt), ts, role: "assistant", text };
+      return { id: answerId(previous), ts, role: "assistant", text };
     }
     default:
       return undefined;
@@ -1244,28 +1245,22 @@ async function readEntriesAfter(
 /**
  * Reads the whole stored transcript, then watches the conversation. Entries are reported once each,
  * in ID order, from storage or from the watch, whichever sees them first; a gap the watch window
- * skipped is read back from storage. Partials and tool slots come from `pi.live`.
+ * skipped is read back from storage. Partials and tool slots come from `pi.live`. Exported for tests
+ * and hosts that hold a pi-durable `Conversation`; `CoopHarness.follow()` is the usual entry point.
  */
-async function followConversation(
+export async function followConversation(
   conversation: Conversation,
   context: Context,
   listener: (event: CoopTurnEvent) => void,
 ): Promise<CoopFollower> {
   const watch = await conversation.watch(context);
   const stored = await readEntriesAfter(conversation, context, undefined);
-  // Assistant entries stored so far per generation task: the next one (stored or streaming) is that attempt.
-  const attempts = new Map<string, number>();
-  const toMessage = (e: EntryRecord): CoopTranscriptMessage | undefined => {
-    if (e.kind !== "pi.assistant" || e.byTaskId === undefined) return entryToTranscriptMessage(e);
-    const task = String(e.byTaskId);
-    const attempt = attempts.get(task) ?? 0;
-    attempts.set(task, attempt + 1); // counted even when the entry shows no text (a tool call, an empty failure)
-    return entryToTranscriptMessage(e, attempt);
-  };
   const messages: CoopTranscriptMessage[] = [];
+  // The newest entry reported so far. Entries are taken in ID order with no gap, so it is also the
+  // entry just before the next one taken, which names that entry's answer attempt (`answerId`).
   let last: EntryRecord["id"] | undefined;
   for (const e of stored) {
-    const m = toMessage(e);
+    const m = entryToTranscriptMessage(e, last);
     if (m) messages.push(m);
     last = e.id;
   }
@@ -1283,6 +1278,7 @@ async function followConversation(
   const take = (entries: readonly EntryRecord[]) => {
     for (const e of entries) {
       if (last !== undefined && e.id <= last) continue;
+      const previous = last;
       last = e.id;
       const tool = toolResultOf(e);
       if (tool && tool.kind === "tool_status") {
@@ -1291,7 +1287,7 @@ async function followConversation(
         emit(tool);
         continue;
       }
-      const message = toMessage(e);
+      const message = entryToTranscriptMessage(e, previous);
       if (!message) continue;
       if (message.role === "assistant") {
         finished.add(message.id);
@@ -1300,12 +1296,15 @@ async function followConversation(
       emit({ kind: "message", message });
     }
   };
-  const live = (state: LiveState | undefined) => {
+  /** `head`: the newest entry of the view `state` came with; the attempt streaming in it comes right after. */
+  const live = (state: LiveState | undefined, head: EntryRecord["id"] | undefined) => {
+    // A view older than the entries already taken (a flush or gap read went past it) shows a partial
+    // whose attempt may be stored by now: it is skipped, and a newer view follows with current state.
+    if (head !== undefined && last !== undefined && head < last) return;
     const run = state?.run;
     const partial = textOfContent(state?.generation?.message?.content);
     if (run && partial) {
-      // The attempt streaming now comes after every attempt this task already stored.
-      const id = answerId(run.taskId, attempts.get(String(run.taskId)) ?? 0);
+      const id = answerId(head);
       if (!finished.has(id) && partials.get(id) !== partial) {
         partials.set(id, partial);
         emit({ kind: "assistant_partial", messageId: id, text: partial });
@@ -1334,7 +1333,7 @@ async function followConversation(
         take(await readEntriesAfter(conversation, context, last));
       }
       take(view.entries);
-      live(view.docs["pi.live"] as unknown as LiveState | undefined);
+      live(view.docs["pi.live"] as unknown as LiveState | undefined, view.entries.at(-1)?.id ?? view.before);
     });
   });
 

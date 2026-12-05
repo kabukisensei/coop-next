@@ -344,3 +344,94 @@ test("daemon approvals: two identical calls approved separately keep separate gr
     await cleanup(d, fx);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Finding 9: live partials and stored answers share one durable attempt identity
+// ---------------------------------------------------------------------------------------------
+
+test("daemon stream: an answer the scheduler stores itself after a fault keeps the id its partials streamed under; no live copy is left beside it (finding 9)", async () => {
+  const fx = await makeFixture("coop-r5-faultid-", true);
+  let d: Daemon | undefined = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot, "s_faultid");
+    const stream = await openStream(d, sessionId);
+    const text = "Visible words before the fault. ".repeat(6);
+    fx.faux.setResponses([faultingAnswer(text)]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "v1", text: "Tell me" })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "faulted");
+
+    const texts = opsOf(stream, "assistant_text");
+    const partialIds = new Set(texts.filter((op) => !op.final).map((op) => op.messageId));
+    assert.ok(partialIds.size > 0, "the answer streamed visible text before the fault");
+    const assistants = (await snapshotOf(d, sessionId)).messages.filter((m) => m.role === "assistant");
+    assert.equal(assistants.length, 1, `one stored answer: ${JSON.stringify(assistants)}`);
+    const stored = assistants[0]!;
+    assert.deepEqual([...partialIds], [stored.id], "the partials streamed under the stored answer's id");
+    const finals = texts.filter((op) => op.final);
+    assert.deepEqual(finals.map((op) => op.messageId), [stored.id], "one final frame, under that same id");
+    assert.ok(texts.every((op) => stored.text.startsWith(op.text)), "every frame shows a prefix of the stored text");
+    stream.close();
+
+    // Rebuilt from SQLite by a new daemon: the same id.
+    await d.stop();
+    d = await startDaemon(fx);
+    const resumed = await createSession(d, fx.repoRoot, "s_faultid");
+    assert.deepEqual(resumed.snapshot.messages.filter((m) => m.role === "assistant").map((m) => m.id), [stored.id]);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+/** A stored entry as pi-durable records it: the parts the follower reads. */
+function entry(id: number, kind: string, text: string, extra: Record<string, unknown> = {}): any {
+  const role = kind === "pi.assistant" ? "assistant" : "user";
+  return { id, conversationId: 1, kind, model: [{ role, content: [{ type: "text", text }], timestamp: 1_700_000_000_000 + id }], ...extra };
+}
+
+test("follower: a view older than a flush never labels its partial with a later attempt's id (finding 9)", async () => {
+  // A conversation stand-in: storage is an array the test appends to, and views arrive when the test sends them.
+  const storage: any[] = [entry(1, "coop.user", "Hi", { data: { messageId: "msg_1" } }), entry(2, "pi.system", "", { byTaskId: 9 })];
+  let deliver: ((call: { kind: "value"; value: unknown }) => Promise<void> | void) | undefined;
+  const conversation = {
+    watch: async () => ({
+      start: (cb: typeof deliver) => void (deliver = cb),
+      stop: async () => undefined,
+    }),
+    entries: async (query: { minEntryId?: number }) => ({ items: storage.filter((e) => query.minEntryId === undefined || e.id >= query.minEntryId), next: undefined }),
+  };
+  const view = (head: number, partial: string | undefined) => ({
+    entries: [],
+    before: head,
+    docs: { "pi.live": { run: { taskId: 9, inputs: [], turns: 0 }, ...(partial ? { generation: { attempt: 0, message: { role: "assistant", content: [{ type: "text", text: partial }] } } } : {}) } },
+  });
+  const events: { kind: string; messageId?: string; id?: string; text?: string }[] = [];
+  const { followConversation } = await import("../packages/runtime/src/index.ts");
+  const follower = await followConversation(conversation as never, {} as never, (event) =>
+    events.push(event.kind === "message" ? { kind: "message", id: event.message.id, text: event.message.text } : event.kind === "assistant_partial" ? { kind: "partial", messageId: event.messageId, text: event.text } : { kind: event.kind }),
+  );
+
+  // The first attempt streams, then its (failed) answer is stored and a flush reads it.
+  await deliver!({ kind: "value", value: view(2, "Hel") });
+  storage.push(entry(3, "pi.assistant", "Hello", { byTaskId: 9 }));
+  const flushed = follower.flush();
+  // A view the watch produced before entry 3 was stored, handled after the flush: it shows that attempt's older partial.
+  await deliver!({ kind: "value", value: view(2, "Hell") });
+  await flushed;
+  // The retry streams and is stored; its view arrives as usual.
+  await deliver!({ kind: "value", value: view(3, "Ret") });
+  storage.push(entry(4, "pi.assistant", "Retry done", { byTaskId: 9 }));
+  await deliver!({ kind: "value", value: { entries: [storage[3]], before: 3, docs: { "pi.live": {} } } });
+
+  const stored = events.filter((e) => e.kind === "message" && e.id?.startsWith("a"));
+  assert.deepEqual(stored.map((e) => e.text), ["Hello", "Retry done"]);
+  const storedIds = new Set(stored.map((e) => e.id));
+  assert.equal(storedIds.size, 2, "two attempts, two ids");
+  for (const p of events.filter((e) => e.kind === "partial")) {
+    assert.ok(storedIds.has(p.messageId), `partial "${p.text}" streamed under ${p.messageId}, an id no stored answer has`);
+    const owner = stored.find((e) => e.id === p.messageId)!;
+    assert.ok(owner.text!.startsWith(p.text!), `partial "${p.text}" belongs to "${owner.text}"`);
+  }
+  assert.deepEqual(events.filter((e) => e.kind === "partial").map((e) => e.text), ["Hel", "Ret"], "the stale view showed nothing");
+  await follower.stop();
+});
