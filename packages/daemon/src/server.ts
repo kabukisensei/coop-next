@@ -244,7 +244,7 @@ export class CoopDaemonServer {
       } catch (err) {
         try {
           if (err instanceof DaemonHttpError) {
-            return sendJson(res, err.status, { error: err.message });
+            return sendJson(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
           }
           // Unexpected: a generic text. The error's own message can name the daemon's private storage paths.
           return sendJson(res, 500, { error: "Internal error in the daemon; the request may not have completed." });

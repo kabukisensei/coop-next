@@ -6,6 +6,22 @@ export interface TranscriptMessage {
   ts: string;
   role: "user" | "assistant" | "system";
   text: string;
+  /** A user message sent as a steer (`mode: "steer"`): show it marked as steered. Stored, so it survives a restart. */
+  steer?: true;
+}
+
+/**
+ * A steer the daemon accepted that has not reached the model yet. `waiting`: `boundary` (queued for
+ * the running run's next boundary) or `approval` (it was sent while an approval was pending: it goes
+ * in at the next boundary of a run still working, or else after the person decides; it never answers
+ * the approval). It leaves the list when placed (`steer_placed`) or withdrawn (`steer_withdrawn`).
+ */
+export interface PendingSteer {
+  requestId: string;
+  messageId: string;
+  text: string;
+  acceptedAt: string;
+  waiting: "boundary" | "approval";
 }
 
 export interface PendingApproval {
@@ -29,6 +45,8 @@ export interface SessionSnapshot {
   busy: boolean;
   pendingApprovals: PendingApproval[];
   pendingQuestions: UserDecisionRequest[];
+  /** Steers accepted and not yet placed or withdrawn (added in slice 1c; older daemons omit it). */
+  pendingSteers?: PendingSteer[];
 }
 
 /**
@@ -50,6 +68,13 @@ export interface SessionSnapshot {
  * - `turn_ended`: the turn started by `POST .../turns` is over (`reason`: `answered`, `aborted`, or why
  *   the run failed, e.g. `model_error`); the session accepts a new turn. `message`, when present, is one
  *   line for the person about what to do (e.g. sign in after a `model_error` with no stored login).
+ *
+ * Steer ops (added in slice 1c, additive): `steer_accepted` (a `mode: "steer"` request was accepted;
+ * the steer is in `pendingSteers`), `steer_waiting` (it waits behind a pending approval: `message` is a
+ * line to show), `steer_placed` (it reached the conversation; its `message_added` carries `steer: true`),
+ * `steer_withdrawn` (it never reached the model: Stop, a failed run, or the daemon closing; `reason`
+ * says which and `message` says what to do) and `steer_refused` (a steer request was refused with 409:
+ * no turn was running to take it; `code` as in the HTTP reply). None of them touches an approval.
  */
 export type StreamFrame =
   | { type: "hello"; protocolVersion: 1; sessionId: string; serverTime: string }
@@ -72,7 +97,12 @@ export type StreamFrame =
             status: "running" | "done" | "error";
             summary: string;
           }
-        | { kind: "turn_ended"; reason: string; message?: string };
+        | { kind: "turn_ended"; reason: string; message?: string }
+        | { kind: "steer_accepted"; steer: PendingSteer }
+        | { kind: "steer_waiting"; requestId: string; messageId: string; reason: "approval_pending"; message: string }
+        | { kind: "steer_placed"; requestId: string; messageId: string }
+        | { kind: "steer_withdrawn"; requestId: string; messageId: string; reason: string; message: string }
+        | { kind: "steer_refused"; requestId: string; code: string; message: string };
     };
 
 export interface CreateSessionRequest {
@@ -92,6 +122,20 @@ export interface CreateSessionResponse {
 export interface SubmitTurnRequest {
   requestId: string;
   text: string;
+  /**
+   * `turn` (default): start a turn; 409 while one runs, never queued. `steer`: add to the running turn,
+   * placed after its current tool calls and before its next model call; 409 (`code: steer_no_turn`)
+   * when no turn runs. Never implied: a request without `mode` is a turn.
+   */
+  mode?: "turn" | "steer";
+}
+
+export interface SubmitTurnResponse {
+  accepted: boolean;
+  duplicate: boolean;
+  messageId?: string;
+  /** Steers only: `queued` for the next boundary, or `waiting_for_approval` behind a pending approval. */
+  steer?: "queued" | "waiting_for_approval";
 }
 
 export interface ApprovalDecisionBody {

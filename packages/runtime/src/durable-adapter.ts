@@ -17,8 +17,10 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { Models } from "@earendil-works/pi-ai";
 import {
   ConversationBusy,
+  ConversationIdle,
   createRegistry,
   defineExtension,
+  InboxDoc,
   defineTool,
   Harness,
   hook,
@@ -805,6 +807,11 @@ export interface OpenCoopHarnessOptions {
    * settles them unanswered (reason `run_failed`); "continue" starts the next run with them.
    */
   afterFailedRun?: "keep" | "continue" | "withdraw";
+  /**
+   * How many queued steers a boundary places: pi-durable's `settings.steeringMode`. Default pi-durable's
+   * "one-at-a-time" (one per boundary); "all" places every steer queued so far at the next boundary.
+   */
+  steeringMode?: "all" | "one-at-a-time";
   onReport?: (report: Report) => void;
   /**
    * Called when the policy hook blocks a model-issued call with `require_approval` or
@@ -837,6 +844,14 @@ export class CoopConversationBusyError extends Error {
   }
 }
 
+/** Thrown by `CoopHarness.submit()` with `whenIdle: "reject"` when no run is working: nothing was stored. */
+export class CoopConversationIdleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CoopConversationIdleError";
+  }
+}
+
 /** One completed transcript message, as hosts show it. Built only from stored entries. */
 export interface CoopTranscriptMessage {
   /** Stable across restarts: an input's host-given ID, or `a<entry>` for an answer attempt (`entry`: the entry stored just before it). */
@@ -846,6 +861,8 @@ export interface CoopTranscriptMessage {
   text: string;
   /** The `requestId` a user input was submitted with. */
   requestId?: string;
+  /** A user input sent as a steer into a running turn (placed between its tool calls and its next model call). */
+  steer?: true;
 }
 
 /** What `CoopHarness.follow()` reports, in commit order. */
@@ -859,6 +876,8 @@ export type CoopTurnEvent =
 export interface CoopRunOutcome {
   status: "done" | "unanswered";
   reason?: string;
+  /** Set when the input settled unanswered without ever reaching the transcript (withdrawn while queued). */
+  withdrawn?: true;
 }
 
 export interface CoopFollower {
@@ -869,12 +888,27 @@ export interface CoopFollower {
   stop(): Promise<void>;
 }
 
+/**
+ * A steer a previous process left queued in the durable inbox (`CoopHarness.unfinished().steers`), as
+ * it was submitted for display. `settled()` waits for it like `submit().settled` (call it after
+ * `adopt()`); `withdraw()` settles it unanswered if it is still queued.
+ */
+export interface CoopQueuedSteer {
+  requestId?: string;
+  messageId: string;
+  text: string;
+  settled(): Promise<CoopRunOutcome>;
+  withdraw(): Promise<boolean>;
+}
+
 /** How an input is shown in the transcript; the model always sees the submitted text as a user message. */
 export interface CoopInputDisplay {
   role: "user" | "system";
   messageId: string;
   /** Shown instead of the submitted text (system notes). */
   text?: string;
+  /** User inputs: shown as a steer (the transcript keeps the marker across restarts). */
+  steer?: boolean;
 }
 
 export interface CoopHarness {
@@ -901,13 +935,16 @@ export interface CoopHarness {
   /**
    * Durably admit input to the root conversation and return without waiting for the run; `settled`
    * resolves when it is answered or ends unanswered. `whenBusy: "reject"` throws
-   * `CoopConversationBusyError` while a run is working (default: queue as a follow-up).
+   * `CoopConversationBusyError` while a run is working (default: queue as a follow-up); `"steer"`
+   * queues it for the running run's next boundary (after its tool calls, before its next model call;
+   * or, if the run is answering, at its end, where it starts the next run). `whenIdle: "reject"` throws
+   * `CoopConversationIdleError` when no run is working, and stores nothing.
    * `withdraw()` settles the input unanswered (reason `aborted`) if it is still queued, and resolves
    * true then; false when a run already placed it or it settled.
    */
   submit(
     text: string,
-    options?: { requestId?: string; whenBusy?: "reject"; display?: CoopInputDisplay },
+    options?: { requestId?: string; whenBusy?: "reject" | "steer"; whenIdle?: "reject"; display?: CoopInputDisplay },
   ): Promise<{ settled: Promise<CoopRunOutcome>; withdraw(): Promise<boolean> }>;
   /**
    * The root conversation's stored transcript, then its changes as `CoopTurnEvent`s: completed
@@ -926,7 +963,7 @@ export interface CoopHarness {
    * queued once the conversation is idle (behind a run a scheduler fault ended, which withdraws
    * nothing) are withdrawn: no live run can place them. The newest one then ends `run_failed`.
    */
-  unfinished(): Promise<{ adopt(): Promise<CoopRunOutcome> } | undefined>;
+  unfinished(): Promise<{ adopt(): Promise<CoopRunOutcome>; steers: CoopQueuedSteer[] } | undefined>;
   /** Continue work a previous process left unfinished (crash recovery). */
   resume(): void;
   waitForIdle(): Promise<void>;
@@ -1146,11 +1183,12 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       models: opts.models,
       registry: durableRegistry,
       env: ({ cwd }) => envFor(cwd),
-      ...(opts.toolExecution || opts.afterFailedRun
+      ...(opts.toolExecution || opts.afterFailedRun || opts.steeringMode
         ? {
             settings: {
               ...(opts.toolExecution ? { toolExecution: opts.toolExecution } : {}),
               ...(opts.afterFailedRun ? { afterFailedRun: opts.afterFailedRun } : {}),
+              ...(opts.steeringMode ? { steeringMode: opts.steeringMode } : {}),
             },
           }
         : {}),
@@ -1191,7 +1229,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       const display = options?.display;
       const entry = display
         ? display.role === "user"
-          ? { kind: USER_INPUT_KIND, data: { messageId: display.messageId, ...(options?.requestId ? { requestId: options.requestId } : {}) } }
+          ? {
+              kind: USER_INPUT_KIND,
+              data: {
+                messageId: display.messageId,
+                ...(options?.requestId ? { requestId: options.requestId } : {}),
+                ...(display.steer ? { steer: true } : {}),
+              },
+            }
           : { kind: NOTE_INPUT_KIND, data: { messageId: display.messageId, text: display.text ?? text } }
         : undefined;
       let submission;
@@ -1202,12 +1247,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             content: text,
             ...(options?.requestId ? { requestId: options.requestId } : {}),
             ...(options?.whenBusy ? { whenBusy: options.whenBusy } : {}),
+            ...(options?.whenIdle ? { whenIdle: options.whenIdle } : {}),
             ...(entry ? { entry } : {}),
           },
           context,
         );
       } catch (error) {
         if (error instanceof ConversationBusy) throw new CoopConversationBusyError(error.message);
+        if (error instanceof ConversationIdle) throw new CoopConversationIdleError(error.message);
         throw error;
       }
       const handle = submission;
@@ -1228,6 +1275,32 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       // Handles only: submission.wait() and waitForIdle() resume tasks, so neither is called here.
       const submission = newest ? await harness.submission(newest.id, context) : undefined;
       const unsettled = inspection.submissions.map((s) => s.id);
+      // Steers still queued in the root's durable inbox, read (not changed) for the host to show.
+      const items = await conversation.commit(
+        async (tx) => JSON.parse(JSON.stringify((await tx.doc(InboxDoc, conversation.id)).items)) as Array<{
+          id: (typeof unsettled)[number];
+          mode: string;
+          content?: unknown;
+          entry?: { kind?: unknown; data?: unknown };
+        }>,
+        context,
+      );
+      const steers: CoopQueuedSteer[] = [];
+      for (const item of items) {
+        const data = item.entry?.data as Record<string, unknown> | undefined;
+        if (item.mode !== "steer" || item.entry?.kind !== USER_INPUT_KIND || !data || data.steer !== true) continue;
+        const id = item.id;
+        steers.push({
+          ...(typeof data.requestId === "string" ? { requestId: data.requestId } : {}),
+          messageId: typeof data.messageId === "string" ? data.messageId : `q${String(id)}`,
+          text: textOfContent(item.content),
+          settled: async () => {
+            const handle = await harness.submission(id, context);
+            return handle ? handle.wait(context).then(runOutcome) : { status: "unanswered", reason: "not_found", withdrawn: true };
+          },
+          withdraw: async () => (await harness.abortSubmission(id, context)) === "aborted",
+        });
+      }
       let adopted: Promise<CoopRunOutcome> | undefined;
       const adopt = async (): Promise<CoopRunOutcome> => {
         await conversation.waitForIdle(context);
@@ -1249,6 +1322,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       return {
         // Memoised: a second call returns the same promise instead of starting a second, unobserved wait.
         adopt: () => (adopted ??= adopt()),
+        steers,
       };
     },
     resume: () => harness.resume(),
@@ -1259,7 +1333,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
 
 function runOutcome(record: SettledSubmissionRecord): CoopRunOutcome {
   const reason = (record as { reason?: unknown }).reason;
-  return { status: record.status, ...(typeof reason === "string" ? { reason } : {}) };
+  return {
+    status: record.status,
+    ...(typeof reason === "string" ? { reason } : {}),
+    ...(record.status === "unanswered" && record.entry === undefined ? { withdrawn: true as const } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1317,12 +1395,14 @@ export function entryToTranscriptMessage(entry: EntryRecord, previous?: EntryRec
   switch (entry.kind) {
     case USER_INPUT_KIND: {
       const requestId = dataField(entry, "requestId");
+      const data = entry.data as Record<string, unknown> | undefined;
       return {
         id: dataField(entry, "messageId") ?? `u${String(entry.id)}`,
         ts,
         role: "user",
         text: textOfContent(msg?.content),
         ...(requestId ? { requestId } : {}),
+        ...(data?.steer === true ? { steer: true as const } : {}),
       };
     }
     case "pi.user":
