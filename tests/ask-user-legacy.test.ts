@@ -267,3 +267,34 @@ test("legacy ask_user: the TUI writes out hidden characters and indents every co
   assert.match(shown, /Yes<U\+202E>/);
   assert.ok(!shown.split("\n").some((l) => l.startsWith("--- POLICY KERNEL")), "a context line cannot start at column 0");
 });
+
+test("legacy ask_user, opted in: two first-form questions in one round: one opens, the other is refused (the first form's own one-open check)", async () => {
+  const fx = await makeFixture("coop-legacy-two-");
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx, { hub: { legacyAskUser: true } });
+    const sid = "s_legacy_two";
+    await createSession(d, fx, sid);
+    const stream = await openStream(d, sid);
+    const seen: string[][] = [];
+    const other = { ...ASK, question: "Key suffix for the orders fact?", options: [{ id: "sk", label: "_sk" }, { id: "key", label: "_key" }] };
+    fx.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("ask_user", ASK), fauxToolCall("ask_user", other)], { stopReason: "toolUse" }),
+      (context) => {
+        seen.push(requestLines(context));
+        return fauxAssistantMessage(fauxText("ok"));
+      },
+    ]);
+    await turn(d, sid, "t1");
+    const q = await waitFor("a first-form question", () => opsOf(stream, "question_requested")[0]?.question);
+    await waitFor("the other call refused", () => opsOf(stream, "tool_status").find((t) => t.tool === "ask_user" && t.status === "error"));
+    assert.equal(opsOf(stream, "question_requested").length, 1, "never two questions open");
+    assert.equal((await snapshotOf(d, sid)).pendingQuestions.length, 1);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sid}/questions/${q.questionId}`, { selectedOptionId: q.options[0]!.id })).status, 200);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    const results = seen[0]!.filter((l) => l.startsWith("toolResult: "));
+    assert.ok(results.some((l) => l.includes("another question is already open in this session")), results.join("\n"));
+  } finally {
+    await cleanup(d, fx);
+  }
+});
