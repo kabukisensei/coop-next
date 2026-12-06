@@ -4,15 +4,31 @@ import path from "node:path";
 import {
   ConfigSecurityError,
   defaultClientBaseDir,
+  levelAtMost,
   loadProjectConfig,
+  loadUserConfig,
+  MODEL_ID_PATTERN,
   ProjectConfigError,
+  REASONING_LEVEL_NAMES,
   resolveScope,
+  saveUserModelChoice,
+  USER_CONFIG_FILE,
+  UserConfigError,
   verifyRepositoryRoot,
+  type ModelsSettings,
+  type ReasoningLevelName,
   type ResolvedScope,
   type VerifiedRoot,
 } from "@coop/config";
 import { namesIgnoreCase, type ExecutionEnv } from "@coop/policy";
 import {
+  accountCatalog,
+  checkModelChoice,
+  fitReasoning,
+  lastKnownCatalog,
+  offeredModels,
+  resolveModelSettings,
+  sessionStartChoice,
   CoopConversationBusyError,
   CoopConversationIdleError,
   CoopSessionRuntime,
@@ -35,10 +51,13 @@ import type {
   ApprovalDecisionBody,
   CreateSessionRequest,
   CreateSessionResponse,
+  ModelChangeResponse,
+  ModelRoleInfo,
   PendingApproval,
   PendingSteer,
   QuestionAnswerBody,
   SessionModel,
+  SessionModelsInfo,
   SessionSnapshot,
   StreamFrame,
   SubmitTurnRequest,
@@ -54,6 +73,11 @@ export { DaemonHttpError };
 export interface SessionModelChoice {
   models: OpenCoopHarnessOptions["models"];
   model?: { provider: string; modelId: string };
+  /**
+   * The built-in default `model` stands for, when `model` may be a fallback for it (`createConfiguredModels`
+   * names `gpt-6.2-sol`). Default `model` itself. The pack's and a person's `models:` settings come first.
+   */
+  defaultModelId?: string;
   /** Reasoning level of a new session's model calls (`createConfiguredModels` gives the default). Unset: none. */
   reasoning?: ReasoningLevel;
   /** After a model error: the message to show when the cause may be a missing sign-in, else undefined. */
@@ -124,6 +148,15 @@ const STEER_NO_TURN_MESSAGE =
 const STEER_TURN_ENDED_MESSAGE =
   "The turn ended before the steer could be placed; nothing was sent. Send it as a new turn instead.";
 
+const MODEL_BUSY_MESSAGE =
+  "A turn is running or waiting for an approval: the model can change only between turns. Nothing was changed; pick again once the turn ends.";
+
+/** Where the model settings are edited, as the window says it: they are files, never changed from a window. */
+const MODEL_SETTINGS_FILES = {
+  pack: ".coop/project.yml (models:), in the client repository",
+  user: `${USER_CONFIG_FILE} (models:), in this client's folder under .coop/clients`,
+};
+
 const STEER_WAITING_MESSAGE =
   "Steer waiting behind a pending approval. It does not answer the approval; it reaches the model right after the person decides.";
 
@@ -172,6 +205,45 @@ function toTranscriptMessage(m: CoopTranscriptMessage): TranscriptMessage {
     ...(m.steer ? { steer: true as const } : {}),
     ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments.map((a) => ({ ...a })) } : {}),
   };
+}
+
+/** A session's model provider, the host's default, and the pack's model settings (read when it opened). */
+interface ModelSource {
+  models: OpenCoopHarnessOptions["models"];
+  provider: string;
+  builtIn: { model: string; reasoning?: ReasoningLevel | undefined };
+  pack: ModelsSettings | undefined;
+  clientDir: string;
+}
+
+/** A person's own model settings, or a refusal (422) that names the file: an invalid file is never ignored. */
+async function userModels(clientDir: string): Promise<ModelsSettings | undefined> {
+  try {
+    return (await loadUserConfig(clientDir)).models;
+  } catch (error) {
+    if (error instanceof UserConfigError) throw new DaemonHttpError(422, error.message, "user_config_invalid");
+    throw error;
+  }
+}
+
+/** The body of a model change, checked strictly: exactly `modelId` and `reasoning`, well formed. */
+function modelChangeBody(body: unknown): { modelId: string; reasoning: ReasoningLevelName } {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new DaemonHttpError(400, "A model change is { modelId, reasoning }.", "model_request_invalid");
+  }
+  const record = body as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "modelId" && key !== "reasoning") {
+      throw new DaemonHttpError(400, `A model change has no field ${JSON.stringify(key.slice(0, 40))}: only modelId and reasoning.`, "model_request_invalid");
+    }
+  }
+  if (typeof record.modelId !== "string" || !MODEL_ID_PATTERN.test(record.modelId)) {
+    throw new DaemonHttpError(400, "modelId must be a model id (letters, digits, '.', '_', ':' or '-'; at most 128).", "model_request_invalid");
+  }
+  if (typeof record.reasoning !== "string" || !(REASONING_LEVEL_NAMES as readonly string[]).includes(record.reasoning)) {
+    throw new DaemonHttpError(400, `reasoning must be one of ${REASONING_LEVEL_NAMES.join(", ")}.`, "model_request_invalid");
+  }
+  return { modelId: record.modelId, reasoning: record.reasoning as ReasoningLevelName };
 }
 
 /** The daemon's turn: from an accepted submitTurn until its runs settled and no approval waits. */
@@ -270,6 +342,10 @@ interface ManagedSession {
   model?: SessionModel | undefined;
   /** From the session's model choice: why a model error may be a missing sign-in. */
   signInProblem?: (() => Promise<string | undefined>) | undefined;
+  /** Where the session's model can be chosen from, and the settings that narrow the choice. */
+  modelSource?: ModelSource | undefined;
+  /** What the open decided about the model that a person should read (a stored model the settings no longer allow). */
+  modelNotes: string[];
   seq: number;
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
@@ -461,7 +537,36 @@ export class SessionHub {
     const boundFormat = bound === undefined ? undefined : repoBindingFormat(bound, root, this.platform);
     if (bound !== undefined && boundFormat === undefined) throw repoConflict(sessionId);
     if (!resumed) await writeRepoBinding(bindingPath, repoKey);
-    const { models, model, reasoning, signInProblem } = await this.modelFactory({ sessionId, scope });
+    const { models, model: hostModel, reasoning: hostReasoning, signInProblem, defaultModelId } = await this.modelFactory({ sessionId, scope });
+    // The pack's and the person's model settings narrow the host's choice (read now; an invalid file of
+    // the person's refuses the open, as an invalid pack does). A host that names no model: none applies.
+    let model = hostModel;
+    let reasoning = hostReasoning;
+    let modelSource: ModelSource | undefined;
+    let settingsFor: ((catalog: ReturnType<typeof lastKnownCatalog>) => ReturnType<typeof resolveModelSettings>) | undefined;
+    if (hostModel) {
+      const user = await userModels(scope.paths.clientDir);
+      modelSource = {
+        models,
+        provider: hostModel.provider,
+        builtIn: { model: defaultModelId ?? hostModel.modelId, reasoning: hostReasoning },
+        pack: scope.models,
+        clientDir: scope.paths.clientDir,
+      };
+      const src = modelSource;
+      settingsFor = (catalog) => resolveModelSettings({ catalog, builtIn: src.builtIn, pack: src.pack, user });
+      if (scope.models || user) {
+        const catalog = lastKnownCatalog(models, hostModel.provider);
+        const settings = settingsFor(catalog);
+        const start = sessionStartChoice(settings, catalog, hostReasoning);
+        if (start) {
+          model = { provider: hostModel.provider, modelId: start.modelId };
+          reasoning = start.reasoning;
+        } else if (catalog.length > 0) {
+          throw new DaemonHttpError(422, `No model can be used with this client's model settings. ${settings.notes.join(" ")}`.trim(), "model_none_allowed");
+        }
+      }
+    }
 
     const runtime = new CoopSessionRuntime({
       sessionId,
@@ -501,6 +606,7 @@ export class SessionHub {
       managed.coop = coop;
       managed.model = await coop.rootModel();
       managed.signInProblem = signInProblem;
+      managed.modelSource = modelSource;
       managed.repoRoot = repoRoot;
       managed.repoKey = repoKey;
       managed.follower = await coop.follow((event) => this.onTurnEvent(managed, event));
@@ -513,6 +619,11 @@ export class SessionHub {
       // Work a previous daemon left unfinished is this session's turn: busy, abortable, and it ends
       // with turn_ended like any other. Inspected only; nothing runs before the session is attached.
       const unfinished = await coop.unfinished();
+      // A stored model the settings no longer allow (the pack narrowed since, a model left the catalog):
+      // changed to the settings' choice before any turn, and said. Never under a turn left unfinished.
+      if (resumed && managed.model && modelSource && settingsFor) {
+        await this.fitStoredModel(managed, coop, modelSource, settingsFor, unfinished !== undefined);
+      }
       // The daemon began shutting down while this opened: close it here (its SQLite handle with it).
       if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
       this.sessions.set(key, managed);
@@ -603,9 +714,46 @@ export class SessionHub {
     }
   }
 
+  /**
+   * On resume: when the stored model is outside the allow list or the live catalog, or its level above
+   * the cap, the root is configured with the settings' choice for a new session, and `modelNotes` says
+   * what changed. With work left unfinished nothing is changed (that would be mid-turn): a note says so.
+   */
+  private async fitStoredModel(
+    s: ManagedSession,
+    coop: CoopHarness,
+    src: ModelSource,
+    settingsFor: (catalog: ReturnType<typeof lastKnownCatalog>) => ReturnType<typeof resolveModelSettings>,
+    unfinished: boolean,
+  ): Promise<void> {
+    const stored = s.model!;
+    const catalog = lastKnownCatalog(src.models, src.provider);
+    const settings = settingsFor(catalog);
+    const why =
+      stored.provider !== src.provider || (catalog.length > 0 && !catalog.some((m) => m.modelId === stored.modelId))
+        ? "is not in the live catalog"
+        : settings.allow.value !== null && !settings.allow.value.includes(stored.modelId)
+          ? "is not allowed by the model settings"
+          : !levelAtMost(stored.reasoning as ReasoningLevelName, settings.reasoningMax.value)
+            ? `has reasoning ${stored.reasoning}, above the cap ${settings.reasoningMax.value}`
+            : undefined;
+    if (why === undefined) return;
+    const start = sessionStartChoice(settings, catalog, src.builtIn.reasoning);
+    if (unfinished || !start) {
+      s.modelNotes.push(`This session's stored model ${stored.modelId} ${why}; it was not changed because ${unfinished ? "a turn was left unfinished" : "no model can be used"}. Pick a model once the turn ends.`);
+      return;
+    }
+    const levels = catalog.find((m) => m.modelId === start.modelId)?.levels ?? ["off"];
+    const level = start.reasoning ?? fitReasoning(levels, settings.reasoningDefault.value, settings.reasoningMax.value);
+    await coop.configureRoot({ provider: src.provider, modelId: start.modelId }, level);
+    s.model = await coop.rootModel();
+    s.modelNotes.push(`This session's stored model ${stored.modelId} · ${stored.reasoning} ${why}: it now uses ${start.modelId} · ${level}.`);
+  }
+
   private newManagedSession(runtime: CoopSessionRuntime): ManagedSession {
     return {
       runtime,
+      modelNotes: [],
       seq: 0,
       messages: [],
       seenRequestIds: new Set(),
@@ -1297,6 +1445,103 @@ export class SessionHub {
     this.emitDelta(s, { kind: "question_resolved", response });
     entry.resolve(response);
     return { ok: true, response };
+  }
+
+  /**
+   * What the model picker offers and the settings it follows: the live catalog for the signed-in
+   * account, narrowed by the pack's and the person's settings, every value with its source. Read only.
+   */
+  async modelsInfo(sessionId: string): Promise<SessionModelsInfo> {
+    const s = this.requireSession(sessionId);
+    const busy = s.turn !== undefined || s.pendingApprovals.size > 0;
+    const src = s.modelSource;
+    const base = { busy, files: MODEL_SETTINGS_FILES, ...(s.model ? { current: { ...s.model } } : {}) };
+    if (!src || !s.coop) return { ...base, options: [], unavailable: "This session names no model to choose from.", settings: [], roles: [], notes: [...s.modelNotes] };
+    const notes = [...s.modelNotes];
+    let user: ModelsSettings | undefined;
+    try {
+      user = await userModels(src.clientDir);
+    } catch (error) {
+      notes.push(`${(error as Error).message} Your own settings are not used, and a pick is refused, until it is fixed.`);
+    }
+    const live = await accountCatalog(src.models, src.provider);
+    const catalog = live.length > 0 ? live : lastKnownCatalog(src.models, src.provider);
+    const settings = resolveModelSettings({ catalog, builtIn: src.builtIn, pack: src.pack, user });
+    const options = offeredModels(live, settings);
+    let unavailable: string | undefined;
+    if (live.length === 0) {
+      const signIn = await Promise.resolve().then(() => s.signInProblem?.()).catch(() => undefined);
+      unavailable = signIn ?? "The live catalog lists no model for this account.";
+    } else if (options.length === 0) {
+      unavailable = "No model of the live catalog is allowed by the model settings.";
+    }
+    const def = settings.defaultModel;
+    const roles: ModelRoleInfo[] = (Object.keys(settings.roles) as ModelRoleInfo["role"][]).map((role) => {
+      const r = settings.roles[role];
+      return {
+        role,
+        model: r.model.value ?? "",
+        modelSource: r.model.source,
+        reasoning: r.reasoning.value,
+        reasoningSource: r.reasoning.source,
+        enabled: r.enabled.value,
+        enabledSource: r.enabled.source,
+        configurationOnly: role !== "main",
+      };
+    });
+    return {
+      ...base,
+      options,
+      ...(unavailable ? { unavailable } : {}),
+      ...(def?.why && s.model?.modelId === def.value ? { fallback: def.why } : {}),
+      settings: [
+        { name: "allow", value: settings.allow.value === null ? "every model in the live catalog" : settings.allow.value.join(", "), source: settings.allow.source },
+        { name: "default", value: def?.value ?? "none", source: def?.source ?? "default" },
+        { name: "reasoning_default", value: settings.reasoningDefault.value, source: settings.reasoningDefault.source },
+        { name: "reasoning_max", value: settings.reasoningMax.source === "default" ? "no cap" : settings.reasoningMax.value, source: settings.reasoningMax.source },
+      ],
+      roles,
+      notes: [...notes, ...settings.notes],
+    };
+  }
+
+  /**
+   * Changes the model and reasoning level for the session's next turn: only between turns (409 while a
+   * turn runs or waits for an approval; nothing is queued), only a model of the live catalog for the
+   * account that the settings allow, at a level it supports within the cap. The change is stored with the
+   * conversation (a restart resumes with it), reported as `model_changed`, and saved as the person's
+   * choice for this client. It touches no approval, grant or permit.
+   */
+  async changeModel(sessionId: string, body: unknown): Promise<ModelChangeResponse> {
+    const s = this.requireSession(sessionId);
+    const choice = modelChangeBody(body);
+    const src = s.modelSource;
+    const coop = s.coop;
+    if (!src || !coop) throw new DaemonHttpError(409, "This session names no model to change.", "model_none");
+    if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+    const user = await userModels(src.clientDir);
+    const live = await accountCatalog(src.models, src.provider);
+    if (live.length === 0) {
+      const signIn = await Promise.resolve().then(() => s.signInProblem?.()).catch(() => undefined);
+      throw new DaemonHttpError(422, `${signIn ?? "The live catalog lists no model for this account."} Nothing was changed.`, "model_unavailable");
+    }
+    return this.locked(s, async () => {
+      if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, MODEL_BUSY_MESSAGE, "model_change_busy");
+      const settings = resolveModelSettings({ catalog: live, builtIn: src.builtIn, pack: src.pack, user });
+      const refusal = checkModelChoice(live, settings, choice.modelId, choice.reasoning);
+      if (refusal) throw new DaemonHttpError(refusal.status, refusal.message, refusal.code);
+      await coop.configureRoot({ provider: src.provider, modelId: choice.modelId }, choice.reasoning);
+      const model = (await coop.rootModel())!;
+      s.model = model;
+      this.emitDelta(s, { kind: "model_changed", model: { ...model } });
+      try {
+        await saveUserModelChoice(src.clientDir, choice);
+        return { ok: true as const, model: { ...model }, remembered: true };
+      } catch (error) {
+        const why = error instanceof UserConfigError ? error.message : `${USER_CONFIG_FILE} could not be written (${(error as NodeJS.ErrnoException).code ?? "error"}).`;
+        return { ok: true as const, model: { ...model }, remembered: false, rememberProblem: `${why} The session uses the pick; it is not remembered for the next one.` };
+      }
+    });
   }
 
   private requireSession(sessionId: string): ManagedSession {
