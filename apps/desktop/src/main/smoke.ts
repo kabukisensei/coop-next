@@ -439,7 +439,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the settings panel", `document.querySelector("[data-setting=in-use]")?.textContent.includes("faux-2 · high")`);
   const saved = JSON.parse(await fs.readFile(opts.userConfigFile, "utf8")) as { models?: { default?: string; reasoning_default?: string } };
   check(saved.models?.default === "faux-2" && saved.models.reasoning_default === "high", `the pick was not remembered: ${JSON.stringify(saved)}`);
-  check((await text("[data-setting=default]")).includes("faux-2 · yours"), `the panel does not show the remembered default as yours: ${await text("[data-setting=default]")}`);
+  await until("the panel to show the remembered default as yours", `document.querySelector("[data-setting=default]")?.textContent.includes("faux-2 · yours")`);
+  // The default and roles are drawn together from the same models reply.
   check((await count("[data-role-row]")) === 4 && (await text("[data-role-row=explorer]")).endsWith("· off"), "the roles are not listed as configuration");
 
   step("demo turn: production card and ordinary approval");
