@@ -8,6 +8,10 @@ Starter monorepo for rebuilding `coop-agent` on `@earendil-works/pi-durable`. Re
 - Do not name the production unlock (command or file) anywhere: code, docs, tests, PRs. Neutral wording only: "a person's separate go-ahead, given outside this session".
 - Run a secret/identifier grep over `git diff` before every push.
 
+## Planned work with a design doc
+
+- Generated visuals (charts, tables, KPI cards drawn in the chat window from model-written JSON, local rendering only): read `docs/GENUI-BLOCKS.md` before touching a `show_blocks` tool, a board delta in `StreamFrame`, or board code in the desktop renderer. Design only; nothing is built yet.
+
 ## Setup and checks
 
 Node 22.19+, pnpm 10+ (CI pins pnpm 10; pnpm 12 also works).
