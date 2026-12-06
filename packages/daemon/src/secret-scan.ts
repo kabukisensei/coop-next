@@ -30,8 +30,9 @@ const COPY_EXT = String.raw`(?:\.(?!md$)[a-z0-9]+)?$`;
  * dots removed (Windows drops those); the daemon refuses such padded names before this anyway.
  */
 export const SECRET_NAME_RULES: readonly SecretRule[] = [
-  // `env` as a name segment: `.env`, `.env.local`, `prod.env`, `env.txt`; not `environment-setup.md`.
-  { id: "dotenv", label: "an environment file (.env, *.env, env.*)", pattern: /(?:^|[._-])env(?:\.|$)/i },
+  // Any name starting `.env` (`.envrc`, `.env-prod.txt`, `.env_local.yaml`), and `env` as a name
+  // segment (`prod.env`, `env.txt`); not `environment-setup.md` or `envelope.txt`.
+  { id: "dotenv", label: "an environment file (.env*, *.env, env.*)", pattern: /^\.env|(?:^|[._-])env(?:\.|$)/i },
   { id: "pem", label: "a certificate or key file (*.pem)", pattern: new RegExp(String.raw`\.pem${COPY_EXT}`, "i") },
   { id: "key", label: "a key file (*.key)", pattern: new RegExp(String.raw`\.key${COPY_EXT}`, "i") },
   { id: "pfx", label: "a certificate store (*.pfx, *.p12)", pattern: new RegExp(String.raw`\.(?:pfx|p12)${COPY_EXT}`, "i") },
