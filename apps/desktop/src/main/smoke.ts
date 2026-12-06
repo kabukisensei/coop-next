@@ -2,16 +2,71 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import type { BrowserWindow } from "electron";
+import zlib from "node:zlib";
+import type { BrowserWindow, Menu } from "electron";
 import type { AuthState, AuthUpdate } from "../shared/bridge.ts";
 import { SafeStorageCredentialStore, type SafeStorageLike } from "./credential-store.ts";
+import type { PasteTally } from "./paste-gate.ts";
+import { PASTE_MENU_ID } from "./window.ts";
 import { DEMO_COMMAND, DEMO_LONG_COMMAND, DEMO_LONG_PROMPT, DEMO_PROD_COMMAND, DEMO_PROMPT } from "./fake-model.ts";
+import { DEMO_STEER_PROMPT } from "./fake-model.ts";
+
+/** A small, valid PNG (an 8 x 6 gradient), so the host can make a real preview of it. */
+export function smokePng(): Buffer {
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(zlib.crc32(body) >>> 0, body.length + 4);
+    return out;
+  };
+  const width = 8;
+  const height = 6;
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2, 0, 0, 0], 8); // 8-bit RGB
+  const rows: number[] = [];
+  for (let y = 0; y < height; y++) {
+    rows.push(0);
+    for (let x = 0; x < width; x++) rows.push(40 + x * 20, 60 + y * 25, 160);
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", header),
+    chunk("IDAT", zlib.deflateSync(Buffer.from(rows))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** A fake secret value, made at run time so no key-shaped text sits in the source. Never real. */
+export function fakeSecretValue(): string {
+  return `FAKE${"0".repeat(36)}`;
+}
 
 /**
  * Throwaway clients: a repository with a nonprod-only pack, one whose pack declares no environment
  * (refused), and their own client and machine dirs.
  */
-export async function makeSmokeFixture(): Promise<{ tmp: string; repoRoot: string; bareRoot: string; clientBaseDir: string; machineDir: string; cleanup(): Promise<void> }> {
+export interface SmokeAttachFiles {
+  image: string;
+  document: string;
+  /** Refused by its name (`.env`). */
+  secretName: string;
+  /** Refused by its content: .env-style lines holding a fake key (`fakeSecretValue`). */
+  secretContent: string;
+}
+
+export async function makeSmokeFixture(): Promise<{
+  tmp: string;
+  repoRoot: string;
+  bareRoot: string;
+  clientBaseDir: string;
+  machineDir: string;
+  attach: SmokeAttachFiles;
+  cleanup(): Promise<void>;
+}> {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-desktop-smoke-"));
   const bareRoot = path.join(tmp, "bare-repo");
   await fs.mkdir(path.join(bareRoot, ".coop"), { recursive: true });
@@ -35,10 +90,24 @@ export async function makeSmokeFixture(): Promise<{ tmp: string; repoRoot: strin
     ].join("\n"),
     "utf8",
   );
+  // Files to attach, outside the client folder (as a person's Downloads would be).
+  const attachDir = path.join(tmp, "to-attach");
+  await fs.mkdir(attachDir, { recursive: true });
+  const attach: SmokeAttachFiles = {
+    image: path.join(attachDir, "region-chart.png"),
+    document: path.join(attachDir, "region-notes.md"),
+    secretName: path.join(attachDir, ".env"),
+    secretContent: path.join(attachDir, "deploy-settings.txt"),
+  };
+  await fs.writeFile(attach.image, smokePng());
+  await fs.writeFile(attach.document, "# Region notes\n\nOrders are reported by region. Nothing secret here.\n", "utf8");
+  await fs.writeFile(attach.secretName, "GREETING=hello\n", "utf8");
+  await fs.writeFile(attach.secretContent, `REGION=dev\n${["AWS", "SECRET", "ACCESS", "KEY"].join("_")}=${fakeSecretValue()}\n`, "utf8");
   return {
     tmp,
     repoRoot,
     bareRoot,
+    attach,
     clientBaseDir: path.join(tmp, "clients"),
     machineDir: path.join(tmp, "machine"),
     // Windows may hold a just-closed SQLite file for a moment.
@@ -85,6 +154,30 @@ export interface SmokeOptions {
   authUpdate(): AuthUpdate;
   /** Whether this run is a packaged build (`packagedBuild` in packaged.ts): DevTools must not open. */
   packaged: boolean;
+  /** The attachment and steer steps' hooks (main.ts). */
+  attach: {
+    files: SmokeAttachFiles;
+    /** What the next attach pick answers, in place of the native file picker. */
+    pickNext(paths: string[]): void;
+    /** Lets the steer demo's held first answer go (fake-model.ts `DEMO_STEER_PROMPT`). */
+    releaseModel(): void;
+    /** Holds the stream's frames back from the window (true), or sends what was held, in order (false). */
+    holdFrames(on: boolean): void;
+    /** Whether the daemon itself says a turn runs (its snapshot). */
+    daemonBusy(): Promise<boolean>;
+    /** How many attachments the host holds unsent. */
+    held(): number;
+    /** A file in a place the app keeps to itself (its profile): picking it is refused. */
+    denied: string;
+    /** Keeps the next pick's stand-in open, as a picker on top of the window (true), or lets it answer (false). */
+    holdPick(on: boolean): void;
+    /** Puts a small PNG on the system clipboard (and nothing else). */
+    imageOnClipboard(): Promise<void>;
+    /** The application menu (`Menu.getApplicationMenu()`): on macOS the paste step clicks its Edit > Paste item. */
+    appMenu(): Menu | null;
+    /** What the paste gate has done so far (paste-gate.ts), to say which side failed when a paste does not arrive. */
+    pasteTally(): PasteTally;
+  };
 }
 
 /** The DevTools calls of a web contents (structural, so the unit tests can hand in a fake). */
@@ -207,8 +300,9 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   const csp = await js<string>(`document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content ?? ""`);
   check(csp.includes("default-src 'none'") && csp.includes("connect-src 'none'"), "the CSP is missing or weak");
   check(await js<boolean>(`window.open("https://example.invalid/") === null`), "window.open was allowed");
-  const bridge = "auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,request,signIn,signOut,start";
-  check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes more than its eleven calls");
+  const bridge =
+    "attachClipboard,attachDropped,attachPick,attachPicked,auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,releaseAttachments,request,signIn,signOut,start";
+  check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes more than its fifteen calls");
   const refused = await js<{ status: number }>(`window.coop.request({ method: "GET", path: "/v1/health" })`);
   check(refused.status === 0, "the window reached a daemon route outside its allowlist");
 
@@ -224,6 +318,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   step("first run: the open-a-client card, with the remembered folders");
   await until("the first-run card", `document.querySelector("[data-item=no-client]")`);
   const recentLabels = () => js<string>(`[...document.querySelectorAll("[data-action=open-recent]")].map((b) => b.textContent).join("|")`);
+  // The card can be drawn before the host's answer to app:start (with the remembered folders) arrives.
+  await until("the remembered folders", `document.querySelectorAll("[data-action=open-recent]").length > 0`);
   check((await recentLabels()) === "acme-repo 1|bare-repo 2", `recent buttons: ${await recentLabels()}`);
   check((await text("[data-action=open-client]")).includes("^O"), "the open button shows Ctrl+O");
   check(await js<boolean>(`document.getElementById("composer").disabled`), "the composer is usable with no client");
@@ -398,6 +494,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the long run", `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes("Ran the long check once"))`);
   await idle();
 
+  await attachAndSteer();
+
   step("sign out, then cancel a sign-in with esc");
   await click("#auth [data-action=sign-out]");
   await authSettles("signed out", (a) => a.state === "signedOut");
@@ -414,7 +512,220 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     `the window does not show the cancelled sign-in: ${await windowAuth()}`,
   );
 
+  step("a file attached and not sent stays held until the app shuts down (main checks it is forgotten then)");
+  opts.attach.pickNext([opts.attach.files.document]);
+  await click("#attach");
+  await until("the unsent chip", `[...document.querySelectorAll("#chips [data-chip]")].filter((c) => !c.dataset.refused).length === 1`);
+  check(opts.attach.held() === 1, `the host holds ${opts.attach.held()} attachments before shutdown, not 1`);
+
   step(await checkDevTools(wc, opts.packaged));
 
   if (rendererErrors.length > 0) throw new Error(`renderer errors: ${rendererErrors.join("; ")}`);
+
+  /** A3: attachments (picked through the test's stand-in for the picker, never a native dialog) and steer. */
+  async function attachAndSteer(): Promise<void> {
+    const A = opts.attach;
+    const answered = (words: string) => `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes(${JSON.stringify(words)}))`;
+    const altEnter = () => {
+      wc.sendInputEvent({ type: "keyDown", keyCode: "Enter", modifiers: ["alt"] });
+      wc.sendInputEvent({ type: "keyUp", keyCode: "Enter", modifiers: ["alt"] });
+    };
+    const typeOnly = async (message: string) => {
+      await js(`document.getElementById("composer").focus()`);
+      await wc.insertText(message);
+      await until("the typed text", `document.getElementById("composer").value === ${JSON.stringify(message)}`);
+    };
+    const chipsShown = `[...document.querySelectorAll("#chips [data-chip]")]`;
+
+    step("attach an image and a document with the + button: chips with a preview, and no path in the window");
+    check((await text("#attach kbd")) === "^U", "the attach button shows ^U");
+    check(/images are not scanned/.test(await text("#attach-hint")) && /split secrets/.test(await text("#attach-hint")), "the line on what is not checked is missing");
+    A.pickNext([A.files.image, A.files.document]);
+    await click("#attach");
+    await until("two chips", `${chipsShown}.filter((c) => !c.dataset.refused).length === 2`);
+    const names = await js<string>(`${chipsShown}.map((c) => c.querySelector(".nm").textContent + ":" + c.dataset.kind).join("|")`);
+    check(names === "region-chart.png:image|region-notes.md:text", `chips: ${names}`);
+    check(await js<boolean>(`(document.querySelector("#chips [data-kind=image] img.th")?.getAttribute("src") ?? "").startsWith("data:image/png;base64,")`), "the image chip has no preview");
+    check(A.held() === 2, `the host holds ${A.held()} attachments, not 2`);
+    const folder = path.dirname(A.files.image);
+    check(!(await js<string>(`document.documentElement.outerHTML`)).includes(folder), "a file's folder is in the window");
+
+    step("while the file picker is on top, nothing on the page acts: Send is disabled, a chip's ✕ does nothing");
+    A.holdPick(true);
+    A.pickNext([]);
+    await click("#attach");
+    await until("the picker on top", `document.body.dataset.dialog === "1"`);
+    check(await js<boolean>(`document.getElementById("send").disabled`), "Send is enabled while the picker is on top");
+    await js(`document.querySelector("#chips [data-chip] button[data-action=remove-chip]").click()`);
+    A.holdPick(false);
+    await until("the picker closed", `document.body.dataset.dialog === "0"`);
+    check((await count("#chips [data-chip]")) === 2 && A.held() === 2, "a click under the picker removed a chip");
+    check(!(await js<boolean>(`document.getElementById("send").disabled`)), "Send stays disabled after the picker closed");
+
+    step("a secret file is refused before anything is sent: red chips with the daemon's reason (Ctrl+U)");
+    A.pickNext([A.files.secretName, A.files.secretContent]);
+    await js(`document.getElementById("composer").focus()`);
+    wc.sendInputEvent({ type: "keyDown", keyCode: "U", modifiers: ["control"] });
+    wc.sendInputEvent({ type: "keyUp", keyCode: "U", modifiers: ["control"] });
+    await until("two refused chips", `document.querySelectorAll("#chips [data-refused]").length === 2`);
+    const codes = await js<string>(`[...document.querySelectorAll("#chips [data-refused]")].map((c) => c.dataset.refused).join()`);
+    check(codes === "attachment_secret_name,attachment_secret_content", `refused chips: ${codes}`);
+    check((await text("#chips [data-refused=attachment_secret_content] [data-why]")).includes("Remove the secret"), "the refused chip does not say why");
+    check(!(await page()).includes(fakeSecretValue()), "the secret is shown in the window");
+    check(A.held() === 2, "the host holds a refused file");
+    await capture("a3-attachments");
+
+    step("a dropped item that is not a file on this computer is refused; Delete removes a focused chip");
+    await js(`(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(["x"], "made-up.txt", { type: "text/plain" }));
+      document.getElementById("stream").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+    })()`);
+    await until("the refused drop", `document.querySelector("#chips [data-refused=attachment_not_local]")`);
+    await js(`document.querySelector("#chips [data-refused=attachment_not_local]").focus()`);
+    key("Delete");
+    await until("the chip removed", `!document.querySelector("#chips [data-refused=attachment_not_local]")`);
+
+    step("a file dropped as the OS drops it (Chromium's own drag) crosses as bytes Chromium read: an accepted chip, no path");
+    const at = await js<{ x: number; y: number }>(`(() => { const r = document.getElementById("stream").getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    wc.debugger.attach("1.3");
+    try {
+      const data = { items: [], files: [A.files.document], dragOperationsMask: 1 };
+      for (const type of ["dragEnter", "dragOver", "drop"]) await wc.debugger.sendCommand("Input.dispatchDragEvent", { type, x: at.x, y: at.y, data });
+    } finally {
+      wc.debugger.detach();
+    }
+    await until("the dropped chip", `${chipsShown}.filter((c) => !c.dataset.refused).length === 3`);
+    check(A.held() === 3, `the host holds ${A.held()} attachments after the drop, not 3`);
+    check(!(await js<string>(`document.documentElement.outerHTML`)).includes(path.dirname(A.files.document)), "a dropped file's folder is in the window");
+    await js(`${chipsShown}.filter((c) => !c.dataset.refused).at(-1).focus()`);
+    key("Delete");
+    await until("the dropped chip removed", `${chipsShown}.filter((c) => !c.dataset.refused).length === 2`);
+    // The window tells the host to forget it (attach:release): wait on the host, with a bound.
+    for (let i = 0; i < 200 && A.held() !== 2; i++) await new Promise((r) => setTimeout(r, 25));
+    check(A.held() === 2, `the host still holds the removed drop (${A.held()})`);
+
+    step("a pasted screenshot is read only right after a real paste key: the page's own call reads nothing, Ctrl+V (macOS: Edit > Paste, where Cmd+V goes) attaches it");
+    await A.imageOnClipboard();
+    const shots = `${chipsShown}.filter((c) => c.querySelector(".nm").textContent.startsWith("screenshot-"))`;
+    const direct = await js<number>(`window.coop.attachClipboard([]).then((chips) => chips.length)`);
+    check(direct === 0 && A.held() === 2, `the host read the clipboard for a call with no paste key (${direct} chips, ${A.held()} held)`);
+    win.focus();
+    await js(`document.getElementById("composer").focus()`);
+    const pastedChip = `${shots}.length === 1 && !${shots}[0].dataset.refused`;
+    if (process.platform === "darwin") {
+      // On macOS AppKit hands Cmd+V to the Edit > Paste menu item; a key from sendInputEvent goes
+      // straight to the page and skips that menu, and Chromium's page does not paste on Cmd+V by itself.
+      // So the self-test clicks that item, as Cmd+V and Edit > Paste do: the path a person's paste takes.
+      const before = A.pasteTally();
+      const item = A.appMenu()?.getMenuItemById(PASTE_MENU_ID);
+      if (!item) throw new Error(`macOS: the application menu has no Edit > Paste item (id ${PASTE_MENU_ID})`);
+      item.click();
+      const clicked = A.pasteTally();
+      check(
+        clicked.armed === before.armed + 1,
+        `macOS: the Edit > Paste item did not arm the paste gate (armed ${clicked.armed - before.armed} times; window focused: ${win.isFocused()}, minimized: ${win.isMinimized()})`,
+      );
+      try {
+        await until("the pasted screenshot's chip", pastedChip);
+      } catch (error) {
+        const after = A.pasteTally();
+        const asked = after.asked - before.asked;
+        const granted = after.granted - before.granted;
+        const side =
+          asked === 0
+            ? "the paste did not reach the page (no paste event in the composer asked the host)"
+            : granted === 0
+              ? "the page asked but the gate refused (window focus lost, or more than 2 s)"
+              : "the gate allowed the read, but no chip came of it";
+        // The diagnosis first, on the FAILED line itself: the wait's own message ends in the stream's text.
+        throw new Error(
+          `macOS paste: ${side} (the Edit > Paste item armed the gate; then the page asked ${asked} time(s), granted ${granted}; window focused: ${win.isFocused()}) | ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } else {
+      wc.sendInputEvent({ type: "keyDown", keyCode: "V", modifiers: ["control"] });
+      wc.sendInputEvent({ type: "keyUp", keyCode: "V", modifiers: ["control"] });
+      await until("the pasted screenshot's chip", pastedChip);
+    }
+    check(A.held() === 3, `the host holds ${A.held()} after the paste, not 3`);
+    check((await js<number>(`window.coop.attachClipboard([]).then((chips) => chips.length)`)) === 0, "one paste key allowed a second read");
+    await js(`${shots}[0].focus()`);
+    key("Delete");
+    await until("the pasted chip removed", `${shots}.length === 0`);
+    for (let i = 0; i < 200 && A.held() !== 2; i++) await new Promise((r) => setTimeout(r, 25));
+    check(A.held() === 2, `the host still holds the removed paste (${A.held()})`);
+
+    step("a file in a place the app keeps to itself (its profile) is refused with one plain reason");
+    A.pickNext([A.denied]);
+    await click("#attach");
+    await until("the refused pick", `document.querySelector("#chips [data-refused=attachment_unavailable]")`);
+    check((await text("#chips [data-refused=attachment_unavailable] [data-why]")).includes("This file cannot be attached."), "the refusal says more than one plain line");
+    check(A.held() === 2, "the host holds a file from the app's own profile");
+    await js(`document.querySelector("#chips [data-refused=attachment_unavailable]").focus()`);
+    key("Delete");
+    await until("the refused chip removed", `!document.querySelector("#chips [data-refused=attachment_unavailable]")`);
+
+    step("send: the message carries its two attachments; the refused files never leave");
+    await typeAndSend("what is in these?");
+    await until("the answer to the attachments", answered("Attachments seen: 1 image, 1 document"));
+    await idle();
+    check((await count("#chips [data-chip]")) === 0, "chips stay in the composer after sending");
+    check(
+      (await js<string>(`[...[...document.querySelectorAll("[data-role=user]")].at(-1).querySelectorAll("[data-sent-chip]")].map((c) => c.dataset.sentChip).join()`)) === "image,text",
+      "the sent message does not show its two chips",
+    );
+    check(!(await page()).includes(fakeSecretValue()), "the secret reached the window");
+    check(A.held() === 0, `the host still holds ${A.held()} sent attachments`);
+
+    step("steer while the fake model runs (Alt+Enter, with an image): accepted, then placed and answered in the same turn");
+    await typeAndSend(DEMO_STEER_PROMPT);
+    await until("Steer offered while the turn runs", `document.body.dataset.busy === "1" && !document.getElementById("steer").hidden`);
+    const steerKey = await text("#steer kbd");
+    check(steerKey === (process.platform === "darwin" ? "⌥↵" : "Alt+↵"), `the Steer button shows ${steerKey}`);
+    check((await text("#send")).startsWith("Queue"), "Enter does not read Queue while a turn runs");
+    A.pickNext([A.files.image]);
+    await click("#attach");
+    await until("the image chip", `${chipsShown}.length === 1`);
+    await typeOnly("steer: skip the retired view");
+    altEnter();
+    await until("the steer taken from the box", `document.getElementById("composer").value === ""`);
+    await until("the steer accepted", `document.querySelector("#steers [data-steer-status=accepted]")`);
+    check((await count("[data-queued]")) === 0, "the steer was queued instead");
+    check((await count("#steers [data-item], #steers [data-action=approve], #steers [data-action=deny]")) === 0, "a steer row looks like a card");
+    await capture("a3-steer-accepted");
+    A.releaseModel();
+    await until("the steer placed in the transcript", `document.querySelector("[data-role=user][data-steer=placed]")`);
+    await until("the steer's answer, with its image", answered("You said: steer: skip the retired view\nAttachments seen: 1 image, 0 documents"));
+    await idle();
+    check((await count("#steers [data-steer]")) === 0, "a placed steer stays in the strip after the turn");
+
+    step("a steer the daemon refuses (the turn already ended) offers Send as a new message and Queue it, and sends nothing by itself");
+    await typeAndSend(DEMO_STEER_PROMPT);
+    await until("Steer offered", `document.body.dataset.busy === "1" && !document.getElementById("steer").hidden`);
+    // The window has not heard the turn end yet: its frames wait while the daemon finishes the turn.
+    A.holdFrames(true);
+    A.releaseModel();
+    const deadline = Date.now() + 30_000;
+    while (await A.daemonBusy()) {
+      check(Date.now() < deadline, "the daemon's turn did not end");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await typeOnly("too late for this turn");
+    altEnter();
+    await until("the refused steer", `document.querySelector("#steers [data-steer-status=refused][data-can-resend='1']")`);
+    A.holdFrames(false);
+    await idle();
+    const refusedRow = "#steers [data-steer-status=refused]";
+    check((await actions(refusedRow)) === "steer-send:↵,steer-queue:q,steer-dismiss:del", `refused steer buttons: ${await actions(refusedRow)}`);
+    check(/No turn is running|turn ended/.test(await text(`${refusedRow} [data-steer-words]`)), `the refusal's line: ${await text(`${refusedRow} [data-steer-words]`)}`);
+    await capture("a3-steer-refused");
+    const sentAgain = `[...document.querySelectorAll("[data-role=user]")].some((e) => e.textContent.includes("too late for this turn"))`;
+    check(!(await js<boolean>(sentAgain)) && (await count("[data-queued]")) === 0, "the refused steer was sent again by itself");
+    await click(`${refusedRow} [data-action=steer-send]`);
+    await until("sent as a new message", sentAgain);
+    await until("its answer", answered("You said: too late for this turn"));
+    await idle();
+    check((await count("#steers [data-steer]")) === 0, "the refused steer's row stays after it was sent");
+  }
 }

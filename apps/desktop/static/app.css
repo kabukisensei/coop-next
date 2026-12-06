@@ -98,3 +98,25 @@ button, textarea, input, kbd { font: inherit; }
 .notice .na .btn { font-size: 12px; padding: 1px 10px; }
 .recent .btn { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 .status { height: 28px; flex: none; display: flex; align-items: center; padding: 0 16px; background: var(--bg2); border-top: 1px solid var(--bd); font-size: 12px; color: var(--dim); }
+
+/* A3: attachments and steer (mockup 5). */
+.btn[hidden] { display: none; }
+.btn.ic { padding: 4px 9px; color: var(--fg2); align-self: center; }
+.att { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.att:empty { display: none; }
+.chipf { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--bd); border-radius: 5px; padding: 2px 4px 2px 9px; background: var(--bg); font-size: 12px; color: var(--fg2); max-width: 100%; white-space: nowrap; }
+.chipf:focus-visible { outline: 1px solid var(--blue); }
+.chipf .th { width: 26px; height: 20px; border-radius: 3px; object-fit: cover; flex: none; }
+.chipf .ft { color: var(--mag); }
+.chipf .nm { overflow: hidden; text-overflow: ellipsis; max-width: 320px; }
+.chipf .btn { padding: 0 6px; font-size: 11px; }
+.chipf.bad { border-color: #6b2f3c; background: #2a1a20; color: var(--red); white-space: normal; }
+.chipf .why { color: var(--red); }
+.msg .att.sent { margin: 6px 0 0 18px; white-space: normal; } .att.sent .chipf { padding-right: 9px; }
+#steers:empty { display: none; }
+.steerrow { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--fg2); margin-bottom: 6px; padding: 2px 10px; border-left: 2px solid var(--yellow); }
+.steerrow .dot { color: var(--dim); }
+.steerrow .st { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+.steerrow.bad { border-color: var(--red); } .steerrow.gone { border-color: var(--bd); }
+.steerrow .btn { padding: 0 8px; font-size: 12px; }
+.steerrow:focus-visible { outline: 1px solid var(--blue); }

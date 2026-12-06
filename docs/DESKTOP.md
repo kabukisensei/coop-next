@@ -90,12 +90,13 @@ Build the window as a **daemon client**, not an RPC shim:
 | `delta steer_*`, snapshot `pendingSteers`, message `steer: true` | steered user message and its state (accepted, waiting behind an approval, placed, withdrawn, refused); see `DESIGN.md` 4.7 |
 | message `attachments` | attachment chips (name, type, size, kind) under the user message |
 
-Daemon work the window's Steer and `+` (slice A5 in `APP.md`) need:
+Daemon work the window's Steer and `+` (shipped in slice A3, `APP.md`) need:
 
 - [x] Steer into a running turn: `mode: "steer"` on the turns route, never the default (slice 1c).
 - [x] Attachments on turns and steers: images and text documents, secret-blocked on the server (slice 1c).
 - [ ] PDF and Office attachments: refused as "not supported yet" until a vetted extractor exists.
-- [ ] The window's steer and attachment UI (A5).
+- [x] The window's steer and attachment UI (A3 in `APP.md`: `+` and pasted screenshots read by the main process, drag-and-drop read by Chromium and passed as bytes; chips; Alt+Enter steer with the stream's states).
+- [ ] The A3 checks only a person can do on Windows: drag from Explorer, paste a Win+Shift+S screenshot (and no read without a paste key), a OneDrive online-only file, a Windows short (8.3) name of a secret file, a file on a network share (refused). `APP.md`, "Trying it on the Windows VM", steps 11-12.
 
 ## Platforms
 
