@@ -108,7 +108,15 @@ export interface AttachmentStoreOptions {
   /** Overrides for tests. */
   maxHeld?: number;
   maxHeldBytes?: number;
+  readTimeoutMs?: number;
 }
+
+/**
+ * How long one file's read may take before it is given up (default `READ_TIMEOUT_MS`). A OneDrive
+ * online-only file is downloaded by the read itself; offline, that read may never end, and the intake
+ * (one at a time) must not wait for it.
+ */
+export const READ_TIMEOUT_MS = 30_000;
 
 interface Held {
   id: string;
@@ -286,6 +294,9 @@ export class AttachmentStore {
   private readonly maxHeldBytes: number;
   /** The intake in progress: one at a time, so the caps are checked against what is really held. */
   private queue: Promise<void> = Promise.resolve();
+  private readonly readTimeoutMs: number;
+  /** A read given up on that has not ended yet: it holds one of the process's few file threads. */
+  private stuck = false;
 
   constructor(opts: AttachmentStoreOptions = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -294,6 +305,7 @@ export class AttachmentStore {
     this.newId = opts.newId ?? (() => `att_${crypto.randomBytes(8).toString("hex")}`);
     this.maxHeld = opts.maxHeld ?? MAX_HELD;
     this.maxHeldBytes = opts.maxHeldBytes ?? MAX_HELD_BYTES;
+    this.readTimeoutMs = opts.readTimeoutMs ?? READ_TIMEOUT_MS;
   }
 
   /** How many attachments, and bytes, are held. */
@@ -447,7 +459,7 @@ export class AttachmentStore {
       if (!stat.isFile()) throw new Refusal("attachment_not_file", "This item cannot be attached: it is not a regular file (a device, pipe or socket).");
       size = Number(stat.size);
       this.limits(kind, size, draft);
-      const bytes = await this.readCapped(real, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES);
+      const bytes = await this.readInTime(real, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES);
       size = bytes.length;
       return await this.accept(name, mediaType, kind, bytes, draft);
     } catch (error) {
@@ -483,6 +495,37 @@ export class AttachmentStore {
     const problem = clientPathProblem(real, this.platform);
     if (problem) throw new Refusal("attachment_not_local", `This file cannot be attached: it leads to a path that ${problem}.`);
     return real;
+  }
+
+  /**
+   * `readCapped`, given up after `readTimeoutMs`. The read itself cannot be cancelled: until it ends, no
+   * other file is read (each stuck read would hold one of the few threads all file calls in this
+   * process, the daemon's included, share).
+   */
+  private async readInTime(real: string, judged: { dev: number | bigint; ino: number | bigint }, cap: number): Promise<Buffer> {
+    const slow = () => new Refusal("attachment_unreadable", "This file took too long to read (a cloud file that is not on this computer yet?). Try again once it is.");
+    if (this.stuck) throw slow();
+    let timer: NodeJS.Timeout | undefined;
+    let late = false;
+    const reading = this.readCapped(real, judged, cap);
+    void reading.then(
+      () => (late ? (this.stuck = false) : undefined),
+      () => (late ? (this.stuck = false) : undefined),
+    );
+    try {
+      return await Promise.race([
+        reading,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            late = true;
+            this.stuck = true;
+            reject(slow());
+          }, this.readTimeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**

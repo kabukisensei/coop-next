@@ -313,3 +313,45 @@ test("desktop attach: a file that grows or shrinks between its open and its read
   const exact = at(Buffer.from("# exact\n"), 8);
   assert.equal((await new AttachmentStore({ platform: "linux", fs: exact.fs }).addPaths(["/home/p/notes.md"], []))[0]!.refused, undefined);
 });
+
+// ---------------------------------------------------------------- Minor 7: a read that never ends
+
+test("desktop attach: a read that stalls (a cloud file not on this computer) is given up after a time; the intake goes on, and waits for no second stalled read", async () => {
+  const content = Buffer.from("# notes\n");
+  let release: (() => void) | undefined;
+  const download = new Promise<void>((r) => (release = r));
+  let opened = 0;
+  const stalling: IntakeFs = {
+    lstat: (async () => fileStat(content.length)) as never,
+    realpath: (async (p: string) => p) as never,
+    stat: (async (_p: string, opts?: { bigint?: boolean }) => fileStat(content.length, 1n, 2n, opts)) as never,
+    open: (async (p: string) => {
+      opened++;
+      const handle = fakeHandle(content, (opts) => fileStat(content.length, 1n, 2n, opts));
+      if (!p.includes("cloud")) return handle;
+      // The read waits for a download that does not come (until the test lets it go).
+      return { ...handle, read: async (...args: Parameters<typeof handle.read>) => (await download, handle.read(...args)) };
+    }) as never,
+  };
+  const store = new AttachmentStore({ platform: "linux", fs: stalling, readTimeoutMs: 50 });
+  const started = Date.now();
+  const [stalled] = await store.addPaths(["/home/p/OneDrive/cloud.md"], []);
+  assert.equal(stalled!.refused?.code, "attachment_unreadable");
+  assert.match(stalled!.refused!.message, /took too long/);
+  assert.ok(Date.now() - started < 5000);
+  // While that read is still stuck, a second file is not read (each stuck read holds one of the
+  // process's few file threads): refused at once, without opening it.
+  const before = opened;
+  const [second] = await store.addPaths(["/home/p/OneDrive/cloud-2.md"], []);
+  assert.equal(second!.refused?.code, "attachment_unreadable");
+  assert.equal(opened, before, "a second file was opened while one read is stuck");
+  // Once the stuck read ends, files are read again.
+  release!();
+  let local: AttachmentView | undefined;
+  for (let i = 0; i < 100 && (local === undefined || local.refused); i++) {
+    [local] = await store.addPaths(["/home/p/notes.md"], []);
+    if (local!.refused) await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(local!.refused, undefined, "the intake did not recover");
+  assert.equal(store.count, 1, "the stalled file is not held when its read ends late");
+});
