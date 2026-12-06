@@ -39,7 +39,7 @@ export class PageKeys {
    * `more`: the remembered folders the first-run card offers, the sign-in state's name, whether a
    * dialog is on top, and whether files may be attached.
    */
-  command(k: KeyInput, focus: FocusZone, live: ViewState, canOpenClient: boolean, more: Pick<KeyContext, "recent" | "auth" | "dialog" | "canAttach"> = {}): Command | null {
+  command(k: KeyInput, focus: FocusZone, live: ViewState, canOpenClient: boolean, more: Pick<KeyContext, "recent" | "auth" | "modelMenu" | "dialog" | "canAttach"> = {}): Command | null {
     return commandForKey(k, { focus, card: this.shown.current(), settling: this.shown.settling, busy: live.busy, canOpenClient, ...more });
   }
 

@@ -17,6 +17,8 @@ export type FocusZone =
   | { zone: "composer" }
   | { zone: "queue-edit"; id: string }
   | { zone: "queued"; id: string }
+  /** The model menu (it has the focus while it is open). */
+  | { zone: "menu" }
   /** An attachment chip of the message being written (the chip or its remove button). */
   | { zone: "chip"; id: string }
   /** A refused or withdrawn steer's row in the running strip (the row itself, not one of its buttons). */
@@ -42,6 +44,8 @@ export interface KeyContext {
    * progress. `unreadable` is signed out with a stored sign-in that cannot be read: no Ctrl+S.
    */
   auth?: "signedOut" | "signingIn" | "signedIn" | "unavailable" | "unreadable";
+  /** The model menu: absent while no session is open (Ctrl+M does nothing then). */
+  modelMenu?: "open" | "closed";
   /** A dialog (the file or folder picker) is on top of the window: no key acts on the page. */
   dialog?: boolean;
   /** A session is open and its stream drawn: Ctrl+U attaches a file. */
@@ -64,6 +68,11 @@ export type Command =
   | { type: "approve" | "deny" | "copy" | "decline" | "dismiss" | "expand"; approvalId: string }
   | { type: "stop" | "send" | "leave-composer" | "open-client" | "sign-in" | "cancel-sign-in" | "sign-out" }
   | { type: "open-recent"; index: number }
+  /** Ctrl/Cmd+M or the chip: open or close the model menu. */
+  | { type: "model-menu" }
+  | { type: "menu-key"; key: "up" | "down" | "left" | "right" | "enter" | "escape" }
+  /** Clicks on the menu's rows. */
+  | { type: "pick-model" | "pick-level"; id: string }
   | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string }
   /** Attach files (`+`, Ctrl+U), and steer the running turn (Alt+Enter in the composer, while a turn runs). */
   | { type: "attach" | "steer" }
@@ -72,6 +81,15 @@ export type Command =
   | { type: "steer-send" | "steer-queue" | "steer-dismiss"; id: string };
 
 const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
+
+const MENU_KEYS: Record<string, "up" | "down" | "left" | "right" | "enter" | "escape"> = {
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+  Enter: "enter",
+  Escape: "escape",
+};
 
 /**
  * The command a key press runs, or null to let it through. Typing is never taken: in the composer
@@ -82,6 +100,10 @@ const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
  * are left to the system (copy, paste, ...), except the app's own Ctrl/Cmd+O (open a client) and
  * Ctrl/Cmd+S (sign in), which answer no card. An auto-repeated key does nothing: holding `y` must not
  * also answer the card that comes up next.
+ *
+ * The model menu: Ctrl/Cmd+M opens or closes it (the page refuses to open it over a card). Its keys
+ * (arrows, Enter, Esc) act only while it is open and no card is on screen or settling: once a card is
+ * drawn the menu is closed, and every key goes to the card as before. No menu key answers a card.
  */
 export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
   if (k.repeat || k.isComposing) return null;
@@ -92,6 +114,7 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     const key = k.key.toLowerCase();
     if (key === "o" && ctx.canOpenClient) return { type: "open-client" };
     if (key === "s" && ctx.auth === "signedOut") return { type: "sign-in" };
+    if (key === "m" && ctx.modelMenu !== undefined) return { type: "model-menu" };
     if (key === "u" && ctx.canAttach) return { type: "attach" };
   }
   const { focus, card } = ctx;
@@ -115,6 +138,10 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     if (k.key === "Delete") return { type: "remove-queued", id: focus.id };
     return null;
   }
+  if (focus.zone === "menu" && ctx.modelMenu === "open" && card === null && !ctx.settling) {
+    const menuKey = MENU_KEYS[k.key];
+    return menuKey ? { type: "menu-key", key: menuKey } : null;
+  }
   // A chip and a steer row take their own keys only; no card key reaches past them.
   if (focus.zone === "chip") return k.key === "Delete" ? { type: "remove-chip", id: focus.id } : null;
   if (focus.zone === "steer") {
@@ -136,6 +163,8 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     if (k.key === "n") return { type: "decline", approvalId: card.approvalId };
     if (k.key === "Escape") return { type: "dismiss", approvalId: card.approvalId };
   }
+  // An open menu takes Esc before Stop (no card is shown while it is open).
+  if (k.key === "Escape" && ctx.modelMenu === "open" && card === null) return { type: "menu-key", key: "escape" };
   if (k.key === "Escape" && ctx.busy) return { type: "stop" };
   if (k.key === "Escape" && ctx.auth === "signingIn") return { type: "cancel-sign-in" };
   if (k.key === "o" && ctx.canOpenClient) return { type: "open-client" };

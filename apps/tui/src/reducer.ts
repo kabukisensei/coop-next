@@ -86,6 +86,10 @@ export function applyStreamFrame(
           ),
         },
       };
+    case "model_changed":
+      // In seq order: a change older than the snapshot held is a repeat.
+      if (frame.seq <= snap.seq) return state;
+      return { ...state, snapshot: { ...snap, seq: frame.seq, model: op.model } };
     default:
       // Ops this client does not render (streaming, tool status, turn end, or newer ones): ignored.
       return state;

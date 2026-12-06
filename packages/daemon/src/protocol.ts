@@ -111,6 +111,10 @@ export interface SessionModel {
  * `steer_withdrawn` (it never reached the model: Stop, a failed run, or the daemon closing; `reason`
  * says which and `message` says what to do) and `steer_refused` (a steer request was refused with 409:
  * no turn was running to take it; `code` as in the HTTP reply). None of them touches an approval.
+ *
+ * Model op (added with the model picker, additive): `model_changed` (`POST .../model` changed the model
+ * or reasoning level for the session's next turn; `model` is what the snapshot's `model` field now
+ * says). It comes in `seq` order like every delta, so a client holding a later snapshot ignores it.
  */
 export type StreamFrame =
   | { type: "hello"; protocolVersion: 1; sessionId: string; serverTime: string }
@@ -138,7 +142,8 @@ export type StreamFrame =
         | { kind: "steer_waiting"; requestId: string; messageId: string; reason: "approval_pending"; message: string }
         | { kind: "steer_placed"; requestId: string; messageId: string }
         | { kind: "steer_withdrawn"; requestId: string; messageId: string; reason: string; message: string }
-        | { kind: "steer_refused"; requestId: string; code: string; message: string };
+        | { kind: "steer_refused"; requestId: string; code: string; message: string }
+        | { kind: "model_changed"; model: SessionModel };
     };
 
 export interface CreateSessionRequest {
@@ -195,4 +200,82 @@ export interface ApprovalDecisionBody {
 export interface QuestionAnswerBody {
   selectedOptionId?: string;
   freeText?: string;
+}
+
+/** `POST /v1/sessions/:id/model`: the model and reasoning level for the session's next turn. */
+export interface ModelChangeRequest {
+  /** A model id of the live catalog for the signed-in account. */
+  modelId: string;
+  /** A level that model supports, within the effective cap. */
+  reasoning: string;
+}
+
+export interface ModelChangeResponse {
+  ok: true;
+  /** What the snapshot's `model` field now says. */
+  model: SessionModel;
+  /** The pick was saved as the person's choice for this client (`user-config.json`, never the pack). */
+  remembered: boolean;
+  /** Why it could not be saved, when `remembered` is false. The session still uses the pick. */
+  rememberProblem?: string;
+  /**
+   * The `seq` of the `model_changed` delta this change emitted. Once a client's stream is at or past it,
+   * the stream holds this pick or a later change (another client's) that superseded it.
+   */
+  seq: number;
+}
+
+/** Where a value comes from: the built-in default, the client pack, or the person's own settings. */
+export type ModelSettingSource = "default" | "pack" | "user";
+
+/** One model the person may pick now, with what the catalog says about it (nothing else: no prices). */
+export interface ModelOptionInfo {
+  modelId: string;
+  /** Reasoning levels the model supports, within the effective cap, lowest first. */
+  levels: string[];
+  /** Context window in tokens, only when the catalog gives one. */
+  contextWindow?: number;
+  /** The effective default model for a new session. */
+  isDefault: boolean;
+}
+
+export interface ModelSettingInfo {
+  name: "allow" | "default" | "reasoning_default" | "reasoning_max";
+  value: string;
+  source: ModelSettingSource;
+}
+
+export interface ModelRoleInfo {
+  role: "main" | "explorer" | "reviewer" | "light";
+  model: string;
+  modelSource: ModelSettingSource;
+  reasoning: string;
+  reasoningSource: ModelSettingSource;
+  enabled: boolean;
+  enabledSource: ModelSettingSource;
+  /** Configuration only: nothing runs this role in this version (every role but main). */
+  configurationOnly: boolean;
+}
+
+/**
+ * `GET /v1/sessions/:id/models`: what the picker offers and the settings it follows, each value with
+ * its source. Read only; computed on each request from the live catalog for the signed-in account.
+ */
+export interface SessionModelsInfo {
+  /** The model and level the session's next turn uses (the snapshot's `model`). */
+  current?: SessionModel;
+  /** A turn runs or waits for an approval: a change is refused (409) until it ends. */
+  busy: boolean;
+  /** What may be picked now: the account's live catalog, narrowed by the settings. */
+  options: ModelOptionInfo[];
+  /** Why `options` is empty (nobody signed in, nothing allowed), when it is. */
+  unavailable?: string;
+  /** The session runs on a fallback for the default, in words: "gpt-6.2-sol unavailable; using gpt-6.1-sol". */
+  fallback?: string;
+  settings: ModelSettingInfo[];
+  roles: ModelRoleInfo[];
+  /** Settings that were set and could not apply, each with why. */
+  notes: string[];
+  /** Where the settings are edited: they are files, not something the window changes. */
+  files: { pack: string; user: string };
 }

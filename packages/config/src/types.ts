@@ -1,3 +1,5 @@
+import type { ModelsSettings } from "./models-config.ts";
+
 export type CommunicationPreset = "concise" | "balanced" | "teaching" | "custom";
 
 export interface UserProfile {
@@ -57,6 +59,8 @@ export interface ProjectConfig {
     block_source_commits?: boolean;
     production_targets?: string[];
   };
+  /** Model settings a team sets for this client: they may only narrow what a person can pick. */
+  models?: ModelsSettings;
 }
 
 export interface ThreePlacesPaths {
@@ -94,4 +98,6 @@ export interface ResolvedScope {
   guardrails: GuardrailConfig;
   userProfile: UserProfile | null;
   fabricTenantId?: string;
+  /** The pack's `models:` section, as validated (absent: the pack sets none). */
+  models?: ModelsSettings;
 }

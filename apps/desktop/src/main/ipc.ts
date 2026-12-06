@@ -57,7 +57,7 @@ const noBody = (body: unknown) => {
 
 /**
  * The daemon routes a window may use, for its own session only. Opening sessions, questions and
- * health stay with the host. An approval body is `{ approved }` alone: a typed permit never crosses.
+ * health stay with the host. The model picker reads `models` and posts `model` (`{ modelId, reasoning }`). An approval body is `{ approved }` alone: a typed permit never crosses.
  */
 function routes(sid: string): Route[] {
   return [
@@ -84,6 +84,18 @@ function routes(sid: string): Route[] {
       },
     },
     { method: "POST", pattern: new RegExp(`^/v1/sessions/${sid}/abort$`), body: () => ({}) },
+    // The model picker: read what may be picked, and pick for the next turn. Nothing else crosses.
+    { method: "GET", pattern: new RegExp(`^/v1/sessions/${sid}/models$`), body: noBody },
+    {
+      method: "POST",
+      pattern: new RegExp(`^/v1/sessions/${sid}/model$`),
+      body: (raw) => {
+        const b = exactKeys(raw, ["modelId", "reasoning"]);
+        if (typeof b.modelId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(b.modelId)) throw new IpcRefusal("modelId must be a model id.");
+        if (typeof b.reasoning !== "string" || !/^(?:off|minimal|low|medium|high|xhigh|max)$/.test(b.reasoning)) throw new IpcRefusal("reasoning must be a reasoning level.");
+        return { modelId: b.modelId, reasoning: b.reasoning };
+      },
+    },
     {
       method: "POST",
       pattern: new RegExp(`^/v1/sessions/${sid}/approvals/${ID}$`),

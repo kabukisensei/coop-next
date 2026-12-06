@@ -3,6 +3,8 @@ export const HONEYCOMB_SPINNER = ["⬡", "⬢", "⬡", "◇"] as const;
 export const KNOWN_SLASH_COMMANDS = [
   "/start",
   "/router",
+  "/model",
+  "/reasoning",
   "/schema-compare",
   "/deploy-brief",
   "/runbook",

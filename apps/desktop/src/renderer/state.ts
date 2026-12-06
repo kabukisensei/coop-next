@@ -1,4 +1,5 @@
 import type { AttachmentChip, PendingApproval, PendingSteer, SessionModel, StreamFrame, TranscriptMessage } from "@coop/daemon";
+import { displayText } from "./display-text.ts";
 import { requestClips } from "./request.ts";
 
 export type ApprovalOutcome = "pending" | "approved" | "declined";
@@ -28,6 +29,22 @@ export interface ViewState {
   steers: SteerState[];
   /** The session's model and reasoning level, from the last snapshot (absent: an older daemon, or none known). */
   model?: SessionModel;
+  /**
+   * A pick this window sent that the daemon has not confirmed yet: the top bar shows it as pending until
+   * the stream reports that model (`model_changed`, or a snapshot), the daemon refuses it, or the stream
+   * reaches the `seq` the daemon answered with (`seq`, once known): by then the stream holds the pick or a
+   * later change that superseded it, and either way it is no longer pending. `pickId` ties the daemon's
+   * answer to this pick, so an earlier pick's answer never settles it.
+   */
+  pendingModel?: PendingPick;
+}
+
+export interface PendingPick {
+  modelId: string;
+  reasoning: string;
+  pickId?: string;
+  /** The `seq` of the pick's `model_changed`, from the daemon's answer. */
+  seq?: number;
 }
 
 /** One steer's state, from the daemon: accepted (queued for a safe point), waiting behind an approval, placed, withdrawn or refused. */
@@ -50,6 +67,12 @@ export type ViewAction =
   /** Show all of a long request ("Show all"). */
   | { type: "expand"; approvalId: string }
   | { type: "notice"; tone: "info" | "error"; text: string }
+  /** The window made a model pick: shown as pending until the stream confirms (or supersedes) it. */
+  | { type: "model_pending"; modelId: string; reasoning: string; pickId?: string }
+  /** The daemon took the pick: its `model_changed` is at `seq` (absent from an older daemon). */
+  | { type: "model_accepted"; pickId: string; seq?: number }
+  /** The daemon refused a pick: that pick is no longer pending, and the refusal is a notice. */
+  | { type: "model_refused"; text: string; pickId?: string }
   /** The person put a withdrawn or refused steer's row away. */
   | { type: "forget_steer"; requestId: string }
   | { type: "disconnected" };
@@ -78,6 +101,35 @@ function turnEndLine(reason: string, message: string | undefined): { tone: "info
   if (reason === "answered") return undefined;
   if (reason === "aborted") return { tone: "info", text: "Stopped. The turn was aborted; anything it was waiting on was withdrawn." };
   return { tone: "error", text: `The turn ended: ${reason}${message ? `. ${message}` : ""}` };
+}
+
+/** The stream's model is the pick this window is waiting on. */
+function confirms(model: SessionModel | undefined, pending: { modelId: string; reasoning: string }): boolean {
+  return model !== undefined && model.modelId === pending.modelId && model.reasoning === pending.reasoning;
+}
+
+function withoutPending(state: ViewState): ViewState {
+  const { pendingModel: _settled, ...rest } = state;
+  return rest;
+}
+
+/**
+ * Settles the pending pick against the stream: confirmed when a model frame (`modelFrame`) reports it;
+ * settled either way once the stream is at or past the pick's `seq`. Then the model in use is the pick or
+ * a later change by another client, which a notice says.
+ */
+function settlePick(state: ViewState, modelFrame: boolean): ViewState {
+  const p = state.pendingModel;
+  if (!p) return state;
+  const reached = p.seq !== undefined && state.ready && state.seq >= p.seq;
+  if ((modelFrame || reached) && confirms(state.model, p)) return withoutPending(state);
+  if (!reached) return state;
+  const now = state.model ? `${displayText(state.model.modelId, 130)} · ${displayText(state.model.reasoning, 24)}` : "another model";
+  return notice(
+    withoutPending(state),
+    "info",
+    `Your pick ${displayText(p.modelId, 130)} · ${displayText(p.reasoning, 24)} was replaced by a later change from another window or client: the next turn uses ${now}.`,
+  );
 }
 
 function upsert(items: ChatItem[], match: (item: ChatItem) => boolean, next: (prev: ChatItem | undefined) => ChatItem): ChatItem[] {
@@ -112,6 +164,18 @@ export function reduce(state: ViewState, action: ViewAction): ViewState {
       };
     case "notice":
       return notice(state, action.tone, action.text);
+    case "model_pending":
+      return { ...state, pendingModel: { modelId: action.modelId, reasoning: action.reasoning, ...(action.pickId !== undefined ? { pickId: action.pickId } : {}) } };
+    case "model_accepted": {
+      const p = state.pendingModel;
+      if (!p || p.pickId !== action.pickId || action.seq === undefined || !Number.isSafeInteger(action.seq)) return state;
+      return settlePick({ ...state, pendingModel: { ...p, seq: action.seq } }, false);
+    }
+    case "model_refused": {
+      // Only the refused pick stops being pending: a later pick waits for its own answer.
+      const mine = state.pendingModel !== undefined && state.pendingModel.pickId === action.pickId;
+      return notice(mine ? withoutPending(state) : state, "error", action.text);
+    }
     case "forget_steer":
       return { ...state, steers: state.steers.filter((s) => s.requestId !== action.requestId) };
     case "disconnected":
@@ -130,9 +194,16 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
     // Older daemons send no pendingSteers. What the snapshot does not hold was placed (it is in the
     // messages) or never reached the model.
     const steers = (snap.pendingSteers ?? []).map(pendingSteer);
-    return { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices, steers, ...(snap.model ? { model: snap.model } : {}) };
+    const pending = state.pendingModel ? { pendingModel: state.pendingModel } : {};
+    const replaced: ViewState = { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices, steers, ...(snap.model ? { model: snap.model } : {}), ...pending };
+    return settlePick(replaced, true);
   }
   if (!state.ready || frame.seq <= state.seq) return state;
+  const applied = applyDelta(state, frame);
+  return settlePick(applied, frame.op.kind === "model_changed");
+}
+
+function applyDelta(state: ViewState, frame: Extract<StreamFrame, { type: "delta" }>): ViewState {
   const next = { ...state, seq: frame.seq };
   const op = frame.op;
   switch (op.kind) {
@@ -214,6 +285,8 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
         "info",
         "The model asked a question. This version of the app cannot answer questions yet; Stop ends the turn.",
       );
+    case "model_changed":
+      return { ...next, model: op.model };
     case "turn_ended": {
       const ended: ViewState = {
         ...next,

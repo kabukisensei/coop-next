@@ -19,7 +19,11 @@
       <span class="tab off" title="soon" aria-disabled="true">runs</span>
     </nav>
     <span class="sp"></span>
-    <span id="model" class="dim" title="model · reasoning"></span>
+    <span id="model-note" class="y mnote" data-model-note-bar=""></span>
+    <span class="mwrap">
+      <button id="model" type="button" class="chip mchip" data-action="model-menu" title="model · reasoning for your next message (Ctrl+M)" aria-haspopup="listbox" hidden></button>
+      <div id="model-menu" class="menu" tabindex="-1" aria-label="model for your next message" hidden></div>
+    </span>
     <span id="session" class="dim"></span>
     <span id="auth" class="auth"></span>
   </header>
@@ -39,7 +43,7 @@
       <button id="steer" type="button" class="btn p" data-action="steer" hidden>Steer <kbd>Alt+↵</kbd></button>
     </div>
     <div id="attach-hint" class="hint">The secret check is a backstop, not a guarantee: images are not scanned (no OCR), and encoded, wrapped or split secrets are not caught.</div>
-    <div class="hint">Shift+Enter adds a line. Esc leaves the box; card keys (y, n, c, esc) work outside it, on the card that is waiting.</div>
+    <div class="hint">Shift+Enter adds a line. Esc leaves the box; card keys (y, n, c, esc) work outside it, on the card that is waiting. Ctrl+M picks the model for your next message.</div>
   </section>
   <footer id="status" class="status"></footer>
 </div>

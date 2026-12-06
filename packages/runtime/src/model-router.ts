@@ -79,6 +79,14 @@ function inDefaultOrder(candidates: ModelCandidate[]): ModelCandidate[] {
   });
 }
 
+/**
+ * Model ids in the default policy's order (`CODEX_DEFAULT_ORDER`, then other Sol models, then every
+ * other model, newest version first, ties by id): the fallback order when a wanted default is missing.
+ */
+export function orderByDefaultPolicy(modelIds: readonly string[]): string[] {
+  return inDefaultOrder(modelIds.map((modelId) => ({ provider: "openai-codex", modelId, available: true }))).map((c) => c.modelId);
+}
+
 /** Why the default policy picked `winner`: the default itself, or which fallback happened. */
 function defaultReason(role: AgentRole, winner: ModelCandidate): string {
   if (winner.modelId.toLowerCase() === DEFAULT_CODEX_MODEL_ID) {

@@ -1,6 +1,6 @@
 import { createModels, InMemoryCredentialStore, type CredentialStore, type Models } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { chooseReasoningLevel, selectModelForRole, type ReasoningLevel, type RouterConfig } from "./model-router.ts";
+import { chooseReasoningLevel, DEFAULT_CODEX_MODEL_ID, selectModelForRole, type ReasoningLevel, type RouterConfig } from "./model-router.ts";
 
 /** Where stored sign-ins live: pi-ai's credential store interface (one credential per provider id). */
 export type CoopCredentialStore = CredentialStore;
@@ -15,6 +15,11 @@ export const SIGN_IN_MESSAGE =
 export interface ModelChoice {
   models: Models;
   model: { provider: string; modelId: string };
+  /**
+   * The built-in default this choice wanted (`DEFAULT_CODEX_MODEL_ID`), which `model` may be a fallback
+   * for: the window says so ("gpt-6.2-sol unavailable; using gpt-6.1-sol").
+   */
+  defaultModelId?: string;
   /** Reasoning level of the model calls: `DEFAULT_REASONING_LEVEL`, or the nearest level `model` supports. */
   reasoning: ReasoningLevel;
   /** Why this model and this reasoning level (the router's reason, then the reasoning choice's). */
@@ -50,6 +55,7 @@ export function createConfiguredModels(routerConfig: RouterConfig = {}, options:
   return {
     models,
     model: { provider: selection.provider, modelId: selection.modelId },
+    defaultModelId: DEFAULT_CODEX_MODEL_ID,
     reasoning: reasoning.level,
     reason: `${selection.reason} ${reasoning.reason}`,
     signInProblem: async () => {

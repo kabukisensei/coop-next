@@ -23,6 +23,7 @@ secure storage", from a real launch on a Linux machine without a keyring):
 | ![First run](app-mockups/a2-first-run.png) First run: Open a client folder, recent folders | ![Refused](app-mockups/a2-refused-no-nonprod.png) A pack with no nonprod environment is refused |
 | ![Signed out](app-mockups/a2-signed-out.png) Signed out: the sign-in line in the chat is a Sign in button | ![Signing in](app-mockups/a2-signing-in.png) Signing in: the code and Cancel |
 | ![Signed in](app-mockups/a2-signed-in.png) Signed in | ![Unavailable](app-mockups/a2-unavailable.png) No secure storage: sign-in is off |
+| ![Model picker](app-mockups/a3-model-picker.png) The model picker (Ctrl+M), with the model settings panel at the right | |
 
 ## Run it
 
@@ -95,6 +96,13 @@ machine directories in a temp folder) and its own profile directory, and starts 
   then `n` to decline the production card;
 - Esc to dismiss a card, then Esc to stop a turn;
 - a long request cut short: neither `y` nor a click approves it until `a` (Show all);
+- the model picker: Ctrl+M opens the menu on the fake catalog (`faux-1`, the default, and `faux-2`),
+  Esc closes it and changes nothing; then `↓ Enter ↓↓↓↓ Enter` picks `faux-2 · high`, the chip shows
+  it pending, then confirmed, the settings panel shows it as yours, and `user-config.json` holds it;
+- a pick while a turn waits on a dismissed production card is refused (409): the notice says so and the
+  chip keeps the model;
+- with the menu open, another client starts the demo turn: the menu closes when the production card
+  arrives, Ctrl+M does not open it over the card, and `n` reaches the card;
 - Sign out, then Ctrl+S and Esc to cancel a sign-in;
 - last, it asks the window to open DevTools. A development run must open them (and close them
   again), which proves the check can see them; a packaged build must keep them closed.
@@ -114,15 +122,16 @@ machine directories in a temp folder) and its own profile directory, and starts 
   refused with the daemon's line and offers **Send as a new message** and **Queue it**; nothing is sent
   until the first is clicked.
 
-It runs ten turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
-production card), a message queued while the demo runs, a stopped turn, the long request, a message
-with two attachments, a steered turn, a turn that ends before its steer, and that steer sent as a new
-message. It asserts the DOM after
+It runs twelve turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
+production card), a message queued while the demo runs, a stopped turn, the long request, a demo held
+open by its dismissed production card (the refused pick), a demo started from outside the window, a
+message with two attachments, a steered turn, a turn that ends before its steer, and that steer sent as
+a new message. It asserts the DOM after
 each step. Before the window steps it round-trips a random credential through the real `safeStorage`
 store where the OS offers secure storage (Windows, macOS, a Linux desktop with a keyring) and says so
 where it does not. Then it shuts down, checks that the daemon no longer answers, and exits 0.
-`--captures <dir>` saves the first-run, refusal and sign-in captures shown above, and A3's chips and
-steer captures.
+`--captures <dir>` saves the first-run, refusal, sign-in and model picker captures shown above, and
+A3's chips and steer captures.
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
@@ -219,6 +228,8 @@ exactly: no query, no fragment, no other session, no absolute or protocol-relati
   hex digits). The host puts the held bytes in on its way to the daemon (A3).
 - `POST /v1/sessions/:id/abort`, with body `{}`
 - `POST /v1/sessions/:id/approvals/:approvalId`, with body `{ approved }` only
+- `GET /v1/sessions/:id/models` (the model picker's list and settings)
+- `POST /v1/sessions/:id/model`, with body `{ modelId, reasoning }` only (a model id and a level name)
 
 The body checks:
 
@@ -300,10 +311,42 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
 
 ## Chat, approvals, queue, keys
 
-- **Top bar:** at the right, before the session id, the session's model and reasoning level as plain
-  text ("gpt-6.2-sol · medium"), from the snapshot's `model` field. An older daemon sends none,
-  and the line stays empty. Choosing a model or level is the next slice; see `docs/DESIGN.md` §8 for
-  the default policy.
+- **Top bar:** at the right, before the session id, a chip with the session's model and reasoning level
+  ("gpt-6.2-sol · medium"), from the snapshot's `model` field. An older daemon sends none, and there is
+  no chip. When the session runs on a fallback for the default, the bar says so in words before the
+  chip ("gpt-6.2-sol unavailable; using gpt-6.1-sol"). See `docs/DESIGN.md` §8 for the policy.
+- **Model picker** (the chip, or Ctrl+M / Cmd+M from any focus):
+  - A small menu under the chip, titled "model for your next message": "Applies from your next message;
+    a turn that is running keeps its model." It lists the models the signed-in account may pick, from
+    the live catalog via the daemon (`GET .../models`), narrowed by the pack's and your settings; a
+    model the catalog lacks, or the settings do not allow, is not offered. The default is marked, the
+    model in use has a dot, and each model has one plain line from the catalog only: its context window
+    (when the catalog gives one) and its reasoning levels. No prices, no estimates.
+  - Below, the levels of the model under the keys (those it supports, up to the cap).
+  - Keys: `↑`/`↓` move, `Enter` (or `→`) on a model shows its levels, `Enter` on a level picks model and
+    level, `←` goes back, Esc closes. A click on a model, then on a level, does the same.
+  - A pick is sent as `POST .../model {modelId, reasoning}`. The chip shows it at once, marked
+    `· pending` (yellow), until the stream reports that model; a refusal drops it and a notice says why
+    (e.g. "Model not changed (409): A turn is running ..."). While a turn runs or waits for an approval
+    the menu says a pick is refused until it ends; nothing is queued.
+  - Picks go to the daemon one at a time, in order, each with a local id: a refusal settles only its own
+    pick. The daemon's answer carries the `seq` of the pick's `model_changed`; once the stream (a delta or
+    a reconnect's snapshot) is at or past it, the pick is no longer pending. If another client (the TUI,
+    another window) changed the model after it, a notice says the pick was replaced and which model the
+    next turn uses. A `GET .../models` answer older than one already applied is dropped.
+  - The pick is saved as your choice for this client (`user-config.json` in the client's folder), never
+    in the pack; the next session of this client starts with it.
+  - Signed out, the menu offers nothing and shows the sign-in line.
+  - The menu never sits over an approval card and never takes a card's keys: it does not open while a
+    card waits (a notice says to answer the card first), and it closes the moment a card is drawn ("The
+    model menu closed: a card is waiting for you. Nothing was picked."). Its keys act only while no card
+    is on screen or settling. Nothing in it approves, declines or dismisses anything.
+- **Model settings** (side panel, read-only): the model in use; `allowed`, `default`, `reasoning`,
+  `reasoning cap`, each with its source (built-in, pack, yours); the four roles with their model, level
+  and on/off, each with its source on a line below (`model pack · reasoning built-in · on yours`; the
+  TUI's `/model` prints the same `from:` line), marked configuration only (only main runs); notes on settings that could not apply; and
+  where to change them: the team's limits are a file edit of `.coop/project.yml` (`models:`), yours of
+  `user-config.json`. The panel edits neither. **Change model `^M`** opens the picker.
 - **Stream:** user messages, the assistant's streamed text, dim one-line tool lines, approval cards,
   production cards, and notices (why a turn ended, e.g. `model_error` with the sign-in line).
 - **Ordinary approval:** shows the raw command exactly. **Approve once `y`**, **Deny `n`**. There is
@@ -343,9 +386,9 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
   - Keys and clicks send an answer only for a card that is drawn and still waiting (`PageKeys`, the
     page's key glue, kept out of `app.ts` so tests drive it as the page does).
   - `e`/`del` act only on the queued row that has focus.
-  - Keys held with Ctrl, Alt or Cmd are left to the system, except two app shortcuts that work from
-    any focus: Ctrl+O (Cmd+O) opens a client while none is open, and Ctrl+S (Cmd+S) signs in while
-    signed out. Esc cancels a sign-in in progress (after a card and a busy turn). On the first-run
+  - Keys held with Ctrl, Alt or Cmd are left to the system, except three app shortcuts that work from
+    any focus: Ctrl+O (Cmd+O) opens a client while none is open, Ctrl+S (Cmd+S) signs in while
+    signed out, and Ctrl+M (Cmd+M) opens or closes the model picker while a session is open. Esc cancels a sign-in in progress (after a card and a busy turn). On the first-run
     card, `1`-`5` open a recent folder.
   - The sign-in keys follow the same rules: a card that arrives while signing in, or signed out,
     takes no key (not even Esc) until it has been on screen a frame; then Esc acts on the card, not
@@ -787,12 +830,21 @@ environment and no `tier: production` one.
 7. **First question.** Type a question about the repository and press Enter.
    - Expect: a streamed answer. Tool calls show as dim lines, and anything that needs approval shows
      a card with the exact command. *Screenshot the answer.*
-8. **Restart.** Close the window and start `coop-next.exe` again.
-   - Expect: still signed in, and the client is offered under "recent".
+8. **Model picker.** Press Ctrl+M (or click the model chip at the top right).
+   - Expect: the menu lists the models your account may use, `gpt-6.2-sol` marked default, each with
+     its context window and levels. *Screenshot the open menu, and the "model settings" panel.*
+   - Pick another model and level with the arrows and Enter. Expect the chip to show it with
+     `· pending` for a moment, then without. Ask a question: it runs on the new model.
+   - Ask a long question and press Ctrl+M while it runs, then pick: expect "Model not changed (409)".
+   - Esc closes the menu. *Report anything that looks wrong on Windows: fonts, the menu's position,
+     focus, or the keys.*
+9. **Restart.** Close the window and start `coop-next.exe` again.
+   - Expect: still signed in, and the client is offered under "recent". Opened again, the session
+     shows the model you picked.
    - Starting it a second time while it runs only brings the window to the front.
-9. **Sign out.** Press **Sign out**. `%APPDATA%\coop-next\sign-in.bin` is gone. *Screenshot the
+10. **Sign out.** Press **Sign out**. `%APPDATA%\coop-next\sign-in.bin` is gone. *Screenshot the
    signed-out top bar.*
-10. **Fuses.** Close the app. In PowerShell, in the unzipped folder (here `C:\Tools\coop-next`):
+11. **Fuses.** Close the app. In PowerShell, in the unzipped folder (here `C:\Tools\coop-next`):
 
     ```powershell
     Set-Content probe.cjs "require('fs').writeFileSync('C:/Tools/coop-next/probe-ran.txt', 'ran')"
@@ -883,7 +935,10 @@ Report anything else: the step, what you saw, and the screenshot.
     environment);
   - Windows DPAPI and the macOS Keychain behind `safeStorage` (the CI smoke round-trips a credential
     through them on GitHub's runners, but that run has not been seen yet);
-  - the packaged app on Windows and macOS (CI only).
+  - the packaged app on Windows and macOS (CI only);
+  - the model picker against the real catalog of a signed-in business account (the tests use pi-ai's
+    1.8 catalog with a stored fake sign-in, and the smoke run the fake catalog), and its look and keys
+    on Windows. Step 8 of the VM check covers both.
 - The account label is the email in the access token's profile claim (`https://api.openai.com/profile`),
   when present. It is shown only as the "signed in" tooltip.
 - The library's "paste the redirect URL" fallback is not offered.
