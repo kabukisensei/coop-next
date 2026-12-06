@@ -298,6 +298,11 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
     `· pending` (yellow), until the stream reports that model; a refusal drops it and a notice says why
     (e.g. "Model not changed (409): A turn is running ..."). While a turn runs or waits for an approval
     the menu says a pick is refused until it ends; nothing is queued.
+  - Picks go to the daemon one at a time, in order, each with a local id: a refusal settles only its own
+    pick. The daemon's answer carries the `seq` of the pick's `model_changed`; once the stream (a delta or
+    a reconnect's snapshot) is at or past it, the pick is no longer pending. If another client (the TUI,
+    another window) changed the model after it, a notice says the pick was replaced and which model the
+    next turn uses. A `GET .../models` answer older than one already applied is dropped.
   - The pick is saved as your choice for this client (`user-config.json` in the client's folder), never
     in the pack; the next session of this client starts with it.
   - Signed out, the menu offers nothing and shows the sign-in line.

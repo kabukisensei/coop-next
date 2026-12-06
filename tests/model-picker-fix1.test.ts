@@ -18,8 +18,9 @@ import { formatModelsInfo, runModelCommand, type TuiDaemon } from "../apps/tui/s
 import { mount, type DocLike, type VNode } from "../apps/desktop/src/renderer/dom.ts";
 import { displayText as rendererDisplayText } from "../apps/desktop/src/renderer/display-text.ts";
 import { clarityLine, modelChipText, modelNoteText, openMenu, renderMenu, renderModelSettings, selectModel } from "../apps/desktop/src/renderer/picker.ts";
-import { initialViewState, reduce } from "../apps/desktop/src/renderer/state.ts";
-import { call, cleanup, createSession, makeFixture, snapshotOf, startDaemon, type Daemon, type Fixture } from "./daemon-helpers.ts";
+import { initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
+import { AnswerOrder, PickQueue } from "../apps/desktop/src/renderer/model-sync.ts";
+import { call, cleanup, createSession, makeFixture, openStream, snapshotOf, startDaemon, waitFor, type Daemon, type Fixture } from "./daemon-helpers.ts";
 
 /** Hostile catalog ids: a line break that spoofs rows, a bidi override, ANSI and OSC escapes, oversized, empty. */
 const HOSTILE = [
@@ -308,6 +309,155 @@ test("fix1 major 2: when the cap leaves no model, GET /models says so, a turn is
     const out = (await runModelCommand("/model gpt-6.2-sol", tui, "s_none"))!.join("\n");
     assert.ok(!out.includes("<>"), out);
     assert.match(out, /reasoning_max off leaves no level/);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Major 3: picks that cross on the stream, overlapping picks, and models answers out of order
+// ---------------------------------------------------------------------------------------------
+
+const fr = (f: StreamFrame) => ({ type: "frame" as const, frame: f });
+const changedAt = (seq: number, modelId: string, reasoning: string): StreamFrame => ({ type: "delta", seq, op: { kind: "model_changed", model: { provider: "coop-fake", modelId, reasoning } } });
+const FAUX1 = { provider: "coop-fake", modelId: "faux-1", reasoning: "off" };
+const lastNotice = (s: ViewState) => s.items.filter((i) => i.kind === "notice").at(-1) as { text: string; tone: string } | undefined;
+
+test("fix1 major 3: a pick another client superseded (TUI) is not left pending: the reconnect's snapshot settles it and says so", () => {
+  // Neon's scenario: the window picks faux-2 · high (200, seq 6); the TUI picks faux-1 · off (seq 7); the window reconnects.
+  let s = reduce(initialViewState(), fr(snapshotFrame({ seq: 5, model: FAUX1 })));
+  s = reduce(s, { type: "model_pending", modelId: "faux-2", reasoning: "high", pickId: "p1" });
+  s = reduce(s, { type: "model_accepted", pickId: "p1", seq: 6 });
+  assert.equal(modelChipText(s), "faux-2 · high · pending");
+  s = reduce(s, { type: "disconnected" });
+  s = reduce(s, fr(snapshotFrame({ seq: 7, model: FAUX1 })));
+  assert.equal(modelChipText(s), "faux-1 · off");
+  assert.equal("pendingModel" in s, false);
+  assert.equal(lastNotice(s)?.text, "Your pick faux-2 · high was replaced by a later change from another window or client: the next turn uses faux-1 · off.");
+
+  // The same when the snapshot comes before the daemon's answer: settled once the answer says seq 6.
+  let t = reduce(initialViewState(), fr(snapshotFrame({ seq: 5, model: FAUX1 })));
+  t = reduce(t, { type: "model_pending", modelId: "faux-2", reasoning: "high", pickId: "p1" });
+  t = reduce(t, fr(snapshotFrame({ seq: 7, model: FAUX1 })));
+  assert.equal(modelChipText(t), "faux-2 · high · pending", "seq not known yet: still pending");
+  t = reduce(t, { type: "model_accepted", pickId: "p1", seq: 6 });
+  assert.equal(modelChipText(t), "faux-1 · off");
+  assert.match(lastNotice(t)!.text, /was replaced by a later change/);
+
+  // Confirmed by its own model_changed: settled, no notice.
+  let c = reduce(initialViewState(), fr(snapshotFrame({ seq: 5, model: FAUX1 })));
+  c = reduce(c, { type: "model_pending", modelId: "faux-2", reasoning: "high", pickId: "p1" });
+  c = reduce(c, { type: "model_accepted", pickId: "p1", seq: 6 });
+  c = reduce(c, fr(changedAt(6, "faux-2", "high")));
+  assert.equal(modelChipText(c), "faux-2 · high");
+  assert.equal(lastNotice(c), undefined);
+  // A delta past the pick's seq that carries a later model (another client's change in one frame run) settles it too.
+  let d = reduce(initialViewState(), fr(snapshotFrame({ seq: 5, model: FAUX1 })));
+  d = reduce(d, { type: "model_pending", modelId: "faux-2", reasoning: "high", pickId: "p1" });
+  d = reduce(d, { type: "model_accepted", pickId: "p1", seq: 6 });
+  d = reduce(d, fr(changedAt(6, "faux-2", "high")));
+  d = reduce(d, fr(changedAt(7, "faux-1", "off")));
+  assert.equal(modelChipText(d), "faux-1 · off");
+});
+
+test("fix1 major 3: an earlier pick's refusal does not clear a later pick's pending state", () => {
+  let s = reduce(initialViewState(), fr(snapshotFrame({ seq: 5, model: FAUX1 })));
+  s = reduce(s, { type: "model_pending", modelId: "faux-2", reasoning: "high", pickId: "p1" });
+  s = reduce(s, { type: "model_pending", modelId: "faux-2", reasoning: "low", pickId: "p2" });
+  s = reduce(s, { type: "model_refused", pickId: "p1", text: "Model not changed (409): busy." });
+  assert.equal(modelChipText(s), "faux-2 · low · pending", "pick 2 is still pending");
+  assert.equal(lastNotice(s)?.text, "Model not changed (409): busy.", "the refusal is still said");
+  s = reduce(s, { type: "model_accepted", pickId: "p1", seq: 6 });
+  assert.equal(s.pendingModel?.seq, undefined, "an answer to another pick sets nothing");
+  s = reduce(s, { type: "model_refused", pickId: "p2", text: "Model not changed (403)." });
+  assert.equal(modelChipText(s), "faux-1 · off");
+});
+
+test("fix1 major 3: picks go to the daemon one at a time, in order", async () => {
+  const log: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let inFlight = 0;
+  let most = 0;
+  const q = new PickQueue(async (pick, pickId) => {
+    inFlight++;
+    most = Math.max(most, inFlight);
+    log.push(`send ${pickId} ${pick.modelId}`);
+    if (pickId === "pick-1") await gate;
+    log.push(`done ${pickId}`);
+    inFlight--;
+  });
+  const a = q.submit({ modelId: "faux-2", reasoning: "high" });
+  const b = q.submit({ modelId: "faux-1", reasoning: "off" });
+  assert.deepEqual([a.pickId, b.pickId], ["pick-1", "pick-2"]);
+  await waitFor("the first pick to be sent", () => log.length === 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(log, ["send pick-1 faux-2"], "the second waits while the first is in flight");
+  release();
+  await b.done;
+  assert.deepEqual(log, ["send pick-1 faux-2", "done pick-1", "send pick-2 faux-1", "done pick-2"]);
+  assert.equal(most, 1);
+  // A failed send does not stop the queue.
+  const bad = new PickQueue(async (_p, id) => {
+    if (id === "pick-1") throw new Error("no answer");
+    log.push(`after ${id}`);
+  });
+  bad.submit({ modelId: "x", reasoning: "off" });
+  await bad.submit({ modelId: "y", reasoning: "off" }).done;
+  assert.equal(log.at(-1), "after pick-2");
+});
+
+test("fix1 major 3: a late signed-out models answer never overwrites a newer signed-in one", async () => {
+  const order = new AnswerOrder();
+  let info: string | undefined;
+  // What refreshModels does: take a ticket, await the answer, apply it only if nothing newer was applied.
+  const refresh = async (answer: Promise<string>) => {
+    const ticket = order.begin();
+    const body = await answer;
+    if (order.accept(ticket)) info = body;
+  };
+  let answerSignedOut!: (v: string) => void;
+  const signedOut = refresh(new Promise((r) => (answerSignedOut = r)));
+  const signedIn = refresh(Promise.resolve("signed in: 10 options"));
+  await signedIn;
+  assert.equal(info, "signed in: 10 options");
+  answerSignedOut("signed out: no options");
+  await signedOut;
+  assert.equal(info, "signed in: 10 options", "the older answer is discarded");
+  // In order, each answer is applied.
+  await refresh(Promise.resolve("third"));
+  assert.equal(info, "third");
+});
+
+test("fix1 major 3: the daemon's answer to a pick carries the seq of its model_changed; a TUI pick after it settles the window's", async () => {
+  const fx = await makeFixture("coop-fix1-seq-");
+  const faux = fauxProvider({ models: [{ id: "faux-a", reasoning: true }, { id: "faux-b", reasoning: false }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx, { hub: { modelFactory: () => ({ models, model: { provider: faux.provider.id, modelId: "faux-a" }, reasoning: "medium" as const }) } });
+    await createSession(d, fx, "s_seq");
+    const stream = await openStream(d, "s_seq");
+    let w = initialViewState();
+    for (const f of stream.frames) w = reduce(w, fr(f));
+    // The window picks faux-b · off.
+    w = reduce(w, { type: "model_pending", modelId: "faux-b", reasoning: "off", pickId: "pick-1" });
+    const mine = await call(d, "POST", "/v1/sessions/s_seq/model", { modelId: "faux-b", reasoning: "off" });
+    assert.equal(mine.status, 200);
+    const delta = await waitFor("model_changed", () => stream.frames.find((f) => f.type === "delta" && f.op.kind === "model_changed"));
+    assert.equal(mine.json.seq, (delta as { seq: number }).seq);
+    // The TUI picks faux-a · high before the window hears either; the window's stream drops and reconnects.
+    const tui = await call(d, "POST", "/v1/sessions/s_seq/model", { modelId: "faux-a", reasoning: "high" });
+    assert.equal(tui.json.seq, mine.json.seq + 1);
+    stream.close();
+    w = reduce(w, { type: "model_accepted", pickId: "pick-1", seq: mine.json.seq });
+    w = reduce(w, { type: "disconnected" });
+    const again = await openStream(d, "s_seq");
+    for (const f of again.frames) w = reduce(w, fr(f));
+    again.close();
+    assert.equal(modelChipText(w), "faux-a · high");
+    assert.match(lastNotice(w)!.text, /^Your pick faux-b · off was replaced by a later change/);
   } finally {
     await cleanup(d, fx);
   }

@@ -105,7 +105,7 @@ test("model picker: a change applies to the next turn, is reported in order on t
     const res = await call(d, "POST", "/v1/sessions/s_change/model", { modelId: "faux-b", reasoning: "off" });
     assert.equal(res.status, 200, JSON.stringify(res.json));
     const changed = { provider: t.provider, modelId: "faux-b", reasoning: "off" };
-    assert.deepEqual(res.json, { ok: true, model: changed, remembered: true });
+    assert.deepEqual(res.json, { ok: true, model: changed, remembered: true, seq: before + 1 });
 
     // One delta, next in seq; a snapshot taken after holds the same model at that seq.
     const delta = await waitFor("model_changed", () => stream.frames.find((f) => f.type === "delta" && f.op.kind === "model_changed"));

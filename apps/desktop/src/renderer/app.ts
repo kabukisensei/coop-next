@@ -4,6 +4,7 @@ import { connectAuth } from "./auth-sync.ts";
 import { draw } from "./dom.ts";
 import { HostStatusCopy } from "./host-status.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
+import { AnswerOrder, PickQueue } from "./model-sync.ts";
 import { PageKeys } from "./page-keys.ts";
 import { menuBlocked, menuKey, modelChipText, modelNoteText, openMenu, pickLevel, reconcileMenu, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
 import { Outbox } from "./queue.ts";
@@ -146,12 +147,18 @@ setInterval(() => {
   if (elapsed && state.busy) elapsed.textContent = elapsedText(Date.now() - busySince);
 }, 1000);
 
-/** Reads what the picker offers (the live catalog for the account, the settings and their sources). */
+/**
+ * Reads what the picker offers (the live catalog for the account, the settings and their sources).
+ * Answers can cross (one sent before sign-in may come after one sent after it): an answer older than one
+ * already applied is dropped (`AnswerOrder`).
+ */
+const modelsOrder = new AnswerOrder();
 async function refreshModels(): Promise<void> {
   const status = host.current;
   if (status?.state !== "open") return;
+  const ticket = modelsOrder.begin();
   const res = await coop.request({ method: "GET", path: `/v1/sessions/${status.sessionId}/models` }).catch(() => undefined);
-  if (res?.status !== 200 || host.current !== status) return;
+  if (res?.status !== 200 || host.current !== status || !modelsOrder.accept(ticket)) return;
   modelsInfo = res.body as SessionModelsInfo;
   if (menu) menu = reconcileMenu(menu, modelsInfo, state);
   schedule();
@@ -183,23 +190,32 @@ function toggleMenu(): void {
   void refreshModels();
 }
 
-/** Sends a pick for the next turn; the bar shows it pending until the stream confirms it. */
-async function choose(pick: Pick): Promise<void> {
+/** Picks go to the daemon one at a time, in order; each answer settles only its own pick (state.ts). */
+const picks = new PickQueue(async (pick, pickId) => {
   const status = host.current;
-  if (status?.state !== "open") return;
-  dispatch({ type: "model_pending", modelId: pick.modelId, reasoning: pick.reasoning });
-  drawChip(); // now, not at the next frame: the daemon's confirmation may come first
+  if (status?.state !== "open") return dispatch({ type: "model_refused", pickId, text: "Model not changed: the session closed first." });
   const res = await coop
     .request({ method: "POST", path: `/v1/sessions/${status.sessionId}/model`, body: { modelId: pick.modelId, reasoning: pick.reasoning } })
     .catch((e: unknown) => ({ status: 0, body: { error: String(e) } }));
+  if (host.current !== status) return;
   if (res.status !== 200) {
     const error = (res.body as { error?: unknown } | null)?.error;
-    dispatch({ type: "model_refused", text: `Model not changed (${res.status || "no answer"})${typeof error === "string" ? `: ${error}` : "."}` });
+    dispatch({ type: "model_refused", pickId, text: `Model not changed (${res.status || "no answer"})${typeof error === "string" ? `: ${error}` : "."}` });
   } else {
     const reply = res.body as ModelChangeResponse;
+    dispatch({ type: "model_accepted", pickId, ...(typeof reply.seq === "number" ? { seq: reply.seq } : {}) });
     if (!reply.remembered && reply.rememberProblem) dispatch({ type: "notice", tone: "info", text: reply.rememberProblem });
   }
   void refreshModels();
+});
+
+/** Sends a pick for the next turn; the bar shows it pending until the stream confirms (or supersedes) it. */
+async function choose(pick: Pick): Promise<void> {
+  if (host.current?.state !== "open") return;
+  const { pickId, done } = picks.submit(pick);
+  dispatch({ type: "model_pending", modelId: pick.modelId, reasoning: pick.reasoning, pickId });
+  drawChip(); // now, not at the next frame: the daemon's confirmation may come first
+  await done;
 }
 
 async function post(path: string, body: Record<string, unknown>): Promise<void> {

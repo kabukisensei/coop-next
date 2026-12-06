@@ -1557,12 +1557,13 @@ export class SessionHub {
       s.model = model;
       s.noUsableModel = undefined; // a pick that passed every check is a model and level that may run
       this.emitDelta(s, { kind: "model_changed", model: { ...model } });
+      const seq = s.seq; // the model_changed just emitted: a client settles its pick once its stream is there
       try {
         await saveUserModelChoice(src.clientDir, choice);
-        return { ok: true as const, model: { ...model }, remembered: true };
+        return { ok: true as const, model: { ...model }, remembered: true, seq };
       } catch (error) {
         const why = error instanceof UserConfigError ? error.message : `${USER_CONFIG_FILE} could not be written (${(error as NodeJS.ErrnoException).code ?? "error"}).`;
-        return { ok: true as const, model: { ...model }, remembered: false, rememberProblem: `${why} The session uses the pick; it is not remembered for the next one.` };
+        return { ok: true as const, model: { ...model }, remembered: false, rememberProblem: `${why} The session uses the pick; it is not remembered for the next one.`, seq };
       }
     });
   }

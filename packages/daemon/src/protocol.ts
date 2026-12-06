@@ -218,6 +218,11 @@ export interface ModelChangeResponse {
   remembered: boolean;
   /** Why it could not be saved, when `remembered` is false. The session still uses the pick. */
   rememberProblem?: string;
+  /**
+   * The `seq` of the `model_changed` delta this change emitted. Once a client's stream is at or past it,
+   * the stream holds this pick or a later change (another client's) that superseded it.
+   */
+  seq: number;
 }
 
 /** Where a value comes from: the built-in default, the client pack, or the person's own settings. */
