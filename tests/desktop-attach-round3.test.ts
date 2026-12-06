@@ -241,3 +241,98 @@ test("desktop attach: a reservation that is never used lapses and gives its room
   assert.equal(store.reservedBytes, 0);
   await assert.rejects(store.addReserved(r.ticket, [], []), IpcRefusal);
 });
+
+// ---------------------------------------------------------------- Major 2: the generation is taken where a pick or paste starts
+
+/** A fake fs over one small Markdown file at any path. */
+function oneFileFs(content = "# notes\n"): IntakeFs {
+  const stat = (opts?: { bigint?: boolean }) => {
+    const big = opts?.bigint === true;
+    return { isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false, size: big ? BigInt(content.length) : content.length, dev: big ? 1n : 1, ino: big ? 2n : 2 };
+  };
+  return {
+    lstat: (async () => stat()) as never,
+    stat: (async (_p: string, opts?: { bigint?: boolean }) => stat(opts)) as never,
+    realpath: (async (p: string) => p) as never,
+    open: (async () => ({
+      stat: async (opts?: { bigint?: boolean }) => stat(opts),
+      read: async (buffer: Buffer, offset: number, length: number, position: number) => {
+        const src = Buffer.from(content);
+        const n = Math.max(0, Math.min(length, src.length - position));
+        src.copy(buffer, offset, position, position + n);
+        return { bytesRead: n, buffer };
+      },
+      close: async () => undefined,
+    })) as never,
+  };
+}
+
+test("desktop attach: a clear() while the clipboard is being read (read, getType, arrayBuffer) leaves the new store empty and uncharged", async () => {
+  const png = pngHeader(4, 3);
+  for (const wait of ["read", "getType", "arrayBuffer"] as const) {
+    let release: (() => void) | undefined;
+    let waiting = false;
+    const gate = () => {
+      waiting = true;
+      return new Promise<void>((r) => (release = r));
+    };
+    const blob = {
+      size: png.length,
+      arrayBuffer: async () => {
+        if (wait === "arrayBuffer") await gate();
+        return png.buffer.slice(png.byteOffset, png.byteOffset + png.length);
+      },
+    };
+    const item = { types: ["image/png"], getType: async () => (wait === "getType" && (await gate()), blob) };
+    const store = new AttachmentStore({ fs: untouchable });
+    const pasted = store.addClipboard(
+      async () => {
+        if (wait === "read") await gate();
+        return [item];
+      },
+      () => undefined,
+      [],
+    );
+    await until(`the paste waiting in ${wait}`, () => waiting);
+    store.clear(); // the window started over (app:start)
+    release!();
+    const chips = await pasted;
+    assert.equal(chips.filter((c) => !c.refused).length, 0, `${wait}: a paste from before clear() was accepted`);
+    assert.equal(store.count, 0, `${wait}: the new store holds a paste from before clear()`);
+    assert.equal(store.bytes, 0, `${wait}: the new store is charged for it`);
+    assert.equal(store.pendingCount, 0);
+  }
+});
+
+test("desktop attach: a clear() while the file picker is open leaves the new store empty and uncharged", async () => {
+  const { createFilePicker } = await import("../apps/desktop/src/main/attach.ts");
+  const store = new AttachmentStore({ platform: "linux", fs: oneFileFs() });
+  let release: (() => void) | undefined;
+  let open = false;
+  const pick = createFilePicker(
+    async () => {
+      open = true;
+      await new Promise<void>((r) => (release = r));
+      return ["/home/p/notes.md"];
+    },
+    (paths, draft, gen) => store.addPaths(paths, draft, gen),
+    () => store.epoch,
+  );
+  const picked = pick([]);
+  await until("the picker open", () => open);
+  store.clear(); // the window started over while the dialog was on top
+  release!();
+  const chips = await picked;
+  assert.equal(chips.filter((c) => !c.refused).length, 0, "a pick from before clear() was accepted");
+  assert.equal(store.count, 0, "the new store holds a file picked before clear()");
+  assert.equal(store.bytes, 0);
+  assert.equal(store.pendingCount, 0);
+
+  // A pick made after the clear() is taken as usual.
+  release = undefined;
+  const later = pick([]);
+  await until("the picker open again", () => release !== undefined);
+  release!();
+  assert.deepEqual(codes(await later), ["ok"]);
+  assert.equal(store.count, 1);
+});

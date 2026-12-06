@@ -344,6 +344,7 @@ export async function clipboardImage(
   items: readonly ClipboardItemLike[],
   toJpeg: (png: Buffer) => Buffer | undefined,
   now = new Date(),
+  live: () => boolean = () => true,
 ): Promise<{ name: string; size: number; bytes?: Buffer } | undefined> {
   const two = (n: number) => String(n).padStart(2, "0");
   // Pasting from Office puts text and a picture of it on the clipboard: text stays text (as in the page).
@@ -354,6 +355,8 @@ export async function clipboardImage(
     if (!found) continue;
     const [type, ext] = found;
     const blob = (await item.getType(type)) as { size?: unknown; arrayBuffer?: () => Promise<ArrayBuffer> } | null;
+    // The window started over while the clipboard answered: read nothing more for it.
+    if (!live()) return undefined;
     if (!blob || typeof blob.size !== "number" || typeof blob.arrayBuffer !== "function") continue;
     const name = `screenshot-${stamp}.${ext}`;
     // Only a PNG can be made smaller (re-encoded as JPEG): any other type is not read past the image limit.
@@ -413,6 +416,13 @@ export class AttachmentStore {
     let total = 0;
     for (const h of this.held.values()) total += h.size;
     return total;
+  }
+  /**
+   * The window's generation now. An IPC entry (a pick, a paste) takes it before its first wait (the
+   * dialog, the clipboard) and carries it through, so nothing started before a `clear()` is held after it.
+   */
+  get epoch(): number {
+    return this.generation;
   }
   /** How many intakes are currently running or queued. */
   get pendingCount(): number {
@@ -498,9 +508,10 @@ export class AttachmentStore {
    * Takes files by path (picked in the dialog, or dropped). `draft`: the ids the message being written
    * already holds. One chip per path, in order; a refused file is not held and its chip says why.
    */
-  async addPaths(rawPaths: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
+  async addPaths(rawPaths: unknown, rawDraft: unknown, gen: number = this.generation): Promise<AttachmentView[]> {
     if (!Array.isArray(rawPaths) || rawPaths.length > MAX_LIST_LENGTH) throw new IpcRefusal(`paths must be a list of at most ${MAX_LIST_LENGTH}.`);
-    const gen = this.generation;
+    // Started before a clear(): nothing for the new window, and no place in the queue.
+    if (gen !== this.generation) return [];
     return this.oneAtATime(
       async () => {
         const draft = this.draftOf(rawDraft);
@@ -589,8 +600,8 @@ export class AttachmentStore {
    * Takes an image from the clipboard (`clipboardImage`). Judged like a file, without the path steps;
    * one without `bytes` was too large to read, and is refused by its size.
    */
-  async addImage(image: { name: string; size: number; bytes?: Buffer }, rawDraft: unknown): Promise<AttachmentView[]> {
-    const gen = this.generation;
+  async addImage(image: { name: string; size: number; bytes?: Buffer }, rawDraft: unknown, gen: number = this.generation): Promise<AttachmentView[]> {
+    if (gen !== this.generation) return [];
     return this.oneAtATime(
       async () => {
         const draft = this.draftOf(rawDraft);
@@ -641,13 +652,18 @@ export class AttachmentStore {
    * line, never the OS's error text. Nothing on it: no chip.
    */
   async addClipboard(read: () => Promise<readonly ClipboardItemLike[]>, toJpeg: (png: Buffer) => Buffer | undefined, rawDraft: unknown): Promise<AttachmentView[]> {
+    // Taken here, before the clipboard is read: a clear() during any of its waits voids this paste.
+    const gen = this.generation;
+    const live = () => gen === this.generation;
     let image: Awaited<ReturnType<typeof clipboardImage>>;
     try {
-      image = await clipboardImage(await read(), toJpeg);
+      const items = await read();
+      image = live() ? await clipboardImage(items, toJpeg, new Date(), live) : undefined;
     } catch {
+      if (!live()) return [];
       return [this.refused("screenshot", undefined, new Refusal("attachment_unreadable", "The clipboard could not be read. Try again."), "image")];
     }
-    return image ? this.addImage(image, rawDraft) : [];
+    return image && live() ? this.addImage(image, rawDraft, gen) : [];
   }
 
   /** Forgets attachments (a chip removed, a queued message removed, a message sent). Unknown ids are ignored. */
@@ -870,17 +886,22 @@ export class AttachmentStore {
 
 /**
  * Runs a file-picker dialog one at a time, then hands the chosen paths to `addPaths` after the dialog
- * lock is released so a slow read (e.g. a cloud placeholder) never locks out the picker.
+ * lock is released so a slow read (e.g. a cloud placeholder) never locks out the picker. `epoch` (the
+ * store's generation) is taken when the pick starts, before the dialog, and goes with the paths: a
+ * window that started over while the dialog was open gets nothing from it.
  */
 export function createFilePicker<D, R>(
   choose: () => Promise<string[] | undefined>,
-  addPaths: (paths: string[], draft: D) => Promise<R[]>,
+  addPaths: (paths: string[], draft: D, gen: number | undefined) => Promise<R[]>,
+  epoch?: () => number,
 ): (draft: D) => Promise<R[]> {
   const pick = oneAtATime(choose, () => undefined);
   return async (draft: D) => {
+    const gen = epoch?.();
     const paths = await pick();
     if (!paths || paths.length === 0) return [];
-    return addPaths(paths.slice(0, MAX_LIST_LENGTH), draft);
+    if (gen !== undefined && gen !== epoch?.()) return [];
+    return addPaths(paths.slice(0, MAX_LIST_LENGTH), draft, gen);
   };
 }
 

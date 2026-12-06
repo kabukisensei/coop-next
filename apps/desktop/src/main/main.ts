@@ -230,7 +230,9 @@ function start(): void {
         const picked = await dialog.showOpenDialog(win, { title: "Attach files", properties: ["openFile", "multiSelections"] });
         return picked.canceled ? [] : picked.filePaths;
       },
-      (paths, draft) => (host ? store.addPaths(paths, draft) : Promise.resolve([])),
+      (paths, draft, gen) => (host ? store.addPaths(paths, draft, gen) : Promise.resolve([])),
+      // The generation when the pick started, before the dialog: a window that started over meanwhile gets nothing.
+      () => store.epoch,
     );
     handle(CHANNELS.attachPick, (draft) => pickFiles(draft));
     // A drop is name and bytes the preload read through Chromium; the host opens no path for it. Room is
