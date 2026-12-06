@@ -312,6 +312,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   step("first run: the open-a-client card, with the remembered folders");
   await until("the first-run card", `document.querySelector("[data-item=no-client]")`);
   const recentLabels = () => js<string>(`[...document.querySelectorAll("[data-action=open-recent]")].map((b) => b.textContent).join("|")`);
+  // The card can be drawn before the host's answer to app:start (with the remembered folders) arrives.
+  await until("the remembered folders", `document.querySelectorAll("[data-action=open-recent]").length > 0`);
   check((await recentLabels()) === "acme-repo 1|bare-repo 2", `recent buttons: ${await recentLabels()}`);
   check((await text("[data-action=open-client]")).includes("^O"), "the open button shows Ctrl+O");
   check(await js<boolean>(`document.getElementById("composer").disabled`), "the composer is usable with no client");
