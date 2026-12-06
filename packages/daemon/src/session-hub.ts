@@ -853,15 +853,30 @@ export class SessionHub {
     });
   }
 
-  /** Submits the steers held behind an approval, now that a decision started a run (under the lock). */
-  private async releaseHeldSteers(s: ManagedSession, coop: CoopHarness, turn: ActiveTurn): Promise<void> {
+  /**
+   * Submits the steers held behind an approval, now that a decision started a run (under the lock).
+   * `noteOutcome` is the decision's note run outcome once it settled: a note whose run already failed
+   * (or a turn being stopped, or a daemon closing) leaves nothing for a held steer to follow, so it is
+   * withdrawn instead of starting a run of its own.
+   */
+  private async releaseHeldSteers(
+    s: ManagedSession,
+    coop: CoopHarness,
+    turn: ActiveTurn,
+    noteOutcome: () => CoopRunOutcome | undefined,
+  ): Promise<void> {
     const held = s.heldSteers.splice(0);
     for (const h of held) {
       const steer = s.pendingSteers.get(h.requestId);
       if (!steer) continue;
-      steer.waiting = "boundary";
       try {
         await this.beforeSubmit?.(s.runtime.sessionId, "steer");
+        const note = noteOutcome();
+        if (turn.aborted || s.closing || (note !== undefined && note.status !== "done")) {
+          this.steerWithdrawn(s, h.requestId, turn.aborted ? "aborted" : s.closing ? "daemon_closed" : "run_failed");
+          continue;
+        }
+        steer.waiting = "boundary";
         // Queued behind the decision's note: placed at that run's next boundary. Should the run already
         // have ended, the steer starts the turn's next run (still this turn: it is tracked like the note).
         const submitted = await coop.submit(h.content, { requestId: h.requestId, whenBusy: "steer", display: h.display });
@@ -1154,9 +1169,16 @@ export class SessionHub {
       onUnanswered: () => grant?.revoke(),
       withdraw: submitted.withdraw,
     });
+    let noteOutcome: CoopRunOutcome | undefined;
+    submitted.settled.then(
+      (outcome) => (noteOutcome = outcome),
+      () => (noteOutcome = { status: "unanswered", reason: "faulted" }),
+    );
     // Steers sent while the turn waited for this person go in after the decision's note, never before it.
-    await this.releaseHeldSteers(s, coop, turn);
+    await this.releaseHeldSteers(s, coop, turn, () => noteOutcome);
     turn.inflight -= 1; // the note's run now holds the turn
+    // Unless it already settled (and a held steer was withdrawn, not submitted): then nothing else will end it.
+    this.maybeEndTurn(s, turn);
     await this.abortIfAbandoned(s, coop, turn);
     return { ok: true };
   }
