@@ -361,6 +361,7 @@ async function run(cmd: Command): Promise<void> {
       await host.take(dialogs.around(() => coop.openClient(), schedule));
       return start();
     case "attach":
+      closeMenu(false);
       // The window is under the picker until it closes, not while the picked files are read after.
       return attach(() => pickFiles(coop, dialogs, schedule, () => draft.ids()));
     case "steer":

@@ -644,6 +644,27 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     };
     const chipsShown = `[...document.querySelectorAll("#chips [data-chip]")]`;
 
+    step("Ctrl+U and + close the model menu before the file picker, without a card notice");
+    const modelMenuClosed = `document.body.dataset.menu === "closed" && document.getElementById("model-menu").hidden`;
+    const cardNotices = `[...document.querySelectorAll("[data-item=notice]")].filter((e) => e.textContent.startsWith("The model menu closed: a card is waiting")).length`;
+    for (const [label, openPicker] of [["Ctrl+U", () => ctrl("U")], ["+", () => click("#attach")]] as const) {
+      ctrl("M");
+      await menuOpen();
+      const before = await js<number>(cardNotices);
+      A.holdPick(true);
+      A.pickNext([]);
+      try {
+        await openPicker();
+        await until(`the picker opened by ${label}`, `document.body.dataset.dialog === "1"`);
+        check(await js<boolean>(modelMenuClosed), `${label} left the model menu open behind the picker`);
+      } finally {
+        A.holdPick(false);
+      }
+      await until("the picker closed", `document.body.dataset.dialog === "0"`);
+      check(await js<boolean>(modelMenuClosed), `${label} left the model menu open after the picker`);
+      check((await js<number>(cardNotices)) === before, `${label} showed a card notice`);
+    }
+
     step("attach an image and a document with the + button: chips with a preview, and no path in the window");
     check((await text("#attach kbd")) === "^U", "the attach button shows ^U");
     check(/images are not scanned/.test(await text("#attach-hint")) && /split secrets/.test(await text("#attach-hint")), "the line on what is not checked is missing");
