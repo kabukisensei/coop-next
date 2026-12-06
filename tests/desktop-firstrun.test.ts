@@ -22,6 +22,9 @@ import { SafeStorageCredentialStore, UNREADABLE_SIGN_IN, type SafeStorageLike } 
 import { AuthController, fakeLogin } from "../apps/desktop/src/main/auth.ts";
 import { AuthMirror } from "../apps/desktop/src/renderer/auth-sync.ts";
 import type { AuthUpdate } from "../apps/desktop/src/shared/bridge.ts";
+import { connectAuth } from "../apps/desktop/src/renderer/auth-sync.ts";
+import { HostStatusCopy } from "../apps/desktop/src/renderer/host-status.ts";
+import { renderMain } from "../apps/desktop/src/renderer/view.ts";
 
 /** Polls `check` until it returns a value, or fails after `ms`. */
 async function waitFor<T>(label: string, check: () => T | undefined | false, ms = 20_000): Promise<T> {
@@ -426,6 +429,70 @@ test("desktop client paths: openHost refuses a UNC or non-drive path before reso
     }
   } finally {
     for (const h of opened) await h.close();
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------- first draw
+
+test("desktop first run: whichever reply lands first, the first-run card is never drawn without the remembered folders", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-firstdraw-"));
+  try {
+    // The host: two remembered folders, as the smoke seeds them, answering as main.ts does.
+    const recent = new RecentClients(path.join(tmp, "recent-clients.json"), "linux");
+    await recent.add("/work/bare-repo");
+    await recent.add("/work/acme-repo");
+    const hostStatus: HostStatus = { state: "none", recent: recent.labels() };
+
+    // The order the macOS runner hit: the sign-in state's reply (asked for first) draws a frame before
+    // the host's status arrives. And the other order.
+    for (const order of [["auth:state", "app:start"], ["app:start", "auth:state"]] as const) {
+      const held: Array<{ channel: string; deliver: () => void }> = [];
+      const hold = <T>(channel: string, value: T) => new Promise<T>((resolve) => held.push({ channel, deliver: () => resolve(structuredClone(value)) }));
+      const deliver = async (channel: string) => {
+        const i = held.findIndex((r) => r.channel === channel);
+        assert.ok(i >= 0, `a held reply on ${channel}`);
+        held.splice(i, 1)[0]!.deliver();
+        await new Promise((r) => setImmediate(r));
+      };
+
+      // The window boots as app.ts does: it subscribes to and pulls the sign-in state, then asks for the
+      // host's status. Each change draws a frame, as the next animation frame would.
+      const host = new HostStatusCopy();
+      let auth: AuthState = { state: "signedOut" };
+      const frames: VNode[][] = [];
+      const drawFrame = () => frames.push(renderMain(host.current, initialViewState(), auth));
+      connectAuth({ auth: () => hold("auth:state", { revision: 1, auth: { state: "signedOut" } } as AuthUpdate), onAuth: () => undefined }, (u) => {
+        auth = u.auth;
+        drawFrame();
+      });
+      const started = host.take(hold("app:start", hostStatus)).then(drawFrame);
+      for (const channel of order) await deliver(channel);
+      await started;
+
+      assert.equal(frames.length, 2, `${order.join(", then ")}: each reply drew a frame`);
+      const recentLabels = (nodes: VNode[]): string[] => {
+        const out: string[] = [];
+        const walk = (n: VNode | string | null | undefined | false) => {
+          if (!n || typeof n === "string") return;
+          if (n.attrs["data-action"] === "open-recent") out.push(textOf([n]));
+          n.children.forEach((c) => walk(c as never));
+        };
+        nodes.forEach(walk);
+        return out;
+      };
+      const firstRun = (nodes: VNode[]) => nodes.some((n) => n.attrs["data-item"] === "no-client");
+      for (const [i, frame] of frames.entries()) {
+        if (firstRun(frame)) {
+          assert.deepEqual(recentLabels(frame), ["acme-repo 1", "bare-repo 2"], `${order.join(", then ")}: frame ${i} shows the first-run card without the remembered folders`);
+        } else {
+          assert.deepEqual(frame, [], `${order.join(", then ")}: frame ${i}, before the host's status, draws nothing`);
+        }
+      }
+      assert.ok(firstRun(frames.at(-1)!), `${order.join(", then ")}: the last frame is the first-run card`);
+      assert.deepEqual(host.current, hostStatus);
+    }
+  } finally {
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
