@@ -184,7 +184,8 @@ nothing it can call returns the token, the port or a filesystem path.
 | `auth:cancel` | invoke | Cancels a sign-in in progress (no arguments) |
 | `auth:signOut` | invoke | Deletes the stored sign-in (no arguments) |
 | `attach:pick` | invoke | The native file picker (A3); the host reads what is picked and answers one chip per file. Argument: the ids the message being written holds |
-| `attach:drop` | invoke | Files dropped on the window, as `{ name, bytes }` (or `{ name, problem }`): the preload reads each dropped `File` through Chromium, at most 5 MB + 1 bytes of each of the first 10, and sends no path. At most 64 entries; any other shape is refused |
+| `attach:reserve` | invoke | Room for a drop, `(count, bytes)`, from the sizes Chromium knows: asked before the preload reads a byte. Answers `{ ticket }`, or `{ refused }` (a plain line) when four intakes are running or waiting, or when the bytes would not fit in the one 36 MB budget shared by what is held, what other drops carry and what they reserved. Unused room lapses after 60 s |
+| `attach:drop` | invoke | `(ticket, items, draft)`: files dropped on the window, as `{ name, bytes }` (or `{ name, problem }`): the preload reads each dropped `File` through Chromium, at most 5 MB + 1 bytes of each of the first 10, and sends no path. At most 64 entries; any other shape is refused, as are more files or bytes than the ticket reserved, a byte array that is a view of a larger buffer, and a draft that names anything but host-made ids, all before the batch is kept |
 | `attach:paste` | invoke | The image on the clipboard (a pasted screenshot), read by the host |
 | `attach:release` | invoke | Forget attachment ids the window no longer holds (a removed chip or queued message) |
 
@@ -410,7 +411,7 @@ are ordinary buttons: with one focused, the page's keys are what they were.
 | Text document (`.txt .md .csv .tsv .json .yml .yaml .sql .xml .log`) | 200 KB each, at most 5 per message |
 | All attachments of one message | 12 MB together |
 | One pick, drop or paste | 10 files; more are refused one by one. A list of more than 64 is refused whole |
-| Held unsent by the host (drafts, queued messages, refused steers) | 30 files, 36 MB |
+| Held unsent by the host (drafts, queued messages, refused steers) | 30 files, 36 MB; a drop's bytes count against the same 36 MB from before they are read |
 | Pasted screenshot | a PNG is read up to 64 MB, and one over 5 MB is re-encoded as JPEG; any other image type is read only up to 5 MB |
 | Decoded in the main process (a preview, a pasted PNG re-encoded) | only a PNG or JPEG whose header says at most 16384 px a side and 32 Mpx; GIF and WebP never (no preview) |
 | Preview | at most 64 px on its longer side, PNG, at most 24 KiB as a `data:` URL; otherwise none |

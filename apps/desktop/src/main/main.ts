@@ -233,8 +233,10 @@ function start(): void {
       (paths, draft) => (host ? store.addPaths(paths, draft) : Promise.resolve([])),
     );
     handle(CHANNELS.attachPick, (draft) => pickFiles(draft));
-    // A drop is name and bytes the preload read through Chromium; the host opens no path for it.
-    handle(CHANNELS.attachDrop, (items, draft) => (host ? store.addDropped(items, draft) : []));
+    // A drop is name and bytes the preload read through Chromium; the host opens no path for it. Room is
+    // reserved first (count and sizes), so nothing is read or sent that the host could not take.
+    handle(CHANNELS.attachReserve, (count, bytes) => (host ? store.reserve(count, bytes) : { refused: "No session is open." }));
+    handle(CHANNELS.attachDrop, (ticket, items, draft) => (host ? store.addReserved(ticket, items, draft) : []));
     handle(CHANNELS.attachPaste, async (draft) => {
       // Only right after a real paste key in this focused window, once per paste (paste-gate.ts).
       if (!host || !pasteGate.take(win)) return [];

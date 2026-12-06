@@ -116,6 +116,7 @@ export interface AttachmentStoreOptions {
   maxHeld?: number;
   maxHeldBytes?: number;
   readTimeoutMs?: number;
+  reservationMs?: number;
   /**
    * Places the app keeps to itself (its profile, the client store, the machine folder): a file whose
    * real path is in one is refused, with one plain reason. Asked at each intake (the self-test's
@@ -145,6 +146,10 @@ function droppedItem(raw: unknown, index: number): DroppedItem {
   if (r.bytes !== undefined && (!(r.bytes instanceof Uint8Array) || r.bytes.byteLength > MAX_IMAGE_BYTES + 1)) {
     throw new IpcRefusal("A dropped file's bytes must be bytes, at most the image limit plus one.");
   }
+  // What is kept is the whole buffer behind the view, not the view: a small view over a large buffer is refused.
+  if (r.bytes !== undefined && (r.bytes as Uint8Array).buffer.byteLength !== (r.bytes as Uint8Array).byteLength) {
+    throw new IpcRefusal("A dropped file's bytes must be exactly their own buffer.");
+  }
   if (r.problem !== undefined && r.problem !== "not_local" && r.problem !== "unreadable") throw new IpcRefusal("Unknown problem with a dropped file.");
   return { name: r.name, ...(r.bytes !== undefined ? { bytes: r.bytes as Uint8Array } : {}), ...(r.problem !== undefined ? { problem: r.problem } : {}) };
 }
@@ -157,6 +162,19 @@ const unavailable = () => new Refusal("attachment_unavailable", "This file canno
  * (one at a time) must not wait for it.
  */
 export const READ_TIMEOUT_MS = 30_000;
+/** How long room reserved for a drop is kept for the bytes to follow (`reserve`); then it lapses. */
+export const RESERVATION_MS = 60_000;
+
+/** Room reserved for one drop before the preload reads or sends a byte of it (`reserve`). */
+interface Reservation {
+  count: number;
+  bytes: number;
+  /** The generation when it was made: a drop that started before a `clear()` holds nothing after it. */
+  gen: number;
+  timer: NodeJS.Timeout;
+}
+
+const busy = () => "Too many attachment intakes are already in progress. Try again in a moment.";
 
 interface Held {
   id: string;
@@ -371,6 +389,9 @@ export class AttachmentStore {
   /** A read given up on that has not ended yet: it holds one of the process's few file threads. */
   private stuck = false;
   private readonly deniedDirs: () => readonly string[];
+  /** Room reserved for drops whose bytes have not arrived yet, by ticket. Each one holds a pending place. */
+  private readonly reservations = new Map<string, Reservation>();
+  private readonly reservationMs: number;
 
   constructor(opts: AttachmentStoreOptions = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -381,6 +402,7 @@ export class AttachmentStore {
     this.maxHeldBytes = opts.maxHeldBytes ?? MAX_HELD_BYTES;
     this.readTimeoutMs = opts.readTimeoutMs ?? READ_TIMEOUT_MS;
     this.deniedDirs = opts.deniedDirs ?? (() => []);
+    this.reservationMs = opts.reservationMs ?? RESERVATION_MS;
   }
 
   /** How many attachments, and bytes, are held. */
@@ -403,6 +425,73 @@ export class AttachmentStore {
       for (const item of batch) total += item.bytes?.byteLength ?? 0;
     }
     return total;
+  }
+  /** Bytes reserved for drops whose bytes have not arrived yet. */
+  get reservedBytes(): number {
+    let total = 0;
+    for (const r of this.reservations.values()) total += r.bytes;
+    return total;
+  }
+
+  /**
+   * Room for one drop, asked for before the preload reads or sends a byte of it: `count` files that will
+   * carry bytes, `bytes` in all (each at most the image limit plus one). Refused, with a line for the
+   * window, when the intakes are full or when the bytes would not fit in the one budget shared by what
+   * is held, what other drops are carrying and what they reserved. The ticket names the room in
+   * `addReserved`, once; unused, it lapses after `reservationMs`.
+   */
+  reserve(rawCount: unknown, rawBytes: unknown): { ticket: string } | { refused: string } {
+    if (typeof rawCount !== "number" || !Number.isSafeInteger(rawCount) || rawCount < 0 || rawCount > MAX_FILES_PER_CALL) {
+      throw new IpcRefusal(`A drop reserves room for at most ${MAX_FILES_PER_CALL} files.`);
+    }
+    if (typeof rawBytes !== "number" || !Number.isSafeInteger(rawBytes) || rawBytes < 0 || rawBytes > rawCount * (MAX_IMAGE_BYTES + 1)) {
+      throw new IpcRefusal("A drop reserves at most the image limit plus one byte per file.");
+    }
+    if (this.pending >= MAX_PENDING_INTAKES) return { refused: busy() };
+    if (rawCount > 0 && this.held.size >= this.maxHeld) return { refused: "Too many attachments are waiting to be sent. Send or remove some first." };
+    if (this.bytes + this.pendingBytes + this.reservedBytes + rawBytes > this.maxHeldBytes) {
+      return {
+        refused: `These files are more than the host can hold unsent right now (${mb(this.maxHeldBytes)} in all). Send or remove some attachments, or drop fewer files.`,
+      };
+    }
+    const ticket = `r_${crypto.randomBytes(8).toString("hex")}`;
+    const timer = setTimeout(() => this.endReservation(ticket), this.reservationMs);
+    timer.unref?.();
+    this.reservations.set(ticket, { count: rawCount, bytes: rawBytes, gen: this.generation, timer });
+    this.pending++;
+    return { ticket };
+  }
+
+  /** Gives a reservation's room back (used, lapsed, or refused). */
+  private endReservation(ticket: string): Reservation | undefined {
+    const r = this.reservations.get(ticket);
+    if (!r) return undefined;
+    clearTimeout(r.timer);
+    this.reservations.delete(ticket);
+    this.pending--;
+    return r;
+  }
+
+  /**
+   * A drop whose room was reserved (`reserve`): the ticket is used up, and the batch is checked against
+   * it (no more files with bytes, no more bytes) and the draft's ids are checked, before anything is kept.
+   */
+  async addReserved(rawTicket: unknown, rawItems: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
+    const r = typeof rawTicket === "string" ? this.endReservation(rawTicket) : undefined;
+    if (!r) throw new IpcRefusal("This drop had no room reserved, or it lapsed. Drop the files again.");
+    const { items, draftIds } = this.droppedBatch(rawItems, rawDraft);
+    const carrying = items.filter((item) => item.bytes !== undefined);
+    if (carrying.length > r.count || carrying.reduce((sum, item) => sum + item.bytes!.byteLength, 0) > r.bytes) {
+      throw new IpcRefusal("A drop carried more than it reserved room for.");
+    }
+    return this.dropBatch(items, draftIds, r.gen);
+  }
+
+  /** A dropped batch and its draft, checked whole before any of it is kept. */
+  private droppedBatch(rawItems: unknown, rawDraft: unknown): { items: DroppedItem[]; draftIds: string[] } {
+    if (!Array.isArray(rawItems) || rawItems.length > MAX_LIST_LENGTH) throw new IpcRefusal(`dropped files must be a list of at most ${MAX_LIST_LENGTH}.`);
+    const items = rawItems.map((raw, index) => droppedItem(raw, index));
+    return { items, draftIds: attachmentIds(rawDraft) };
   }
 
   /**
@@ -441,18 +530,20 @@ export class AttachmentStore {
    * daemon's full check. A refused chip says no size.
    */
   async addDropped(rawItems: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
-    if (!Array.isArray(rawItems) || rawItems.length > MAX_LIST_LENGTH) throw new IpcRefusal(`dropped files must be a list of at most ${MAX_LIST_LENGTH}.`);
-    const items = rawItems.map((raw, index) => droppedItem(raw, index));
+    const { items, draftIds } = this.droppedBatch(rawItems, rawDraft);
+    return this.dropBatch(items, draftIds, this.generation);
+  }
+
+  private async dropBatch(items: DroppedItem[], draftIds: string[], gen: number): Promise<AttachmentView[]> {
     if (this.pending >= MAX_PENDING_INTAKES) {
       items.length = 0;
-      throw new IpcRefusal("Too many attachment intakes are already in progress. Try again in a moment.");
+      throw new IpcRefusal(busy());
     }
-    const gen = this.generation;
     this.pendingBatches.add(items);
     return this.oneAtATime(
       async () => {
         try {
-          const draft = this.draftOf(rawDraft);
+          const draft = this.draftOf(draftIds);
           const chips: AttachmentView[] = [];
           for (let index = 0; index < items.length; index++) {
             const item = items[index]!;
@@ -469,7 +560,7 @@ export class AttachmentStore {
       () => {
         items.length = 0;
         this.pendingBatches.delete(items);
-        throw new IpcRefusal("Too many attachment intakes are already in progress. Try again in a moment.");
+        throw new IpcRefusal(busy());
       },
     );
   }
@@ -568,6 +659,7 @@ export class AttachmentStore {
   clear(): void {
     this.generation++;
     this.held.clear();
+    for (const ticket of [...this.reservations.keys()]) this.endReservation(ticket);
   }
 
   /** The attachments a body names, in its order, as the daemon takes them. An id not held is refused. */

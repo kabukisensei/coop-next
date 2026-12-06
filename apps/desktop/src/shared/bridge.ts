@@ -28,7 +28,9 @@ export const CHANNELS = {
   signOut: "auth:signOut",
   /** invoke: the file picker for attachments (`+`, Ctrl+U); the host reads the files it returns. */
   attachPick: "attach:pick",
-  /** invoke: files dropped on the window, as `{ name, bytes }` the preload read through Chromium (never a path). */
+  /** invoke: room for a drop, `(count, bytes)` from the sizes Chromium knows, asked before the preload reads any of it. */
+  attachReserve: "attach:reserve",
+  /** invoke: files dropped on the window, `(ticket, items, draft)`: `{ name, bytes }` the preload read through Chromium (never a path). */
   attachDrop: "attach:drop",
   /** invoke: the image on the clipboard (a pasted screenshot), read by the host. */
   attachPaste: "attach:paste",
@@ -123,8 +125,9 @@ export interface CoopBridge {
    */
   attachPick(draft: string[]): Promise<AttachmentView[]>;
   /**
-   * Files dropped on the window: the preload reads each one's bytes through Chromium (only what a person
-   * really dropped) and sends name and bytes to the host. No path crosses, to the host or to the page.
+   * Files dropped on the window: the preload asks the host for room first (count and sizes), then reads
+   * each one's bytes through Chromium (only what a person really dropped) and sends name and bytes to the
+   * host. No path crosses, to the host or to the page. Rejects, reading nothing, when there is no room.
    */
   attachDropped(files: ArrayLike<unknown>, draft: string[]): Promise<AttachmentView[]>;
   attachClipboard(draft: string[]): Promise<AttachmentView[]>;

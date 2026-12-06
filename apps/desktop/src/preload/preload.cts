@@ -32,9 +32,10 @@ const bridge: CoopBridge = {
   // person really dropped), and the host opens nothing for it. The path is asked for here only to tell a
   // file on this computer from one the page made ("") or one on a network share, and never leaves here.
   attachDropped: async (files: ArrayLike<unknown>, draft: string[]) => {
-    const items: Array<{ name: string; bytes?: Uint8Array; problem?: "not_local" | "unreadable" }> = [];
+    type Item = { name: string; bytes?: Uint8Array; problem?: "not_local" | "unreadable" };
     // At most MAX_LIST_LENGTH entries, and the bytes of the first MAX_FILES_PER_CALL (main/attach.ts);
     // each read stops at the image limit plus one byte. The host checks all of it again.
+    const plan: Array<{ item: Item; file?: File; read: number }> = [];
     for (let i = 0; i < Math.min(files?.length ?? 0, 64); i++) {
       const file = files[i] as File;
       const name = String(file?.name ?? "").slice(0, 1024);
@@ -44,19 +45,33 @@ const bridge: CoopBridge = {
       } catch {
         // not a File: as one the page made
       }
+      const size = Number(file?.size);
       if (where === "" || /^[\\/]{2}/.test(where)) {
-        items.push({ name, problem: "not_local" });
+        plan.push({ item: { name, problem: "not_local" }, read: 0 });
       } else if (i >= 10) {
-        items.push({ name });
+        plan.push({ item: { name }, read: 0 });
+      } else if (!Number.isSafeInteger(size) || size < 0) {
+        plan.push({ item: { name, problem: "unreadable" }, read: 0 });
       } else {
-        try {
-          items.push({ name, bytes: new Uint8Array(await file.slice(0, 5 * 1024 * 1024 + 1).arrayBuffer()) });
-        } catch {
-          items.push({ name, problem: "unreadable" }); // a folder, or a file gone since the drop
-        }
+        plan.push({ item: { name }, file, read: Math.min(size, 5 * 1024 * 1024 + 1) });
       }
     }
-    return ipcRenderer.invoke("attach:drop", items, ids(draft));
+    // Room first, from the sizes Chromium knows without reading: nothing is read, and nothing large
+    // crosses, until the host has said it can take it (main/attach.ts `reserve`).
+    const reading = plan.filter((p) => p.file !== undefined);
+    const room = (await ipcRenderer.invoke("attach:reserve", reading.length, reading.reduce((sum, p) => sum + p.read, 0))) as { ticket?: unknown; refused?: unknown };
+    if (typeof room?.ticket !== "string") throw new Error(typeof room?.refused === "string" ? room.refused : "The host took no files.");
+    for (const p of reading) {
+      try {
+        // The same slice as ever (a folder's read fails here); more than was reserved is not sent.
+        const bytes = new Uint8Array(await p.file!.slice(0, 5 * 1024 * 1024 + 1).arrayBuffer());
+        if (bytes.byteLength > p.read) throw new Error("grew");
+        p.item.bytes = bytes;
+      } catch {
+        p.item.problem = "unreadable"; // a folder, or a file gone or changed since the drop
+      }
+    }
+    return ipcRenderer.invoke("attach:drop", room.ticket, plan.map((p) => p.item), ids(draft));
   },
   attachClipboard: (draft: string[]) => ipcRenderer.invoke("attach:paste", ids(draft)),
   releaseAttachments: (list: string[]) => ipcRenderer.invoke("attach:release", ids(list)),
