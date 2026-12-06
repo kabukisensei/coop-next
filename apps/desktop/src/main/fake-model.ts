@@ -19,6 +19,12 @@ export const DEMO_COMMAND = "node --version";
 export const DEMO_LONG_PROMPT = "demo long";
 /** Harmless, but padded with blank lines so the end would sit below the fold (fix round 2, finding 4). */
 export const DEMO_LONG_COMMAND = `echo checking status${"\n".repeat(20)}node --version`;
+/**
+ * Typing this starts a turn whose first answer waits (`hold`): time to steer it. The smoke run releases
+ * it; an interactive `--fake-model` run waits a few seconds. A steer sent meanwhile is answered in the
+ * same turn.
+ */
+export const DEMO_STEER_PROMPT = "demo steer";
 /** Names production, so the kernel asks for a production go-ahead the daemon never gives. */
 export const DEMO_PROD_COMMAND = "sqlsc deploy --target prod --project sql/Acme.sqlproj";
 
@@ -32,6 +38,26 @@ function textOf(message: Message): string {
 }
 
 const isNote = (message: Message) => message.role === "user" && textOf(message).startsWith("[coop]");
+
+/** What the person typed: a message's first text part (attachments follow it as more parts). */
+function typedText(message: Message): string {
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const first = content[0] as { type?: string; text?: string } | undefined;
+  return first?.type === "text" ? (first.text ?? "") : "";
+}
+
+/** The attachments a user message carries, as the model receives them (daemon attachments.ts). */
+function attachedCounts(message: Message): { images: number; documents: number } {
+  const content = (message as { content?: unknown }).content;
+  if (!Array.isArray(content)) return { images: 0, documents: 0 };
+  const blocks = content as Array<{ type?: string; text?: string }>;
+  return {
+    images: blocks.filter((b) => b.type === "image").length,
+    documents: blocks.filter((b) => b.type === "text" && (b.text ?? "").startsWith("[coop] Attached document")).length,
+  };
+}
 
 /** The bash command of the call a tool result answers. */
 function commandOf(messages: Message[], result: Message): string | undefined {
@@ -63,7 +89,7 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
   const messages = context.messages;
   const last = messages[messages.length - 1];
   const turnStart = messages.findLastIndex((m) => m.role === "user" && !isNote(m));
-  const said = turnStart >= 0 ? textOf(messages[turnStart]!) : "";
+  const said = turnStart >= 0 ? typedText(messages[turnStart]!) : "";
   if (last && isNote(last)) {
     return textOf(last).includes("approved")
       ? call("Running the approved command once.", lastCommand(messages.slice(turnStart)) ?? DEMO_COMMAND)
@@ -90,8 +116,11 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
   }
   if (said.trim().toLowerCase() === DEMO_PROMPT) return call("Checking the deploy path first.", DEMO_PROD_COMMAND);
   if (said.trim().toLowerCase() === DEMO_LONG_PROMPT) return call("A long check:", DEMO_LONG_COMMAND);
+  if (said.trim().toLowerCase() === DEMO_STEER_PROMPT) return fauxAssistantMessage(fauxText("Taking my time on this one. A steer sent now is answered in this turn."));
+  const { images, documents } = turnStart >= 0 ? attachedCounts(messages[turnStart]!) : { images: 0, documents: 0 };
+  const seen = images + documents > 0 ? `\nAttachments seen: ${images} image${images === 1 ? "" : "s"}, ${documents} document${documents === 1 ? "" : "s"}.` : "";
   return fauxAssistantMessage(
-    fauxText(`Fake model: nothing left this machine.\nYou said: ${said}\n\nType \`${DEMO_PROMPT}\` to see an ordinary approval and a production block.`),
+    fauxText(`Fake model: nothing left this machine.\nYou said: ${said}${seen}\n\nType \`${DEMO_PROMPT}\` to see an ordinary approval and a production block.`),
   );
 }
 
@@ -100,7 +129,7 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
  * `credentials` (`--fake-auth`), it behaves like the configured provider when nobody is signed in: the
  * request fails, and the turn ends `model_error` with the runtime's sign-in line.
  */
-export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "read"> } = {}): SessionModelChoice {
+export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "read">; hold?: () => Promise<void> } = {}): SessionModelChoice {
   const faux = fauxProvider({ provider: "coop-fake", tokensPerSecond: 250, tokenSize: { min: 4, max: 8 } });
   const credentials = opts.credentials;
   const signedIn = async () => (credentials ? (await credentials.read(CONFIGURED_PROVIDER_ID).catch(() => undefined)) !== undefined : true);
@@ -108,6 +137,9 @@ export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "rea
   const step = async (context: TranscriptContext) => {
     faux.appendResponses([step]);
     if (!(await signedIn())) return fauxAssistantMessage([], { stopReason: "error", errorMessage: "fake model: not signed in" });
+    // The steer demo's first answer waits, so a steer can be sent while the turn runs.
+    const last = context.messages[context.messages.length - 1];
+    if (opts.hold && last?.role === "user" && typedText(last).trim().toLowerCase() === DEMO_STEER_PROMPT) await opts.hold();
     return fakeReply(context);
   };
   faux.setResponses([step]);
