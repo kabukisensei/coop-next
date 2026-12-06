@@ -100,6 +100,12 @@ jobs:
       - name: Package the desktop app for this OS
         run: pnpm --filter @coop/desktop package
 
+      # The package script already stops unless they read back right; this reads the staged
+      # executable again, on its own, so a missed or reverted flip fails the job by name.
+      - name: Read back the packaged executable's fuses
+        shell: bash
+        run: node --experimental-strip-types apps/desktop/scripts/check-fuses.ts apps/desktop/out/coop-next-desktop-*/
+
       - name: Allow Chromium's sandbox (Linux)
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "sysctl not available; the smoke will report it"
