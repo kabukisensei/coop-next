@@ -15,6 +15,8 @@ import { parseSse } from "../apps/desktop/src/main/events.ts";
 import { createMainWindow } from "../apps/desktop/src/main/window.ts";
 import { appMenuTemplate, hardenEveryWebContents } from "../apps/desktop/src/main/window.ts";
 import { oneAtATime } from "../apps/desktop/src/main/one-at-a-time.ts";
+import { loadProjectPack } from "../packages/config/src/index.ts";
+import { makeSmokeFixture } from "../apps/desktop/src/main/smoke.ts";
 
 const SID = "s_0000aaaa-bbbb-cccc-dddd-eeeeffff0000";
 
@@ -671,4 +673,141 @@ test("desktop window: no default menu: none on Windows and Linux; on macOS only 
   }
   assert.ok(items.every((i) => i.click === undefined && i.accelerator === undefined), "no item of our own that could open anything");
   for (const role of ["copy", "paste", "cut", "selectAll", "undo", "redo", "quit"]) assert.ok(roles.includes(role as never), role);
+});
+
+// ---------------------------------------------------------------- fix round 2: finding 1 (the repo's own packs)
+
+const REPO_DIR = path.resolve(import.meta.dirname, "..");
+
+/** Every file under the repository, not under node_modules, dist or .git. */
+async function repoFiles(dir = REPO_DIR, out: string[] = []): Promise<string[]> {
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) await repoFiles(full, out);
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+/**
+ * Every client pack the repository ships: each `.coop/project.yml` (the starter template), each full
+ * pack written out in a Markdown YAML block (one with both `schema_version:` and `client_id:`, such as
+ * the starter schema in docs/DESIGN.md), and the desktop smoke test's own fixture.
+ */
+async function shippedPacks(): Promise<{ name: string; text: string }[]> {
+  const packs: { name: string; text: string }[] = [];
+  for (const file of await repoFiles()) {
+    const rel = path.relative(REPO_DIR, file).split(path.sep).join("/");
+    if (rel.endsWith(".coop/project.yml")) packs.push({ name: rel, text: await fs.readFile(file, "utf8") });
+    if (rel.endsWith(".md")) {
+      const blocks = [...(await fs.readFile(file, "utf8")).matchAll(/```ya?ml\r?\n([\s\S]*?)```/g)].map((m) => m[1]!);
+      blocks.forEach((text, i) => {
+        if (/^schema_version:/m.test(text) && /^client_id:/m.test(text)) packs.push({ name: `${rel} (YAML block ${i + 1})`, text });
+      });
+    }
+  }
+  const smoke = await makeSmokeFixture();
+  try {
+    packs.push({ name: "the desktop smoke fixture", text: await fs.readFile(path.join(smoke.repoRoot, ".coop", "project.yml"), "utf8") });
+  } finally {
+    await smoke.cleanup();
+  }
+  return packs;
+}
+
+/** A pack document with every production environment and every production target removed. */
+function nonprodOnly(document: unknown): Record<string, any> {
+  const doc = structuredClone(document) as Record<string, any>;
+  const envs = doc.fabric?.environments as Record<string, { tier: string }> | undefined;
+  if (envs) for (const [name, env] of Object.entries(envs)) if (env.tier !== "nonprod") delete envs[name];
+  if (doc.guardrails) delete doc.guardrails.production_targets;
+  // The template's placeholder client id is for a person to fill in; the daemon checks its characters.
+  if (typeof doc.client_id === "string" && !/^[a-z0-9][a-z0-9._-]*$/.test(doc.client_id)) doc.client_id = "acme-analytics";
+  return doc;
+}
+
+/** Writes a pack document (as JSON, which is YAML) into a new client folder, and opens it. */
+async function openDocument(prefix: string, document: unknown): Promise<{ fx: Fixture; result: Awaited<ReturnType<typeof openHost>> }> {
+  const fx = await fixture(prefix, "    dev: { workspace: Acme-Dev, tier: nonprod }");
+  await fs.writeFile(path.join(fx.repoRoot, ".coop", "project.yml"), JSON.stringify(document, null, 2), "utf8");
+  return { fx, result: await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir }) };
+}
+
+/** The document the daemon's own loader reads from a pack's text. */
+async function documentOf(text: string): Promise<unknown> {
+  const fx = await rawFixture("coop-desk-shipped-read-", [text]);
+  try {
+    return (await loadProjectPack(fx.repoRoot)).document;
+  } finally {
+    await cleanup(fx);
+  }
+}
+
+test("desktop host: the starter template, with its production environment and production targets removed, opens", async () => {
+  const template = await fs.readFile(path.join(REPO_DIR, "templates", "client-repo", ".coop", "project.yml"), "utf8");
+  const doc = nonprodOnly(await documentOf(template));
+  assert.deepEqual(Object.keys(doc.mcp).sort(), ["azure_devops", "fabric", "fabric_sqlendpoint", "microsoft_learn", "powerbi_authoring"], "the template's own mcp section is kept whole");
+  const { fx, result } = await openDocument("coop-desk-template-", doc);
+  let host: OpenHost | undefined;
+  try {
+    host = result.kind === "open" ? result.host : undefined;
+    assert.equal(result.kind, "open", result.kind === "closed" ? JSON.stringify(result.status) : "");
+    assert.deepEqual(host!.status.environments, [
+      { name: "dev", tier: "nonprod" },
+      { name: "test", tier: "nonprod" },
+    ]);
+  } finally {
+    await cleanup(fx, host);
+  }
+});
+
+test("desktop host: every pack the repository ships opens when nonprod only, and is refused when it declares production", async () => {
+  const packs = await shippedPacks();
+  const names = packs.map((p) => p.name);
+  for (const expected of ["templates/client-repo/.coop/project.yml", "docs/DESIGN.md (YAML block 1)", "the desktop smoke fixture"]) {
+    assert.ok(names.includes(expected), `${expected} is among the packs found: ${names.join(", ")}`);
+  }
+  for (const { name, text } of packs) {
+    const original = await documentOf(text);
+    const nonprod = nonprodOnly(original);
+    const variants: [string, unknown, "open" | "refused"][] = [
+      ["nonprod only", nonprod, "open"],
+      ["plus a production environment", { ...nonprod, fabric: { ...nonprod.fabric, environments: { ...nonprod.fabric.environments, live: { workspace: "Acme-Live", tier: "production" } } } }, "refused"],
+      ["plus a production target", { ...nonprod, guardrails: { ...nonprod.guardrails, production_targets: ["Acme-Live"] } }, "refused"],
+    ];
+    const declares = (original as any).fabric?.environments && Object.values((original as any).fabric.environments).some((e: any) => e.tier !== "nonprod");
+    if (declares || ((original as any).guardrails?.production_targets ?? []).length > 0) variants.push(["as shipped", original, "refused"]);
+    for (const [variant, document, expected] of variants) {
+      const { fx, result } = await openDocument("coop-desk-shipped-", document);
+      const host = result.kind === "open" ? result.host : undefined;
+      try {
+        const what = `${name}, ${variant}: ${result.kind === "closed" ? JSON.stringify(result.status) : "open"}`;
+        if (expected === "open") assert.equal(result.kind, "open", what);
+        else assert.ok(result.kind === "closed" && result.status.state === "refused" && result.status.message === PRODUCTION_REFUSAL, what);
+      } finally {
+        await cleanup(fx, host);
+      }
+    }
+  }
+});
+
+test("desktop production gate: mcp.fabric and mcp.fabric_sqlendpoint pass only as MCP servers, and what they hold is still inspected", () => {
+  const base = { schema_version: 1, client_id: "acme", repositories: [], fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod" } } } };
+  assert.equal(inspectPackDocument({ ...base, mcp: { fabric: { enabled: true }, fabric_sqlendpoint: { enabled: false } } }), undefined);
+  const refused: [unknown, string][] = [
+    [{ ...base, mcp: { fabric: { enabled: true, workspace: "Acme-Live" } } }, "workspace"],
+    [{ ...base, mcp: { fabric_sqlendpoint: { environments: { live: { tier: "production" } } } } }, "environments"],
+    [{ ...base, mcp: { fabric: { servers: ["sql-live.example.invalid"] } } }, "servers"],
+    [{ ...base, mcp: { Fabric: { enabled: true } } }, "Fabric"],
+    [{ ...base, mcp: { fabric_prod: { enabled: true } } }, "fabric_prod"],
+    [{ ...base, mcp: { fabric_sql_endpoint: { enabled: true } } }, "fabric_sql_endpoint"],
+    [{ ...base, mcp: { servers: { fabric: { enabled: true } } } }, "servers"],
+    [{ ...base, tools: { fabric: { enabled: true } } }, "fabric"],
+    [{ ...base, mcp: { azure_devops: { fabric: { enabled: true } } } }, "fabric"],
+  ];
+  for (const [document, key] of refused) {
+    const why = inspectPackDocument(document);
+    assert.ok(why?.includes(`"${key}"`), `refuses ${key}: ${why}`);
+  }
 });

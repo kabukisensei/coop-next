@@ -82,9 +82,17 @@ function isDestinationKey(key: string): boolean {
   return DESTINATION_WORDS.has(ws.join("")) || ws.some((w) => DESTINATION_WORDS.has(w));
 }
 
-/** Whether `key`, under `parent`, is the exact schema key the loader reads there. */
+/**
+ * The MCP servers the starter pack switches on or off (`templates/client-repo/.coop/project.yml`,
+ * docs/DESIGN.md): named after Fabric, but they name a server, not a destination. Only their exact
+ * keys, and only directly under `mcp`; whatever they hold is inspected like any other key.
+ */
+const MCP_SERVER_KEYS = new Set(["fabric", "fabric_sqlendpoint"]);
+
+/** Whether `key`, under `parent`, is the exact schema key the loader reads there (or a starter-pack MCP server). */
 function schemaKeyAt(parent: readonly string[], key: string): boolean {
   if (parent.length === 0) return key === "fabric" || key === "guardrails";
+  if (parent.length === 1 && parent[0] === "mcp") return MCP_SERVER_KEYS.has(key);
   if (parent.length === 1 && parent[0] === "fabric") return key === "environments";
   if (parent.length === 1 && parent[0] === "guardrails") return key === "production_targets";
   if (parent.length === 3 && parent[0] === "fabric" && parent[1] === "environments") return key === "workspace" || key === "tier";
