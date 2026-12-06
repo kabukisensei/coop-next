@@ -12,7 +12,8 @@
  * isolates, zero-width characters, tags), line and paragraph separators (Zl, Zp), lone surrogates (Cs),
  * spaces (Zs; the caller keeps the ASCII space), default-ignorable characters (variation selectors, the
  * combining grapheme joiner, Hangul fillers, Mongolian selectors, ...), and the Braille blank. The
- * approval card (request.ts) uses the same class.
+ * approval card and the attachment names use the same characters from `../shared/hidden-chars.ts`; a
+ * test pins the two lists to each other for every code point.
  */
 export const HIDDEN_CLASS =
   "\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Cs}\\p{Zs}\\p{Default_Ignorable_Code_Point}\\p{Variation_Selector}\\u{2800}\\u{115F}\\u{1160}\\u{3164}\\u{FFA0}";
