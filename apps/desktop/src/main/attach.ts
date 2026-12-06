@@ -337,6 +337,10 @@ export class AttachmentStore {
       // The daemon's rules for the name and type (secret-file names, PDF/Office, SVG, ...): nothing read yet.
       await this.probe(name, mediaType);
       const real = await this.realFile(p, lib);
+      // The name the file really has is judged too: a link's target (notes.txt -> .env), or the long
+      // name behind a Windows 8.3 short name (MY_SEC~1.TXT -> my_secret.txt).
+      const realName = lib.basename(real);
+      if (!samePath(realName, name, this.platform)) await this.probe(realName, declaredType(realName).mediaType);
       const stat = await this.fs.stat(real);
       if (stat.isDirectory()) throw new Refusal("attachment_not_file", "This is a folder: attach the files in it one by one.");
       if (!stat.isFile()) throw new Refusal("attachment_not_file", "This item cannot be attached: it is not a regular file (a device, pipe or socket).");
@@ -371,10 +375,8 @@ export class AttachmentStore {
     } catch {
       throw new Refusal("attachment_unreadable", "This file cannot be attached: the place it links to cannot be read.");
     }
-    if (!link.isSymbolicLink()) {
-      // Not a link itself: the path the picker named, wherever a folder above it leads.
-      real = lib.join(realParent, lib.basename(p));
-    } else if (!samePath(lib.dirname(real), realParent, this.platform)) {
+    // The canonical path is kept as realpath gives it (on Windows the long name, not an 8.3 alias).
+    if (link.isSymbolicLink() && !samePath(lib.dirname(real), realParent, this.platform)) {
       throw new Refusal("attachment_link_outside", "This file is a link to a file outside the folder it was picked from. Attach the file itself.");
     }
     const problem = clientPathProblem(real, this.platform);
