@@ -176,6 +176,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("[data-item=refusal] .h")).includes("no nonprod environment"), "the refusal names its reason");
   check((await text("[data-item=refusal]")).includes("declares no nonprod environment"), "the refusal shows the gate's message");
   check((await text("[data-client]")) === "acme-bare", "the refused pack's client id");
+  await capture("a2-refused-no-nonprod");
 
   step("open the nonprod client from the recent list, by mouse");
   await click("[data-action=open-recent][data-id='0']");
@@ -204,6 +205,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(opts.authState().state === "signedIn", "the host is signed in");
   check((await text("#status")).includes("signed in"), "the status bar says signed in");
   check(!/fake-refresh|eyJ|access/i.test(await page()), "something token-like is shown in the window");
+  await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
+  await capture("a2-signed-in");
 
   step("hostile text stays text");
   const title = await js<string>("document.title");
@@ -211,7 +214,6 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await typeAndSend(hostile);
   await until("the echo", `[...document.querySelectorAll("[data-role=assistant]")].some((e) => e.textContent.includes("You said:"))`);
   await idle();
-  await capture("a2-signed-in");
   check((await count("#stream img, #stream script, #stream a, #stream iframe")) === 0, "hostile text became elements");
   check((await js<string>("document.title")) === title, "hostile text ran");
   check((await js<string>(`[...document.querySelectorAll("[data-role=user]")].at(-1)?.textContent ?? ""`)) === hostile, "the user message is not shown verbatim");
