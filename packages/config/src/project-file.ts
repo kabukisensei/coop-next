@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseDocument, type DocumentOptions, type ParseOptions, type SchemaOptions, type ToJSOptions } from "yaml";
 import { isInside } from "./inside.ts";
+import { validateModelsSection } from "./models-config.ts";
 import { shownValue } from "./shown.ts";
 import type { FabricEnvironment, ProjectConfig, RepoEntry } from "./types.ts";
 
@@ -158,6 +159,10 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
       ...(backup !== undefined ? { require_out_of_repo_backup: backup } : {}),
       ...(block !== undefined ? { block_source_commits: block } : {}),
     };
+  }
+  if (raw.models !== undefined) {
+    // Fails closed: an unknown key or role name is an error, never dropped (unlike unknown top-level keys).
+    config.models = validateModelsSection(raw.models, "models", (detail) => invalid(file, detail));
   }
   return config;
 }
