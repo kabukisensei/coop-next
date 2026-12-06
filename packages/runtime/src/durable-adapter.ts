@@ -590,6 +590,12 @@ const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
  * kernel's secret-file and lineage checks see the file the tool will open.
  */
 export function normalizeToolPathArg(p: string, cwd: string): string {
+  const n = decodeToolPathArg(p);
+  return path.isAbsolute(n) ? path.resolve(n) : path.resolve(cwd, n);
+}
+
+/** `normalizeToolPathArg` before resolving against `cwd`: the path as the tool will spell it to the OS. */
+function decodeToolPathArg(p: string): string {
   let n = p.replace(UNICODE_SPACES, " ");
   if (n.startsWith("@")) n = n.slice(1);
   if (n === "~") n = os.homedir();
@@ -602,12 +608,12 @@ export function normalizeToolPathArg(p: string, cwd: string): string {
       // Same as NodeExecutionEnv: a malformed URL stays an ordinary path.
     }
   }
-  return path.isAbsolute(n) ? path.resolve(n) : path.resolve(cwd, n);
+  return n;
 }
 
 const PATH_ARG_KEYS = ["path", "file_path"] as const;
 
-/** A declared file argument refused from its text, before any filesystem call (`realPathTargets`). */
+/** A path or declared file argument refused from its text, before any filesystem call (`realPathTargets`). */
 export class PathArgumentError extends Error {
   constructor(message: string) {
     super(message);
@@ -638,9 +644,11 @@ function normalizePathArgs(args: Record<string, unknown>, cwd: string): Record<s
  * case. An absolute path through another spelling of the working directory (the alias the checkout was
  * opened through) is compared as its physical spelling, so links inside the repository still count.
  * `keys`: the arguments that name paths (default `path`, `file_path`; a tool's `pathArgs` add more);
- * a relative value is relative to `cwd`. A declared file argument (any key other than `path` /
- * `file_path`) must be a plain local path by its text (`localPathProblem`), checked for every such
- * argument before any filesystem call: PathArgumentError otherwise. Such an argument is resolved as
+ * a relative value is relative to `cwd`. Every such argument must be a plain local path by its text
+ * (`localPathProblem`; `path` / `file_path` as decoded by `normalizeToolPathArg`, so a `file://host/`
+ * URL is refused), checked for every argument before any filesystem call: PathArgumentError
+ * otherwise. `path` / `file_path` are then normalised as the coding tools open them. A declared file
+ * argument (any key other than `path` / `file_path`) is resolved as
  * the OS opens it from `cwd` (`realPathAsOpened`: on POSIX `dirlink/../x` follows the link before `..`),
  * not by `path.resolve`. Throws GuardedEnvError when a path cannot be resolved (loop, EACCES).
  */
@@ -657,8 +665,7 @@ export async function realPathTargets(
  * `realPathTargets`, plus `args` with each declared file argument replaced by the one physical path
  * resolved for it, wherever the spelling would name another path: the policy hook judges, shows and
  * binds that path, and hands exactly it to the CLI, so the file approved is the file opened. `path` /
- * `file_path` are left as given (the hook has already normalised them to the absolute path the coding
- * tool opens). `bound`: what a grant binds, per argument, whether or not it adds anything to the
+ * `file_path` become the absolute path the coding tool opens (`normalizePathArgs`). `bound`: what a grant binds, per argument, whether or not it adds anything to the
  * display (`aliases` is deduplicated; the binding never is). An argument spelled below the working
  * directory is identified by that spelling (the session's working directory is its physical, verified
  * root) plus its `realPaths` entry when a link inside the repository is involved. Any other spelling (an
@@ -672,20 +679,24 @@ async function resolvePathArgs(
 ): Promise<{ args: Record<string, unknown>; aliases: string[]; realPaths: Record<string, string>; bound: Record<string, string> }> {
   const isFileArg = (key: string) => !(PATH_ARG_KEYS as readonly string[]).includes(key);
   // Lexically first: on Windows, resolving a UNC path (`\\host\share`) opens an SMB connection, and
-  // may send the person's credentials, before the kernel or a person has judged the call.
+  // may send the person's credentials, before the kernel or a person has judged the call. `path` /
+  // `file_path` are judged as the coding tool spells them to the OS (after `@`, `~` and `file://`
+  // decoding, before resolving against `cwd`): `file://host/share/x` is `\\host\share\x` on Windows,
+  // while a local `file:///C:/x` is `C:\x`.
   for (const key of keys) {
     const v = args[key];
-    if (!isFileArg(key) || typeof v !== "string" || v === "") continue;
-    const problem = localPathProblem(v);
+    if (typeof v !== "string" || v === "") continue;
+    const problem = localPathProblem(isFileArg(key) ? v : decodeToolPathArg(v));
     if (problem) throw new PathArgumentError(`${key} ${problem}; a file argument must be a local path`);
   }
-  let out = args;
+  const input = normalizePathArgs(args, cwd);
+  let out = input;
   const aliases: string[] = [];
   const realPaths: Record<string, string> = {};
   const bound: Record<string, string> = {};
   let realCwd: string | undefined;
   for (const key of keys) {
-    const v = args[key];
+    const v = input[key];
     if (typeof v !== "string" || v === "") continue;
     const p = path.resolve(cwd, v);
     realCwd ??= await realPathOfNearestAncestor(cwd);
@@ -1006,7 +1017,6 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           const raw = (call.arguments ?? {}) as Record<string, unknown>;
           const conversation = await harness.conversation(api.conversationId, context);
           const cwd = (conversation ? (await conversation.agent(context)).cwd : undefined) ?? opts.cwd;
-          const normalized = normalizePathArgs(raw, cwd);
           // A deny decided here, before the kernel: recorded and audited like one from the kernel.
           const denyBeforeKernel = async (effectiveCapability: CapabilityClass, reason: string) => {
             decisions.set(call.id, { action: "deny", effectiveCapability, replay: "unsafe", reason });
@@ -1036,7 +1046,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             // `path` / `file_path`, and the file arguments the tool declares (a CLI tool's modelPath, reportPath).
             const keys = [...PATH_ARG_KEYS, ...(registry.get(call.name)?.pathArgs ?? [])];
             // The grant binds `bound`, per argument, not the deduplicated display (`pathAliases`).
-            ({ args, aliases: pathAliases, bound: realPaths } = await resolvePathArgs(normalized, cwd, keys));
+            // Each is first judged a local path by its text (before any lookup), then normalised and resolved.
+            ({ args, aliases: pathAliases, bound: realPaths } = await resolvePathArgs(raw, cwd, keys));
           } catch (error) {
             const reason =
               error instanceof PathArgumentError

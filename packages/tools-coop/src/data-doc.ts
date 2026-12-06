@@ -168,7 +168,8 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       }
       // Docs may be rebuilt into outputDir (autoRefresh), so it must be inside the repository.
       const outputDir = await dirWithinRoots(
-        args.outputDir ?? path.join(ctx.cwd, "docs", "data-doc"),
+        // The default is relative, so only a model-supplied directory is judged by its text.
+        args.outputDir ?? path.join("docs", "data-doc"),
         ctx.cwd,
         ctx.scope.allowedWriteRoots,
         "outputDir",
