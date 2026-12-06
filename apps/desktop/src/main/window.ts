@@ -75,3 +75,25 @@ export function createMainWindow(deps: WindowDeps, preload: string, show: boolea
   hardenWebContents(win.webContents);
   return win;
 }
+
+/** What `fromOurPage` reads of the window (Electron's `BrowserWindow`, or a test's fake). */
+export interface PageWindow {
+  isDestroyed(): boolean;
+  readonly webContents: { isDestroyed(): boolean; readonly mainFrame: unknown } | null | undefined;
+}
+
+/**
+ * Whether an IPC call comes from `win`'s own page, in its main frame (`isOurPage` judges the frame's
+ * URL). False, never a throw, for a window that is gone or closing: Electron throws "Object has been
+ * destroyed" on a destroyed window's `webContents`, and a call may race the window's teardown.
+ */
+export function fromOurPage(
+  win: PageWindow | undefined,
+  event: { readonly sender: unknown; readonly senderFrame: { readonly url?: string } | null | undefined },
+  isOurPage: (url: string | undefined) => boolean,
+): boolean {
+  if (win === undefined || win.isDestroyed()) return false;
+  const contents = win.webContents;
+  if (!contents || contents.isDestroyed()) return false;
+  return event.sender === contents && event.senderFrame === contents.mainFrame && isOurPage(event.senderFrame?.url);
+}
