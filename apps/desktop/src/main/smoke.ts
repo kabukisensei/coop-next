@@ -227,6 +227,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await recentLabels()) === "acme-repo 1|bare-repo 2", `recent buttons: ${await recentLabels()}`);
   check((await text("[data-action=open-client]")).includes("^O"), "the open button shows Ctrl+O");
   check(await js<boolean>(`document.getElementById("composer").disabled`), "the composer is usable with no client");
+  // The window's own starting value is also signedOut: wait until it has drawn the host's revision.
+  await authSettles("signed out at first", (a) => a.state === "signedOut");
   check((await js<string>("document.body.dataset.auth")) === "signedOut", "signed out at first");
   check((await text("#auth [data-action=sign-in] kbd")) === "^S", "the Sign in button shows its key");
   await capture("a2-first-run");
