@@ -63,6 +63,15 @@ function redrawQueue(): void {
   schedule();
 }
 
+/** The top bar's model chip. Also drawn at once when a pick is sent, so "pending" shows before any answer. */
+function drawChip(): void {
+  const open = host.current?.state === "open";
+  const chip = $("model");
+  chip.textContent = open ? modelChipText(state) : "";
+  chip.hidden = !open || chip.textContent === "";
+  chip.dataset.pending = state.pendingModel ? "1" : "0";
+}
+
 let pending = false;
 function schedule(): void {
   if (pending) return;
@@ -79,9 +88,7 @@ function render(): void {
   draw(document, $("client"), top.client);
   $("session").textContent = top.session;
   const open = status?.state === "open";
-  $("model").textContent = open ? modelChipText(state) : "";
-  $("model").hidden = !open || $("model").textContent === "";
-  $("model").dataset.pending = state.pendingModel ? "1" : "0";
+  drawChip();
   $("model-note").textContent = open ? (modelsInfo?.fallback ?? "") : "";
   draw(document, $("side"), status ? [...renderSide(status, connection), ...(open ? renderModelSettings(modelsInfo, state) : [])] : []);
   draw(document, $("auth"), renderAuth(auth));
@@ -181,6 +188,7 @@ async function choose(pick: Pick): Promise<void> {
   const status = host.current;
   if (status?.state !== "open") return;
   dispatch({ type: "model_pending", modelId: pick.modelId, reasoning: pick.reasoning });
+  drawChip(); // now, not at the next frame: the daemon's confirmation may come first
   const res = await coop
     .request({ method: "POST", path: `/v1/sessions/${status.sessionId}/model`, body: { modelId: pick.modelId, reasoning: pick.reasoning } })
     .catch((e: unknown) => ({ status: 0, body: { error: String(e) } }));
