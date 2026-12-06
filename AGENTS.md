@@ -27,7 +27,7 @@ Run `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck`, `pnpm test
 
 - GitHub Actions are pinned to commit SHAs (comment shows the tag). Re-pin by resolving the tag, never by switching to a floating tag.
 - Dependency build scripts are blocked (`allowBuilds` in `pnpm-workspace.yaml`). Allow one only after reading what it runs.
-- `@earendil-works/*` packages stay on the same `~1.5.x` line as the Pi pin in `coop-agent`. Move them together.
+- `@earendil-works/*` packages are pinned to one `~1.8.x` line (all moved together). coop-next may lead the Pi pin in `coop-agent`; coop-agent moves later as its own change. A library bump goes in its own PR with a supply-chain check of every new package (publisher, provenance, install scripts).
 - `sync-upstreams.yml` has `contents: write`; keep its permissions minimal and review its PRs before merging.
 
 ## Git

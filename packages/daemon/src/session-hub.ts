@@ -28,6 +28,7 @@ import {
   type CoopTranscriptMessage,
   type CoopTurnEvent,
   type OpenCoopHarnessOptions,
+  type ReasoningLevel,
 } from "@coop/runtime";
 import type { UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 import type {
@@ -37,6 +38,7 @@ import type {
   PendingApproval,
   PendingSteer,
   QuestionAnswerBody,
+  SessionModel,
   SessionSnapshot,
   StreamFrame,
   SubmitTurnRequest,
@@ -52,6 +54,8 @@ export { DaemonHttpError };
 export interface SessionModelChoice {
   models: OpenCoopHarnessOptions["models"];
   model?: { provider: string; modelId: string };
+  /** Reasoning level of a new session's model calls (`createConfiguredModels` gives the default). Unset: none. */
+  reasoning?: ReasoningLevel;
   /** After a model error: the message to show when the cause may be a missing sign-in, else undefined. */
   signInProblem?: () => Promise<string | undefined>;
 }
@@ -262,6 +266,8 @@ interface ManagedSession {
   /** `repoRoot` as sessions compare it (real path; case-folded where its file system ignores case). */
   repoKey?: string;
   turn?: ActiveTurn | undefined;
+  /** The model and reasoning level the session's calls use, read from the harness when it opened. */
+  model?: SessionModel | undefined;
   /** From the session's model choice: why a model error may be a missing sign-in. */
   signInProblem?: (() => Promise<string | undefined>) | undefined;
   seq: number;
@@ -455,7 +461,7 @@ export class SessionHub {
     const boundFormat = bound === undefined ? undefined : repoBindingFormat(bound, root, this.platform);
     if (bound !== undefined && boundFormat === undefined) throw repoConflict(sessionId);
     if (!resumed) await writeRepoBinding(bindingPath, repoKey);
-    const { models, model, signInProblem } = await this.modelFactory({ sessionId, scope });
+    const { models, model, reasoning, signInProblem } = await this.modelFactory({ sessionId, scope });
 
     const runtime = new CoopSessionRuntime({
       sessionId,
@@ -469,6 +475,7 @@ export class SessionHub {
     const coop = await runtime.openDurableHarness({
       models,
       ...(model ? { model } : {}),
+      ...(reasoning ? { reasoning } : {}),
       sqlitePath,
       // Only approval notes and steers are ever queued (turn inputs are refused while busy). If the run
       // they wait behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.
@@ -492,6 +499,7 @@ export class SessionHub {
         if (boundFormat !== "current") await writeRepoBinding(bindingPath, repoKey);
       }
       managed.coop = coop;
+      managed.model = await coop.rootModel();
       managed.signInProblem = signInProblem;
       managed.repoRoot = repoRoot;
       managed.repoKey = repoKey;
@@ -1311,6 +1319,7 @@ export class SessionHub {
       pendingSteers: Array.from(s.pendingSteers.values())
         .filter((steer) => steer.announced)
         .map(publicSteer),
+      ...(s.model ? { model: { ...s.model } } : {}),
     };
   }
 

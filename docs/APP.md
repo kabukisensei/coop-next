@@ -269,6 +269,10 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
 
 ## Chat, approvals, queue, keys
 
+- **Top bar:** at the right, before the session id, the session's model and reasoning level as plain
+  text ("gpt-6.2-sol · medium"), from the snapshot's `model` field. An older daemon sends none,
+  and the line stays empty. Choosing a model or level is the next slice; see `docs/DESIGN.md` §8 for
+  the default policy.
 - **Stream:** user messages, the assistant's streamed text, dim one-line tool lines, approval cards,
   production cards, and notices (why a turn ended, e.g. `model_error` with the sign-in line).
 - **Ordinary approval:** shows the raw command exactly. **Approve once `y`**, **Deny `n`**. There is

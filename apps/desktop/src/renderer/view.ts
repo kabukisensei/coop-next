@@ -262,6 +262,11 @@ export function renderTop(status: HostStatus): { client: VNode[]; session: strin
   return { client, session: status.state === "open" ? `session ${status.sessionId.replace(/^s_/, "").slice(0, 4)}` : "" };
 }
 
+/** The top bar's model line, plain text: "gpt-6.2-sol · medium"; empty when the snapshot names no model. */
+export function modelLabel(state: ViewState): string {
+  return state.model ? `${state.model.modelId} · ${state.model.reasoning}` : "";
+}
+
 /**
  * The sign-in, at the right of the top bar: a Sign in button (signed out), the device code and Cancel
  * (signing in), "signed in" with Sign out, or why sign-in is off on this machine.

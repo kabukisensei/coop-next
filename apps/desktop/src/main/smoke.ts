@@ -251,6 +251,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the first snapshot", `document.body.dataset.ready === "1"`);
   check((await text("[data-client]")) === "acme-dw", "client chip");
   check((await text("[data-env]")) === "DEV", "environment pill");
+  // From the snapshot's model field: the fake model does not reason, so its level is off.
+  check((await text("#model")) === "faux-1 · off", "the top bar shows the session's model and reasoning level");
   check((await count(".tab.off[title='soon']")) === 3, "the three later tabs are disabled with a 'soon' tooltip");
 
   step("signed out: the first turn ends with the sign-in line, and Sign in right there");

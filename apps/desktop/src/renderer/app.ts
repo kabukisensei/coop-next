@@ -6,7 +6,7 @@ import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
-import { authWord, elapsedText, renderAuth, renderMain, renderQueue, renderSide, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
+import { authWord, elapsedText, modelLabel, renderAuth, renderMain, renderQueue, renderSide, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
@@ -70,6 +70,7 @@ function render(): void {
   const top = status ? renderTop(status) : { client: [], session: "" };
   draw(document, $("client"), top.client);
   $("session").textContent = top.session;
+  $("model").textContent = status?.state === "open" ? modelLabel(state) : "";
   draw(document, $("side"), status ? renderSide(status, connection) : []);
   draw(document, $("auth"), renderAuth(auth));
   document.body.dataset.auth = auth.state;
