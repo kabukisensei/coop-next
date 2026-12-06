@@ -19,7 +19,7 @@ Coop Next replaces the thin CLI-wrapper architecture of [`coop-agent`](https://g
 
 ## 2. Monorepo & Package Architecture
 
-Isolate all experimental `pi-durable` imports inside `@coop/runtime` so upstream API or storage-format changes (pinned to `~1.5.2`, following the pattern in [Hatchet's `pi-durable` cookbook](https://docs.hatchet.run/cookbooks/pi-durable-coding-agent)) never ripple into policy or tool packages.
+Isolate all experimental `pi-durable` imports inside `@coop/runtime` so upstream API or storage-format changes (pinned to `~1.8.0`, following the pattern in [Hatchet's `pi-durable` cookbook](https://docs.hatchet.run/cookbooks/pi-durable-coding-agent)) never ripple into policy or tool packages.
 
 | Package / App | Responsibility | Key Dependencies |
 | :--- | :--- | :--- |
@@ -220,7 +220,7 @@ Rules:
 - **Limits.** A steer has the same text cap as a turn (the body cap, 413). A session accepts at most 5 steers in 10 seconds and 5 pending at once (429, `code: "steer_rate_limited"`). Production permit rules and their 403 are untouched.
 - **`steeringMode: "all"`** (pi-durable's default is one at a time). Every steer queued so far goes in at the next boundary, in order. The model reads the person's latest words together, instead of acting on the first while the next waits a whole tool round.
 
-Runtime behaviour, established by experiment against pi-durable 1.5.2 with pi-ai's faux model (`tests/daemon-steer.test.ts`):
+Runtime behaviour, established by experiment against pi-durable 1.5.2 with pi-ai's faux model (`tests/daemon-steer.test.ts`), and unchanged on 1.8.0 (the same tests pass):
 
 - (a) **A steer sent mid tool call** is placed right after that call's result. The model's next request ends with the tool result, then the steer, and no extra run is started.
 - (b) **The end of a turn.** A steer that arrives while the model writes its final answer is placed at the final boundary and answered in the same turn (one `turn_ended`, after the second answer). A steer that arrives after the run is idle is refused (`steer_turn_ended`), and nothing runs later.
@@ -348,6 +348,16 @@ Configure `@earendil-works/pi-ai` (`createModels()`) with cloud providers and a 
 | `coder` | Frontier cloud (coding-tuned) | Targeted file edits, TMDL/DAX authoring, standards diff self-checks |
 | `explorer` | Local MLX (fast) or lightweight cloud | Read-only child subagents scanning large repos, summarizing `coop-data-doc` lineage, searching pre-compaction history |
 | `reflector` | Local MLX (fast) | Post-session extraction of candidate user corrections into `proposed-learnings.jsonl` |
+
+### Default model and reasoning (pi-ai 1.8.0)
+
+Every model call goes to ChatGPT Business (`openai-codex`); nothing else is a candidate. The library is `@earendil-works/pi-ai` and `pi-durable` `~1.8.0`: `gpt-6.2-sol` is in pi-ai's openai-codex catalog only from 1.8.0.
+
+- **Default model: `gpt-6.2-sol`** (`DEFAULT_CODEX_MODEL_ID` in `packages/runtime/src/model-router.ts`). When the live catalog lacks it, the router takes the first available of `gpt-6.1-sol` > `gpt-6-sol` > `gpt-5.6-sol` (`CODEX_DEFAULT_ORDER`), then any other Sol model, newest version first, then every other model, newest version first (ties by ID). The selection's `reason` says which fallback happened, e.g. "Default gpt-6.2-sol is not in the openai-codex catalog: fell back to gpt-6.1-sol, ...". `/router` (`formatRouterDiagnostics`) shows it per role.
+- **Default reasoning: `medium`** (`DEFAULT_REASONING_LEVEL`). `chooseReasoningLevel` checks it against the chosen model the way pi-ai does (`getSupportedThinkingLevels`: the model's `reasoning` flag and `thinkingLevelMap`, where `null` marks a level unsupported). If the model lacks it, the nearest supported level is used, the lower one on a tie, and the reason says so. A model that does not reason gets `off`.
+- **Where it applies.** `createConfiguredModels()` returns the model and `reasoning`. The daemon passes both to `openCoopHarness`, which stores them as the root conversation's `model` and `thinkingLevel` when the conversation is created. pi-durable sends the level as pi-ai's `reasoning` option of every model call (`off` sends none). A session keeps what it was created with: one created before this change runs, and shows, `off`.
+- **What the window sees.** The session snapshot has an additive `model: { provider, modelId, reasoning }` field (older daemons omit it), and the desktop top bar shows it as "gpt-6.2-sol · medium". A model and level picker is the next slice.
+- **Override.** `RouterConfig.explicitOverride` (`createConfiguredModels({ explicitOverride: { provider: "openai-codex", modelId } })`) wins over the default for the planner and coder roles. It must name `openai-codex`: an override naming any other provider is refused at run time, the default policy applies, and the reason says so. An override the catalog lacks also falls back to the default, with a note. No host reads `coop-model.json` yet; the picker will be the way to choose.
 
 **Subagent isolation:** Explorer subagents spawn as `pi-durable` child conversations with `tools` locked to `"read"` only and a capped token budget, returning only a distilled finding to the parent conversation so noisy file reads never pollute main context.
 
