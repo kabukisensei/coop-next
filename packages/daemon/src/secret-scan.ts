@@ -108,9 +108,14 @@ export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
     // empty quotes or braces, a quote that only closes the surrounding string (`...;Password="}` in
     // JSON, `Password=" providerName=` in XML), an SQL parameter (`@p`), NULL, a `<placeholder>` or a
     // `${VARIABLE}`. So `SET password = HASHBYTES(...)` and `pwd = /srv/app` on lines of their own pass.
+    // Nor is code on one line: a bind parameter (`$1`, `?`, `:pwd`), a function call (`HASHBYTES(`,
+    // `os.getenv(`), `os.environ` or `process.env`, or a keyword argument naming a variable
+    // (`password=password)`). `Pwd=` counts only in a `;`-delimited string (ODBC, ADO.NET): libpq says
+    // `password=`, and `pwd=/srv/app` in a key=value log line is a directory. `(?![ \t])` makes the
+    // spaces after `=` all count, so the exclusions see the value, not a space before it.
     // Attempts start only at a line start (`^` with `/m`), and each scans its own line.
     pattern:
-      /^(?=[^\r\n]*?(?:^|[;\s"'{])(?:Server|Data Source|Host|Address|Database|Initial Catalog|dbname|User ?ID|Uid|Username)[ \t]{0,16}=)[^\r\n]*?(?:^|[;\s"'{])(?:Password|Pwd)[ \t]{0,16}=[ \t]{0,16}(?!\\?['"][ \t]*\\?['"]|\{[ \t]*\}|\\?['"](?=\s|[,;)}\]>/]|$)|;|$|@\w|NULL\b|<[^<>\r\n]{0,256}>|\$\{)[^;\r\n]/im,
+      /^(?=[^\r\n]*?(?:^|[;\s"'{])(?:Server|Data Source|Host|Address|Database|Initial Catalog|dbname|User ?ID|Uid|Username)[ \t]{0,16}=)[^\r\n]*?(?:(?:^|[;\s"'{])Password|(?:^|[;"'{])[ \t]{0,16}Pwd)[ \t]{0,16}=[ \t]{0,16}(?![ \t])(?!\\?['"][ \t]*\\?['"]|\{[ \t]*\}|\\?['"`](?=\s|[,;)}\]>/]|$)|;|$|@\w|NULL\b|<[^<>\r\n]{0,256}>|\$\{|\$\d|\?(?=[\s;,)]|$)|:[A-Za-z_]\w{0,63}(?=[\s;,)]|$)|(?:os\.environ|process\.env)\b|[A-Za-z_][\w.]{0,63}[ \t]{0,16}\(|[A-Za-z_]\w{0,63}[ \t]{0,16}[,)])[^;\r\n]/im,
   },
   {
     id: "url-credentials",
