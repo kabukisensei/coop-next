@@ -411,7 +411,8 @@ are ordinary buttons: with one focused, the page's keys are what they were.
 | All attachments of one message | 12 MB together |
 | One pick, drop or paste | 10 files; more are refused one by one. A list of more than 64 is refused whole |
 | Held unsent by the host (drafts, queued messages, refused steers) | 30 files, 36 MB |
-| Pasted screenshot | read only up to 64 MB; a PNG over 5 MB is re-encoded as JPEG |
+| Pasted screenshot | a PNG is read up to 64 MB, and one over 5 MB is re-encoded as JPEG; any other image type is read only up to 5 MB |
+| Decoded in the main process (a preview, a pasted PNG re-encoded) | only a PNG or JPEG whose header says at most 16384 px a side and 32 Mpx; GIF and WebP never (no preview) |
 | Preview | at most 64 px on its longer side, PNG, at most 24 KiB as a `data:` URL; otherwise none |
 
 **How a picked file is judged** (`AttachmentStore`), in this order, nothing read until the last steps:
@@ -432,7 +433,11 @@ are ordinary buttons: with one focused, the page's keys are what they were.
    case on Windows. The name the file really has (a link's target, the long name behind a Windows 8.3
    short name such as `MY_SEC~1.TXT`) goes through step 2 again.
 4. Its size, from `stat`, against the limits above and what the message already holds.
-5. Only then is it opened, checked to be the same file, and read: at most its limit plus one byte.
+5. Only then is it opened (without following a link or waiting on a pipe swapped in since), checked
+   to be the same file (64-bit ids), and read: at most its limit plus one byte, and exactly the size
+   it had when opened (a file that grew or shrank is refused, never cut short). A read that takes
+   more than 30 s (an online-only OneDrive file, offline) is given up, and no other file is read until
+   it ends.
 6. The bytes go through the daemon's full check (magic bytes, UTF-8, secret content). A refusal
    there is a red chip too, before anything is sent.
 
@@ -790,8 +795,19 @@ environment and no `tier: production` one.
       press Ctrl+V. Expect: a chip named `screenshot-<date>-<time>.png` with a preview. Send it with a
       question; the answer comes back as usual. *Screenshot the chip.*
     - **A OneDrive file** that is online-only (the cloud icon in Explorer): attach it with `+`.
-      Report what happens: a chip, a red chip with a reason, or a download prompt from OneDrive.
-      *Screenshot it.*
+      Report what happens within 30 s: a chip, a red chip with a reason ("took too long to read"
+      when offline), or a download prompt from OneDrive. Then press `+` again at once: the picker
+      must open. *Screenshot it.*
+    - **A Windows short name**: in Documents make a file `my_secret.txt`; in a Command Prompt there,
+      `dir /x my_secret.txt` shows its short name (such as `MY_SEC~1.TXT`; if none shows, short names
+      are off on this drive: skip this). In the `+` picker type that short name in the File name box.
+      Expect: a red chip saying its name looks like a secret file.
+    - **Drag from a share**: in Explorer open `\\<server>\<share>` and drag a file onto the window.
+      Expect: a red chip, "it is not a file on this computer". From a mapped drive (`Z:`): report
+      what happens (expected: a chip; see Known limits).
+    - **Paste only on a paste**: copy a screenshot (Win+Shift+S), click another window so coop·next
+      is not focused, wait, then click back into the message box *without* pressing Ctrl+V. Expect:
+      no chip appears. Then Ctrl+V: one chip.
     - **A file on a network share**: in the `+` picker, go to `\\<server>\<share>` (or a mapped drive
       such as `Z:`) and pick a file. Expect: a red chip, "This file cannot be attached: its path is a
       network (UNC) or device path" (or "it leads to a path that ..." for a mapped drive). It is never
@@ -818,6 +834,11 @@ Report anything else: the step, what you saw, and the screenshot.
   gives a page read access to those alone) or picked in the host's own dialog, and it can read, and
   send, whatever bytes of a dropped file it is handed (the page can already read a dropped `File`).
   Secret names and contents are still refused on the way in and again by the daemon.
+- **A file dropped from a mapped network drive is read.** For a drop, Chromium reads the file the
+  person dragged; the preload refuses only a path that is itself a network (UNC) path. A picked file
+  on a mapped drive is still refused (its real path is a share).
+- **An image's preview** is made only from a PNG or JPEG whose header declares at most 16384 px a side
+  and 32 Mpx; a larger declared image, a GIF or a WebP is attached without a preview.
 - **A dropped link is judged by its own name.** The host has no path for a drop, so a link dropped as
   `notes.txt` that leads to `.env` is judged as `notes.txt` (its content is still scanned). A picked
   link is judged by both names.
@@ -877,11 +898,13 @@ Report anything else: the step, what you saw, and the screenshot.
 ## Roadmap
 
 - **A2 (done): real sign-in, first run, portable build.**
-- **A3: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply.
-- **A4: lineage.** The lineage tab (mockup 3), from `coop-data-doc`'s `lineage_impact`.
-- **Attachments and steer (done, shipped as slice A3; this roadmap listed it as A5).** Mockup 5's `+`
+- **A3 (done): attachments and steer.** Mockup 5's `+`
   and Steer, on the daemon's slice 1c (`DESIGN.md` 4.7). Still to come: PDF and Office documents (the
   daemon refuses them as "not supported yet" until a vetted extractor exists).
+- **A4: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply.
+- **A5: lineage.** The lineage tab (mockup 3), from `coop-data-doc`'s `lineage_impact`.
+- **Question card.** Answering the agent's `ask_user` questions in the window. Specified on a separate
+  branch; it gets its slice number when that work merges.
 - **Installers and signing.** Installers per OS (Windows first), with code signing (Authenticode;
   Apple Developer ID and notarisation) and a decided update channel. The portable build's fuses are
   set and checked (see [Fuses](#fuses-packaged-build)). Still to do here: an ASAR, with
