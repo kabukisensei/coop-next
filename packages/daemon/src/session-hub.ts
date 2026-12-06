@@ -31,7 +31,7 @@ import {
   type CoopTurnEvent,
   type OpenCoopHarnessOptions,
 } from "@coop/runtime";
-import type { AskQuestion, AskResult, UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
+import { normaliseAskText, type AskQuestion, type AskResult, type UserDecisionRequest, type UserDecisionResponse } from "@coop/tools-coop";
 import type {
   AnswerQuestionRequest,
   AnswerQuestionResponse,
@@ -201,6 +201,9 @@ function answerTextProblem(text: string): string | undefined {
   return undefined;
 }
 
+const TIMED_OUT_TURN_MESSAGE =
+  "A question in this turn already went unanswered past the session idle limit; nobody is answering now. Do not ask again in this turn: end it and say in your final answer what was left open.";
+
 const QUESTION_OPEN_MESSAGE =
   "ask_user refused: another question is already open in this session. Ask one question at a time; wait for its answer.";
 
@@ -216,21 +219,49 @@ function withdrawnQuestionMessage(reason: "aborted" | "timeout" | "daemon_closed
 }
 
 /**
- * The anti-nag key of a question: its text and its option labels, normalised (Unicode NFKC, case,
- * punctuation and spacing ignored), options in any order. Two questions with the same key are the same
- * question, whatever their kind or option ids.
+ * The anti-nag key of a question: its text, its context (fix round 1: the same question about another
+ * table is another question) and its option labels, normalised (`normaliseAskText`: Unicode NFKC,
+ * case, punctuation and spacing ignored), options in any order. Two questions with the same key are
+ * the same question, whatever their kind or option ids, unless an option says something different in
+ * its detail (`replayIds`).
  */
-export function questionKey(q: { question: string; options: { label: string }[] }): string {
-  return `${normaliseText(q.question)}\u0000${q.options.map((o) => normaliseText(o.label)).sort().join("\u0001")}`;
+export function questionKey(q: { question: string; context?: string | undefined; options: { label: string }[] }): string {
+  return [
+    normaliseText(q.question),
+    normaliseText(q.context ?? ""),
+    q.options.map((o) => normaliseText(o.label)).sort().join("\u0001"),
+  ].join("\u0000");
 }
 
-/** Text as the anti-nag rule compares it: NFKC, lower case, every run of punctuation or space one space. */
-function normaliseText(t: string): string {
-  return t
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
+/** Text as the anti-nag rule compares it: the one normaliser `ask_user` also checks labels with. */
+const normaliseText = normaliseAskText;
+
+/** What an option says it implies (`detail`, or the first form's `tradeoff`), by normalised label. */
+function detailsOf(options: { label: string; detail?: string | undefined; tradeoff?: string | undefined }[]): Record<string, string> {
+  const details: Record<string, string> = {};
+  for (const o of options) {
+    const detail = o.detail ?? o.tradeoff;
+    if (detail !== undefined) details[normaliseText(o.label)] = normaliseText(detail);
+  }
+  return details;
+}
+
+/**
+ * The stored answer replayed onto a repeat question's own option ids (fix round 1), or undefined when
+ * the repeat cannot be answered safely from the store: two of its labels are one label once normalised
+ * (a replay could pick the wrong one), an option both questions describe says something different, or
+ * a stored label has no option now.
+ */
+function replayIds(prior: RememberedAnswer, options: { id: string; label: string; detail?: string | undefined; tradeoff?: string | undefined }[]): { ids: string[] | undefined } | undefined {
+  const byLabel = new Map(options.map((o) => [normaliseText(o.label), o.id]));
+  if (byLabel.size !== options.length) return undefined;
+  const now = detailsOf(options);
+  for (const [label, detail] of Object.entries(prior.details ?? {})) {
+    if (now[label] !== undefined && now[label] !== detail) return undefined;
+  }
+  if (prior.labels === undefined) return { ids: undefined };
+  const ids = prior.labels.map((l) => byLabel.get(l));
+  return ids.every((id): id is string => id !== undefined) ? { ids } : undefined;
 }
 
 /** A charter question waiting for a person. */
@@ -245,6 +276,8 @@ interface OpenQuestion {
 /** What a session remembers of an answered question: the chosen labels, so a repeat maps to its own ids. */
 interface RememberedAnswer {
   labels?: string[];
+  /** What each option of the answered question said it implies (`detailsOf`). */
+  details?: Record<string, string>;
   text?: string;
   decidedBy: "person" | "default";
 }
@@ -338,6 +371,11 @@ interface ActiveTurn {
   notes: Set<() => Promise<boolean>>;
   /** One line for turn_ended about a question left open (withdrawn at the idle limit). */
   leftOpen?: string | undefined;
+  /**
+   * A question of this turn was withdrawn at the idle limit (fix round 1): every further ask_user in the
+   * turn is withdrawn at once, so a model that asks again cannot wait out the limit a second time.
+   */
+  questionTimedOut?: boolean;
 }
 
 function newTurn(): ActiveTurn {
@@ -1492,23 +1530,24 @@ export class SessionHub {
       // abort (which waits for running tools) would wait for it forever.
       if (s.turn?.aborted) return Promise.resolve(abortedAnswer(req.questionId));
       if (s.closing) return Promise.reject(new Error("The daemon stopped before a person answered this question; ask again if it still matters."));
+      if (s.turn?.questionTimedOut) {
+        return Promise.resolve({ questionId: req.questionId, freeText: `[coop] ${TIMED_OUT_TURN_MESSAGE}`, answeredAt: new Date().toISOString(), withdrawn: true });
+      }
       const secret = questionSecret(req);
       if (secret) return Promise.reject(secretQuestionError(secret));
       // The legacy form gets the charter form's controls (fix round 1), in the same order.
       const key = questionKey(req);
       const prior = s.answeredQuestions.get(key);
-      if (prior) {
-        const byLabel = new Map(req.options.map((o) => [normaliseText(o.label), o.id]));
-        const selected = prior.labels?.[0] !== undefined ? byLabel.get(prior.labels[0]) : undefined;
-        if (prior.labels === undefined || (prior.labels.length === 1 && selected !== undefined)) {
-          return Promise.resolve({
-            questionId: req.questionId,
-            ...(selected !== undefined ? { selectedOptionId: selected } : {}),
-            ...(prior.text !== undefined ? { freeText: prior.text } : {}),
-            answeredAt: new Date().toISOString(),
-            repeated: true,
-          });
-        }
+      const replay = prior ? replayIds(prior, req.options) : undefined;
+      if (prior && replay && (replay.ids === undefined || replay.ids.length === 1)) {
+        const selected = replay.ids?.[0];
+        return Promise.resolve({
+          questionId: req.questionId,
+          ...(selected !== undefined ? { selectedOptionId: selected } : {}),
+          ...(prior.text !== undefined ? { freeText: prior.text } : {}),
+          answeredAt: new Date().toISOString(),
+          repeated: true,
+        });
       }
       if (s.subscribers.size === 0) {
         return Promise.resolve({ questionId: req.questionId, freeText: `[coop] ${UNATTENDED_MESSAGE}`, answeredAt: new Date().toISOString(), unavailable: true });
@@ -1533,6 +1572,7 @@ export class SessionHub {
     s.pendingQuestions.delete(questionId);
     if (s.turn) {
       s.turn.leftOpen = `A question (${questionId}) got no answer within the idle limit and was withdrawn; it is still open.`;
+      s.turn.questionTimedOut = true;
     }
     const response: UserDecisionResponse = {
       questionId,
@@ -1592,6 +1632,7 @@ export class SessionHub {
       const label = entry.req.options.find((o) => o.id === selectedOptionId)?.label;
       remember(s.answeredQuestions, entry.key, {
         ...(label !== undefined ? { labels: [normaliseText(label)] } : {}),
+        details: detailsOf(entry.req.options),
         ...(freeText !== undefined ? { text: freeText } : {}),
         decidedBy: "person",
       });
@@ -1618,22 +1659,20 @@ export class SessionHub {
       if (s.turn?.aborted) {
         return Promise.resolve({ withdrawn: true, reason: "aborted", message: withdrawnQuestionMessage("aborted", this.idleLimitMs) });
       }
+      if (s.turn?.questionTimedOut) return Promise.resolve({ withdrawn: true, reason: "timeout", message: TIMED_OUT_TURN_MESSAGE });
       // A question that would show a secret fails the call before anything else (fix round 1).
       const secret = questionSecret(q);
       if (secret) return Promise.reject(secretQuestionError(secret));
       const key = questionKey(q);
       const prior = s.answeredQuestions.get(key);
-      if (prior) {
-        const byLabel = new Map(q.options.map((o) => [normaliseText(o.label), o.id]));
-        const optionIds = prior.labels?.map((l) => byLabel.get(l)).filter((id): id is string => id !== undefined);
-        if (prior.labels === undefined || optionIds?.length === prior.labels.length) {
-          return Promise.resolve({
-            ...(optionIds ? { optionIds } : {}),
-            ...(prior.text !== undefined ? { text: prior.text } : {}),
-            decidedBy: prior.decidedBy,
-            repeated: true,
-          });
-        }
+      const replay = prior ? replayIds(prior, q.options) : undefined;
+      if (prior && replay) {
+        return Promise.resolve({
+          ...(replay.ids ? { optionIds: replay.ids } : {}),
+          ...(prior.text !== undefined ? { text: prior.text } : {}),
+          decidedBy: prior.decidedBy,
+          repeated: true,
+        });
       }
       if (s.subscribers.size === 0) return Promise.resolve({ unavailable: true, message: UNATTENDED_MESSAGE });
       if (s.openQuestion || s.pendingQuestions.size > 0) return Promise.reject(new Error(QUESTION_OPEN_MESSAGE));
@@ -1683,6 +1722,7 @@ export class SessionHub {
     this.closeQuestion(s, "withdrawn");
     if (reason === "timeout" && s.turn) {
       s.turn.leftOpen = `A question (${open.question.questionId}) got no answer within the idle limit and was withdrawn; it is still open.`;
+      s.turn.questionTimedOut = true;
     }
     this.emitDelta(s, { kind: "question_withdrawn", questionId: open.question.questionId, reason, message });
     open.resolve({ withdrawn: true, reason, message });
@@ -1734,6 +1774,7 @@ export class SessionHub {
     const labelOf = new Map(q.options.map((o) => [o.id, normaliseText(o.label)]));
     remember(s.answeredQuestions, open.key, {
       ...(answer.optionIds ? { labels: answer.optionIds.map((id) => labelOf.get(id)!) } : {}),
+      details: detailsOf(q.options),
       ...(answer.text !== undefined ? { text: answer.text } : {}),
       decidedBy: answer.decidedBy,
     });

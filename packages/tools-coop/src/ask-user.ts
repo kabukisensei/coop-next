@@ -63,6 +63,19 @@ const OPTION_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const HIDDEN =
   /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}   -   　͏ᅟᅠㅤﾠ⠀︀-️\u{E0100}-\u{E01EF}]/u;
 
+/**
+ * Text as questions are compared (fix round 1: one normaliser for label uniqueness and the daemon's
+ * anti-nag key): NFKC, lower case, every run of punctuation or space one space. Two labels the same
+ * here are one option to the anti-nag store, so they are refused as repeats ("+1 day" and "-1 day").
+ */
+export function normaliseAskText(t: string): string {
+  return t
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
 /** Model-facing description of `ask_user`: the charter's ask rules, in short. */
 export const ASK_USER_DESCRIPTION = [
   "Ask the person one question, only for: kind 'conflict' (two instructions, standards or sources disagree),",
@@ -135,8 +148,8 @@ export function validateLegacyAskUserArgs(args: AskUserArgs, questionId: string)
     if (ids.has(opt.id)) throw new AskUserValidationError(`ask_user: option id "${opt.id}" is used twice.`);
     ids.add(opt.id);
     const label = visibleText(opt.label, `options[${i}].label`, ASK_LIMITS.label, false);
-    const key = label.toLowerCase().replace(/\s+/g, " ");
-    if (labels.has(key)) throw new AskUserValidationError(`ask_user: options[${i}].label repeats another option's label.`);
+    const key = normaliseAskText(label);
+    if (labels.has(key)) throw new AskUserValidationError(`ask_user: options[${i}].label repeats another option's label (case, spacing and punctuation are ignored).`);
     labels.add(key);
     const tradeoff = opt.tradeoff === undefined ? undefined : visibleText(opt.tradeoff, `options[${i}].tradeoff`, ASK_LIMITS.detail, true);
     return { id: opt.id, label, ...(tradeoff !== undefined ? { tradeoff } : {}) };
@@ -197,8 +210,8 @@ export function validateAskUserCharterArgs(raw: unknown): AskQuestion {
     if (ids.has(opt.id)) throw new AskUserValidationError(`ask_user: option id "${opt.id}" is used twice.`);
     ids.add(opt.id);
     const label = visibleText(opt.label, `options[${i}].label`, ASK_LIMITS.label, false);
-    const key = label.toLowerCase().replace(/\s+/g, " ");
-    if (labels.has(key)) throw new AskUserValidationError(`ask_user: options[${i}].label repeats another option's label.`);
+    const key = normaliseAskText(label);
+    if (labels.has(key)) throw new AskUserValidationError(`ask_user: options[${i}].label repeats another option's label (case, spacing and punctuation are ignored).`);
     labels.add(key);
     if (opt.recommended !== undefined && typeof opt.recommended !== "boolean") {
       throw new AskUserValidationError(`ask_user: options[${i}].recommended must be true or false.`);
