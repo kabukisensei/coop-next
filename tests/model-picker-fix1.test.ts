@@ -14,7 +14,7 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 
 import type { ModelChangeResponse, SessionModelsInfo, SessionSnapshot, StreamFrame } from "../packages/daemon/src/index.ts";
 import { displayText as daemonDisplayText } from "../packages/daemon/src/index.ts";
-import { loadUserConfig, ProjectConfigError, saveUserModelChoice, validateProjectConfig } from "../packages/config/src/index.ts";
+import { loadUserConfig, ProjectConfigError, saveUserModelChoice, UserConfigError, validateProjectConfig } from "../packages/config/src/index.ts";
 import { accountCatalog, fitReasoning, lastKnownCatalog, offeredModels, resolveModelSettings, sessionStartChoice, SIGN_IN_MESSAGE, type CatalogModel } from "../packages/runtime/src/index.ts";
 import { formatModelsInfo, runModelCommand, type TuiDaemon } from "../apps/tui/src/index.ts";
 import { mount, type DocLike, type VNode } from "../apps/desktop/src/renderer/dom.ts";
@@ -563,5 +563,83 @@ test("fix1 minor 6: a case or spelling variant of the top-level models: key is r
   assert.deepEqual(pack({ models: limits }).models, limits);
   for (const key of ["mcp", "notes", "modes", "mode", "motels", "modal", "labels", "metadata", "x_models_note", "model_router_hint"]) {
     assert.doesNotThrow(() => pack({ [key]: { anything: true } }), key);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Minor 7: user-config.json is read with a bound, checked after open; Windows rename is retried
+// ---------------------------------------------------------------------------------------------
+
+/** Runs `body` with fs.lstat swapping `file` for `swap()` right after it was checked (the race the open must catch). */
+async function withSwapAfterCheck(file: string, swap: () => Promise<void>, body: () => Promise<void>): Promise<void> {
+  const real = fs.lstat;
+  (fs as { lstat: typeof fs.lstat }).lstat = (async (p: Parameters<typeof fs.lstat>[0], ...rest: unknown[]) => {
+    const stat = await (real as (...a: unknown[]) => Promise<unknown>)(p, ...rest);
+    if (String(p) === file) await swap();
+    return stat;
+  }) as typeof fs.lstat;
+  try {
+    await body();
+  } finally {
+    (fs as { lstat: typeof fs.lstat }).lstat = real;
+  }
+}
+
+test("fix1 minor 7: user-config.json swapped after its check is read with the same bound and regular-file rule as the pack", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "coop-fix1-userread-"));
+  const file = path.join(dir, "user-config.json");
+  try {
+    // Grown past the byte limit (in characters it is under it: 40,000 three-byte characters).
+    await fs.writeFile(file, JSON.stringify({ models: { default: "gpt-6.1-sol" } }));
+    await withSwapAfterCheck(
+      file,
+      () => fs.writeFile(file, JSON.stringify({ models: { default: "\u20ac".repeat(40_000) } })),
+      () => assert.rejects(loadUserConfig(dir), (e: unknown) => e instanceof UserConfigError && /larger than 65536 bytes/.test(e.message)),
+    );
+    // Replaced by a directory: refused as not a regular file once opened.
+    await fs.writeFile(file, JSON.stringify({ models: { default: "gpt-6.1-sol" } }));
+    await withSwapAfterCheck(
+      file,
+      async () => {
+        await fs.rm(file);
+        await fs.mkdir(file);
+      },
+      () => assert.rejects(loadUserConfig(dir), (e: unknown) => e instanceof UserConfigError && /not a regular file/.test(e.message)),
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("fix1 minor 7: on Windows a rename the file system briefly refuses (EPERM, EBUSY, EACCES) is retried, so the pick is remembered", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "coop-fix1-rename-"));
+  const file = path.join(dir, "user-config.json");
+  const busy = (code: string) => Object.assign(new Error(`${code}: held by another process`), { code });
+  try {
+    const calls: string[] = [];
+    let left = 2;
+    const flaky = async (from: string, to: string) => {
+      calls.push(path.basename(to));
+      if (left-- > 0) throw busy(left === 1 ? "EPERM" : "EBUSY");
+      await fs.rename(from, to);
+    };
+    await saveUserModelChoice(dir, { modelId: "gpt-6.1-sol", reasoning: "low" }, { platform: "win32", rename: flaky, wait: async () => undefined });
+    assert.equal(calls.length, 3);
+    assert.deepEqual((await loadUserConfig(dir)).models, { default: "gpt-6.1-sol", reasoning_default: "low" });
+    // Elsewhere, or for another error, there is no retry: the first refusal is the answer, and no temporary file is left.
+    let tries = 0;
+    const refuse = async () => {
+      tries++;
+      throw busy("EPERM");
+    };
+    await assert.rejects(saveUserModelChoice(dir, { modelId: "gpt-6-luna", reasoning: "off" }, { platform: "linux", rename: refuse, wait: async () => undefined }), /EPERM/);
+    assert.equal(tries, 1);
+    tries = 0;
+    await assert.rejects(saveUserModelChoice(dir, { modelId: "gpt-6-luna", reasoning: "off" }, { platform: "win32", rename: refuse, wait: async () => undefined }), /EPERM/);
+    assert.ok(tries > 1 && tries <= 10, `bounded: ${tries} tries`);
+    assert.deepEqual(await fs.readdir(dir), ["user-config.json"]);
+    assert.deepEqual((await loadUserConfig(dir)).models, { default: "gpt-6.1-sol", reasoning_default: "low" }, "a failed save leaves the file as it was");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
   }
 });

@@ -161,17 +161,33 @@ export function validateUserConfig(raw: unknown): UserConfig {
   return raw.models === undefined ? {} : { models: validateModelsSection(raw.models, "models", userInvalid) };
 }
 
-/** Reads `<clientDir>/user-config.json`: absent is empty; anything unreadable or invalid throws `UserConfigError`. */
+/**
+ * Reads `<clientDir>/user-config.json`: absent is empty; anything unreadable or invalid throws
+ * `UserConfigError`. Read as the pack is (`readPackFile`): only a regular file (a link, FIFO or device is
+ * refused before it is opened, and checked again on the open handle, so a swap in between is caught),
+ * and never more than `MAX_USER_CONFIG_BYTES` bytes, however the file changed since it was checked.
+ */
 export async function loadUserConfig(clientDir: string): Promise<UserConfig> {
   const file = path.join(clientDir, USER_CONFIG_FILE);
+  const tooLarge = () => userInvalid(`it is larger than ${MAX_USER_CONFIG_BYTES} bytes`);
   let text: string;
   try {
     const stat = await fs.lstat(file);
     if (!stat.isFile()) throw userInvalid("it is not a regular file");
-    if (stat.size > MAX_USER_CONFIG_BYTES) throw userInvalid(`it is larger than ${MAX_USER_CONFIG_BYTES} bytes`);
-    const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+    if (stat.size > MAX_USER_CONFIG_BYTES) throw tooLarge();
+    // O_NONBLOCK: a FIFO swapped in does not wait for a writer. O_NOFOLLOW (POSIX): nor is a link followed.
+    const handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
     try {
-      text = (await handle.readFile({ encoding: "utf8" })).slice(0, MAX_USER_CONFIG_BYTES + 1);
+      if (!(await handle.stat()).isFile()) throw userInvalid("it is not a regular file");
+      const buf = Buffer.alloc(MAX_USER_CONFIG_BYTES + 1);
+      let total = 0;
+      for (;;) {
+        const { bytesRead } = await handle.read(buf, total, buf.length - total, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > MAX_USER_CONFIG_BYTES) throw tooLarge();
+      }
+      text = buf.subarray(0, total).toString("utf8");
     } finally {
       await handle.close();
     }
@@ -179,9 +195,9 @@ export async function loadUserConfig(clientDir: string): Promise<UserConfig> {
     if (error instanceof UserConfigError) throw error;
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return {};
+    if (code === "ELOOP") throw userInvalid("it is not a regular file");
     throw new UserConfigError(`Cannot read ${USER_CONFIG_FILE} in this client's folder (${code ?? "unreadable"}).`);
   }
-  if (text.length > MAX_USER_CONFIG_BYTES) throw userInvalid(`it is larger than ${MAX_USER_CONFIG_BYTES} bytes`);
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -199,7 +215,11 @@ export async function loadUserConfig(clientDir: string): Promise<UserConfig> {
  * pack. The file is read and validated first (an invalid file is left alone and the save fails), then
  * replaced whole (write, then rename).
  */
-export async function saveUserModelChoice(clientDir: string, choice: { modelId: string; reasoning: ReasoningLevelName }): Promise<void> {
+export async function saveUserModelChoice(
+  clientDir: string,
+  choice: { modelId: string; reasoning: ReasoningLevelName },
+  io: ReplaceFileIo = {},
+): Promise<void> {
   const current = await loadUserConfig(clientDir);
   const models: ModelsSettings = { ...(current.models ?? {}), default: choice.modelId, reasoning_default: choice.reasoning };
   const main = models.roles?.main;
@@ -217,9 +237,41 @@ export async function saveUserModelChoice(clientDir: string, choice: { modelId: 
   const tmp = `${file}.${crypto.randomUUID().slice(0, 8)}.tmp`;
   try {
     await fs.writeFile(tmp, `${JSON.stringify({ ...current, models }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    await fs.rename(tmp, file);
+    await replaceFile(tmp, file, io);
   } catch (error) {
     await fs.rm(tmp, { force: true }).catch(() => undefined);
     throw error;
+  }
+}
+
+/** How `replaceFile` renames, on which platform, and how it waits between tries (tests replace them). */
+export interface ReplaceFileIo {
+  rename?: (from: string, to: string) => Promise<void>;
+  platform?: NodeJS.Platform;
+  wait?: (ms: number) => Promise<void>;
+}
+
+/** Waits between tries on Windows, in milliseconds: about a third of a second in all. */
+const REPLACE_RETRY_MS = [10, 20, 40, 80, 160];
+
+/**
+ * Renames `from` over `to`. On Windows a rename over a file another process holds for a moment (a virus
+ * scanner, an indexer, a concurrent read) fails with EPERM, EBUSY or EACCES; it is tried again a few
+ * times before the error is the answer. Elsewhere, and for any other error, the first answer stands.
+ */
+export async function replaceFile(from: string, to: string, io: ReplaceFileIo = {}): Promise<void> {
+  const rename = io.rename ?? ((a: string, b: string) => fs.rename(a, b));
+  const platform = io.platform ?? process.platform;
+  const wait = io.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await rename(from, to);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const transient = platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
+      const delay = REPLACE_RETRY_MS[attempt];
+      if (!transient || delay === undefined) throw error;
+      await wait(delay);
+    }
   }
 }
