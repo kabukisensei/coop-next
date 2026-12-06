@@ -63,8 +63,10 @@ Anything else, such as `--inspect`,
 `--user-data-dir`, ends the launcher with exit code 2 and one line, and Electron is not started. A
 value may not start with `-`. Electron starts without any `NODE_*` or `ELECTRON_*` environment
 variable (`NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `ELECTRON_RUN_AS_NODE`, `ELECTRON_NO_ASAR`,
-`ELECTRON_ENABLE_LOGGING`, ...). The development binary has no fuses set (see Roadmap), so these two
-rules are what keep such switches out of the process that holds the daemon's token. The launcher
+`ELECTRON_ENABLE_LOGGING`, ...). The development binary in `node_modules` has no fuses set, so in a
+development run these two rules are what keep such switches out of the process that holds the
+daemon's token. The packaged build is started without the launcher; there its fuses do this (see
+[Fuses](#fuses-packaged-build)). The launcher
 only lets `--fake-auth` through; the app itself still refuses it without `--fake-model` (`flags.ts`).
 
 **macOS**: as above. The development binary is unsigned (see Packaging).
@@ -388,7 +390,7 @@ brings the first window to the front. The second launch's command line and folde
 from the process's own argv. Nothing the window can call takes a flag. No pack field reads them. The
 app registers no URL protocol. A second launch's argv is ignored. `--fake-auth` alone is refused. A
 packaged build refuses all three unless `COOP_APP_ALLOW_FAKES=1` is set in its environment, which the
-CI smoke of the unpacked archive does.
+CI smoke of the unpacked archive does. ("Packaged" is Electron's judgement, by the executable's name: see Known limits.)
 
 ## First run (A2)
 
@@ -405,7 +407,8 @@ folder picker). Below it are the folders opened before, newest first, as buttons
 
 ## Portable build (A2)
 
-No installer and no code signing.
+No installer and no code signing (on macOS only the ad-hoc re-sign the fuse flip needs; see
+[Fuses](#fuses-packaged-build)).
 
 ```sh
 pnpm build
@@ -452,13 +455,74 @@ pnpm --filter @coop/desktop smoke-package apps/desktop/out/<archive>   # Linux: 
 Next to that folder it writes `coop-next-desktop-<version>-win-x64.zip` (Windows), `…-linux-x64.tar.gz`
 (Linux) or `…-mac-arm64.zip` (macOS, `ditto`), and a `.sha256` file for it.
 
-**Size** (Linux x64, measured here): 138.7 MB archive, 364.6 MB unpacked. The app is 90.3 MB of that;
+**Size** (Linux x64, measured here): 138.7 MB archive, 364.7 MB unpacked. The app is 90.4 MB of that;
 the rest is Electron. The Windows and macOS sizes are reported by the CI job's log.
 
 `smoke-package` unpacks the archive into a new temp directory outside the checkout and runs from
 there. It first checks that the build refuses `--smoke` without `COOP_APP_ALLOW_FAKES=1` (exit 2), then
-runs the full self-test with it. The CI job `package-desktop` does this on all three OSes and keeps the
+runs the full self-test with it. It also reads the fuses back and runs the fuse probes (next section).
+The CI job `package-desktop` does this on all three OSes and keeps the
 archive and its checksum as a workflow artifact for 14 days. No release or tag is created.
+
+### Fuses (packaged build)
+
+A packaged build is started directly (double-click, or from a shell that may have `NODE_OPTIONS`
+set), so the launcher's environment scrubbing and flag allowlist do not apply to it. Its Electron
+fuses close those doors instead. Fuses are bytes in the Electron binary itself (on macOS in
+`Electron Framework` inside the bundle), so they hold however the executable is started.
+`scripts/package.ts` flips them in the **staged copy only**, with `@electron/fuses` (`scripts/fuses.ts`).
+The development binary in `node_modules` is never touched.
+
+| Fuse | Packaged build | Why |
+| :--- | :--- | :--- |
+| `RunAsNode` | **off** | `ELECTRON_RUN_AS_NODE=1` would turn the app into a plain Node that runs any script |
+| `EnableNodeOptionsEnvironmentVariable` | **off** | `NODE_OPTIONS` (`--require`, `--inspect`, ...) from the caller's environment is ignored |
+| `EnableNodeCliInspectArguments` | **off** | `--inspect`, `--inspect-brk` on the command line are ignored |
+| `EnableCookieEncryption` | **on** | cookies on disk are encrypted with the OS key store |
+| `GrantFileProtocolExtraPrivileges` | on (as shipped) | **Needed.** The window loads `static/index.html` from `file://`, and that page loads its renderer with `<script type="module" src="../dist/renderer/app.js">`. Module scripts are fetched in CORS mode; without this privilege the page's origin is `null` and Chromium blocks the script ("Access to script at 'file:///…/app.js' from origin 'null' has been blocked by CORS policy"). The window stays blank and the smoke fails at the first-run card (tried on Linux). Turning it off needs the page served another way (a privileged custom scheme, or a classic script) |
+| `OnlyLoadAppFromAsar` | off (as shipped) | Required on only for a package with an ASAR. This one has none: the app is the directory `resources/app` |
+| `EnableEmbeddedAsarIntegrityValidation`, `LoadBrowserProcessSpecificV8Snapshot`, `WasmTrapHandlers` | as shipped (off, off, on) | not changed |
+
+**The order in `package.ts`** (nothing after step 2 writes into the staged app):
+
+1. Stage everything: Electron, `resources/app`, `README.txt`, `PACKAGE.json`.
+2. Flip the fuses in the staged executable (`coop-next.exe`, `coop-next`; on macOS
+   `coop-next.app/Contents/Frameworks/Electron Framework.framework/Electron Framework`).
+3. **macOS only:** re-sign. The flip changed bytes in a signed Mach-O, which voids its signature, and
+   Apple Silicon (arm64) will not run code whose signature is invalid. Electron's fuse documentation
+   calls for resetting the ad-hoc signature after flipping. So:
+   `codesign --sign - --force --preserve-metadata=entitlements,requirements,flags,runtime --deep coop-next.app`
+   (what `@electron/fuses`' own `resetAdHocDarwinSignature` runs), then
+   `codesign --verify --deep --verbose=1 coop-next.app`. The signature seals the bundle's resources,
+   which is why it comes after every write into the bundle. This is ad hoc, not a Developer ID
+   signature: Gatekeeper still treats the app as unsigned.
+4. Read the fuses back from the staged executable. Any fuse not as required stops the script.
+5. Make the archive and its SHA-256.
+
+**What is checked, and where:**
+
+- `tests/desktop-fuses.test.ts` (unit, any OS): the table; a fixture wire as Electron 45 ships it fails,
+  naming each fuse; one wrong, removed or missing fuse fails; a flip in place changes exactly the
+  required bytes; a macOS bundle is read through its framework; the probe helpers.
+- `tests/desktop-package.test.ts`: the package script on a stand-in Electron that carries a fixture
+  wire; the result reads back right (`check-fuses.ts`). The stand-in only skips the macOS signing.
+- CI `package-desktop`, step **Read back the packaged executable's fuses**: `scripts/check-fuses.ts`
+  on the staged folder; exit 1 names each wrong fuse.
+- CI `package-desktop`, step **Self-test the unpacked archive, outside the checkout**
+  (`smoke-package.ts`), on the extracted archive:
+  - reads the fuses back;
+  - starts the packaged executable directly with `NODE_OPTIONS=--require=<probe>`. The probe writes a
+    marker file; the marker must not appear and the app must run as itself;
+  - the same on a copy named `electron` (`electron.exe`), on Windows and Linux. Electron already drops
+    `--require` from `NODE_OPTIONS` in a packaged app, and decides "packaged" by the executable's
+    name (anything but `electron`). So only this copy shows the fuse at work: with the fuse on, its
+    marker is written (tried). The macOS bundle's executable is named `Electron`, so there the run
+    as shipped is already that case;
+  - starts it with `ELECTRON_RUN_AS_NODE=1 <probe script>`. The script must not run and the app must
+    run as itself.
+
+  Each probe first runs under plain Node, where it must write its marker, so a broken probe fails
+  instead of passing.
 
 ## Trying it on the Windows VM
 
@@ -494,6 +558,24 @@ environment and no `tier: production` one.
    - Starting it a second time while it runs only brings the window to the front.
 9. **Sign out.** Press **Sign out**. `%APPDATA%\coop-next\sign-in.bin` is gone. *Screenshot the
    signed-out top bar.*
+10. **Fuses.** Close the app. In PowerShell, in the unzipped folder (here `C:\Tools\coop-next`):
+
+    ```powershell
+    Set-Content probe.cjs "require('fs').writeFileSync('C:/Tools/coop-next/probe-ran.txt', 'ran')"
+    $env:ELECTRON_RUN_AS_NODE = "1"; .\coop-next.exe .\probe.cjs
+    ```
+
+    - Expect: the normal window opens. Close it. `Test-Path probe-ran.txt` prints **False**.
+
+    ```powershell
+    Remove-Item Env:ELECTRON_RUN_AS_NODE
+    Copy-Item coop-next.exe electron.exe
+    $env:NODE_OPTIONS = "--require=C:/Tools/coop-next/probe.cjs"; .\electron.exe
+    ```
+
+    - Expect: the normal window opens. Close it. `Test-Path probe-ran.txt` prints **False**.
+    - Clean up: `Remove-Item Env:NODE_OPTIONS; Remove-Item electron.exe, probe.cjs`.
+    - If either prints **True**, the fuses are not set: stop using the build and report it.
 
 Report anything else: the step, what you saw, and the screenshot.
 
@@ -514,8 +596,15 @@ Report anything else: the step, what you saw, and the screenshot.
     servers (OpenAI then answers 404, and the window says sign-in did not complete).
 - One sign-in per Windows account and machine. A credential is tied to DPAPI/Keychain, so copying
   `sign-in.bin` to another machine gives "cannot be read" there.
-- The packaged build has no Electron fuses flipped and no ASAR (see Roadmap). `NODE_OPTIONS` in the
-  environment still reaches it, as in development.
+- The packaged build's fuses are set (see [Fuses](#fuses-packaged-build)). It still has no ASAR, so
+  `OnlyLoadAppFromAsar` and ASAR integrity are not set, and `GrantFileProtocolExtraPrivileges` stays
+  on (the `file://` page needs it).
+- Electron calls the app "packaged" by the executable's name. A copy renamed to `electron.exe`
+  (`electron` on Linux) is not packaged: it runs `--fake-model`/`--smoke` without
+  `COOP_APP_ALLOW_FAKES=1` and enables DevTools (seen on Linux). The fuses still hold in that copy.
+  The macOS bundle's executable is named `Electron`, so the macOS build is probably treated as not
+  packaged as shipped (not verified: no Mac here). The CI step **Self-test the unpacked archive** on
+  macOS will show it: its first check expects the packaged build to refuse `--smoke`.
 - **Linux:** the archive's `chrome-sandbox` is not setuid. Chromium needs unprivileged user
   namespaces. Without a keyring (GNOME Keyring or KWallet), sign-in is off.
 - **macOS:** the zip is unsigned and not notarised. Gatekeeper needs right-click, Open (or removing
@@ -540,18 +629,14 @@ Report anything else: the step, what you saw, and the screenshot.
   - an attachment input on turns;
   - a steer endpoint that adds input to a running turn at a safe point.
 - **Installers and signing.** Installers per OS (Windows first), with code signing (Authenticode;
-  Apple Developer ID and notarisation) and a decided update channel. Electron fuses set for production:
-  `RunAsNode` off, `EnableNodeOptionsEnvironmentVariable` off, `EnableNodeCliInspectArguments` off,
-  `GrantFileProtocolExtraPrivileges` off, `EnableCookieEncryption` on, and with an ASAR,
-  `OnlyLoadAppFromAsar` on and ASAR integrity on. Fuses are bits in the Electron binary itself. None
-  are set yet. The development run uses the shared binary in `node_modules`, and flipping fuses there
-  would rewrite the downloaded binary in place (on Apple Silicon that also voids its ad-hoc signature,
-  so it would not start until re-signed). Flipping them also needs `@electron/fuses`, a dependency
-  this repo does not take yet. Until then, in a development run the launcher's flag allowlist and
-  environment scrubbing are the enforcement. The portable build (A2) starts its renamed binary
-  directly, without the launcher, so neither applies there: an unfused packaged build still honours
-  `NODE_OPTIONS` and `ELECTRON_RUN_AS_NODE` from the environment it is started in. Setting fuses in
-  `scripts/package.ts` is part of this item.
+  Apple Developer ID and notarisation) and a decided update channel. The portable build's fuses are
+  set and checked (see [Fuses](#fuses-packaged-build)). Still to do here: an ASAR, with
+  `OnlyLoadAppFromAsar` on and ASAR integrity on; `GrantFileProtocolExtraPrivileges` off, once the
+  window's page no longer loads from `file://` (a privileged custom scheme); a macOS executable named
+  after the app, so the build counts as packaged. The development run keeps the unfused shared binary
+  in `node_modules`: flipping fuses there would rewrite the downloaded binary in place (and on Apple
+  Silicon void its signature). There the launcher's flag allowlist and environment scrubbing are the
+  enforcement.
 
 ## Electron version
 
