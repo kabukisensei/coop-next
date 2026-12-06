@@ -502,6 +502,12 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     `the window does not show the cancelled sign-in: ${await windowAuth()}`,
   );
 
+  step("a file attached and not sent stays held until the app shuts down (main checks it is forgotten then)");
+  opts.attach.pickNext([opts.attach.files.document]);
+  await click("#attach");
+  await until("the unsent chip", `[...document.querySelectorAll("#chips [data-chip]")].filter((c) => !c.dataset.refused).length === 1`);
+  check(opts.attach.held() === 1, `the host holds ${opts.attach.held()} attachments before shutdown, not 1`);
+
   step(await checkDevTools(wc, opts.packaged));
 
   if (rendererErrors.length > 0) throw new Error(`renderer errors: ${rendererErrors.join("; ")}`);

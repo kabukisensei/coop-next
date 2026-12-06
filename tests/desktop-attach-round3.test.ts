@@ -348,22 +348,25 @@ function stallingFs(stall: "lstat" | "realpath-file" | "realpath-parent" | "real
   let release: () => void = () => undefined;
   const never = new Promise<void>((r) => (release = r));
   let calls = 0;
-  const hold = async <T>(stalls: boolean, answer: () => Promise<T>): Promise<T> => {
+  let slowCalls = 0;
+  const hold = async <T>(stalls: boolean, answer: () => Promise<T>, p = ""): Promise<T> => {
     calls++;
+    if (p.includes("slow")) slowCalls++;
     if (stalls) await never;
     return answer();
   };
   const fs: IntakeFs = {
-    lstat: ((p: string) => hold(stall === "lstat" && p.includes("slow"), () => (base.lstat as (p: string) => Promise<unknown>)(p))) as never,
+    lstat: ((p: string) => hold(stall === "lstat" && p.includes("slow"), () => (base.lstat as (p: string) => Promise<unknown>)(p), p)) as never,
     realpath: ((p: string) =>
       hold(
         (stall === "realpath-file" && p.endsWith("slow.md")) || (stall === "realpath-parent" && p === "/home/p/slow") || (stall === "realpath-denied" && p === "/home/p/.config/coop"),
         () => (base.realpath as (p: string) => Promise<string>)(p),
+        p,
       )) as never,
-    stat: ((p: string, o?: { bigint?: boolean }) => hold(stall === "stat" && p.includes("slow"), () => (base.stat as (p: string, o?: unknown) => Promise<unknown>)(p, o))) as never,
-    open: ((p: string, f?: number) => hold(stall === "open" && p.includes("slow"), () => (base.open as (p: string, f?: number) => Promise<unknown>)(p, f))) as never,
+    stat: ((p: string, o?: { bigint?: boolean }) => hold(stall === "stat" && p.includes("slow"), () => (base.stat as (p: string, o?: unknown) => Promise<unknown>)(p, o), p)) as never,
+    open: ((p: string, f?: number) => hold(stall === "open" && p.includes("slow"), () => (base.open as (p: string, f?: number) => Promise<unknown>)(p, f), p)) as never,
   };
-  return { fs, release: () => release(), calls: () => calls };
+  return { fs, release: () => release(), calls: () => calls, slowCalls: () => slowCalls };
 }
 
 test("desktop attach: a filesystem call that never answers (lstat, realpath, a kept place's realpath, stat, open) is given up at the deadline; then no path is taken until it ends, while drops and pastes go on", { timeout: 20_000 }, async () => {
@@ -387,7 +390,9 @@ test("desktop attach: a filesystem call that never answers (lstat, realpath, a k
     assert.deepEqual(codes(await store.addDropped([{ name: "dropped.md", bytes: new Uint8Array(Buffer.from("# dropped\n")) }], [])), ["ok"], stall);
     assert.deepEqual(codes(await store.addImage({ name: "shot.png", size: png.length, bytes: png }, [])), ["ok"], stall);
 
-    // Once the call ends, paths are taken again; the late answer holds nothing.
+    // Once the call ends, paths are taken again; the late answer holds nothing, and the operation
+    // given up on makes no further call for its file.
+    const slowBefore = slow.slowCalls();
     slow.release();
     let again: AttachmentView | undefined;
     for (let i = 0; i < 200 && (again === undefined || again.refused); i++) {
@@ -396,6 +401,7 @@ test("desktop attach: a filesystem call that never answers (lstat, realpath, a k
     }
     assert.equal(again!.refused, undefined, `${stall}: the intake did not recover`);
     assert.equal(store.count, 3, `${stall}: the stalled file was held when its call ended late`);
+    assert.equal(slow.slowCalls(), slowBefore, `${stall}: the operation given up on went on calling the filesystem`);
   }
 });
 
@@ -606,4 +612,112 @@ test("desktop attach: containment is checked again where the opened file is: a f
   // Nothing moved: read as usual.
   const still = tableFs({ files: { "/home/p/work/notes.md": "# notes\n" }, ino: { "/home/p/work/notes.md": 42, "/home/p/work": 24 } });
   assert.deepEqual(codes(await new AttachmentStore({ platform: "linux", fs: still.fs }).addPaths(["/home/p/work/notes.md"], [])), ["ok"]);
+});
+
+// ---------------------------------------------------------------- Minor 6: the evidence for retained bytes and the wiring
+
+test("desktop attach: what a drop retains is counted whole while it is processed: distinct buffers through the bridge, the item being judged included, until it is held", async () => {
+  const size = 1 * MiB;
+  const atId: number[] = [];
+  const atThumb: number[] = [];
+  const store: AttachmentStore = new AttachmentStore({
+    fs: untouchable,
+    newId: (() => {
+      let n = 0;
+      // Called just before an accepted item is held: it is still the drop's, not yet the store's.
+      return () => (atId.push(store.pendingBytes), `att_${(n++).toString(16).padStart(16, "0")}`);
+    })(),
+    // Called just after it is held.
+    thumbnail: () => (atThumb.push(store.pendingBytes), undefined),
+  });
+  const bridge = loadPreload({
+    "attach:reserve": (count, bytes) => store.reserve(count, bytes),
+    "attach:drop": (ticket, items, draft) => store.addReserved(ticket, items, draft),
+  });
+  const reads: ArrayBuffer[] = [];
+  const files = Array.from({ length: 4 }, (_, i) =>
+    droppedFile(
+      `p${i}.png`,
+      () => {
+        const b = Buffer.alloc(size);
+        pngHeader(8, 8).copy(b);
+        b[100] = i;
+        return b;
+      },
+      () => undefined,
+    ),
+  );
+  for (const f of files) {
+    const slice = f.slice;
+    f.slice = (start?: number, end?: number) => {
+      const s = slice(start, end);
+      return { arrayBuffer: async () => (reads.push(await s.arrayBuffer()), reads[reads.length - 1]!) };
+    };
+  }
+  const chips = await bridge.attachDropped(files, []);
+  assert.deepEqual(codes(chips), ["ok", "ok", "ok", "ok"]);
+  assert.equal(new Set(reads).size, 4, "each file was read into its own buffer");
+  assert.deepEqual(atId, [4 * size, 3 * size, 2 * size, 1 * size], "the item being judged is not counted as retained");
+  assert.deepEqual(atThumb, [3 * size, 2 * size, 1 * size, 0], "an item already held is still counted as the drop's");
+  assert.equal(store.pendingBytes, 0);
+  assert.equal(store.bytes, 4 * size);
+});
+
+test("desktop composer: Send does nothing while no session is open or a dialog is on top: the draft keeps its text and chips", async () => {
+  const { Draft, sendDraft } = await import("../apps/desktop/src/renderer/composer.ts");
+  const submitted: Array<{ text: string; ids: string[] }> = [];
+  let retried = 0;
+  const outbox = { submit: (text: string, attachments: AttachmentView[]) => submitted.push({ text, ids: attachments.map((a) => a.id) }), retry: () => retried++ };
+  const chip = { id: "att_0000000000000001", name: "notes.md", kind: "text" as const, size: 8 };
+  const free = { open: true, ready: true, busy: false, queueing: false, dialog: false };
+  for (const blocked of [{ ...free, dialog: true }, { ...free, open: false }]) {
+    const draft = new Draft();
+    draft.add([chip]);
+    assert.equal(sendDraft(blocked, "hello", draft, outbox), "none", JSON.stringify(blocked));
+    assert.deepEqual(draft.ids(), [chip.id], "the draft lost its chip");
+    assert.equal(sendDraft(blocked, "", draft, outbox), "none", "a retry went out under a dialog");
+  }
+  assert.deepEqual(submitted, []);
+  assert.equal(retried, 0);
+  const draft = new Draft();
+  draft.add([chip]);
+  assert.equal(sendDraft(free, "hello", draft, outbox), "submitted");
+  assert.deepEqual(submitted, [{ text: "hello", ids: [chip.id] }]);
+  assert.deepEqual(draft.ids(), []);
+  assert.equal(sendDraft(free, "", draft, outbox), "retried");
+  assert.equal(retried, 1);
+});
+
+test("desktop composer: a dialog (the folder picker of Open client) redraws the window when it opens and when it closes", async () => {
+  const { Dialogs } = await import("../apps/desktop/src/renderer/composer.ts");
+  const dialogs = new Dialogs();
+  const seen: boolean[] = [];
+  let close: ((v: string) => void) | undefined;
+  const opened = dialogs.around(() => new Promise<string>((r) => (close = r)), () => seen.push(dialogs.open));
+  assert.deepEqual(seen, [true], "no redraw when the dialog opened: the window does not show it is covered");
+  close!("ok");
+  assert.equal(await opened, "ok");
+  assert.deepEqual(seen, [true, false], "no redraw when the dialog closed");
+  // A dialog that fails still lets the window go.
+  await assert.rejects(dialogs.around(async () => assert.fail("no dialog"), () => seen.push(dialogs.open)));
+  assert.equal(dialogs.open, false);
+});
+
+test("desktop host: shutting the session down forgets every attachment, and one being taken in holds nothing", async () => {
+  const { closeSession } = await import("../apps/desktop/src/main/shutdown.ts");
+  const store = new AttachmentStore({ fs: untouchable });
+  await store.addDropped([{ name: "kept.md", bytes: new Uint8Array(Buffer.from("# kept\n")) }], []);
+  let release: (() => void) | undefined;
+  const slow = new AttachmentStore({ platform: "linux", fs: { ...oneFileFs(), lstat: (async () => (await new Promise<void>((r) => (release = r)), oneFileFs().lstat("/x"))) as never }, readTimeoutMs: 60_000 });
+  const inFlight = slow.addPaths(["/home/p/notes.md"], []);
+  await until("the intake under way", () => release !== undefined);
+  const order: string[] = [];
+  await closeSession({ stopStream: () => order.push("stream"), attachments: store, host: { close: async () => void order.push("host") } });
+  await closeSession({ attachments: slow });
+  release!();
+  assert.equal(store.count, 0, "attachments are still held after shutdown");
+  assert.equal(store.bytes, 0);
+  assert.ok((await inFlight).every((c) => c.refused));
+  assert.equal(slow.count, 0, "an intake under way at shutdown was held");
+  assert.deepEqual(order, ["stream", "host"]);
 });

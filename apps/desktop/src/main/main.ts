@@ -18,6 +18,7 @@ import { oneAtATime } from "./one-at-a-time.ts";
 import { packagedBuild } from "./packaged.ts";
 import { PasteGate } from "./paste-gate.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
+import { closeSession } from "./shutdown.ts";
 import { claimSingleInstance } from "./single-instance.ts";
 import { makeSmokeFixture, runSmoke, smokePng, smokeSecureStorage } from "./smoke.ts";
 import { appMenuTemplate, createMainWindow, fromOurPage, hardenEveryWebContents } from "./window.ts";
@@ -315,7 +316,11 @@ function start(): void {
       console.error(`smoke: FAILED: ${error instanceof Error ? error.message : String(error)}`);
     }
     const closing = host;
+    const heldAtEnd = store.count;
     await shutdown();
+    // What the window had attached and not sent is forgotten at shutdown (the self-test leaves one).
+    if (heldAtEnd === 0) failures.push("the self-test left no attachment for shutdown to forget");
+    if (store.count !== 0) failures.push(`the host still holds ${store.count} attachments after shutdown`);
     // The daemon must be gone: a request to it now fails to connect.
     if (closing && (await closing.request({ method: "GET", path: "/v1/health" }).then(() => true, () => false))) {
       failures.push("the daemon still answers after shutdown");
@@ -336,12 +341,10 @@ function start(): void {
   }
 
   async function shutdown(): Promise<void> {
-    stopStream?.();
+    const parts = { stopStream, attachments, host };
     stopStream = undefined;
-    attachments?.clear();
-    const h = host;
     host = undefined;
-    await h?.close();
+    await closeSession(parts);
   }
 
   // Every web contents, this window's and any later one, gets the same denials from the moment it exists.

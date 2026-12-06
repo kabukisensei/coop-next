@@ -1,6 +1,6 @@
 import type { AttachmentView, AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { connectAuth } from "./auth-sync.ts";
-import { Dialogs, Draft, pastedImageOnly, pickFiles, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
+import { Dialogs, Draft, pastedImageOnly, pickFiles, sendDraft, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
 import { draw } from "./dom.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
@@ -223,16 +223,10 @@ async function run(cmd: Command): Promise<void> {
     case "stop":
       return post(sessionPath("/abort"), {});
     case "send": {
-      if (sendPath("send", pathState()) === "none") return;
-      const text = composer.value.trim();
-      if (text) {
+      // Nothing while no session is open or a picker is on top (composer.ts).
+      if (sendDraft(pathState(), composer.value.trim(), draft, outbox) === "submitted") {
         composer.value = "";
-        // The attachments go with the message, also while it waits in the queue.
-        const attachments = draft.take();
         draftDirty = true;
-        outbox.submit(text, attachments);
-      } else {
-        outbox.retry();
       }
       return;
     }

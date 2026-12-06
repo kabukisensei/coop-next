@@ -446,6 +446,8 @@ export class AttachmentStore {
   private pending = 0;
   /** Dropped-item arrays currently retained by pending or running `addDropped` calls. */
   private readonly pendingBatches = new Set<DroppedItem[]>();
+  /** Per batch, the bytes of the item being judged now: taken out of the batch, not held yet, still retained. */
+  private readonly judging = new Map<DroppedItem[], number>();
   /** Incremented on `clear()` so in-flight or queued intakes from before a reload never insert into `held`. */
   private generation = 0;
   private readonly readTimeoutMs: number;
@@ -496,6 +498,7 @@ export class AttachmentStore {
     for (const batch of this.pendingBatches) {
       for (const item of batch) total += item.bytes?.byteLength ?? 0;
     }
+    for (const bytes of this.judging.values()) total += bytes;
     return total;
   }
   /** Bytes reserved for drops whose bytes have not arrived yet. */
@@ -622,7 +625,13 @@ export class AttachmentStore {
             const item = items[index]!;
             // Drop the batch array's reference to this item's bytes as the loop advances.
             items[index] = { name: item.name };
-            chips.push(await this.addDroppedOne(item, index, draft, gen));
+            // Still retained while it is judged: counted until it is held (then the store counts it) or refused.
+            this.judging.set(items, item.bytes?.byteLength ?? 0);
+            try {
+              chips.push(await this.addDroppedOne(item, index, draft, gen, () => this.judging.delete(items)));
+            } finally {
+              this.judging.delete(items);
+            }
           }
           return chips;
         } finally {
@@ -638,7 +647,7 @@ export class AttachmentStore {
     );
   }
 
-  private async addDroppedOne(item: DroppedItem, index: number, draft: Held[], gen: number): Promise<AttachmentView> {
+  private async addDroppedOne(item: DroppedItem, index: number, draft: Held[], gen: number, onHeld: () => void): Promise<AttachmentView> {
     const { mediaType, kind } = declaredType(item.name);
     try {
       if (gen !== this.generation) throw changed();
@@ -652,7 +661,7 @@ export class AttachmentStore {
       }
       const bytes = Buffer.from(item.bytes.buffer, item.bytes.byteOffset, item.bytes.byteLength);
       this.limits(kind, bytes.length, draft);
-      return await this.accept(item.name, mediaType, kind, bytes, draft, gen);
+      return await this.accept(item.name, mediaType, kind, bytes, draft, gen, onHeld);
     } catch (error) {
       return this.refused(item.name || "dropped item", undefined, fromDaemon(error), kind);
     }
@@ -989,7 +998,15 @@ export class AttachmentStore {
   }
 
   /** The daemon's full check on the bytes (type, UTF-8, secret content), then held under a new id. */
-  private async accept(name: string, mediaType: string, kind: "image" | "text", bytes: Buffer, draft: Held[], gen: number): Promise<AttachmentView> {
+  private async accept(
+    name: string,
+    mediaType: string,
+    kind: "image" | "text",
+    bytes: Buffer,
+    draft: Held[],
+    gen: number,
+    onHeld: () => void = () => undefined,
+  ): Promise<AttachmentView> {
     this.limits(kind, bytes.length, draft);
     const data = bytes.toString("base64");
     await prepareAttachmentsAsync([{ name, mediaType, data }]);
@@ -999,6 +1016,7 @@ export class AttachmentStore {
     const id = this.newId();
     const held: Held = { id, name, mediaType, kind, size: bytes.length, data };
     this.held.set(id, held);
+    onHeld();
     draft.push(held);
     // A preview only from a PNG or JPEG whose header is within the decode caps (never a GIF or WebP).
     const thumbnail = kind === "image" && decodable(bytes) ? checkedThumbnail(this.thumbnail?.(bytes)) : undefined;

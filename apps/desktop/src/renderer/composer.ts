@@ -88,6 +88,27 @@ export function sendPath(action: "send" | "steer", s: { open: boolean; ready: bo
 }
 
 /**
+ * Enter or Send/Queue: the composer's text and the draft's chips as a new message (`outbox.submit`
+ * sends or queues it), or with no text a retry of the queue. Nothing at all while no session is open
+ * or a dialog is on top: the draft keeps its chips. The caller empties the composer on "submitted".
+ */
+export function sendDraft(
+  p: Parameters<typeof sendPath>[1],
+  text: string,
+  draft: Draft,
+  outbox: { submit(text: string, attachments: AttachmentView[]): void; retry(): void },
+): "submitted" | "retried" | "none" {
+  if (sendPath("send", p) === "none") return "none";
+  if (!text) {
+    outbox.retry();
+    return "retried";
+  }
+  // The attachments go with the message, also while it waits in the queue.
+  outbox.submit(text, draft.take());
+  return "submitted";
+}
+
+/**
  * Whether a paste event in the composer asks the host for the clipboard's image: a real paste (not an
  * event the page made, `isTrusted`), of an image, with no text (text stays text). The host checks the
  * paste again for itself (main/paste-gate.ts) before it reads the clipboard.
