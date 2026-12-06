@@ -14,7 +14,7 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 
 import type { ModelChangeResponse, SessionModelsInfo, SessionSnapshot, StreamFrame } from "../packages/daemon/src/index.ts";
 import { displayText as daemonDisplayText } from "../packages/daemon/src/index.ts";
-import { loadUserConfig, saveUserModelChoice } from "../packages/config/src/index.ts";
+import { loadUserConfig, ProjectConfigError, saveUserModelChoice, validateProjectConfig } from "../packages/config/src/index.ts";
 import { accountCatalog, fitReasoning, lastKnownCatalog, offeredModels, resolveModelSettings, sessionStartChoice, SIGN_IN_MESSAGE, type CatalogModel } from "../packages/runtime/src/index.ts";
 import { formatModelsInfo, runModelCommand, type TuiDaemon } from "../apps/tui/src/index.ts";
 import { mount, type DocLike, type VNode } from "../apps/desktop/src/renderer/dom.ts";
@@ -542,5 +542,26 @@ test("fix1 minor 5: a pick saved over a person's roles.main updates it too, so t
     assert.deepEqual((await loadUserConfig(dir)).models, { roles: { main: { model: "gpt-6-luna" } }, default: "gpt-6-luna", reasoning_default: "off" });
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Minor 6: a misspelled top-level models: key fails closed; unrelated keys stay allowed
+// ---------------------------------------------------------------------------------------------
+
+test("fix1 minor 6: a case or spelling variant of the top-level models: key is refused, not silently dropped", () => {
+  const pack = (extra: Record<string, unknown>) => validateProjectConfig({ schema_version: 1, client_id: "acme", repositories: [], ...extra });
+  const limits = { allow: ["gpt-6.1-sol"], reasoning_max: "low" };
+  for (const key of ["Models", "MODELS", "model", "Model", "modles", "modelss", "mdoels", "model_s", "models_", " models", "mod\u200bels", "modeIs"]) {
+    assert.throws(
+      () => pack({ [key]: limits }),
+      (e: unknown) => e instanceof ProjectConfigError && /looks like a misspelling of models/.test(e.message) && !e.message.includes("\u200b"),
+      JSON.stringify(key),
+    );
+  }
+  // The exact key still works, and unrelated keys (dropped as before) are still allowed, near words included.
+  assert.deepEqual(pack({ models: limits }).models, limits);
+  for (const key of ["mcp", "notes", "modes", "mode", "motels", "modal", "labels", "metadata", "x_models_note", "model_router_hint"]) {
+    assert.doesNotThrow(() => pack({ [key]: { anything: true } }), key);
   }
 });

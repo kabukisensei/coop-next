@@ -378,7 +378,7 @@ models:
     explorer: { model: gpt-6.1-sol, reasoning: low, enabled: false }
 ```
 
-**Validation fails closed.** An unknown key (in `models:`, in a role, or at the top of `user-config.json`), an unknown role name, a value of the wrong type, a malformed model id, a `default` or role model outside the same file's `allow`, a level above the same file's `reasoning_max`, and `roles.main.enabled: false` are errors. An invalid pack is not opened (as before); an invalid `user-config.json` refuses the session's open and every pick (422 `user_config_invalid`, naming the file and the key), and is never overwritten. A role has exactly `model`, `reasoning` and `enabled`: no key can grant a permission.
+**Validation fails closed.** An unknown key (in `models:`, in a role, or at the top of `user-config.json`), an unknown role name, a value of the wrong type, a malformed model id, a `default` or role model outside the same file's `allow`, a level above the same file's `reasoning_max`, and `roles.main.enabled: false` are errors. An invalid pack is not opened (as before); an invalid `user-config.json` refuses the session's open and every pick (422 `user_config_invalid`, naming the file and the key), and is never overwritten. A role has exactly `model`, `reasoning` and `enabled`: no key can grant a permission. Other unknown top-level keys of `.coop/project.yml` are still dropped, but one that looks like a misspelling of `models` (`Models:`, `model:`, `modles:`, any case, `_`/`-`/digits ignored, one edit away; real words such as `mode` and `modes` excepted) is an error, so a typo never silently lifts the team's limits.
 
 **Packs only restrict; a person only narrows the pack** (`resolveModelSettings` in `packages/runtime/src/model-settings.ts`):
 

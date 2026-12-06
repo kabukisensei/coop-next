@@ -78,6 +78,43 @@ function optionalString(value: unknown, file: string, field: string): string | u
   return value;
 }
 
+/** Real words one edit from `model(s)` that a pack may use for something else: never read as a misspelling. */
+const NOT_A_MODELS_TYPO = new Set(["mode", "modes", "modal", "modals", "motel", "motels", "modem", "modems", "yodel", "yodels"]);
+
+/**
+ * Whether a top-level key other than `models` is a near-miss of it: its letters, lower-cased (case,
+ * `_`, `-`, digits, spaces and invisible characters ignored), are `models` or `model`, or one edit
+ * (a letter added, dropped, changed, or two swapped) from either. An unknown top-level key is dropped,
+ * so `Models:` or `modles:` would silently lift the team's limits; such a key is refused instead.
+ * Unrelated keys, including real words near `models` (`modes`, `motels`, ...), stay allowed.
+ */
+function looksLikeModelsKey(key: string): boolean {
+  if (key === "models") return false;
+  const letters = key.toLowerCase().replace(/[^a-z]/g, "");
+  if (letters === "" || NOT_A_MODELS_TYPO.has(letters)) return false;
+  return withinOneEdit(letters, "models") || withinOneEdit(letters, "model");
+}
+
+/** `a` and `b` are equal, or one insertion, deletion, substitution, or swap of neighbours apart. */
+function withinOneEdit(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  if (a.length === b.length) {
+    const diff: number[] = [];
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff.push(i);
+    if (diff.length === 1) return true;
+    return diff.length === 2 && diff[1] === diff[0]! + 1 && a[diff[0]!] === b[diff[1]!] && a[diff[1]!] === b[diff[0]!];
+  }
+  const [long, short] = a.length > b.length ? [a, b] : [b, a];
+  for (let i = 0; i < long.length; i++) if (long.slice(0, i) + long.slice(i + 1) === short) return true;
+  return false;
+}
+
+/** A key with everything but printable ASCII written out as `<U+XXXX>`, for a message to name it. */
+function writtenOut(key: string): string {
+  return key.slice(0, 64).replace(/[^\x21-\x7e]/gu, (c) => `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`);
+}
+
 /**
  * Checks the fields `resolveScope()` reads and returns a new config holding only those fields:
  * keys it does not read (for example `mcp`) are dropped, never copied. Guardrail monotonicity,
@@ -159,6 +196,11 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
       ...(backup !== undefined ? { require_out_of_repo_backup: backup } : {}),
       ...(block !== undefined ? { block_source_commits: block } : {}),
     };
+  }
+  for (const key of Object.keys(raw)) {
+    if (looksLikeModelsKey(key)) {
+      throw invalid(file, `the top-level key ${shownValue(writtenOut(key))} looks like a misspelling of models; its model limits would be ignored. Spell it models`);
+    }
   }
   if (raw.models !== undefined) {
     // Fails closed: an unknown key or role name is an error, never dropped (unlike unknown top-level keys).
