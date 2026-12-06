@@ -9,6 +9,7 @@ import { Outbox } from "../apps/desktop/src/renderer/queue.ts";
 import { activeCard, answerable, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
 import { renderQueue, renderStream, requestText, shownRequest, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
 import { shownWhole } from "../apps/desktop/src/renderer/state.ts";
+import { PageKeys } from "../apps/desktop/src/renderer/page-keys.ts";
 
 // ---------------------------------------------------------------- helpers
 
@@ -778,4 +779,57 @@ test("desktop approvals: runs of three or more blank lines are marked where they
     assert.deepEqual(parts.markers, runs, JSON.stringify(command));
     assert.equal(textOf(parts.pre), command, `${JSON.stringify(command)}: the text is whole`);
   }
+});
+
+// ---------------------------------------------------------------- fix round 2: finding 5, the page's own key glue (S4b)
+
+test("desktop page keys: a key pressed after the active card was answered, before the next is painted, never reaches the next (S4b)", () => {
+  const keys = new PageKeys();
+  const page = { zone: "page" as const };
+  const a = approval("apr_a", "c1", "require_approval", "node --version");
+  const b = approval("apr_b", "c2", "require_approval", "rm -rf ./build");
+  let live = run([{ kind: "approval_requested", approval: a }, { kind: "approval_requested", approval: b }]);
+
+  const first = keys.drew(live, true);
+  assert.equal(keys.command(key("y"), page, live, false), null, "drawn, not painted");
+  keys.painted(first);
+  assert.equal(keys.keysFor(), "apr_a");
+  const yA = keys.command(key("y"), page, live, false)!;
+  assert.deepEqual(yA, { type: "approve", approvalId: "apr_a" });
+  assert.equal(keys.mayAnswer(yA, live), true);
+
+  // A is answered in the live state; B was drawn behind it (so it is in the drawn state too), but the
+  // window has not drawn B as the active card yet.
+  live = run([{ kind: "approval_resolved", approvalId: "apr_a", approved: true }], live);
+  const early = keys.command(key("y"), page, live, false);
+  assert.notEqual(early && "approvalId" in early ? early.approvalId : undefined, "apr_b", "the key goes to the card painted as active, not the live state's");
+  assert.equal(early === null || !keys.mayAnswer(early, live), true, "and nothing is sent: A is no longer waiting");
+
+  const promoted = keys.drew(live, true);
+  assert.equal(keys.command(key("y"), page, live, false), null, "B drawn as active, not painted yet");
+  keys.painted(promoted);
+  const yB = keys.command(key("y"), page, live, false)!;
+  assert.deepEqual(yB, { type: "approve", approvalId: "apr_b" });
+  assert.equal(keys.mayAnswer(yB, live), true);
+  assert.equal(keys.command(key("y"), { zone: "composer" }, live, false), null, "a y typed in the composer is text");
+});
+
+test("desktop page keys: an approval of a card cut short is never sent, by key or by click; deny always is", () => {
+  const keys = new PageKeys();
+  const long = approval("apr_l", "c1", "require_approval", "echo ok" + "\n".repeat(20) + "rm -rf ./sql");
+  let live = run([{ kind: "approval_requested", approval: long }]);
+  keys.painted(keys.drew(live, true));
+  assert.equal(keys.command(key("y"), { zone: "page" }, live, false), null);
+  const click = { type: "approve", approvalId: "apr_l" } as const; // what a click on Approve would run
+  assert.equal(keys.mayAnswer(click, live), false, "a click is dropped while the card is cut short");
+  assert.equal(keys.mayAnswer({ type: "deny", approvalId: "apr_l" }, live), true);
+  live = reduce(live, { type: "expand", approvalId: "apr_l" });
+  assert.equal(keys.mayAnswer(click, live), false, "shown all in the state, not drawn yet");
+  keys.painted(keys.drew(live, true));
+  assert.equal(keys.mayAnswer(click, live), true);
+  assert.deepEqual(keys.command(key("y"), { zone: "page" }, live, false), click);
+  // Nothing open: the gate is drawn, so no card takes keys.
+  const closed = new PageKeys();
+  closed.painted(closed.drew(live, false));
+  assert.equal(closed.keysFor(), "");
 });

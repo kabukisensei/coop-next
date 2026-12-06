@@ -84,7 +84,7 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
   } catch (error) {
     await close();
     if (error instanceof PackRefusal) {
-      return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: error.message } };
+      return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments: error.environments ?? environments, message: error.message } };
     }
     return { kind: "closed", status: { state: "none", message: packProblem(error) } };
   }

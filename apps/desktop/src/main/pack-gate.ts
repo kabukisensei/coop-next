@@ -33,9 +33,13 @@ export const NO_NONPROD_REFUSAL =
 
 /** A refusal raised while the daemon opens the session (the scope or a repository's pack changed since the host's check). */
 export class PackRefusal extends Error {
-  constructor(message: string) {
+  /** The root pack's environments as read again at the open, when that read is what refused: the pills to show. */
+  readonly environments: EnvironmentLabel[] | undefined;
+
+  constructor(message: string, environments?: EnvironmentLabel[]) {
     super(message);
     this.name = "PackRefusal";
+    this.environments = environments;
   }
 }
 
@@ -257,9 +261,10 @@ export function assertNoProductionScope(scope: ResolvedScope): void {
   if (nonprod.some(namesProduction)) throw new PackRefusal(namedProductionRefusal());
 }
 
+/** Strictly inside `root` (not `root` itself). `..` must be a whole component: a folder named `..sql` is inside. */
 function inside(root: string, p: string): boolean {
   const rel = path.relative(root, p);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 /**
@@ -297,10 +302,20 @@ export async function judgeRepositoryPacks(realRoot: string, repositories: reado
 
 /**
  * Everything the host re-checks on the scope the daemon actually opened (TOCTOU): the scope itself
- * (`assertNoProductionScope`), then the own pack of every repository that scope lists.
+ * (`assertNoProductionScope`), the root pack's raw document read again (keys the daemon's loader
+ * drops, which the scope cannot show), then the own pack of every repository that scope lists.
  */
 export async function assertOpenedScope(realRoot: string, scope: ResolvedScope): Promise<void> {
   assertNoProductionScope(scope);
+  let root: PackVerdict;
+  try {
+    const { config, document } = await loadProjectPack(realRoot);
+    root = judgePackDocument(config, document);
+  } catch (error) {
+    const why = error instanceof ProjectConfigError || error instanceof ConfigSecurityError ? error.message : `${(error as NodeJS.ErrnoException).code ?? "unknown error"}`;
+    throw new PackRefusal(`The pack changed while the session opened, and it cannot be read now: ${why}`);
+  }
+  if (root.refusal !== undefined) throw new PackRefusal(root.refusal, root.environments);
   const nested = await judgeRepositoryPacks(realRoot, scope.repositories);
   if (nested !== undefined) throw new PackRefusal(nested);
 }

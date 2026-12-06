@@ -921,3 +921,46 @@ test("desktop production gate: depth up to the cap passes; one more level is ref
   assert.equal(inspectPackDocument({ ...at(2), fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod" } } } }), undefined);
   assert.match(inspectPackDocument({ fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod", Tier: "production" } } } }) ?? "", /"Tier" \(under fabric\.environments\.dev\)/, "places are still named after the rewrite");
 });
+
+// ---------------------------------------------------------------- fix round 2: finding 5 (edge cases)
+
+test("desktop host: a declared repository in a folder named like ..warehouse is inside the client folder", async () => {
+  for (const [what, lines, expected] of [
+    ["nonprod pack", [...NESTED_HEAD, "fabric:", "  environments:", "    test: { workspace: Acme-Test, tier: nonprod }"], "open"],
+    ["production pack", [...NESTED_HEAD, "fabric:", "  environments:", "    live: { workspace: Acme-Live, tier: production }"], "refused"],
+  ] as const) {
+    const fx = await rawFixture("coop-desk-dotdot-", ROOT_WITH_REPO("./..warehouse"));
+    let host: OpenHost | undefined;
+    try {
+      await nestedPack(path.join(fx.repoRoot, "..warehouse"), [...lines]);
+      const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+      host = result.kind === "open" ? result.host : undefined;
+      if (expected === "open") assert.equal(result.kind, "open", `${what}: ${result.kind === "closed" ? JSON.stringify(result.status) : ""}`);
+      else assert.ok(result.kind === "closed" && /^Repository "warehouse" has its own pack, and it was refused\./.test(result.status.message ?? ""), `${what}: judged as inside, not refused as outside`);
+    } finally {
+      await cleanup(fx, host);
+    }
+  }
+});
+
+test("desktop production gate: the root pack's raw document is read again when the daemon opens the session", async () => {
+  const fx = await rawFixture("coop-desk-root-toctou-", ["schema_version: 1", "client_id: acme", "repositories: []", "fabric:", "  environments:", "    dev: { workspace: Acme-Dev, tier: nonprod }"]);
+  try {
+    const realRoot = await fs.realpath(fx.repoRoot);
+    const scope = resolveScope({ repoRoot: realRoot, project: await loadProjectConfig(realRoot), clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+    await assertOpenedScope(realRoot, scope);
+    const pack = path.join(fx.repoRoot, ".coop", "project.yml");
+    const original = await fs.readFile(pack, "utf8");
+    // A key the daemon's loader drops: the scope it opened looks the same, so only the raw read sees it.
+    await fs.writeFile(pack, `${original}guardrails:\n  Production_Targets: [Acme-Live]\n`, "utf8");
+    assert.deepEqual(resolveScope({ repoRoot: realRoot, project: await loadProjectConfig(realRoot), clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir }).guardrails, scope.guardrails, "the daemon's view is unchanged");
+    await assert.rejects(assertOpenedScope(realRoot, scope), (e: unknown) => e instanceof PackRefusal && /"Production_Targets"/.test(e.message));
+    // Renamed to look like production: refused, and the refusal carries the pills of that read (red).
+    await fs.writeFile(pack, original.replace("dev: { workspace: Acme-Dev", "prod1: { workspace: Acme-Dev"), "utf8");
+    await assert.rejects(assertOpenedScope(realRoot, scope), (e: unknown) => e instanceof PackRefusal && /says production/.test(e.message) && JSON.stringify(e.environments) === JSON.stringify([{ name: "prod1", tier: "production" }]));
+    await fs.writeFile(pack, "schema_version: 2\n", "utf8");
+    await assert.rejects(assertOpenedScope(realRoot, scope), (e: unknown) => e instanceof PackRefusal && /changed while the session opened, and it cannot be read now: .*schema_version/.test(e.message));
+  } finally {
+    await cleanup(fx);
+  }
+});
