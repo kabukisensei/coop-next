@@ -186,6 +186,14 @@ function secretQuestionError(found: { field: string; label: string }): Error {
   );
 }
 
+/**
+ * An answer's free text as it is checked, kept and given to the model: Windows line ends as line feeds
+ * (fix round 1; a bare \r is still refused), trimmed.
+ */
+function answerText(raw: string): string {
+  return raw.replace(/\r\n/g, "\n").trim();
+}
+
 /** Why an answer's free text (already trimmed) is refused, or undefined when it is fine. */
 function answerTextProblem(text: string): string | undefined {
   if (text === "" || text.length > ANSWER_LIMITS.text) return `text must be 1-${ANSWER_LIMITS.text} characters.`;
@@ -378,7 +386,7 @@ function validateAnswerShape(body: unknown): ValidAnswerShape {
     return { questionId: b.questionId, requestId: b.requestId, optionIds: ids as string[], decidedBy };
   }
   if (typeof b.text !== "string") throw bad("text must be a string.");
-  const text = b.text.trim();
+  const text = answerText(b.text);
   const problem = answerTextProblem(text);
   if (problem) throw bad(problem);
   refuseSecretAnswer(text);
@@ -1566,7 +1574,7 @@ export class SessionHub {
     if (body.freeText !== undefined) {
       if (typeof body.freeText !== "string") throw bad("freeText must be a string.");
       if (!entry.req.allowFreeText) throw bad("This question takes one of its options, not free text.");
-      freeText = body.freeText.trim();
+      freeText = answerText(body.freeText);
       const problem = answerTextProblem(freeText);
       if (problem) throw bad(problem.replace(/^text/, "freeText"));
       refuseSecretAnswer(freeText);

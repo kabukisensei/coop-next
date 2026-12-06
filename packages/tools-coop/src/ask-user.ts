@@ -76,7 +76,8 @@ export const ASK_USER_DESCRIPTION = [
 
 function visibleText(value: unknown, field: string, max: number, multiline: boolean): string {
   if (typeof value !== "string") throw new AskUserValidationError(`ask_user: ${field} must be a string.`);
-  const text = value.trim();
+  // A Windows line end is a line feed where line feeds are allowed (fix round 1); a bare \r is still refused.
+  const text = (multiline ? value.replace(/\r\n/g, "\n") : value).trim();
   if (text === "") throw new AskUserValidationError(`ask_user: ${field} must not be empty.`);
   if (text.length > max) throw new AskUserValidationError(`ask_user: ${field} is longer than ${max} characters.`);
   const checked = multiline ? text.replace(/\n/g, " ") : text;
