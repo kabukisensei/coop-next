@@ -1,4 +1,4 @@
-import type { PendingApproval, StreamFrame } from "@coop/daemon";
+import type { PendingApproval, SessionModel, StreamFrame } from "@coop/daemon";
 import { requestClips } from "./request.ts";
 
 export type ApprovalOutcome = "pending" | "approved" | "declined";
@@ -20,6 +20,8 @@ export interface ViewState {
   items: ChatItem[];
   /** For notice ids. */
   notices: number;
+  /** The session's model and reasoning level, from the last snapshot (absent: an older daemon, or none known). */
+  model?: SessionModel;
 }
 
 export type ViewAction =
@@ -103,7 +105,7 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
     const snap = frame.snapshot;
     const items: ChatItem[] = snap.messages.map((m) => ({ kind: "message", id: m.id, role: m.role, text: m.text, streaming: false }));
     for (const approval of snap.pendingApprovals) items.push({ kind: "approval", approval, outcome: "pending", dismissed: false });
-    return { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices };
+    return { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices, ...(snap.model ? { model: snap.model } : {}) };
   }
   if (!state.ready || frame.seq <= state.seq) return state;
   const next = { ...state, seq: frame.seq };
