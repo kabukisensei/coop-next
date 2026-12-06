@@ -385,6 +385,12 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
     return g.ok ? this.inner.flushFile(g.value, c) : g;
   }
 
+  async flushDir(p: string, c: Context): Promise<Result<void, FileError>> {
+    // Windows opens the directory for writing to flush it: jail check, no backup (it changes no content).
+    const g = await this.gate(p, c, false);
+    return g.ok ? this.inner.flushDir(g.value, c) : g;
+  }
+
   // --- subprocesses: credentials stripped ---------------------------------------------------
   exec(
     command: string | readonly string[],

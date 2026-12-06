@@ -16,7 +16,7 @@
     "@coop/config": "workspace:*",
     "@coop/daemon": "workspace:*",
     "@coop/runtime": "workspace:*",
-    "@earendil-works/pi-ai": "~1.5.2"
+    "@earendil-works/pi-ai": "~1.8.0"
   },
   "devDependencies": {
     "@electron/fuses": "2.1.3",
