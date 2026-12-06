@@ -59,3 +59,15 @@ guardrails:
   production_targets:
     - "[Client]-Prod"
     - "[prod-warehouse-name]"
+
+# Model settings for this client (optional; docs/DESIGN.md §8). A pack may only restrict what a
+# person can pick: absent, every model of the live catalog may be picked, the default is gpt-6.2-sol
+# at medium reasoning. Unknown keys and role names are refused. Roles other than main are
+# configuration only today: nothing starts them.
+# models:
+#   allow: [gpt-6.2-sol, gpt-6.1-sol]
+#   default: gpt-6.2-sol
+#   reasoning_default: medium
+#   reasoning_max: high
+#   roles:
+#     explorer: { reasoning: low, enabled: false }
