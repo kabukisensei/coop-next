@@ -33,6 +33,10 @@ import { clientPathProblem } from "./recent.ts";
 
 /** Most files one pick, drop or paste takes; more are refused one by one. */
 export const MAX_FILES_PER_CALL = MAX_IMAGES + MAX_TEXT_DOCUMENTS;
+/** Longest list one call may name at all (paths, or dropped files); a longer one is refused as a whole. */
+export const MAX_LIST_LENGTH = 64;
+/** Longest name a dropped file may cross with. */
+const MAX_DROPPED_NAME = 1024;
 /** Most attachments the host holds unsent (drafts, queued messages and refused steers together). */
 export const MAX_HELD = MAX_ATTACHMENT_IDS;
 /** Most bytes the host holds unsent. */
@@ -109,8 +113,38 @@ export interface AttachmentStoreOptions {
   maxHeld?: number;
   maxHeldBytes?: number;
   readTimeoutMs?: number;
+  /**
+   * Places the app keeps to itself (its profile, the client store, the machine folder): a file whose
+   * real path is in one is refused, with one plain reason. Asked at each intake (the self-test's
+   * folders are known only later).
+   */
+  deniedDirs?: () => readonly string[];
 }
 
+/** What the preload sends for one dropped file: its name, and the bytes Chromium read for the page, or why there are none. */
+interface DroppedItem {
+  name: string;
+  bytes?: Uint8Array;
+  problem?: "not_local" | "unreadable";
+}
+
+/** One dropped file as the preload sends it; anything else is refused (a real preload never sends it). */
+function droppedItem(raw: unknown): DroppedItem {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype) {
+    throw new IpcRefusal("A dropped file must be a plain object.");
+  }
+  const r = raw as Record<string, unknown>;
+  if (Object.keys(r).some((k) => k !== "name" && k !== "bytes" && k !== "problem")) throw new IpcRefusal("A dropped file is a name and its bytes only.");
+  if (typeof r.name !== "string" || r.name.length > MAX_DROPPED_NAME) throw new IpcRefusal("A dropped file's name must be a short string.");
+  if (r.bytes !== undefined && (!(r.bytes instanceof Uint8Array) || r.bytes.byteLength > MAX_IMAGE_BYTES + 1)) {
+    throw new IpcRefusal("A dropped file's bytes must be bytes, at most the image limit plus one.");
+  }
+  if (r.problem !== undefined && r.problem !== "not_local" && r.problem !== "unreadable") throw new IpcRefusal("Unknown problem with a dropped file.");
+  return { name: r.name, ...(r.bytes !== undefined ? { bytes: r.bytes as Uint8Array } : {}), ...(r.problem !== undefined ? { problem: r.problem } : {}) };
+}
+
+/** The one reason given for a file the host will not say more about (missing, a folder, a place the app keeps). */
+const unavailable = () => new Refusal("attachment_unavailable", "This file cannot be attached.");
 /**
  * How long one file's read may take before it is given up (default `READ_TIMEOUT_MS`). A OneDrive
  * online-only file is downloaded by the read itself; offline, that read may never end, and the intake
@@ -130,6 +164,20 @@ interface Held {
 /** Whether `a` and `b` name the same place (Windows compares without case). */
 function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
   return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Whether `target` is `dir` or inside it, as paths (`relative`, not a string prefix: `coop-next-other`
+ * is not inside `coop-next`), without case on Windows.
+ */
+function insideDir(dir: string, target: string, platform: NodeJS.Platform): boolean {
+  const lib = platform === "win32" ? path.win32 : path.posix;
+  const fold = (p: string) => (platform === "win32" ? lib.resolve(p).toLowerCase() : lib.resolve(p));
+  const d = fold(dir);
+  const t = fold(target);
+  if (samePath(d, t, platform)) return true;
+  const rel = lib.relative(d, t);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${lib.sep}`) && !lib.isAbsolute(rel);
 }
 
 /** A preview the window may show: a PNG data: URL no longer than `MAX_THUMBNAIL_CHARS`, or undefined. */
@@ -297,6 +345,7 @@ export class AttachmentStore {
   private readonly readTimeoutMs: number;
   /** A read given up on that has not ended yet: it holds one of the process's few file threads. */
   private stuck = false;
+  private readonly deniedDirs: () => readonly string[];
 
   constructor(opts: AttachmentStoreOptions = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -306,6 +355,7 @@ export class AttachmentStore {
     this.maxHeld = opts.maxHeld ?? MAX_HELD;
     this.maxHeldBytes = opts.maxHeldBytes ?? MAX_HELD_BYTES;
     this.readTimeoutMs = opts.readTimeoutMs ?? READ_TIMEOUT_MS;
+    this.deniedDirs = opts.deniedDirs ?? (() => []);
   }
 
   /** How many attachments, and bytes, are held. */
@@ -323,7 +373,7 @@ export class AttachmentStore {
    * already holds. One chip per path, in order; a refused file is not held and its chip says why.
    */
   async addPaths(rawPaths: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
-    if (!Array.isArray(rawPaths)) throw new IpcRefusal("paths must be a list.");
+    if (!Array.isArray(rawPaths) || rawPaths.length > MAX_LIST_LENGTH) throw new IpcRefusal(`paths must be a list of at most ${MAX_LIST_LENGTH}.`);
     return this.oneAtATime(async () => {
       const draft = this.draftOf(rawDraft);
       const chips: AttachmentView[] = [];
@@ -337,6 +387,42 @@ export class AttachmentStore {
       }
       return chips;
     });
+  }
+
+  /**
+   * Takes dropped files as the preload sends them: each one's name and the bytes Chromium read for the
+   * page (at most the image limit plus one), never a path. Chromium decides what a page may read; the
+   * host reads nothing here. Judged like a picked file from the name on: name and type, size, the
+   * daemon's full check. A refused chip says no size.
+   */
+  async addDropped(rawItems: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
+    if (!Array.isArray(rawItems) || rawItems.length > MAX_LIST_LENGTH) throw new IpcRefusal(`dropped files must be a list of at most ${MAX_LIST_LENGTH}.`);
+    const items = rawItems.map(droppedItem);
+    return this.oneAtATime(async () => {
+      const draft = this.draftOf(rawDraft);
+      const chips: AttachmentView[] = [];
+      for (const [index, item] of items.entries()) chips.push(await this.addDroppedOne(item, index, draft));
+      return chips;
+    });
+  }
+
+  private async addDroppedOne(item: DroppedItem, index: number, draft: Held[]): Promise<AttachmentView> {
+    const { mediaType, kind } = declaredType(item.name);
+    try {
+      if (index >= MAX_FILES_PER_CALL) throw new Refusal("attachment_too_many", `At most ${MAX_FILES_PER_CALL} files at once.`);
+      if (item.problem === "not_local") throw new Refusal("attachment_not_local", "This item cannot be attached: it is not a file on this computer.");
+      if (item.problem === "unreadable" || !item.bytes) throw unavailable();
+      await this.probe(item.name, mediaType);
+      const cap = kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES;
+      if (item.bytes.byteLength > cap) {
+        throw new Refusal("attachment_too_large", `This file is larger than ${cap} bytes (${mb(cap)}), the most one ${kind === "image" ? "image" : "document"} may be.`);
+      }
+      const bytes = Buffer.from(item.bytes.buffer, item.bytes.byteOffset, item.bytes.byteLength);
+      this.limits(kind, bytes.length, draft);
+      return await this.accept(item.name, mediaType, kind, bytes, draft);
+    } catch (error) {
+      return this.refused(item.name || "dropped item", undefined, fromDaemon(error), kind);
+    }
   }
 
   /**
@@ -487,6 +573,12 @@ export class AttachmentStore {
       realParent = await this.fs.realpath(lib.dirname(p));
     } catch {
       throw new Refusal("attachment_unreadable", "This file cannot be attached: the place it links to cannot be read.");
+    }
+    // A place the app keeps to itself (its profile, the client store, the machine folder): one plain
+    // reason, whatever is there. The places are compared as they are named and as they really are.
+    for (const dir of this.deniedDirs()) {
+      const realDir = await this.fs.realpath(dir).catch(() => dir);
+      if (insideDir(dir, real, this.platform) || insideDir(realDir, real, this.platform)) throw unavailable();
     }
     // The canonical path is kept as realpath gives it (on Windows the long name, not an 8.3 alias).
     if (link.isSymbolicLink() && !samePath(lib.dirname(real), realParent, this.platform)) {

@@ -28,12 +28,35 @@ const bridge: CoopBridge = {
   },
   // Attachments: the host picks, reads and holds the files; the page gets chips (id, name, kind, size).
   attachPick: (draft: string[]) => ipcRenderer.invoke("attach:pick", ids(draft)),
-  // A dropped File's path is looked up here, in the isolated preload, and sent to the host: it is never
-  // returned to the page. A File the page made itself has no path ("") and is refused by the host.
-  attachDropped: (files: ArrayLike<unknown>, draft: string[]) => {
-    const paths: string[] = [];
-    for (let i = 0; i < Math.min(files?.length ?? 0, 32); i++) paths.push(webUtils.getPathForFile(files[i] as File));
-    return ipcRenderer.invoke("attach:drop", paths, ids(draft));
+  // A drop crosses as bytes, never as a path: Chromium decides what this page may read (only files a
+  // person really dropped), and the host opens nothing for it. The path is asked for here only to tell a
+  // file on this computer from one the page made ("") or one on a network share, and never leaves here.
+  attachDropped: async (files: ArrayLike<unknown>, draft: string[]) => {
+    const items: Array<{ name: string; bytes?: Uint8Array; problem?: "not_local" | "unreadable" }> = [];
+    // At most MAX_LIST_LENGTH entries, and the bytes of the first MAX_FILES_PER_CALL (main/attach.ts);
+    // each read stops at the image limit plus one byte. The host checks all of it again.
+    for (let i = 0; i < Math.min(files?.length ?? 0, 64); i++) {
+      const file = files[i] as File;
+      const name = String(file?.name ?? "").slice(0, 1024);
+      let where = "";
+      try {
+        where = webUtils.getPathForFile(file);
+      } catch {
+        // not a File: as one the page made
+      }
+      if (where === "" || /^[\\/]{2}/.test(where)) {
+        items.push({ name, problem: "not_local" });
+      } else if (i >= 10) {
+        items.push({ name });
+      } else {
+        try {
+          items.push({ name, bytes: new Uint8Array(await file.slice(0, 5 * 1024 * 1024 + 1).arrayBuffer()) });
+        } catch {
+          items.push({ name, problem: "unreadable" }); // a folder, or a file gone since the drop
+        }
+      }
+    }
+    return ipcRenderer.invoke("attach:drop", items, ids(draft));
   },
   attachClipboard: (draft: string[]) => ipcRenderer.invoke("attach:paste", ids(draft)),
   releaseAttachments: (list: string[]) => ipcRenderer.invoke("attach:release", ids(list)),

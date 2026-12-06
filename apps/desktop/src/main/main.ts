@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
-import { AttachmentStore, clipboardImage, clipboardJpeg, makeThumbnail, sendWithAttachments } from "./attach.ts";
+import { defaultClientBaseDir, defaultMachineDir } from "@coop/config";
+import { AttachmentStore, clipboardImage, clipboardJpeg, makeThumbnail, MAX_LIST_LENGTH, sendWithAttachments } from "./attach.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
@@ -120,15 +121,28 @@ function start(): void {
     const modelHold = new Latch();
     const fakeHold = args.smoke ? () => modelHold.wait() : () => new Promise<void>((resolve) => setTimeout(resolve, 4_000));
     const hostOptions: Omit<HostOptions, "repoRoot"> = { fakeModel: args.fakeModel || args.smoke, credentials, fakeHold };
+    let smokeDirs: Pick<HostOptions, "clientBaseDir" | "machineDir"> = {};
+    // Places the app keeps to itself: no file in them is attached (its profile, where Chromium and the
+    // sign-in live; the client store, other clients included; the machine folder).
+    const appDirs: string[] = [userData];
+    for (const name of ["sessionData", "logs", "crashDumps"] as const) {
+      try {
+        appDirs.push(app.getPath(name));
+      } catch {
+        // not known on this platform
+      }
+    }
     // Attachments the window has not sent yet: bytes stay here, the window holds ids (attach.ts).
-    const attachments = new AttachmentStore({ thumbnail: (bytes) => makeThumbnail((b) => nativeImage.createFromBuffer(b), bytes) });
+    const attachments = new AttachmentStore({
+      thumbnail: (bytes) => makeThumbnail((b) => nativeImage.createFromBuffer(b), bytes),
+      deniedDirs: () => [...appDirs, smokeDirs.clientBaseDir ?? defaultClientBaseDir(), smokeDirs.machineDir ?? defaultMachineDir()],
+    });
     // The self-test's stand-in for the file picker: the paths the next pick answers (never a native dialog).
     const smokePicks: string[][] = [];
     // The self-test can hold the stream's frames back (a window that has not heard the turn end yet).
     let heldEvents: HostEvent[] | undefined;
     const forward = (event: HostEvent) => (heldEvents ? heldEvents.push(event) : send(CHANNELS.event, event));
 
-    let smokeDirs: Pick<HostOptions, "clientBaseDir" | "machineDir"> = {};
     const withRecent = (s: HostStatus): HostStatus => (s.state === "open" ? s : { ...s, recent: recent.labels() });
 
     async function openClient(repoRoot: string): Promise<void> {
@@ -207,12 +221,13 @@ function start(): void {
           const picked = await dialog.showOpenDialog(win, { title: "Attach files", properties: ["openFile", "multiSelections"] });
           paths = picked.canceled ? [] : picked.filePaths;
         }
-        return attachments.addPaths(paths, draft);
+        return attachments.addPaths(paths.slice(0, MAX_LIST_LENGTH), draft);
       },
       () => [],
     );
     handle(CHANNELS.attachPick, (draft) => pickFiles(draft));
-    handle(CHANNELS.attachDrop, (paths, draft) => (host ? attachments.addPaths(paths, draft) : []));
+    // A drop is name and bytes the preload read through Chromium; the host opens no path for it.
+    handle(CHANNELS.attachDrop, (items, draft) => (host ? attachments.addDropped(items, draft) : []));
     handle(CHANNELS.attachPaste, async (draft) => {
       if (!host) return [];
       const image = await clipboardImage(await clipboard.read(), (png) => clipboardJpeg((b) => nativeImage.createFromBuffer(b), png));
@@ -270,6 +285,7 @@ function start(): void {
             return (res.body as { busy?: unknown } | null)?.busy === true;
           },
           held: () => attachments.count,
+          denied: path.join(userData, "recent-clients.json"),
         },
       });
     } catch (error) {

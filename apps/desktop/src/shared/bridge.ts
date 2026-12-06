@@ -28,7 +28,7 @@ export const CHANNELS = {
   signOut: "auth:signOut",
   /** invoke: the file picker for attachments (`+`, Ctrl+U); the host reads the files it returns. */
   attachPick: "attach:pick",
-  /** invoke: files dropped on the window, by path (the preload turns a dropped File into its path). */
+  /** invoke: files dropped on the window, as `{ name, bytes }` the preload read through Chromium (never a path). */
   attachDrop: "attach:drop",
   /** invoke: the image on the clipboard (a pasted screenshot), read by the host. */
   attachPaste: "attach:paste",
@@ -122,7 +122,10 @@ export interface CoopBridge {
    * counts them against the per-message limits); each call answers one chip per file.
    */
   attachPick(draft: string[]): Promise<AttachmentView[]>;
-  /** Files dropped on the window: only their paths cross to the host, never to the page. */
+  /**
+   * Files dropped on the window: the preload reads each one's bytes through Chromium (only what a person
+   * really dropped) and sends name and bytes to the host. No path crosses, to the host or to the page.
+   */
   attachDropped(files: ArrayLike<unknown>, draft: string[]): Promise<AttachmentView[]>;
   attachClipboard(draft: string[]): Promise<AttachmentView[]>;
   releaseAttachments(ids: string[]): Promise<void>;

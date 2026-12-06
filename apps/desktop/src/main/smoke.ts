@@ -165,6 +165,8 @@ export interface SmokeOptions {
     daemonBusy(): Promise<boolean>;
     /** How many attachments the host holds unsent. */
     held(): number;
+    /** A file in a place the app keeps to itself (its profile): picking it is refused. */
+    denied: string;
   };
 }
 
@@ -549,6 +551,35 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     await js(`document.querySelector("#chips [data-refused=attachment_not_local]").focus()`);
     key("Delete");
     await until("the chip removed", `!document.querySelector("#chips [data-refused=attachment_not_local]")`);
+
+    step("a file dropped as the OS drops it (Chromium's own drag) crosses as bytes Chromium read: an accepted chip, no path");
+    const at = await js<{ x: number; y: number }>(`(() => { const r = document.getElementById("stream").getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    wc.debugger.attach("1.3");
+    try {
+      const data = { items: [], files: [A.files.document], dragOperationsMask: 1 };
+      for (const type of ["dragEnter", "dragOver", "drop"]) await wc.debugger.sendCommand("Input.dispatchDragEvent", { type, x: at.x, y: at.y, data });
+    } finally {
+      wc.debugger.detach();
+    }
+    await until("the dropped chip", `${chipsShown}.filter((c) => !c.dataset.refused).length === 3`);
+    check(A.held() === 3, `the host holds ${A.held()} attachments after the drop, not 3`);
+    check(!(await js<string>(`document.documentElement.outerHTML`)).includes(path.dirname(A.files.document)), "a dropped file's folder is in the window");
+    await js(`${chipsShown}.filter((c) => !c.dataset.refused).at(-1).focus()`);
+    key("Delete");
+    await until("the dropped chip removed", `${chipsShown}.filter((c) => !c.dataset.refused).length === 2`);
+    // The window tells the host to forget it (attach:release): wait on the host, with a bound.
+    for (let i = 0; i < 200 && A.held() !== 2; i++) await new Promise((r) => setTimeout(r, 25));
+    check(A.held() === 2, `the host still holds the removed drop (${A.held()})`);
+
+    step("a file in a place the app keeps to itself (its profile) is refused with one plain reason");
+    A.pickNext([A.denied]);
+    await click("#attach");
+    await until("the refused pick", `document.querySelector("#chips [data-refused=attachment_unavailable]")`);
+    check((await text("#chips [data-refused=attachment_unavailable] [data-why]")).includes("This file cannot be attached."), "the refusal says more than one plain line");
+    check(A.held() === 2, "the host holds a file from the app's own profile");
+    await js(`document.querySelector("#chips [data-refused=attachment_unavailable]").focus()`);
+    key("Delete");
+    await until("the refused chip removed", `!document.querySelector("#chips [data-refused=attachment_unavailable]")`);
 
     step("send: the message carries its two attachments; the refused files never leave");
     await typeAndSend("what is in these?");

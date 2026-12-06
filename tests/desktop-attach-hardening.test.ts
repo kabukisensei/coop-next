@@ -355,3 +355,128 @@ test("desktop attach: a read that stalls (a cloud file not on this computer) is 
   assert.equal(local!.refused, undefined, "the intake did not recover");
   assert.equal(store.count, 1, "the stalled file is not held when its read ends late");
 });
+
+// ---------------------------------------------------------------- Major 1: places the app keeps, lists, dropped bytes
+
+/** An fs that fails the test if the intake touches the filesystem at all. */
+const untouchable: IntakeFs = {
+  lstat: (() => assert.fail("lstat called")) as never,
+  stat: (() => assert.fail("stat called")) as never,
+  realpath: (() => assert.fail("realpath called")) as never,
+  open: (() => assert.fail("open called")) as never,
+};
+
+test("desktop attach: a file in a place the app keeps to itself (its profile, the client store, the machine folder) is refused with one plain reason, before it is read", { skip: process.platform === "win32" ? "symlinks need POSIX" : false }, async () => {
+  const base = await nodeFs.realpath(await nodeFs.mkdtemp(path.join(os.tmpdir(), "coop-attach-denied-")));
+  try {
+    const dirs = { userData: path.join(base, "profile"), clients: path.join(base, "clients"), machine: path.join(base, "machine"), downloads: path.join(base, "Downloads") };
+    for (const d of Object.values(dirs)) await nodeFs.mkdir(d, { recursive: true });
+    await nodeFs.mkdir(path.join(dirs.clients, "acme-b", "backups"), { recursive: true });
+    const files = {
+      recent: path.join(dirs.userData, "recent-clients.json"),
+      other: path.join(dirs.clients, "acme-b", "backups", "orders.sql"),
+      machine: path.join(dirs.machine, "policy.md"),
+      dotted: path.join(dirs.userData, "..notes.md"),
+      mine: path.join(dirs.downloads, "notes.md"),
+      sibling: path.join(base, "profile-other", "notes.md"),
+    };
+    await nodeFs.mkdir(path.dirname(files.sibling), { recursive: true });
+    for (const f of Object.values(files)) await nodeFs.writeFile(f, "# notes\n");
+    // The profile is named through a link (as macOS's /var is a link to /private/var).
+    const viaLink = path.join(base, "profile-link");
+    await nodeFs.symlink(dirs.userData, viaLink);
+    const opened: string[] = [];
+    const recording: IntakeFs = { lstat: nodeFs.lstat, stat: nodeFs.stat, realpath: nodeFs.realpath, open: (async (p: string, f: number) => (opened.push(p), nodeFs.open(p, f))) as never };
+    const store = new AttachmentStore({ platform: "linux", fs: recording, deniedDirs: () => [viaLink, dirs.clients, dirs.machine] });
+    const chips = await store.addPaths([files.recent, files.other, files.machine, files.dotted, files.mine, files.sibling], []);
+    assert.deepEqual(codes(chips), ["attachment_unavailable", "attachment_unavailable", "attachment_unavailable", "attachment_unavailable", "ok", "ok"]);
+    for (const chip of chips.slice(0, 4)) {
+      assert.equal(chip.refused!.message, "This file cannot be attached.", "one reason for every such place: nothing about what is there");
+      assert.equal(chip.size, undefined);
+    }
+    assert.deepEqual(opened.sort(), [files.mine, files.sibling].sort(), "only the files outside those places were read");
+  } finally {
+    await nodeFs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test("desktop attach: Windows: the places the app keeps are compared without case, as paths (a folder with the same start is not inside)", async () => {
+  const content = Buffer.from("# n\n");
+  const fs: IntakeFs = {
+    lstat: (async () => fileStat(content.length)) as never,
+    realpath: (async (p: string) => p) as never,
+    stat: (async (_p: string, opts?: { bigint?: boolean }) => fileStat(content.length, 1n, 2n, opts)) as never,
+    open: (async () => fakeHandle(content, (opts) => fileStat(content.length, 1n, 2n, opts))) as never,
+  };
+  const store = new AttachmentStore({ platform: "win32", fs, deniedDirs: () => ["C:\\Users\\Pat\\AppData\\Roaming\\coop-next", "C:\\Users\\Pat\\.coop\\clients"] });
+  const chips = await store.addPaths(
+    [
+      "c:\\users\\PAT\\appdata\\roaming\\COOP-NEXT\\sign-in.md",
+      "C:\\Users\\Pat\\.COOP\\Clients\\acme-b\\notes.md",
+      "C:\\Users\\Pat\\AppData\\Roaming\\coop-next-other\\notes.md",
+      "C:\\Users\\Pat\\.coop\\clients-archive\\notes.md",
+    ],
+    [],
+  );
+  assert.deepEqual(codes(chips), ["attachment_unavailable", "attachment_unavailable", "ok", "ok"]);
+});
+
+test("desktop attach: a list of more than 64 paths or dropped files is refused as a whole", async () => {
+  const { IpcRefusal } = await import("../apps/desktop/src/main/ipc.ts");
+  const store = new AttachmentStore({ platform: "linux", fs: untouchable });
+  await assert.rejects(store.addPaths(Array.from({ length: 65 }, (_, i) => `/nowhere/f${i}.exe`), []), (e: unknown) => e instanceof IpcRefusal);
+  assert.equal((await store.addPaths(Array.from({ length: 64 }, (_, i) => `/nowhere/f${i}.exe`), [])).length, 64);
+  await assert.rejects(store.addDropped(Array.from({ length: 65 }, () => ({ name: "a.md", problem: "not_local" })), []), (e: unknown) => e instanceof IpcRefusal);
+});
+
+test("desktop attach: a drop crosses as the bytes Chromium read for the page, never as a path: judged by the same rules, without a filesystem call", async () => {
+  const { IpcRefusal } = await import("../apps/desktop/src/main/ipc.ts");
+  const secret = `FAKE${"0".repeat(36)}`;
+  const bytes = (s: string | Buffer) => new Uint8Array(Buffer.from(s));
+  const store = new AttachmentStore({ platform: "linux", fs: untouchable, thumbnail: () => "data:image/png;base64,AAAA" });
+  const chips = await store.addDropped(
+    [
+      { name: "notes.md", bytes: bytes("# notes\n") },
+      { name: "chart.png", bytes: bytes(pngHeader(4, 3)) },
+      { name: ".env", bytes: bytes("GREETING=hello\n") },
+      { name: "settings.txt", bytes: bytes(`REGION=dev\n${["AWS", "SECRET", "ACCESS", "KEY"].join("_")}=${secret}\n`) },
+      { name: "made-up.txt", problem: "not_local" },
+      { name: "a-folder", problem: "unreadable" },
+      { name: "big.png", bytes: new Uint8Array(5 * 1024 * 1024 + 1) },
+      { name: "fake.png", bytes: bytes("not a png") },
+    ],
+    [],
+  );
+  assert.deepEqual(codes(chips), [
+    "ok",
+    "ok",
+    "attachment_secret_name",
+    "attachment_secret_content",
+    "attachment_not_local",
+    "attachment_unavailable",
+    "attachment_too_large",
+    "attachment_type_mismatch",
+  ]);
+  assert.equal(chips[1]!.thumbnail, "data:image/png;base64,AAAA");
+  assert.equal(chips[5]!.refused!.message, "This file cannot be attached.");
+  for (const chip of chips.filter((c) => c.refused)) assert.equal(chip.size, undefined, `${chip.name}: a refused chip says no size`);
+  assert.ok(!JSON.stringify(chips).includes(secret));
+  assert.equal(store.count, 2);
+  assert.deepEqual(store.resolve([chips[0]!.id]), [{ name: "notes.md", mediaType: "text/plain", data: Buffer.from("# notes\n").toString("base64") }]);
+
+  // More than one message takes: refused one by one, not looked at.
+  const many = await store.addDropped(Array.from({ length: 12 }, (_, i) => ({ name: `n${i}.exe` })), []);
+  assert.deepEqual(codes(many).slice(10), ["attachment_too_many", "attachment_too_many"]);
+
+  // Anything but what the preload sends is refused as a whole: no path, no other field, bytes as bytes.
+  for (const bad of [
+    "notes.md",
+    [{ name: "notes.md", path: "/etc/hosts" }],
+    [{ name: "notes.md", bytes: "IyBub3Rlcwo=" }],
+    [{ name: 7, bytes: bytes("x") }],
+    [{ name: "notes.md", problem: "maybe" }],
+    [{ name: "x".repeat(2000), problem: "not_local" }],
+  ]) {
+    await assert.rejects(store.addDropped(bad, []), (e: unknown) => e instanceof IpcRefusal, JSON.stringify(bad).slice(0, 60));
+  }
+});

@@ -102,8 +102,11 @@ machine directories in a temp folder) and its own profile directory, and starts 
 - attachments (A3): `+` with the test's stand-in for the picker (never a native dialog) attaches an
   image and a Markdown file, with chips and a preview and no path anywhere in the page; Ctrl+U attaches
   a `.env` and a text file holding a fake key, and both show red chips with the daemon's reason; a
-  dropped `File` the page made itself is refused (it has no path) and Delete removes its chip; Enter
-  sends, and the model reports one image and one document; nothing of the fake key reaches the page;
+  dropped `File` the page made itself is refused (it has no path) and Delete removes its chip; a real
+  file dropped through Chromium's own drag (DevTools protocol `Input.dispatchDragEvent`) crosses as the
+  bytes Chromium read and is accepted, with no path in the page; a pick of a file in the app's own
+  profile is refused with one plain reason; Enter sends, and the model reports one image and one
+  document; nothing of the fake key reaches the page;
 - steer (A3): `demo steer` holds its first answer; Alt+Enter steers it with an image; the strip says
   accepted; the steer is placed and answered in the same turn. Then the window's frames are held back
   while the daemon ends the next turn, so a steer goes out to a turn that has ended: the strip says
@@ -180,7 +183,7 @@ nothing it can call returns the token, the port or a filesystem path.
 | `auth:cancel` | invoke | Cancels a sign-in in progress (no arguments) |
 | `auth:signOut` | invoke | Deletes the stored sign-in (no arguments) |
 | `attach:pick` | invoke | The native file picker (A3); the host reads what is picked and answers one chip per file. Argument: the ids the message being written holds |
-| `attach:drop` | invoke | Files dropped on the window, by path. The preload turns a dropped `File` into its path (`webUtils.getPathForFile`) and sends it here; the page never sees it |
+| `attach:drop` | invoke | Files dropped on the window, as `{ name, bytes }` (or `{ name, problem }`): the preload reads each dropped `File` through Chromium, at most 5 MB + 1 bytes of each of the first 10, and sends no path. At most 64 entries; any other shape is refused |
 | `attach:paste` | invoke | The image on the clipboard (a pasted screenshot), read by the host |
 | `attach:release` | invoke | Forget attachment ids the window no longer holds (a removed chip or queued message) |
 
@@ -349,9 +352,10 @@ The lineage, changes and runs tabs are shown, disabled, with a "soon" tooltip. T
 
 - **Attach**: the **`+ ^U`** button (or Ctrl+U, Cmd+U on macOS), dropping files anywhere on the window,
   and pasting a screenshot (an image on the clipboard with no text; pasted text stays text) into the
-  composer. Files are chosen and read by the main process (`src/main/attach.ts`); the page gets a chip
-  per file: an id, the name, the kind, the size, and for an image a small preview. Never the bytes or
-  the path.
+  composer. Picked files are chosen and read by the main process (`src/main/attach.ts`); a dropped
+  file is read by Chromium for the page and its bytes cross to the main process (no path crosses). The
+  page gets a chip per file: an id, the name, the kind, the size, and for an image a small preview.
+  Never the bytes it did not drop itself, never a path.
 - **Chips** above the composer: the name, the kind (the extension, or a preview for an image), the
   size, and **✕ `del`** (a focused chip takes Delete). A refused file shows a red chip with the
   daemon's reason (a secret-file name, secret content, too large, an unsupported type, PDF/Office "not
@@ -404,12 +408,12 @@ are ordinary buttons: with one focused, the page's keys are what they were.
 | Image (PNG, JPEG, WebP, GIF) | 5 MB each, at most 5 per message |
 | Text document (`.txt .md .csv .tsv .json .yml .yaml .sql .xml .log`) | 200 KB each, at most 5 per message |
 | All attachments of one message | 12 MB together |
-| One pick, drop or paste | 10 files; more are refused one by one |
+| One pick, drop or paste | 10 files; more are refused one by one. A list of more than 64 is refused whole |
 | Held unsent by the host (drafts, queued messages, refused steers) | 30 files, 36 MB |
 | Pasted screenshot | read only up to 64 MB; a PNG over 5 MB is re-encoded as JPEG |
 | Preview | at most 64 px on its longer side, PNG, at most 24 KiB as a `data:` URL; otherwise none |
 
-**How a file is judged** (`AttachmentStore`), in this order, nothing read until the last steps:
+**How a picked file is judged** (`AttachmentStore`), in this order, nothing read until the last steps:
 
 1. Its path, from the text alone: a local path only, by the same rule as a client folder (no UNC
    share `\\server\share`, no device path `\\.\`, `\\?\`, no drive-relative `C:x`, on Windows a drive
@@ -419,11 +423,25 @@ are ordinary buttons: with one focused, the page's keys are what they were.
    daemon refuses (controls, bidi characters, `:`, device names). The file is not touched for these.
 3. The file: a folder is refused; a link is followed only to a file in the same folder as the link
    (a link out of it is refused); the real path must be local too (a mapped network drive or a
-   junction to a share is refused); anything but a regular file (a device, a pipe) is refused.
+   junction to a share is refused); anything but a regular file (a device, a pipe) is refused. A file
+   whose real path is in a place the app keeps to itself is refused with one plain line, "This file
+   cannot be attached.": the app's profile (`userData`, with its session data, logs and crash dumps),
+   the client store (`~/.coop/clients`, other clients' folders included) and the machine folder.
+   These are compared as paths (not by a string prefix), as named and as they really are, without
+   case on Windows. The name the file really has (a link's target, the long name behind a Windows 8.3
+   short name such as `MY_SEC~1.TXT`) goes through step 2 again.
 4. Its size, from `stat`, against the limits above and what the message already holds.
 5. Only then is it opened, checked to be the same file, and read: at most its limit plus one byte.
 6. The bytes go through the daemon's full check (magic bytes, UTF-8, secret content). A refusal
    there is a red chip too, before anything is sent.
+
+**A dropped file** is read by Chromium, not by the host. The preload asks Chromium for the bytes of
+each `File` the page got from the drop (`File.slice(0, 5 MB + 1)`, the first 10 files) and sends name
+and bytes to the host; no path crosses. A `File` the page made itself, or one on a network share, is
+not read (the preload asks `webUtils.getPathForFile` only to tell these apart, and keeps the answer).
+The host then applies steps 2, 4 and 6 to the name and bytes. A folder, or a file gone since the drop,
+is refused with the one plain line, and a refused drop's chip shows no size. Picks, drops and pastes
+are taken in one at a time, and the caps on what is held are checked again just before a file is held.
 
 The daemon checks everything again when the message is sent. Names are display text only: shown with
 hidden and direction characters written out as `<U+XXXX>`, never joined into a path. Attachments go
@@ -789,14 +807,19 @@ Report anything else: the step, what you saw, and the screenshot.
 ## Known limits (A3)
 
 - **Unverified here** (Linux only, under Xvfb): dragging a file from Explorer or Finder (the smoke
-  drops a page-made `File`, which has no path), pasting a real screenshot (Win+Shift+S, Cmd+Shift+4),
+  drops a real file through Chromium's own drag on Linux, not from a file manager), pasting a real
+  screenshot (Win+Shift+S, Cmd+Shift+4),
   OneDrive online-only placeholders (reading one may make OneDrive download it, or fail), mapped
   network drives and junctions on a real Windows machine (tested with an injected `realpath`), and the
   `⌥↵` label on a Mac.
-- **A dropped file's path comes from the renderer process.** The page never sees it, but the preload
-  runs in the same process, so a compromised renderer could name any local path. The host applies
-  every rule above to such a path (local only, secret names and contents refused, the daemon checks
-  again), and the bytes go only to this session's model. It cannot be told apart from a real drop.
+- **What a compromised renderer can still do with attachments.** No path crosses from the window,
+  so it cannot make the host open a file. It can attach only files a person actually dropped (Chromium
+  gives a page read access to those alone) or picked in the host's own dialog, and it can read, and
+  send, whatever bytes of a dropped file it is handed (the page can already read a dropped `File`).
+  Secret names and contents are still refused on the way in and again by the daemon.
+- **A dropped link is judged by its own name.** The host has no path for a drop, so a link dropped as
+  `notes.txt` that leads to `.env` is judged as `notes.txt` (its content is still scanned). A picked
+  link is judged by both names.
 - A pasted image is read by the host from the system clipboard when the page reports a paste with an
   image in it; the page cannot pass image bytes itself.
 - Images are not scanned for secrets (no OCR); see DESIGN 4.7 for what the text scan cannot catch.
