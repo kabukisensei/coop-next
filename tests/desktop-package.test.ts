@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isColdStoreFailure } from "../apps/desktop/scripts/package-plan.ts";
+import { fuseWireFixture } from "./fixtures/fuse-wire.ts";
 
 // Runs the real package script for this OS, with a stand-in for Electron's prebuilt runtime (the
 // unit suite runs before the binary is fetched), and checks the folder, the archive and the checksum.
@@ -38,6 +39,13 @@ function fakeElectronDist(dir: string): void {
     write(process.platform === "win32" ? "electron.exe" : "electron");
     write("resources/default_app.asar");
   }
+  // The fuse wire as Electron ships it, where the real binary has it (macOS: in Electron Framework):
+  // the script flips it and reads it back. The marker tells the script this is a stand-in, which only
+  // skips the macOS ad-hoc signing (that needs a real Mach-O); CI's real package step signs.
+  const fuseFile = process.platform === "darwin" ? "Electron.app/Contents/Frameworks/Electron Framework.framework/Electron Framework" : process.platform === "win32" ? "electron.exe" : "electron";
+  fs.mkdirSync(path.dirname(path.join(dir, fuseFile)), { recursive: true });
+  fs.writeFileSync(path.join(dir, fuseFile), fuseWireFixture());
+  write("coop-test-stand-in.txt");
 }
 
 function filesUnder(dir: string): { files: string[]; links: string[] } {
@@ -74,6 +82,13 @@ test("desktop package: the script builds a self-contained folder, an archive and
     }
     assert.equal(result.status, 0, `package script failed:\n${result.stdout}\n${result.stderr}`);
     assert.match(result.stdout, /MB unpacked/);
+    // The fuses were flipped before the archive and read back, and the stand-in marker is not packaged.
+    assert.match(result.stdout, /package: fuses read back: RunAsNode=off EnableCookieEncryption=on EnableNodeOptionsEnvironmentVariable=off EnableNodeCliInspectArguments=off .*GrantFileProtocolExtraPrivileges=on/);
+    assert.ok(result.stdout.indexOf("fuses read back") < result.stdout.indexOf("sha256 "), "fuses before the checksum");
+    const check = spawnSync(process.execPath, ["--experimental-strip-types", path.join(desktop, "scripts", "check-fuses.ts"), path.join(out, name)], { encoding: "utf8" });
+    assert.equal(check.status, 0, `check-fuses failed:\n${check.stdout}\n${check.stderr}`);
+    assert.match(check.stdout, /check-fuses: ok/);
+    assert.ok(!fs.existsSync(path.join(out, name, "coop-test-stand-in.txt")));
 
     const stage = path.join(out, name);
     const ext = process.platform === "linux" ? ".tar.gz" : ".zip";

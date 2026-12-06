@@ -1,6 +1,8 @@
 // Builds a portable, unsigned package of the desktop app for the CURRENT OS: Electron's prebuilt
 // runtime, the app's compiled output and its production dependencies only, a README.txt, an archive
-// (Windows/macOS .zip, Linux .tar.gz) and its SHA-256 file. No installer, no signing. The production
+// (Windows/macOS .zip, Linux .tar.gz) and its SHA-256 file. No installer, no code signing (on macOS
+// only the ad-hoc re-sign the fuse flip needs). Electron fuses are flipped and read back before the
+// archive is made (fuses.ts). The production
 // dependencies install from the repository's lockfile, pruned (package-plan.ts), using the store the
 // repository's install used; what that store lacks is fetched (a cold machine works), unless --offline.
 //
@@ -30,6 +32,7 @@ import {
   type Manifest,
   type WorkspacePackage,
 } from "./package-plan.ts";
+import { checkFuses, describeWire, macAdHocSign, setPackageFuses } from "./fuses.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8")) as { version: string; productName?: string };
@@ -92,6 +95,13 @@ function electronDist(): string {
   return path.join(dir, "dist");
 }
 const electron = electronDist();
+/**
+ * The unit test's stand-in for Electron (text files with a fixture fuse wire) carries this file. It is
+ * honoured only with --electron-dist, and only skips the macOS signing step, which needs a real Mach-O.
+ * The fuses are still flipped and read back.
+ */
+const STAND_IN_MARKER = "coop-test-stand-in.txt";
+const standIn = option("--electron-dist") !== undefined && fs.existsSync(path.join(electron, STAND_IN_MARKER));
 
 // ---------------------------------------------------------------- stage
 
@@ -99,6 +109,7 @@ fs.rmSync(stage, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
 // verbatimSymlinks keeps macOS framework links as links.
 fs.cpSync(electron, stage, { recursive: true, verbatimSymlinks: true });
+fs.rmSync(path.join(stage, STAND_IN_MARKER), { force: true });
 
 /** Where Electron looks for the app, and the executable a person starts. */
 let resources: string;
@@ -256,6 +267,34 @@ Each bundled library keeps its licence in ${process.platform === "darwin" ? "coo
 `;
 fs.writeFileSync(path.join(stage, "README.txt"), process.platform === "win32" ? readme.replace(/\n/g, "\r\n") : readme, "utf8");
 fs.writeFileSync(path.join(stage, "PACKAGE.json"), `${JSON.stringify({ name: "coop-next-desktop", version: pkg.version, platform, arch, executable: executable.split(path.sep).join("/") }, null, 2)}\n`);
+
+// ---------------------------------------------------------------- fuses, then (macOS) the re-sign
+//
+// The order, fixed here; nothing below this point writes into the staged app:
+//   1. everything inside the package is in place (above);
+//   2. flip the fuses in the staged executable (Windows, Linux: the binary itself; macOS:
+//      coop-next.app/Contents/Frameworks/Electron Framework.framework/Electron Framework);
+//   3. macOS only: the flip changed bytes in a signed Mach-O and voided its signature (arm64 will not
+//      run it), so ad-hoc re-sign the whole bundle, then verify that signature;
+//   4. read the fuses back from the staged executable and stop unless each is as required;
+//   5. only then the archive and its SHA-256.
+// Only this script flips fuses: the development run's binary in node_modules is never touched.
+const usesAsar = fs.existsSync(path.join(resources, "app.asar"));
+const stagedExecutable = path.join(stage, executable);
+await setPackageFuses(stagedExecutable, usesAsar);
+if (process.platform === "darwin") {
+  if (standIn) {
+    console.log("package: macOS ad-hoc signing skipped: the Electron given is the unit test's stand-in, not a Mach-O");
+  } else {
+    for (const [cmd, args] of macAdHocSign(path.join(stage, "coop-next.app"))) run(cmd, args);
+  }
+}
+try {
+  const wire = await checkFuses(stagedExecutable, usesAsar);
+  console.log(`package: fuses read back: ${describeWire(wire)}`);
+} catch (err) {
+  fail((err as Error).message);
+}
 
 // ---------------------------------------------------------------- archive and checksum
 
