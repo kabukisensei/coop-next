@@ -319,9 +319,9 @@ Fix round 1 hardened the backstop. Every core rule object is frozen, not only th
 
 - **`question`** delta (and `snapshot.questions`, the open question if any): `{ questionId, kind, text, context?, options, allowFreeText, multi, state: "open", createdAt, expiresAt }`. All text is model output; clients escape it and show all of it.
 - **`POST /v1/sessions/:id/answers`** `{ questionId, requestId, optionIds | text | decidedBy: "default" }`:
-  - exactly one of `optionIds` (1-4 distinct ids of the stored question; exactly one unless `multi`), `text` (only where `allowFreeText`; `\r\n` taken as a line feed, trimmed, 1-2000 characters, no hidden character except line feed and tab), or `decidedBy: "default"` alone (the recommended option, `decidedBy: "default"`: the window's "Decide for me");
+  - exactly one of `optionIds` (1-4 distinct ids of the stored question; exactly one unless `multi`), `text` (only where `allowFreeText`; `\r\n` taken as a line feed, trimmed, 1-2000 characters, no hidden character except line feed and tab: no default-ignorable filler or Braille blank either, while a no-break space is allowed), or `decidedBy: "default"` alone (the recommended option, `decidedBy: "default"`: the window's "Decide for me");
   - idempotent by `requestId`: a retry returns the first answer with `duplicate: true` and sends nothing; the same `requestId` for another question is 409 `answer_request_reused`;
-  - refusals carry a `code`: 400 `answer_invalid`, 404 `question_unknown`, 409 `question_answered`, 410 `question_withdrawn` (stopped, expired, or withdrawn at shutdown); a body over 16 KiB is 413.
+  - refusals carry a `code`: 400 `answer_invalid`, 404 `question_unknown`, 409 `question_answered`, 410 `question_withdrawn` (stopped or expired; after a daemon restart the question is unknown, 404); a body over 16 KiB is 413.
   - The reply is `{ accepted, duplicate, questionId, answer }`, followed by a **`question_answered`** delta `{ questionId, answer }`.
 - **`question_withdrawn`** delta `{ questionId, reason: "aborted" | "timeout" | "daemon_closed", message }`.
 

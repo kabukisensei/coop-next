@@ -13,7 +13,6 @@ import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi
 import { MAX_ANSWER_BODY_BYTES } from "../packages/daemon/src/index.ts";
 import {
   CHARTER_ASK,
-  TOKEN,
   call,
   cleanup,
   createSession,
@@ -461,7 +460,6 @@ test("questions: an open question does not survive a daemon restart (known limit
     assert.match(seen[0]!.at(-1) ?? "", /^toolResult: .*ask_user was interrupted/s);
     const late = await call(d, "POST", answers(sid), { questionId: q.questionId, requestId: "a1", optionIds: ["dev"] });
     assert.deepEqual([late.status, late.json.code], [404, "question_unknown"]);
-    assert.equal(TOKEN.length > 0, true);
   } finally {
     await cleanup(d, fx);
   }

@@ -127,8 +127,14 @@ export const DEFAULT_IDLE_LIMIT_MS = 30 * 60 * 1000;
 /** Answers: free text cap (characters), and how many answered questions and answer requestIds a session remembers. */
 export const ANSWER_LIMITS = { text: 2000, requestId: 128, remembered: 256 } as const;
 
-/** Characters an answer's free text may not hold (it is shown to people and given to the model). */
-const ANSWER_HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}]/u;
+/**
+ * Characters an answer's free text may not hold (it is shown to people and given to the model):
+ * controls, format characters, separators, surrogates, private use, and (fix round 1) every
+ * default-ignorable character (Hangul fillers, the combining grapheme joiner, variation selectors) and
+ * the Braille blank, so an answer can never be, or hide, an invisible filler. Spaces other than the
+ * ASCII space stay allowed: people paste no-break spaces from office documents.
+ */
+const ANSWER_HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/u;
 
 /**
  * An answer whose free text looks like it holds a secret (fix round 1): refused with 422
