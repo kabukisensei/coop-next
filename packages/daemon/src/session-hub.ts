@@ -14,6 +14,7 @@ import {
 import { namesIgnoreCase, type ExecutionEnv } from "@coop/policy";
 import {
   CoopConversationBusyError,
+  CoopConversationIdleError,
   CoopSessionRuntime,
   createConfiguredModels,
   type CoopCredentialStore,
@@ -22,6 +23,9 @@ import {
   type CoopRuntimeOptions,
   type CoopRunOutcome,
   type CoopHarness,
+  type CoopInputContent,
+  type CoopInputDisplay,
+  type CoopTranscriptMessage,
   type CoopTurnEvent,
   type OpenCoopHarnessOptions,
 } from "@coop/runtime";
@@ -31,23 +35,18 @@ import type {
   CreateSessionRequest,
   CreateSessionResponse,
   PendingApproval,
+  PendingSteer,
   QuestionAnswerBody,
   SessionSnapshot,
   StreamFrame,
   SubmitTurnRequest,
+  SubmitTurnResponse,
   TranscriptMessage,
 } from "./protocol.ts";
+import { prepareAttachments, prepareAttachmentsAsync } from "./attachments.ts";
+import { DaemonHttpError } from "./errors.ts";
 
-/** An error with the HTTP status the server answers it with. */
-export class DaemonHttpError extends Error {
-  readonly status: number;
-
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = "DaemonHttpError";
-    this.status = status;
-  }
-}
+export { DaemonHttpError };
 
 /** The models a session's harness runs with. */
 export interface SessionModelChoice {
@@ -77,7 +76,7 @@ export interface SessionHubOptions {
    * For tests: runs just before a turn's input or an approval note is submitted to the harness, inside
    * the session's lock. A test can hold it to fire a racing request; a throw fails the submission.
    */
-  beforeSubmit?: (sessionId: string, kind: "turn" | "note") => Promise<void> | void;
+  beforeSubmit?: (sessionId: string, kind: "turn" | "note" | "steer") => Promise<void> | void;
   /**
    * For tests: runs just before submitTurn or an approval decision waits for the transcript flush,
    * after the session's lock was released. A test can hold it to show the lock is free meanwhile.
@@ -114,6 +113,62 @@ const PROD_PERMIT_MESSAGE =
 
 const BUSY_MESSAGE =
   "Session is busy: a turn is running or waiting for an approval. Wait for it to end, or abort it, then submit again.";
+
+const STEER_NO_TURN_MESSAGE =
+  "No turn is running to take this steer; nothing was sent. Send it as a new turn instead.";
+
+const STEER_TURN_ENDED_MESSAGE =
+  "The turn ended before the steer could be placed; nothing was sent. Send it as a new turn instead.";
+
+const STEER_WAITING_MESSAGE =
+  "Steer waiting behind a pending approval. It does not answer the approval; it reaches the model right after the person decides.";
+
+/** Steers one session accepts: at most `max` in any `windowMs`, and at most `pending` not yet placed. */
+export const STEER_LIMITS = { max: 5, windowMs: 10_000, pending: 5 } as const;
+
+/** A steer accepted while an approval held the turn and no run was working: submitted after the decision. */
+interface HeldSteer {
+  requestId: string;
+  content: CoopInputContent;
+  display: CoopInputDisplay;
+}
+
+/** A pending steer as the daemon tracks it; `announced`/`placedEarly` order its accepted and placed ops. */
+interface TrackedSteer extends PendingSteer {
+  announced: boolean;
+  placedEarly: boolean;
+}
+
+function withdrawnSteerMessage(reason: string): string {
+  return reason === "aborted"
+    ? "Stopped before the steer reached the model; it was not sent."
+    : `The steer did not reach the model (${reason}); it was not sent. Send it again as a new turn if it still matters.`;
+}
+
+/** A user input as the hub submits it: what the model reads (`content`) and what the transcript shows. */
+interface SessionInput {
+  requestId: string;
+  text: string;
+  content: CoopInputContent;
+  attachments: TranscriptMessage["attachments"] & {};
+}
+
+function publicSteer(steer: TrackedSteer): PendingSteer {
+  const { announced: _a, placedEarly: _p, ...rest } = steer;
+  return { ...rest, ...(rest.attachments ? { attachments: rest.attachments.map((a) => ({ ...a })) } : {}) };
+}
+
+/** A stored transcript message as the protocol shows it (steer marker and attachment chips included). */
+function toTranscriptMessage(m: CoopTranscriptMessage): TranscriptMessage {
+  return {
+    id: m.id,
+    ts: m.ts,
+    role: m.role,
+    text: m.text,
+    ...(m.steer ? { steer: true as const } : {}),
+    ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments.map((a) => ({ ...a })) } : {}),
+  };
+}
 
 /** The daemon's turn: from an accepted submitTurn until its runs settled and no approval waits. */
 interface ActiveTurn {
@@ -223,6 +278,12 @@ interface ManagedSession {
       reject: (error: Error) => void;
     }
   >;
+  /** Steers accepted and not yet placed or withdrawn, by requestId. */
+  pendingSteers: Map<string, TrackedSteer>;
+  /** Steers held in the daemon behind a pending approval (no run was working to queue them in). Memory only. */
+  heldSteers: HeldSteer[];
+  /** When recent steers were accepted (rate limit). */
+  steerTimes: number[];
   subscribers: Set<(frame: StreamFrame) => void>;
   /**
    * Tail of the session's lock: submitTurn, approval decisions, abortTurn and answerQuestion run one
@@ -409,9 +470,12 @@ export class SessionHub {
       models,
       ...(model ? { model } : {}),
       sqlitePath,
-      // Only approval notes are ever queued (turn inputs are refused while busy). If the run they wait
-      // behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.
+      // Only approval notes and steers are ever queued (turn inputs are refused while busy). If the run
+      // they wait behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.
       afterFailedRun: "withdraw",
+      // Every steer queued so far goes in at the next boundary: the model sees the person's latest words
+      // together, instead of acting on one while the next waits a whole tool round.
+      steeringMode: "all",
       onPolicyBlock: (block) => this.onPolicyBlock(sessionId, block),
     });
     const managed = this.newManagedSession(runtime);
@@ -435,7 +499,7 @@ export class SessionHub {
       // The transcript and the requestIds already used come from the stored conversation, so a
       // restarted daemon shows every earlier message and still treats a retried request as a duplicate.
       for (const m of managed.follower.messages) {
-        managed.messages.push({ id: m.id, ts: m.ts, role: m.role, text: m.text });
+        managed.messages.push(toTranscriptMessage(m));
         if (m.requestId) managed.seenRequestIds.add(m.requestId);
       }
       // Work a previous daemon left unfinished is this session's turn: busy, abortable, and it ends
@@ -448,7 +512,24 @@ export class SessionHub {
         const turn = newTurn();
         managed.turn = turn;
         // Adopted only now: its policy blocks and questions find the session and its turn.
-        this.trackRun(managed, turn, unfinished.adopt());
+        const adopted = unfinished.adopt();
+        this.trackRun(managed, turn, adopted);
+        // Steers the previous daemon accepted are still queued in the durable inbox: pending again, and
+        // reported placed or withdrawn like any steer of this turn.
+        for (const queued of unfinished.steers) {
+          const steer: TrackedSteer = {
+            requestId: queued.requestId ?? queued.messageId,
+            messageId: queued.messageId,
+            text: queued.text,
+            ...(queued.attachments.length > 0 ? { attachments: queued.attachments } : {}),
+            acceptedAt: new Date().toISOString(),
+            waiting: "boundary",
+            announced: true,
+            placedEarly: false,
+          };
+          managed.pendingSteers.set(steer.requestId, steer);
+          this.trackSteer(managed, turn, steer, { settled: queued.settled(), withdraw: queued.withdraw });
+        }
       }
       coop.resume(); // continue work a previous daemon left unfinished
       return { sessionId, resumed, snapshot: this.buildSnapshot(managed) };
@@ -479,6 +560,8 @@ export class SessionHub {
         entry.reject(new Error("The daemon stopped before a person answered this question; ask again if it still matters."));
       }
       s.pendingQuestions.clear();
+      // Held steers live in memory only: they go with the daemon (a queued one stays in the durable inbox).
+      this.withdrawHeldSteers(s, "daemon_closed");
       await s.follower?.stop().catch(() => undefined);
       await s.coop?.close().catch(() => undefined);
     }
@@ -488,17 +571,13 @@ export class SessionHub {
   private onTurnEvent(s: ManagedSession, event: CoopTurnEvent): void {
     switch (event.kind) {
       case "message": {
-        const message: TranscriptMessage = {
-          id: event.message.id,
-          ts: event.message.ts,
-          role: event.message.role,
-          text: event.message.text,
-        };
+        const message = toTranscriptMessage(event.message);
         if (message.role === "assistant") {
           this.emitDelta(s, { kind: "assistant_text", messageId: message.id, text: message.text, final: true });
         }
         s.messages.push(message);
         this.emitDelta(s, { kind: "message_added", message });
+        if (message.steer) this.steerPlaced(s, event.message.requestId, message.id);
         return;
       }
       case "assistant_partial":
@@ -525,6 +604,9 @@ export class SessionHub {
       pendingApprovals: new Map(),
       approvalScopes: new Map(),
       pendingQuestions: new Map(),
+      pendingSteers: new Map(),
+      heldSteers: [],
+      steerTimes: [],
       subscribers: new Set(),
       lock: Promise.resolve(),
       closing: false,
@@ -572,19 +654,32 @@ export class SessionHub {
    * input is admitted. One turn at a time: a second turn while one runs (or waits for an approval)
    * is refused with 409, not queued.
    */
-  async submitTurn(
-    sessionId: string,
-    req: SubmitTurnRequest,
-  ): Promise<{ accepted: boolean; duplicate: boolean; messageId?: string }> {
+  async submitTurn(sessionId: string, req: SubmitTurnRequest): Promise<SubmitTurnResponse> {
     const s = this.requireSession(sessionId);
     if (!req || typeof req.requestId !== "string" || req.requestId === "" || typeof req.text !== "string") {
       throw new DaemonHttpError(400, "requestId and text must be strings (requestId non-empty).");
     }
+    const mode = req.mode ?? "turn";
+    if (mode !== "turn" && mode !== "steer") {
+      throw new DaemonHttpError(400, 'mode must be "turn" or "steer" (default "turn").', "mode_invalid");
+    }
+    // Checked (and secrets refused) before anything is stored or locked. The secret scan yields to the
+    // event loop between rules, so other sessions keep running; a request without attachments does not wait.
+    const attached = req.attachments === undefined ? prepareAttachments(undefined) : await prepareAttachmentsAsync(req.attachments);
+    if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+    const input: SessionInput = {
+      requestId: req.requestId,
+      text: req.text,
+      content: attached.parts.length > 0 ? [{ type: "text", text: req.text }, ...attached.parts] : req.text,
+      attachments: attached.chips,
+    };
     const coop = s.coop;
     if (coop) {
-      const result = await this.locked(s, () => this.submitHarnessTurn(s, coop, req));
+      const result = await this.locked(s, () =>
+        mode === "steer" ? this.submitHarnessSteer(s, coop, input) : this.submitHarnessTurn(s, coop, input),
+      );
       // Outside the lock: an abort need not wait while the transcript catches up.
-      if (!result.duplicate) {
+      if (!result.duplicate && mode === "turn") {
         await this.beforeFlush?.(sessionId);
         await s.follower?.flush(); // the stored user message is in the snapshot before we answer
       }
@@ -593,6 +688,7 @@ export class SessionHub {
     if (s.seenRequestIds.has(req.requestId)) {
       return { accepted: true, duplicate: true };
     }
+    if (mode === "steer") this.refuseSteer(s, req.requestId, "steer_no_turn", STEER_NO_TURN_MESSAGE);
     const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
     s.seenRequestIds.add(req.requestId);
 
@@ -601,43 +697,223 @@ export class SessionHub {
       ts: new Date().toISOString(),
       role: "user",
       text: req.text,
+      ...(attached.chips.length > 0 ? { attachments: attached.chips } : {}),
     };
     s.messages.push(message);
     this.emitDelta(s, { kind: "message_added", message });
     return { accepted: true, duplicate: false, messageId: message.id };
   }
 
-  /** submitTurn on a harness session; runs under the session's lock. */
-  private async submitHarnessTurn(
-    s: ManagedSession,
-    coop: CoopHarness,
-    req: SubmitTurnRequest,
-  ): Promise<{ accepted: boolean; duplicate: boolean; messageId?: string }> {
-    if (s.seenRequestIds.has(req.requestId)) {
-      return { accepted: true, duplicate: true };
+  /** How a user input is shown: plain (as before) without attachments; with chips and the typed text otherwise. */
+  private userDisplay(input: SessionInput, messageId: string, steer: boolean): CoopInputDisplay {
+    return {
+      role: "user",
+      messageId,
+      ...(steer ? { steer: true } : {}),
+      ...(input.attachments.length > 0 ? { attachments: input.attachments, text: input.text } : {}),
+    };
+  }
+
+  /**
+   * The reply to a request whose requestId this session already used, or undefined for a new one (under
+   * the lock, before any refusal). The session's store decides: it keeps every submission's requestId,
+   * so a restart forgets none (a steer still queued, one withdrawn by Stop or a failed run). A steer
+   * held behind an approval is in memory only, so `seenRequestIds` answers for it.
+   */
+  private async duplicateOf(s: ManagedSession, coop: CoopHarness, requestId: string): Promise<SubmitTurnResponse | undefined> {
+    const stored = await coop.findRequest(requestId);
+    if (stored) {
+      const status = stored.withdrawn
+        ? "withdrawn"
+        : stored.status === "queued"
+          ? "pending"
+          : stored.status === "done"
+            ? "answered"
+            : stored.status;
+      return {
+        accepted: true,
+        duplicate: true,
+        ...(stored.messageId ? { messageId: stored.messageId } : {}),
+        prior: { status, ...(stored.reason && status !== "answered" ? { reason: stored.reason } : {}) },
+      };
     }
-    if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE);
+    if (!s.seenRequestIds.has(requestId)) return undefined;
+    const held = s.pendingSteers.get(requestId);
+    return { accepted: true, duplicate: true, ...(held ? { messageId: held.messageId, prior: { status: "pending" as const } } : {}) };
+  }
+
+  /** submitTurn on a harness session; runs under the session's lock. */
+  private async submitHarnessTurn(s: ManagedSession, coop: CoopHarness, input: SessionInput): Promise<SubmitTurnResponse> {
+    const duplicate = await this.duplicateOf(s, coop, input.requestId);
+    if (duplicate) return duplicate;
+    if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
     const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
-    s.seenRequestIds.add(req.requestId);
+    s.seenRequestIds.add(input.requestId);
     const turn = newTurn();
     s.turn = turn;
     let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
     try {
       await this.beforeSubmit?.(s.runtime.sessionId, "turn");
-      submitted = await coop.submit(req.text, {
-        requestId: req.requestId,
+      submitted = await coop.submit(input.content, {
+        requestId: input.requestId,
         whenBusy: "reject",
-        display: { role: "user", messageId },
+        display: this.userDisplay(input, messageId, false),
       });
     } catch (error) {
       if (s.turn === turn) s.turn = undefined;
-      s.seenRequestIds.delete(req.requestId);
-      if (error instanceof CoopConversationBusyError) throw new DaemonHttpError(409, BUSY_MESSAGE);
+      s.seenRequestIds.delete(input.requestId);
+      if (error instanceof CoopConversationBusyError) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
       throw error;
     }
     this.trackRun(s, turn, submitted.settled);
     await this.abortIfAbandoned(s, coop, turn);
     return { accepted: true, duplicate: false, messageId };
+  }
+
+  /** Refuses a steer (409 with `code`) and says so in the stream; nothing was stored. */
+  private refuseSteer(s: ManagedSession, requestId: string, code: string, message: string): never {
+    this.emitDelta(s, { kind: "steer_refused", requestId, code, message });
+    throw new DaemonHttpError(409, message, code);
+  }
+
+  /**
+   * A steer on a harness session, under the session's lock. Accepted only while the daemon's turn runs:
+   * the runtime queues it for the running run's next boundary (after the current tool calls, before the
+   * next model call) and refuses it, storing nothing, when no run is working. Then: with an approval
+   * pending (the run answered and waits for the person), the daemon holds the steer until the decision
+   * and submits it right after the decision's note; otherwise 409 `steer_turn_ended`. A steer never
+   * touches an approval: it grants, declines, withdraws and changes none.
+   */
+  private async submitHarnessSteer(s: ManagedSession, coop: CoopHarness, input: SessionInput): Promise<SubmitTurnResponse> {
+    const duplicate = await this.duplicateOf(s, coop, input.requestId);
+    if (duplicate) return duplicate;
+    const turn = s.turn;
+    if (!turn || turn.aborted) this.refuseSteer(s, input.requestId, "steer_no_turn", STEER_NO_TURN_MESSAGE);
+    const now = Date.now();
+    s.steerTimes = s.steerTimes.filter((t) => now - t < STEER_LIMITS.windowMs);
+    if (s.steerTimes.length >= STEER_LIMITS.max || s.pendingSteers.size >= STEER_LIMITS.pending) {
+      throw new DaemonHttpError(
+        429,
+        `Too many steers: at most ${STEER_LIMITS.max} in ${STEER_LIMITS.windowMs / 1000} seconds and ${STEER_LIMITS.pending} waiting at once. Wait, then send again.`,
+        "steer_rate_limited",
+      );
+    }
+    const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
+    const display = this.userDisplay(input, messageId, true);
+    const behindApproval = s.pendingApprovals.size > 0;
+    const steer: TrackedSteer = {
+      requestId: input.requestId,
+      messageId,
+      text: input.text,
+      ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
+      acceptedAt: new Date(now).toISOString(),
+      waiting: "boundary", // "approval" once it is known to be held for the person (below)
+      announced: false,
+      placedEarly: false,
+    };
+    // Registered before the submission: the run may place it before this step continues.
+    s.pendingSteers.set(input.requestId, steer);
+    s.seenRequestIds.add(input.requestId);
+    let submitted: Awaited<ReturnType<CoopHarness["submit"]>> | undefined;
+    try {
+      await this.beforeSubmit?.(s.runtime.sessionId, "steer");
+      submitted = await coop.submit(input.content, { requestId: input.requestId, whenBusy: "steer", whenIdle: "reject", display });
+    } catch (error) {
+      if (!(error instanceof CoopConversationIdleError) || !behindApproval) {
+        s.pendingSteers.delete(input.requestId);
+        s.seenRequestIds.delete(input.requestId);
+        if (error instanceof CoopConversationIdleError) this.refuseSteer(s, input.requestId, "steer_turn_ended", STEER_TURN_ENDED_MESSAGE);
+        throw error;
+      }
+      // No run to queue it in: the turn waits for a person. Held here until the decision starts a run.
+      s.heldSteers.push({ requestId: input.requestId, content: input.content, display });
+    }
+    if (submitted) this.trackSteer(s, turn, steer, submitted);
+    // Held for the person only when no run could take it; a run still working queues it for its own
+    // boundary, which may come before the decision, so that steer is reported as queued.
+    const held = submitted === undefined;
+    if (held) steer.waiting = "approval";
+    s.steerTimes.push(now);
+    steer.announced = true;
+    this.emitDelta(s, { kind: "steer_accepted", steer: publicSteer(steer) });
+    if (held) {
+      this.emitDelta(s, { kind: "steer_waiting", requestId: steer.requestId, messageId, reason: "approval_pending", message: STEER_WAITING_MESSAGE });
+    }
+    if (steer.placedEarly) this.steerPlaced(s, steer.requestId, messageId);
+    if (submitted) await this.abortIfAbandoned(s, coop, turn);
+    return { accepted: true, duplicate: false, messageId, steer: held ? "waiting_for_approval" : "queued" };
+  }
+
+  /** Counts a submitted steer as a run of its turn; one that settles without being placed is reported withdrawn. */
+  private trackSteer(
+    s: ManagedSession,
+    turn: ActiveTurn,
+    steer: TrackedSteer,
+    submitted: Awaited<ReturnType<CoopHarness["submit"]>>,
+  ): void {
+    this.trackRun(s, turn, submitted.settled, {
+      onUnanswered: (outcome) => {
+        if (outcome.withdrawn) this.steerWithdrawn(s, steer.requestId, outcome.reason ?? "unanswered");
+      },
+      withdraw: submitted.withdraw,
+    });
+  }
+
+  /**
+   * Submits the steers held behind an approval, now that a decision started a run (under the lock).
+   * `noteOutcome` is the decision's note run outcome once it settled: a note whose run already failed
+   * (or a turn being stopped, or a daemon closing) leaves nothing for a held steer to follow, so it is
+   * withdrawn instead of starting a run of its own.
+   */
+  private async releaseHeldSteers(
+    s: ManagedSession,
+    coop: CoopHarness,
+    turn: ActiveTurn,
+    noteOutcome: () => CoopRunOutcome | undefined,
+  ): Promise<void> {
+    const held = s.heldSteers.splice(0);
+    for (const h of held) {
+      const steer = s.pendingSteers.get(h.requestId);
+      if (!steer) continue;
+      try {
+        await this.beforeSubmit?.(s.runtime.sessionId, "steer");
+        const note = noteOutcome();
+        if (turn.aborted || s.closing || (note !== undefined && note.status !== "done")) {
+          this.steerWithdrawn(s, h.requestId, turn.aborted ? "aborted" : s.closing ? "daemon_closed" : "run_failed");
+          continue;
+        }
+        steer.waiting = "boundary";
+        // Queued behind the decision's note: placed at that run's next boundary. Should the run already
+        // have ended, the steer starts the turn's next run (still this turn: it is tracked like the note).
+        const submitted = await coop.submit(h.content, { requestId: h.requestId, whenBusy: "steer", display: h.display });
+        this.trackSteer(s, turn, steer, submitted);
+      } catch {
+        this.steerWithdrawn(s, h.requestId, "submit_failed");
+      }
+    }
+  }
+
+  /** Withdraws the steers the daemon holds (none was submitted): Stop, or a turn that ended. */
+  private withdrawHeldSteers(s: ManagedSession, reason: string): void {
+    for (const h of s.heldSteers.splice(0)) this.steerWithdrawn(s, h.requestId, reason);
+  }
+
+  /** A steer's message reached the transcript: it leaves the pending list. */
+  private steerPlaced(s: ManagedSession, requestId: string | undefined, messageId: string): void {
+    const steer = requestId === undefined ? undefined : s.pendingSteers.get(requestId);
+    if (steer && !steer.announced) {
+      steer.placedEarly = true; // its steer_accepted is not out yet: placed is reported right after it
+      return;
+    }
+    if (steer) s.pendingSteers.delete(steer.requestId);
+    this.emitDelta(s, { kind: "steer_placed", requestId: requestId ?? "", messageId });
+  }
+
+  private steerWithdrawn(s: ManagedSession, requestId: string, reason: string): void {
+    const steer = s.pendingSteers.get(requestId);
+    if (!steer) return;
+    s.pendingSteers.delete(requestId);
+    this.emitDelta(s, { kind: "steer_withdrawn", requestId, messageId: steer.messageId, reason, message: withdrawnSteerMessage(reason) });
   }
 
   /**
@@ -659,7 +935,7 @@ export class SessionHub {
     s: ManagedSession,
     turn: ActiveTurn,
     settled: Promise<CoopRunOutcome>,
-    note?: { onUnanswered: () => void; withdraw: () => Promise<boolean> },
+    note?: { onUnanswered: (outcome: CoopRunOutcome) => void; withdraw: () => Promise<boolean> },
   ): void {
     if (note) turn.notes.add(note.withdraw);
     turn.inflight += 1;
@@ -667,11 +943,12 @@ export class SessionHub {
       .catch((): CoopRunOutcome => ({ status: "unanswered", reason: "faulted" }))
       .then(async (outcome) => {
         if (note) turn.notes.delete(note.withdraw);
-        if (note && outcome.status !== "done") note.onUnanswered();
-        if (outcome.status !== "done") {
+        if (note && outcome.status !== "done") note.onUnanswered(outcome);
+        if (outcome.status !== "done" && !outcome.withdrawn) {
           // A run that ended unanswered leaves no live run to place a note still queued behind it: a
           // failed run withdraws its queued inputs, but a scheduler fault (or an orphaned task) does
-          // not. Withdraw such notes, so their grants are revoked and the turn can end.
+          // not. Withdraw such notes, so their grants are revoked and the turn can end. An input that
+          // was itself withdrawn (never placed) ended no run: the turn's other notes and steers stay.
           await Promise.allSettled([...turn.notes].map((withdraw) => withdraw()));
         }
         if (outcome.reason === "model_error" && s.signInProblem && turn.message === undefined) {
@@ -701,6 +978,8 @@ export class SessionHub {
   private maybeEndTurn(s: ManagedSession, turn: ActiveTurn): void {
     if (s.turn !== turn || turn.inflight > 0 || s.pendingApprovals.size > 0) return;
     s.turn = undefined;
+    // Held steers wait for an approval decision; with none left to decide, none can be placed.
+    this.withdrawHeldSteers(s, turn.aborted ? "aborted" : "turn_ended");
     // A grant the model did not use dies with its turn: a later turn can never consume it.
     s.coop?.approvals.clear();
     const reason = turn.aborted
@@ -764,6 +1043,8 @@ export class SessionHub {
     if (turn) turn.aborted = true;
     coop.approvals.clear(); // an approved call not retried yet must not run after the abort
     this.withdrawApprovals(s);
+    // Steers the daemon holds behind an approval: withdrawn with it. Queued ones are withdrawn by the abort.
+    this.withdrawHeldSteers(s, "aborted");
     // An open ask_user question holds its tool call, and pi-durable's abort waits for running tools:
     // close the question as unanswered first, or the abort would wait for a person forever.
     for (const [questionId, entry] of [...s.pendingQuestions]) {
@@ -894,7 +1175,16 @@ export class SessionHub {
       onUnanswered: () => grant?.revoke(),
       withdraw: submitted.withdraw,
     });
+    let noteOutcome: CoopRunOutcome | undefined;
+    submitted.settled.then(
+      (outcome) => (noteOutcome = outcome),
+      () => (noteOutcome = { status: "unanswered", reason: "faulted" }),
+    );
+    // Steers sent while the turn waited for this person go in after the decision's note, never before it.
+    await this.releaseHeldSteers(s, coop, turn, () => noteOutcome);
     turn.inflight -= 1; // the note's run now holds the turn
+    // Unless it already settled (and a held steer was withdrawn, not submitted): then nothing else will end it.
+    this.maybeEndTurn(s, turn);
     await this.abortIfAbandoned(s, coop, turn);
     return { ok: true };
   }
@@ -1017,6 +1307,10 @@ export class SessionHub {
       busy: s.turn !== undefined,
       pendingApprovals: Array.from(s.pendingApprovals.values()),
       pendingQuestions: Array.from(s.pendingQuestions.values()).map((q) => q.req),
+      // Accepted steers only: one still being submitted may yet be refused (steer_turn_ended).
+      pendingSteers: Array.from(s.pendingSteers.values())
+        .filter((steer) => steer.announced)
+        .map(publicSteer),
     };
   }
 

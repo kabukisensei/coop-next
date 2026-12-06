@@ -87,6 +87,15 @@ Build the window as a **daemon client**, not an RPC shim:
 | `delta question_requested` | `extension_ui_request` (`select` / `input`) |
 | `delta workflow_updated` | status line (one-line live status, full log kept) |
 | none yet | text/tool streaming deltas (slice 2) |
+| `delta steer_*`, snapshot `pendingSteers`, message `steer: true` | steered user message and its state (accepted, waiting behind an approval, placed, withdrawn, refused); see `DESIGN.md` 4.7 |
+| message `attachments` | attachment chips (name, type, size, kind) under the user message |
+
+Daemon work the window's Steer and `+` (slice A5 in `APP.md`) need:
+
+- [x] Steer into a running turn: `mode: "steer"` on the turns route, never the default (slice 1c).
+- [x] Attachments on turns and steers: images and text documents, secret-blocked on the server (slice 1c).
+- [ ] PDF and Office attachments: refused as "not supported yet" until a vetted extractor exists.
+- [ ] The window's steer and attachment UI (A5).
 
 ## Platforms
 
