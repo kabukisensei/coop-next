@@ -1,7 +1,8 @@
 // Builds a portable, unsigned package of the desktop app for the CURRENT OS: Electron's prebuilt
 // runtime, the app's compiled output and its production dependencies only, a README.txt, an archive
-// (Windows/macOS .zip, Linux .tar.gz) and its SHA-256 file. No installer, no signing, no network:
-// pnpm deploys from the lockfile and the local store (--offline).
+// (Windows/macOS .zip, Linux .tar.gz) and its SHA-256 file. No installer, no signing. The production
+// dependencies install from the repository's lockfile, pruned (package-plan.ts), and its local store
+// (--offline).
 //
 //   pnpm --filter @coop/desktop package [--out <dir>] [--electron-dist <dir>]
 //
@@ -13,6 +14,22 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
+import {
+  appCopies,
+  appManifest,
+  archiveName,
+  artifactBase,
+  checksumLine,
+  installArgs,
+  libraryManifest,
+  prunedLockfile,
+  under,
+  workspaceClosure,
+  type Lockfile,
+  type Manifest,
+  type WorkspacePackage,
+} from "./package-plan.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8")) as { version: string; productName?: string };
@@ -33,21 +50,31 @@ function run(cmd: string, args: string[], opts: SpawnSyncOptions = {}): void {
   if (result.status !== 0) fail(`${path.basename(cmd)} ${args[0] ?? ""} exited with ${result.status}`);
 }
 
-/** pnpm, as the one running this script, without a shell where possible. */
-function pnpm(args: string[], cwd: string): void {
+/** pnpm, as the one running this script, without a shell where possible: [command, leading args, options]. */
+function pnpmCommand(): [string, string[], SpawnSyncOptions] {
   const exec = process.env.npm_execpath;
   if (exec && /pnpm/i.test(path.basename(exec))) {
-    if (/\.(c|m)?js$/.test(exec)) return run(process.execPath, [exec, ...args], { cwd });
-    return run(exec, args, { cwd });
+    if (/\.(c|m)?js$/.test(exec)) return [process.execPath, [exec], {}];
+    return [exec, [], {}];
   }
   // Started outside pnpm: the pnpm on PATH (a .cmd shim on Windows needs cmd.exe; the arguments are ours).
-  if (process.platform === "win32") return run("pnpm.cmd", args, { cwd, shell: true });
-  run("pnpm", args, { cwd });
+  if (process.platform === "win32") return ["pnpm.cmd", [], { shell: true }];
+  return ["pnpm", [], {}];
+}
+function pnpm(args: string[], cwd: string): void {
+  const [cmd, lead, opts] = pnpmCommand();
+  run(cmd, [...lead, ...args], { ...opts, cwd });
+}
+function pnpmOutput(args: string[], cwd: string): string {
+  const [cmd, lead, opts] = pnpmCommand();
+  const result = spawnSync(cmd, [...lead, ...args], { ...opts, cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+  if (result.status !== 0) fail(`pnpm ${args.join(" ")} exited with ${result.status}`);
+  return result.stdout;
 }
 
 const platform = process.platform === "win32" ? "win" : process.platform === "darwin" ? "mac" : process.platform;
 const arch = process.arch;
-const name = `coop-next-desktop-${pkg.version}-${platform}-${arch}`;
+const name = artifactBase(pkg.version, process.platform, arch);
 const outDir = path.resolve(option("--out") ?? path.join(appDir, "out"));
 const stage = path.join(outDir, name);
 
@@ -89,29 +116,48 @@ if (process.platform === "darwin") {
 // Electron's own sample app goes; ours is resources/app.
 fs.rmSync(path.join(resources, "default_app.asar"), { force: true });
 
-// The app and its production dependencies, from the lockfile, as real directories (no symlinks, so
-// the archive unpacks the same on Windows). Built outside the repository, then moved in.
-const deployDir = fs.mkdtempSync(path.join(os.tmpdir(), "coop-desktop-deploy-"));
-fs.rmSync(deployDir, { recursive: true, force: true });
-pnpm(
-  ["--filter", "@coop/desktop", "--config.node-linker=hoisted", "--config.inject-workspace-packages=true", "deploy", "--prod", "--offline", deployDir],
-  path.resolve(appDir, "..", ".."),
-);
-const app = path.join(resources, "app");
-fs.mkdirSync(app, { recursive: true });
-for (const entry of ["package.json", "dist", "static", "node_modules"]) {
-  if (!fs.existsSync(path.join(deployDir, entry))) fail(`the deploy has no ${entry}`);
-  fs.cpSync(path.join(deployDir, entry), path.join(app, entry), { recursive: true, verbatimSymlinks: true });
+// The app and its production dependencies, as real directories (no symlinks, so the archive unpacks
+// the same on Windows). Not `pnpm deploy` (see package-plan.ts): the registry dependencies install
+// from a lockfile pruned out of the repository's, in a standalone directory outside the repository;
+// the app's and the workspace packages' built files are copied in by this script.
+const repo = path.resolve(appDir, "..", "..");
+const workspace = new Map<string, WorkspacePackage>();
+for (const group of ["packages", "apps"]) {
+  for (const d of fs.readdirSync(path.join(repo, group), { withFileTypes: true })) {
+    const file = path.join(repo, group, d.name, "package.json");
+    if (!d.isDirectory() || !fs.existsSync(file)) continue;
+    const manifest = JSON.parse(fs.readFileSync(file, "utf8")) as Manifest;
+    workspace.set(manifest.name, { dir: `${group}/${d.name}`, manifest });
+  }
 }
-fs.rmSync(deployDir, { recursive: true, force: true });
-// pnpm's own bookkeeping names the build machine's paths and is not needed to run; the manifest is
-// cut to what Electron reads.
+const self = workspace.get("@coop/desktop") ?? fail("apps/desktop is not in the workspace");
+const libraries = workspaceClosure(workspace, self.manifest.name).map((n) => workspace.get(n)!);
+for (const lib of libraries) {
+  if (!fs.existsSync(path.join(repo, ...lib.dir.split("/"), "dist"))) fail(`${lib.manifest.name} has no dist: run pnpm build first.`);
+}
+const pruned = prunedLockfile(parseYaml(fs.readFileSync(path.join(repo, "pnpm-lock.yaml"), "utf8")) as Lockfile, [self.dir, ...libraries.map((l) => l.dir)]);
+
+const installDir = fs.mkdtempSync(path.join(os.tmpdir(), "coop-desktop-install-"));
+try {
+  fs.writeFileSync(path.join(installDir, "package.json"), `${JSON.stringify({ name: "coop-desktop-install", version: "0.0.0", private: true, dependencies: pruned.dependencies }, null, 2)}\n`);
+  // JSON is YAML: pnpm reads this as its lockfile.
+  fs.writeFileSync(path.join(installDir, "pnpm-lock.yaml"), `${JSON.stringify(pruned.lockfile, null, 2)}\n`);
+  // The repository's own store, so what the repository install fetched is reused.
+  const storeDir = pnpmOutput(["store", "path"], repo).trim();
+  pnpm(installArgs({ storeDir, offline: true }), installDir);
+  if (!fs.existsSync(path.join(installDir, "node_modules"))) fail("the install made no node_modules");
+  fs.cpSync(path.join(installDir, "node_modules"), path.join(resources, "app", "node_modules"), { recursive: true, verbatimSymlinks: true });
+} finally {
+  fs.rmSync(installDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+const app = path.join(resources, "app");
+for (const c of appCopies(path, repo, app, self, libraries)) fs.cpSync(c.from, c.to, { recursive: true });
+for (const lib of libraries) {
+  fs.writeFileSync(under(path, app, "node_modules", lib.manifest.name, "package.json"), `${JSON.stringify(libraryManifest(lib.manifest), null, 2)}\n`);
+}
+fs.writeFileSync(path.join(app, "package.json"), `${JSON.stringify(appManifest(self.manifest), null, 2)}\n`);
+// pnpm's own bookkeeping names the build machine's paths and is not needed to run.
 for (const f of [".modules.yaml", ".pnpm", ".pnpm-workspace-state-v1.json", ".package-lock.json"]) fs.rmSync(path.join(app, "node_modules", f), { recursive: true, force: true });
-const deployed = JSON.parse(fs.readFileSync(path.join(app, "package.json"), "utf8")) as Record<string, unknown>;
-fs.writeFileSync(
-  path.join(app, "package.json"),
-  `${JSON.stringify({ name: deployed.name, productName: deployed.productName, version: deployed.version, private: true, type: deployed.type, main: deployed.main }, null, 2)}\n`,
-);
 // Command shims are symlinks and nothing here runs them.
 for (const dir of walkDirs(path.join(app, "node_modules"))) if (path.basename(dir) === ".bin") fs.rmSync(dir, { recursive: true, force: true });
 if (fs.existsSync(path.join(app, "node_modules", "electron"))) fail("electron (a dev dependency) was deployed");
@@ -200,7 +246,7 @@ fs.writeFileSync(path.join(stage, "PACKAGE.json"), `${JSON.stringify({ name: "co
 
 // ---------------------------------------------------------------- archive and checksum
 
-const archive = path.join(outDir, `${name}${process.platform === "linux" ? ".tar.gz" : ".zip"}`);
+const archive = path.join(outDir, archiveName(name, process.platform));
 fs.rmSync(archive, { force: true });
 if (process.platform === "darwin") {
   run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", stage, archive]);
@@ -211,12 +257,12 @@ if (process.platform === "darwin") {
   run("tar", ["-czf", archive, "-C", outDir, name]);
 }
 // Nothing in the package may name the machine it was built on.
-const buildRoot = path.resolve(appDir, "..", "..");
+const buildRoot = repo;
 for (const f of [path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
   if (fs.readFileSync(f, "utf8").includes(buildRoot)) fail(`${path.relative(stage, f)} names the build directory`);
 }
 const hash = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
-fs.writeFileSync(`${archive}.sha256`, `${hash}  ${path.basename(archive)}\n`);
+fs.writeFileSync(`${archive}.sha256`, checksumLine(hash, path.basename(archive)));
 
 function dirSize(dir: string): number {
   let total = 0;

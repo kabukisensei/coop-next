@@ -1,0 +1,199 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
+import {
+  appCopies,
+  appManifest,
+  archiveName,
+  artifactBase,
+  checksumLine,
+  installArgs,
+  libraryManifest,
+  prunedLockfile,
+  under,
+  workspaceClosure,
+  type Lockfile,
+  type Manifest,
+  type WorkspacePackage,
+} from "../apps/desktop/scripts/package-plan.ts";
+import { fakeFlagsRefusal, parseArgs } from "../apps/desktop/src/main/flags.ts";
+
+// The pure part of the desktop package script, on fixtures: no pnpm, no network, any OS.
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function realWorkspace(): Map<string, WorkspacePackage> {
+  const ws = new Map<string, WorkspacePackage>();
+  for (const group of ["packages", "apps"]) {
+    for (const d of fs.readdirSync(path.join(repo, group))) {
+      const file = path.join(repo, group, d, "package.json");
+      if (!fs.existsSync(file)) continue;
+      const manifest = JSON.parse(fs.readFileSync(file, "utf8")) as Manifest;
+      ws.set(manifest.name, { dir: `${group}/${d}`, manifest });
+    }
+  }
+  return ws;
+}
+
+test("desktop package plan: a target is a relative name under the package root; an absolute path from another drive is never joined on", () => {
+  // The CI layout that broke pnpm deploy: the checkout on D:, the temp directory on C:.
+  const winRepo = "D:\\a\\coop-next\\coop-next";
+  const winApp = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\coop-package-x\\coop-next-desktop-0.1.0-win-x64\\resources\\app";
+  for (const bad of [
+    "D:\\a\\coop-next\\coop-next\\packages\\config",
+    "D:/a/coop-next/coop-next/packages/config",
+    "C:relative",
+    "\\\\server\\share\\x",
+    "\\rooted",
+    "/abs/path",
+    "..\\outside",
+    "node_modules/../../outside",
+    "",
+  ]) {
+    assert.throws(() => under(path.win32, winApp, bad), /is not a relative path inside/, `win32 ${JSON.stringify(bad)}`);
+    assert.throws(() => under(path.posix, "/tmp/app", bad), /is not a relative path inside/, `posix ${JSON.stringify(bad)}`);
+  }
+  assert.throws(() => under(path.win32, "relative\\base", "x"), /not an absolute base/);
+  assert.equal(under(path.win32, winApp, "node_modules", "@coop/config", "dist"), `${winApp}\\node_modules\\@coop\\config\\dist`);
+  assert.equal(under(path.posix, "/tmp/app", "node_modules", "@coop/config", "dist"), "/tmp/app/node_modules/@coop/config/dist");
+
+  const ws = realWorkspace();
+  const self = ws.get("@coop/desktop")!;
+  const libs = workspaceClosure(ws, "@coop/desktop").map((n) => ws.get(n)!);
+  for (const [p, r, a] of [
+    [path.win32, winRepo, winApp],
+    [path.posix, "/home/runner/work/coop-next", "/tmp/coop-package-x/coop-next-desktop-0.1.0-linux-x64/resources/app"],
+  ] as const) {
+    const copies = appCopies(p, r, a, self, libs);
+    assert.deepEqual(
+      copies.map((c) => p.relative(a, c.to).split(p.sep).join("/")),
+      ["dist", "static", ...libs.map((l) => `node_modules/${l.manifest.name}/dist`)],
+    );
+    for (const c of copies) {
+      assert.ok(c.to.startsWith(a + p.sep), `${c.to} lies under the package root`);
+      assert.ok(c.from.startsWith(r + p.sep), `${c.from} lies in the repository`);
+      // One drive per path: never "C:\...\D:\..." (the pnpm deploy failure on Windows).
+      if (p === path.win32) assert.equal((c.to.match(/[A-Za-z]:/g) ?? []).length, 1, c.to);
+    }
+  }
+});
+
+test("desktop package plan: the app needs exactly its workspace packages, by their production dependencies", () => {
+  assert.deepEqual(workspaceClosure(realWorkspace(), "@coop/desktop"), ["@coop/config", "@coop/daemon", "@coop/policy", "@coop/runtime", "@coop/tools-coop"]);
+  const fixture = new Map<string, WorkspacePackage>([
+    ["app", { dir: "apps/app", manifest: { name: "app", version: "1.0.0", dependencies: { a: "workspace:*", left: "^1.0.0" } } }],
+    ["a", { dir: "packages/a", manifest: { name: "a", version: "1.0.0", dependencies: { b: "workspace:^", app: "workspace:*" } } }],
+    ["b", { dir: "packages/b", manifest: { name: "b", version: "1.0.0", dependencies: { a: "workspace:*" } } }],
+    ["devonly", { dir: "packages/devonly", manifest: { name: "devonly", version: "1.0.0" } }],
+  ]);
+  assert.deepEqual(workspaceClosure(fixture, "app"), ["a", "b"], "cycles end; registry deps and unrelated packages are not workspace deps");
+  fixture.set("a", { dir: "packages/a", manifest: { name: "a", version: "1.0.0", dependencies: { ghost: "workspace:*" } } });
+  assert.throws(() => workspaceClosure(fixture, "app"), /ghost is not a workspace package/);
+});
+
+const lockFixture = (): Lockfile => ({
+  lockfileVersion: "9.0",
+  settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
+  importers: {
+    ".": { dependencies: { typescript: { specifier: "^5", version: "5.9.3" } } },
+    "apps/app": {
+      dependencies: {
+        a: { specifier: "workspace:*", version: "link:../../packages/a" },
+        lib: { specifier: "~1.5.2", version: "1.5.2(peer@2.0.0)" },
+      },
+      devDependencies: { electron: { specifier: "45.6.1", version: "45.6.1" } },
+    } as never,
+    "packages/a": { dependencies: { yaml: { specifier: "^2.7.0", version: "2.9.1" }, lib: { specifier: "^1.5.0", version: "1.5.2(peer@2.0.0)" } } },
+  },
+  packages: {
+    "lib@1.5.2": { resolution: { integrity: "sha512-lib" }, peerDependencies: { peer: "^2" } },
+    "peer@2.0.0": { resolution: { integrity: "sha512-peer" } },
+    "dep@1.0.0": { resolution: { integrity: "sha512-dep" } },
+    "native@1.0.0": { resolution: { integrity: "sha512-native" }, os: ["win32"] },
+    "yaml@2.9.1": { resolution: { integrity: "sha512-yaml" } },
+    "typescript@5.9.3": { resolution: { integrity: "sha512-ts" } },
+    "electron@45.6.1": { resolution: { integrity: "sha512-electron" } },
+  },
+  snapshots: {
+    "lib@1.5.2(peer@2.0.0)": { dependencies: { peer: "2.0.0", dep: "1.0.0" }, optionalDependencies: { native: "1.0.0" } },
+    "peer@2.0.0": {},
+    "dep@1.0.0": { dependencies: { peer: "2.0.0" } },
+    "native@1.0.0": { optional: true },
+    "yaml@2.9.1": {},
+    "typescript@5.9.3": {},
+    "electron@45.6.1": {},
+  },
+});
+
+test("desktop package plan: the pruned lockfile holds the production registry dependencies and what they pull in, nothing else", () => {
+  const { dependencies, lockfile } = prunedLockfile(lockFixture(), ["apps/app", "packages/a"]);
+  assert.deepEqual(dependencies, { lib: "1.5.2", yaml: "2.9.1" }, "exact versions; no workspace link, no dev dependency, no root tool");
+  assert.deepEqual(lockfile.importers, {
+    ".": { dependencies: { lib: { specifier: "1.5.2", version: "1.5.2(peer@2.0.0)" }, yaml: { specifier: "2.9.1", version: "2.9.1" } } },
+  });
+  assert.deepEqual(Object.keys(lockfile.snapshots!), ["dep@1.0.0", "lib@1.5.2(peer@2.0.0)", "native@1.0.0", "peer@2.0.0", "yaml@2.9.1"]);
+  assert.deepEqual(Object.keys(lockfile.packages!), ["dep@1.0.0", "lib@1.5.2", "native@1.0.0", "peer@2.0.0", "yaml@2.9.1"]);
+  assert.deepEqual(lockfile.settings, { autoInstallPeers: true, excludeLinksFromLockfile: false });
+  assert.deepEqual((lockfile.packages!["native@1.0.0"] as { os: string[] }).os, ["win32"], "entries are copied whole (integrity, os, cpu)");
+  // As text it is JSON, which pnpm reads as YAML: the same object comes back.
+  assert.deepEqual(parseYaml(JSON.stringify(lockfile)), lockfile);
+
+  const conflict = lockFixture();
+  conflict.importers["packages/a"]!.dependencies!.lib = { specifier: "1.4.0", version: "1.4.0" };
+  assert.throws(() => prunedLockfile(conflict, ["apps/app", "packages/a"]), /lib is pinned to 1\.5\.2\(peer@2\.0\.0\) by apps\/app and 1\.4\.0 by packages\/a/);
+  const missing = lockFixture();
+  delete missing.snapshots!["dep@1.0.0"];
+  assert.throws(() => prunedLockfile(missing, ["apps/app"]), /no entry for dep@1\.0\.0/);
+  const byPath = lockFixture();
+  byPath.importers["packages/a"]!.dependencies!.local = { specifier: "file:../x", version: "file:../x" };
+  assert.throws(() => prunedLockfile(byPath, ["packages/a"]), /by file path/);
+  assert.throws(() => prunedLockfile(lockFixture(), ["apps/ghost"]), /no importer apps\/ghost/);
+  assert.throws(() => prunedLockfile({ ...lockFixture(), lockfileVersion: "6.0" }, ["apps/app"]), /lockfile version 6\.0/);
+});
+
+test("desktop package plan: the repository's own lockfile prunes for the app: no electron, every entry it names is present", () => {
+  const ws = realWorkspace();
+  const dirs = ["apps/desktop", ...workspaceClosure(ws, "@coop/desktop").map((n) => ws.get(n)!.dir)];
+  const { dependencies, lockfile } = prunedLockfile(parseYaml(fs.readFileSync(path.join(repo, "pnpm-lock.yaml"), "utf8")) as Lockfile, dirs);
+  assert.ok(dependencies["@earendil-works/pi-ai"] && dependencies["@earendil-works/pi-durable"] && dependencies.yaml, JSON.stringify(dependencies));
+  assert.ok(!("electron" in dependencies) && !("typescript" in dependencies) && !Object.keys(dependencies).some((n) => n.startsWith("@coop/")));
+  for (const key of Object.keys(lockfile.snapshots!)) assert.ok(!key.startsWith("electron@") && !key.startsWith("typescript@"), key);
+  for (const snap of Object.values(lockfile.snapshots!)) {
+    for (const [n, v] of Object.entries({ ...snap.dependencies, ...snap.optionalDependencies })) assert.ok(lockfile.snapshots![`${n}@${v}`], `${n}@${v}`);
+  }
+});
+
+test("desktop package plan: names, manifests, checksum line and the install command", () => {
+  assert.equal(artifactBase("0.1.0", "win32", "x64"), "coop-next-desktop-0.1.0-win-x64");
+  assert.equal(artifactBase("0.1.0", "darwin", "arm64"), "coop-next-desktop-0.1.0-mac-arm64");
+  assert.equal(artifactBase("0.1.0", "linux", "x64"), "coop-next-desktop-0.1.0-linux-x64");
+  assert.equal(archiveName("b", "linux"), "b.tar.gz");
+  assert.equal(archiveName("b", "win32"), "b.zip");
+  assert.equal(archiveName("b", "darwin"), "b.zip");
+
+  const hex = "a".repeat(64);
+  assert.equal(checksumLine(hex, "coop-next-desktop-0.1.0-win-x64.zip"), `${hex}  coop-next-desktop-0.1.0-win-x64.zip\n`);
+  assert.throws(() => checksumLine(hex, "C:\\out\\x.zip"), /file name only/);
+  assert.throws(() => checksumLine(hex, "/out/x.tar.gz"), /file name only/);
+  assert.throws(() => checksumLine("A".repeat(64), "x.zip"), /hex digest/);
+
+  const desktop = JSON.parse(fs.readFileSync(path.join(repo, "apps", "desktop", "package.json"), "utf8")) as Manifest;
+  assert.deepEqual(appManifest(desktop), { name: "@coop/desktop", productName: "coop-next", version: desktop.version, private: true, type: "module", main: "./dist/main/main.js" });
+  const config = JSON.parse(fs.readFileSync(path.join(repo, "packages", "config", "package.json"), "utf8")) as Manifest;
+  assert.deepEqual(libraryManifest(config), { name: "@coop/config", version: config.version, private: true, type: "module", main: "./dist/index.js", types: "./dist/index.d.ts", exports: config.exports });
+
+  const args = installArgs({ storeDir: "D:\\.pnpm-store\\v10", offline: true });
+  for (const flag of ["install", "--frozen-lockfile", "--prod", "--ignore-scripts", "--ignore-workspace", "--config.node-linker=hoisted", "--offline"]) assert.ok(args.includes(flag), flag);
+  assert.equal(args[args.indexOf("--store-dir") + 1], "D:\\.pnpm-store\\v10", "the store path is its own argument, never joined onto another");
+  assert.ok(!installArgs({ offline: true }).includes("--store-dir"));
+});
+
+test("desktop package plan: the packaged build (resources/app, renamed executable) refuses its fakes unless COOP_APP_ALLOW_FAKES=1", () => {
+  for (const argv of [["--smoke"], ["--fake-model"], ["--fake-model", "--fake-auth"]]) {
+    assert.match(fakeFlagsRefusal(parseArgs(argv), { isPackaged: true, env: {} }) ?? "", /refuses them unless COOP_APP_ALLOW_FAKES=1/, argv.join(" "));
+    assert.equal(fakeFlagsRefusal(parseArgs(argv), { isPackaged: true, env: { COOP_APP_ALLOW_FAKES: "1" } }), undefined);
+  }
+});
