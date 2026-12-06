@@ -120,3 +120,89 @@ test("desktop paste: a clipboard that cannot be read (locked by another program 
   assert.deepEqual(await store.addClipboard(async () => [], () => undefined, []), [], "nothing on the clipboard: nothing");
   assert.equal(store.count, 0);
 });
+
+// ---------------------------------------------------------------- Fix round 2, Minor 3: macOS Paste menu & blur/minimize clear
+
+test("desktop paste: macOS Edit > Paste custom item arms PasteGate and triggers webContents.paste(); unfocused/minimized/destroyed does neither", async () => {
+  const { appMenuTemplate } = await import("../apps/desktop/src/main/window.ts");
+  let now = 1_000;
+  const gate = new PasteGate({ platform: "darwin", now: () => now });
+  let pasted = 0;
+  const base = fakeWindow();
+  const win = Object.assign(base, {
+    webContents: { ...base.webContents, paste: () => (pasted++, undefined) },
+  });
+  const menu = appMenuTemplate("darwin", () => gate.pasteFromMenu(win));
+  assert.ok(menu);
+  assert.equal(appMenuTemplate("win32", () => gate.pasteFromMenu(win)), null);
+  assert.equal(appMenuTemplate("linux", () => gate.pasteFromMenu(win)), null);
+
+  const items = menu.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : []));
+  const pasteItem = items.find((i) => i.label === "Paste");
+  assert.ok(pasteItem, "macOS Edit menu must include a custom Paste item");
+  assert.equal(pasteItem.accelerator, "CmdOrCtrl+V");
+  assert.equal(pasteItem.role, undefined);
+  assert.equal(typeof pasteItem.click, "function");
+  assert.ok(
+    items.filter((i) => i !== pasteItem).every((i) => i.click === undefined && i.accelerator === undefined),
+    "only the Paste item may carry a click/accelerator",
+  );
+
+  // Focused window: menu click (Cmd+V or Edit > Paste) arms gate and calls webContents.paste().
+  (pasteItem.click as () => void)();
+  assert.equal(pasted, 1);
+  now += 500;
+  assert.equal(gate.take(win), true, "Paste menu click must arm the gate");
+  assert.equal(gate.take(win), false, "single-use allowance");
+
+  // Unfocused, minimized, or destroyed window: neither arms nor calls paste().
+  win.focused = false;
+  (pasteItem.click as () => void)();
+  win.focused = true;
+  assert.equal(pasted, 1);
+  assert.equal(gate.take(win), false);
+
+  win.minimized = true;
+  (pasteItem.click as () => void)();
+  win.minimized = false;
+  assert.equal(pasted, 1);
+  assert.equal(gate.take(win), false);
+
+  win.destroyed = true;
+  (pasteItem.click as () => void)();
+  win.destroyed = false;
+  assert.equal(pasted, 1);
+  assert.equal(gate.take(win), false);
+});
+
+test("desktop paste: window blur and minimize clear an unused paste allowance so a later refocus cannot consume it", () => {
+  let now = 1_000;
+  const gate = new PasteGate({ platform: "win32", now: () => now });
+  const winListeners = new Map<string, Array<() => void>>();
+  const base = fakeWindow();
+  const win = Object.assign(base, {
+    on(event: "blur" | "minimize", listener: () => void) {
+      const list = winListeners.get(event) ?? [];
+      list.push(listener);
+      winListeners.set(event, list);
+    },
+    emit(event: "blur" | "minimize") {
+      for (const l of winListeners.get(event) ?? []) l();
+    },
+  });
+  gate.watch(win);
+
+  // User pastes plain text (allowance unused), switches away (blur), copies an image elsewhere, refocuses within 2 s.
+  win.press(ctrlV);
+  now += 100;
+  win.emit("blur");
+  now += 100;
+  assert.equal(gate.take(win), false, "blur must clear any unused paste allowance");
+
+  // Same for minimize.
+  win.press(ctrlV);
+  now += 100;
+  win.emit("minimize");
+  now += 100;
+  assert.equal(gate.take(win), false, "minimize must clear any unused paste allowance");
+});

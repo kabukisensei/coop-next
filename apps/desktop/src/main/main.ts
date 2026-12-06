@@ -254,8 +254,11 @@ function start(): void {
     } else if (args.client) {
       await openClient(args.client);
     }
-    // No default menu (Reload, Toggle Developer Tools, Learn More): on macOS only the app and Edit menus.
-    const menu = appMenuTemplate(process.platform);
+    // No default menu (Reload, Toggle Developer Tools, Learn More): on macOS only the app and Edit menus
+    // (with a custom Paste item so Cmd+V and Edit > Paste both arm PasteGate before webContents.paste()).
+    const menu = appMenuTemplate(process.platform, () => {
+      pasteGate.pasteFromMenu(win);
+    });
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
     win = createMainWindow({ BrowserWindow }, preload, true, !packaged);
     pasteGate.watch(win);

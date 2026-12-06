@@ -1,12 +1,11 @@
 /**
  * When the host may read the system clipboard for a pasted screenshot (`attach:paste`). The page can
  * call that channel at any time, so the host does not take its word for a paste: it reads the clipboard
- * only when its own window is focused and not minimized, and a real paste key reached that window in
- * the last `PASTE_WINDOW_MS`. Main sees the key before the page does (`before-input-event`), and a page
- * cannot make one. Each paste key allows one read.
- *
- * The macOS Edit menu's Paste (a `role` item, clicked with the mouse) does not arm it: a role item
- * cannot run code of ours. Cmd+V does, as its key reaches the window first.
+ * only when its own window is focused and not minimized, and a real paste reached that window in the
+ * last `PASTE_WINDOW_MS`. Main sees the paste before the page does (`before-input-event` on Windows and
+ * Linux; our custom Edit > Paste menu item on macOS, where AppKit handles Cmd+V via the menu before
+ * `before-input-event`), and a page cannot make one. Each paste allows one read; losing focus (`blur`)
+ * or minimizing clears any unused allowance.
  */
 
 /** How long after a paste key the host may read the clipboard. */
@@ -28,7 +27,11 @@ export interface PasteWindow {
   isDestroyed(): boolean;
   isFocused(): boolean;
   isMinimized(): boolean;
-  readonly webContents: { on(event: "before-input-event", listener: (event: unknown, input: PasteInput) => void): unknown };
+  on?(event: "blur" | "minimize", listener: () => void): unknown;
+  readonly webContents: {
+    on(event: "before-input-event", listener: (event: unknown, input: PasteInput) => void): unknown;
+    paste?(): void;
+  };
 }
 
 /** Whether a key is the platform's paste: Cmd+V on macOS; Ctrl+V (also with Shift) or Shift+Insert elsewhere. */
@@ -52,11 +55,27 @@ export class PasteGate {
     this.now = opts.now ?? Date.now;
   }
 
-  /** Watches the window's own key input for a paste key. */
+  /** Watches the window's own key input for a paste key, and clears any unused allowance on blur or minimize. */
   watch(win: PasteWindow): void {
     win.webContents.on("before-input-event", (_event, input) => {
       if (isPasteKey(input, this.platform)) this.armedAt = this.now();
     });
+    const clear = () => {
+      this.armedAt = undefined;
+    };
+    win.on?.("blur", clear);
+    win.on?.("minimize", clear);
+  }
+
+  /**
+   * Arms one paste allowance from the host's own Edit > Paste menu item (macOS, where AppKit intercepts
+   * Cmd+V before `before-input-event`) and triggers native paste into `win`.
+   */
+  pasteFromMenu(win: PasteWindow | undefined): boolean {
+    if (!win || win.isDestroyed() || !win.isFocused() || win.isMinimized()) return false;
+    this.armedAt = this.now();
+    win.webContents.paste?.();
+    return true;
   }
 
   /** Whether the clipboard may be read now. Uses the allowance up, whatever the answer. */

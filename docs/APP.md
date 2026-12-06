@@ -843,12 +843,11 @@ Report anything else: the step, what you saw, and the screenshot.
   `notes.txt` that leads to `.env` is judged as `notes.txt` (its content is still scanned). A picked
   link is judged by both names.
 - **A pasted image** is read by the host from the system clipboard, never passed by the page, and only
-  when the host itself saw the paste: its window is focused and not minimized, and a real paste key
-  (Ctrl+V or Shift+Insert; Cmd+V on macOS) reached that window in the last 2 s, once per key
-  (`src/main/paste-gate.ts`). The page also asks only for a trusted paste event. Nothing is taken
-  from a clipboard that also holds plain text, by the page or the host. On macOS, choosing **Edit >
-  Paste** with the mouse pastes text as before but does not attach an image (a menu role item cannot
-  tell the host); Cmd+V does.
+  when the host itself saw the paste: its window is focused and not minimized, and a real paste
+  (Ctrl+V or Shift+Insert on Windows/Linux; Cmd+V or **Edit > Paste** via our custom macOS menu item)
+  reached that window in the last 2 s, once per paste (`src/main/paste-gate.ts`). Losing focus or
+  minimizing clears any unused allowance. The page also asks only for a trusted paste event. Nothing is
+  taken from a clipboard that also holds plain text, by the page or the host.
 - Images are not scanned for secrets (no OCR); see DESIGN 4.7 for what the text scan cannot catch.
 - A file attached and then changed before it is sent goes as it was when attached.
 - A steer withdrawn by Stop or a failed run offers no resend: its attachments were sent with it and

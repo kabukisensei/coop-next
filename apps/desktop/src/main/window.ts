@@ -59,13 +59,16 @@ export function hardenEveryWebContents(app: { on(event: "web-contents-created", 
  * only the app menu (hide, quit) and Edit (so Cmd+C/V/X/A/Z work in text fields): no View menu with
  * Reload or Toggle Developer Tools, no Help menu opening web pages.
  */
-export function appMenuTemplate(platform: string): MenuItemConstructorOptions[] | null {
+export function appMenuTemplate(platform: string, onPaste?: () => void): MenuItemConstructorOptions[] | null {
   if (platform !== "darwin") return null;
+  const pasteItem: MenuItemConstructorOptions = onPaste
+    ? { label: "Paste", accelerator: "CmdOrCtrl+V", click: () => onPaste() }
+    : { role: "paste" };
   return [
     { label: "coop·next", submenu: [{ role: "hide" }, { role: "hideOthers" }, { role: "unhide" }, { type: "separator" }, { role: "quit" }] },
     {
       label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }],
+      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, pasteItem, { role: "selectAll" }],
     },
   ];
 }
