@@ -17,22 +17,43 @@ export interface SecretRule {
   pattern: RegExp;
 }
 
-/** File names a secret is usually kept under. Matched against the whole name, case-insensitively. */
+/**
+ * A renamed copy of a secret file: one more extension after the secret one (`server.pem.txt`,
+ * `.npmrc.bak`). Markdown is the exception: `auth.json.md` is taken as a document about the file
+ * (its content is still scanned).
+ */
+const COPY_EXT = String.raw`(?:\.(?!md$)[a-z0-9]+)?$`;
+
+/**
+ * File names a secret is usually kept under, case-insensitively. A name is matched after NFKC
+ * normalisation (full-width letters and dots fold to plain ones) with surrounding spaces and trailing
+ * dots removed (Windows drops those); the daemon refuses such padded names before this anyway.
+ */
 export const SECRET_NAME_RULES: readonly SecretRule[] = [
-  { id: "dotenv", label: "an environment file (.env*)", pattern: /^\.env/i },
-  { id: "pem", label: "a certificate or key file (*.pem)", pattern: /\.pem$/i },
-  { id: "key", label: "a key file (*.key)", pattern: /\.key$/i },
-  { id: "pfx", label: "a certificate store (*.pfx, *.p12)", pattern: /\.(?:pfx|p12)$/i },
-  { id: "ssh-key", label: "an SSH key (id_rsa*, id_ed25519*, id_ecdsa*, id_dsa*)", pattern: /^id_(?:rsa|ed25519|ecdsa|dsa)/i },
-  { id: "kdbx", label: "a password database (*.kdbx)", pattern: /\.kdbx$/i },
-  { id: "credentials", label: "a credentials file (credentials*)", pattern: /^credentials/i },
+  // `env` as a name segment: `.env`, `.env.local`, `prod.env`, `env.txt`; not `environment-setup.md`.
+  { id: "dotenv", label: "an environment file (.env, *.env, env.*)", pattern: /(?:^|[._-])env(?:\.|$)/i },
+  { id: "pem", label: "a certificate or key file (*.pem)", pattern: new RegExp(String.raw`\.pem${COPY_EXT}`, "i") },
+  { id: "key", label: "a key file (*.key)", pattern: new RegExp(String.raw`\.key${COPY_EXT}`, "i") },
+  { id: "pfx", label: "a certificate store (*.pfx, *.p12)", pattern: new RegExp(String.raw`\.(?:pfx|p12)${COPY_EXT}`, "i") },
+  {
+    id: "ssh-key",
+    label: "an SSH key (id_rsa*, id_ed25519*, id_ecdsa*, id_dsa*)",
+    pattern: /(?:^|[^a-z0-9])id_(?:rsa|ed25519|ecdsa|dsa)/i,
+  },
+  { id: "kdbx", label: "a password database (*.kdbx)", pattern: new RegExp(String.raw`\.kdbx${COPY_EXT}`, "i") },
+  { id: "credentials", label: "a credentials file (*credentials*)", pattern: /credentials/i },
   { id: "token-name", label: "a file named like a token (*token*)", pattern: /token/i },
   { id: "secret-name", label: "a file named like a secret (*secret*)", pattern: /secret/i },
-  { id: "npmrc", label: "an npm config file (.npmrc)", pattern: /^\.npmrc$/i },
-  { id: "netrc", label: "a netrc file (.netrc, _netrc)", pattern: /^[._]netrc$/i },
-  { id: "kubeconfig", label: "a kubeconfig file", pattern: /^kubeconfig/i },
-  { id: "auth-json", label: "an auth.json file", pattern: /^auth\.json$/i },
+  { id: "npmrc", label: "an npm config file (.npmrc)", pattern: new RegExp(String.raw`(?:^|[._-])npmrc${COPY_EXT}`, "i") },
+  { id: "netrc", label: "a netrc file (.netrc, _netrc)", pattern: new RegExp(String.raw`(?:^|[._-])netrc${COPY_EXT}`, "i") },
+  { id: "kubeconfig", label: "a kubeconfig file", pattern: /kube[._-]?config/i },
+  { id: "auth-json", label: "an auth.json file", pattern: new RegExp(String.raw`(?:^|[._-])auth\.json${COPY_EXT}`, "i") },
 ];
+
+/** A name as the rules see it: NFKC-normalised, without surrounding spaces or trailing dots. */
+function comparableName(name: string): string {
+  return name.normalize("NFKC").trim().replace(/[.\s]+$/u, "");
+}
 
 /** Shapes a secret takes inside text. Each needs a value, not just the word. */
 export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
@@ -82,7 +103,8 @@ export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
 
 /** The rule a file name matches, or undefined. */
 export function secretNameRule(name: string): SecretRule | undefined {
-  return SECRET_NAME_RULES.find((rule) => rule.pattern.test(name));
+  const comparable = comparableName(name);
+  return SECRET_NAME_RULES.find((rule) => rule.pattern.test(comparable));
 }
 
 /** The first rule the text matches, or undefined. */

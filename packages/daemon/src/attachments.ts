@@ -91,11 +91,23 @@ export function prepareAttachments(raw: unknown): PreparedAttachments {
     if (typeof name !== "string" || typeof mediaType !== "string" || typeof data !== "string") {
       refuse(400, "attachment_invalid", `${which}: name, mediaType and data must be strings.`);
     }
-    if (name.trim() === "" || [...name].length > MAX_ATTACHMENT_NAME_CHARS || BAD_NAME_CHARS.test(name) || /^\.+$/.test(name)) {
+    // Checked as written and in its NFKC form (a full-width solidus folds to "/", say).
+    const normalized = name.normalize("NFKC");
+    if (
+      name.trim() === "" ||
+      [...name].length > MAX_ATTACHMENT_NAME_CHARS ||
+      BAD_NAME_CHARS.test(name) ||
+      BAD_NAME_CHARS.test(normalized) ||
+      /^\.+$/.test(name) ||
+      // Padding and trailing dots hide a name's real start or extension (Windows drops trailing dots and spaces).
+      name !== name.trim() ||
+      normalized !== normalized.trim() ||
+      normalized.endsWith(".")
+    ) {
       refuse(
         400,
         "attachment_name_invalid",
-        `${which}: the name must be 1-${MAX_ATTACHMENT_NAME_CHARS} characters with no path separator, control or bidi character. It is shown only, never used as a path.`,
+        `${which}: the name must be 1-${MAX_ATTACHMENT_NAME_CHARS} characters with no path separator, control or bidi character, no leading or trailing space and no trailing dot. It is shown only, never used as a path.`,
       );
     }
     const nameRule = secretNameRule(name);
@@ -103,7 +115,7 @@ export function prepareAttachments(raw: unknown): PreparedAttachments {
 
     if (mediaType.length > 100) refuse(400, "attachment_invalid", `${which}: mediaType is too long.`);
     const type = mediaType.split(";")[0]!.trim().toLowerCase();
-    const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+    const ext = normalized.includes(".") ? normalized.slice(normalized.lastIndexOf(".") + 1).toLowerCase() : "";
     if (type === "image/svg+xml" || ext === "svg" || ext === "svgz") {
       refuse(415, "attachment_svg_refused", `${which}: SVG images are refused (they can hold scripts and links); send a PNG instead.`);
     }
