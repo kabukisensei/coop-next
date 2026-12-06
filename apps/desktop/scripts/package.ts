@@ -283,11 +283,18 @@ const stampFile = path.join(stage, ...packagedAppDir(process.platform), BUILD_ST
 if (path.join(stage, ...packagedAppDir(process.platform)) !== app) fail("the app directory and the stamp's directory differ");
 fs.writeFileSync(stampFile, buildStampText(pkg.version, commit()));
 console.log(`package: build stamp written: ${path.relative(stage, stampFile).split(path.sep).join("/")}`);
+// Nothing in the package may name the machine it was built on: checked now, before the fuse flip and
+// the archive, so a failure leaves no archive behind.
+const buildRoot = repo;
+for (const f of [stampFile, path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
+  if (fs.readFileSync(f, "utf8").includes(buildRoot)) fail(`${path.relative(stage, f)} names the build directory`);
+}
 
 // ---------------------------------------------------------------- fuses, then (macOS) the re-sign
 //
 // The order, fixed here; nothing below this point writes into the staged app:
-//   1. everything inside the package is in place (above), the build stamp included;
+//   1. everything inside the package is in place (above), the build stamp included, and none of it
+//      names the build directory;
 //   2. flip the fuses in the staged executable (Windows, Linux: the binary itself; macOS:
 //      coop-next.app/Contents/Frameworks/Electron Framework.framework/Electron Framework);
 //   3. macOS only: the flip changed bytes in a signed Mach-O and voided its signature (arm64 will not
@@ -323,11 +330,6 @@ if (process.platform === "darwin") {
   run(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe"), ["-a", "-c", "-f", archive, "-C", outDir, name]);
 } else {
   run("tar", ["-czf", archive, "-C", outDir, name]);
-}
-// Nothing in the package may name the machine it was built on.
-const buildRoot = repo;
-for (const f of [stampFile, path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
-  if (fs.readFileSync(f, "utf8").includes(buildRoot)) fail(`${path.relative(stage, f)} names the build directory`);
 }
 const hash = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
 fs.writeFileSync(`${archive}.sha256`, checksumLine(hash, path.basename(archive)));

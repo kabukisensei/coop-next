@@ -184,3 +184,34 @@ test("desktop package: the script builds a self-contained folder, an archive and
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test("desktop package: a package that names the build directory stops before the fuse flip, and leaves no archive", { timeout: 300_000 }, (t) => {
+  if (!fs.existsSync(path.join(desktop, "dist", "main", "main.js"))) throw new Error("run pnpm build before the tests (AGENTS.md order)");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "coop-package-buildroot-"));
+  try {
+    const electron = path.join(tmp, "electron-dist");
+    fakeElectronDist(electron);
+    // A manifest that names this checkout, planted where the script's check reads (@coop/*/package.json).
+    const resources = process.platform === "darwin" ? path.join("Electron.app", "Contents", "Resources") : "resources";
+    const planted = path.join(electron, resources, "app", "node_modules", "@coop", "zz-planted", "package.json");
+    fs.mkdirSync(path.dirname(planted), { recursive: true });
+    fs.writeFileSync(planted, JSON.stringify({ name: "@coop/zz-planted", built: repo }));
+    const out = path.join(tmp, "out");
+    const result = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", path.join(desktop, "scripts", "package.ts"), "--out", out, "--electron-dist", electron, ...(network ? [] : ["--offline"])],
+      { cwd: desktop, encoding: "utf8", ...(process.platform === "win32" ? { windowsHide: true } : {}) },
+    );
+    if (result.status !== 0 && !network && isColdStoreFailure(`${result.stdout}\n${result.stderr}`)) {
+      t.skip("the pnpm store the repository install used cannot serve the packages offline (a cold store); the package-desktop CI job runs this test with the network (COOP_PACKAGE_TEST_NETWORK=1)");
+      return;
+    }
+    assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /package: .*zz-planted.*package\.json names the build directory/);
+    assert.ok(!result.stdout.includes("fuses read back"), "stopped before the fuse flip");
+    const left = fs.readdirSync(out).filter((f) => /\.(zip|tar\.gz|sha256)$/.test(f));
+    assert.deepEqual(left, [], "no archive and no checksum in out/");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
