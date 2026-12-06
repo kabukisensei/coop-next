@@ -206,6 +206,9 @@ function start(): void {
         releaseSignIn: () => releaseSignIn?.(),
         authUpdate: () => auth.update,
         packaged,
+        daemon: (req) => (host ? host.request(req) : Promise.reject(new Error("no client is open"))),
+        sessionId: () => host?.status.sessionId ?? "",
+        userConfigFile: path.join(fixture.clientBaseDir, "acme-dw", "user-config.json"),
       });
     } catch (error) {
       code = 1;

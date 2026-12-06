@@ -22,6 +22,12 @@ export const DEMO_LONG_COMMAND = `echo checking status${"\n".repeat(20)}node --v
 /** Names production, so the kernel asks for a production go-ahead the daemon never gives. */
 export const DEMO_PROD_COMMAND = "sqlsc deploy --target prod --project sql/Acme.sqlproj";
 
+/** The fake catalog: the scripted replies are the same whichever model is picked. */
+export const FAKE_MODELS = [
+  { id: "faux-1", reasoning: false, contextWindow: 128_000 },
+  { id: "faux-2", reasoning: true, contextWindow: 200_000 },
+];
+
 type Message = TranscriptContext["messages"][number];
 
 function textOf(message: Message): string {
@@ -101,7 +107,8 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
  * request fails, and the turn ends `model_error` with the runtime's sign-in line.
  */
 export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "read"> } = {}): SessionModelChoice {
-  const faux = fauxProvider({ provider: "coop-fake", tokensPerSecond: 250, tokenSize: { min: 4, max: 8 } });
+  // Two models, so the picker has a choice: faux-1 (the default; it does not reason) and faux-2 (it does).
+  const faux = fauxProvider({ provider: "coop-fake", models: FAKE_MODELS, tokensPerSecond: 250, tokenSize: { min: 4, max: 8 } });
   const credentials = opts.credentials;
   const signedIn = async () => (credentials ? (await credentials.read(CONFIGURED_PROVIDER_ID).catch(() => undefined)) !== undefined : true);
   // Each reply queues the next, so the script never runs dry.

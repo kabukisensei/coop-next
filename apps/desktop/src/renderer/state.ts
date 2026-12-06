@@ -22,6 +22,11 @@ export interface ViewState {
   notices: number;
   /** The session's model and reasoning level, from the last snapshot (absent: an older daemon, or none known). */
   model?: SessionModel;
+  /**
+   * A pick this window sent that the daemon has not confirmed yet: the top bar shows it as pending until
+   * the stream reports that model (`model_changed`, or a snapshot), or the daemon refuses it.
+   */
+  pendingModel?: { modelId: string; reasoning: string };
 }
 
 export type ViewAction =
@@ -32,6 +37,10 @@ export type ViewAction =
   /** Show all of a long request ("Show all"). */
   | { type: "expand"; approvalId: string }
   | { type: "notice"; tone: "info" | "error"; text: string }
+  /** The window sent a model pick: shown as pending until the stream confirms it. */
+  | { type: "model_pending"; modelId: string; reasoning: string }
+  /** The daemon refused the pick: no longer pending, and the refusal is a notice. */
+  | { type: "model_refused"; text: string }
   | { type: "disconnected" };
 
 export function initialViewState(): ViewState {
@@ -58,6 +67,11 @@ function turnEndLine(reason: string, message: string | undefined): { tone: "info
   if (reason === "answered") return undefined;
   if (reason === "aborted") return { tone: "info", text: "Stopped. The turn was aborted; anything it was waiting on was withdrawn." };
   return { tone: "error", text: `The turn ended: ${reason}${message ? `. ${message}` : ""}` };
+}
+
+/** The stream's model is the pick this window is waiting on. */
+function confirms(model: SessionModel | undefined, pending: { modelId: string; reasoning: string }): boolean {
+  return model !== undefined && model.modelId === pending.modelId && model.reasoning === pending.reasoning;
 }
 
 function upsert(items: ChatItem[], match: (item: ChatItem) => boolean, next: (prev: ChatItem | undefined) => ChatItem): ChatItem[] {
@@ -92,6 +106,12 @@ export function reduce(state: ViewState, action: ViewAction): ViewState {
       };
     case "notice":
       return notice(state, action.tone, action.text);
+    case "model_pending":
+      return { ...state, pendingModel: { modelId: action.modelId, reasoning: action.reasoning } };
+    case "model_refused": {
+      const { pendingModel: _dropped, ...rest } = state;
+      return notice(rest, "error", action.text);
+    }
     case "disconnected":
       return { ...state, ready: false };
     case "frame":
@@ -105,7 +125,8 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
     const snap = frame.snapshot;
     const items: ChatItem[] = snap.messages.map((m) => ({ kind: "message", id: m.id, role: m.role, text: m.text, streaming: false }));
     for (const approval of snap.pendingApprovals) items.push({ kind: "approval", approval, outcome: "pending", dismissed: false });
-    return { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices, ...(snap.model ? { model: snap.model } : {}) };
+    const pending = state.pendingModel && !confirms(snap.model, state.pendingModel) ? { pendingModel: state.pendingModel } : {};
+    return { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices, ...(snap.model ? { model: snap.model } : {}), ...pending };
   }
   if (!state.ready || frame.seq <= state.seq) return state;
   const next = { ...state, seq: frame.seq };
@@ -173,6 +194,10 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
         "info",
         "The model asked a question. This version of the app cannot answer questions yet; Stop ends the turn.",
       );
+    case "model_changed": {
+      const { pendingModel, ...rest } = next;
+      return { ...rest, model: op.model, ...(pendingModel && !confirms(op.model, pendingModel) ? { pendingModel } : {}) };
+    }
     case "turn_ended": {
       const ended: ViewState = {
         ...next,

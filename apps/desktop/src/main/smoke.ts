@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import type { BrowserWindow } from "electron";
-import type { AuthState, AuthUpdate } from "../shared/bridge.ts";
+import type { AuthState, AuthUpdate, DaemonRequest, DaemonResponse } from "../shared/bridge.ts";
 import { SafeStorageCredentialStore, type SafeStorageLike } from "./credential-store.ts";
 import { DEMO_COMMAND, DEMO_LONG_COMMAND, DEMO_LONG_PROMPT, DEMO_PROD_COMMAND, DEMO_PROMPT } from "./fake-model.ts";
 
@@ -85,6 +85,12 @@ export interface SmokeOptions {
   authUpdate(): AuthUpdate;
   /** Whether this run is a packaged build (`packagedBuild` in packaged.ts): DevTools must not open. */
   packaged: boolean;
+  /** A request to the open client's daemon from outside the window, as another client (the TUI) would send it. */
+  daemon(req: DaemonRequest): Promise<DaemonResponse>;
+  /** The open session's id. */
+  sessionId(): string;
+  /** Where the person's own settings for the smoke client are saved (the picker's pick). */
+  userConfigFile: string;
 }
 
 /** The DevTools calls of a web contents (structural, so the unit tests can hand in a fake). */
@@ -198,6 +204,13 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   const armed = (what: string, selector: string) =>
     until(`${what} to take keys`, `document.body.dataset.keysFor !== "" && document.body.dataset.keysFor === document.querySelector(${JSON.stringify(selector)})?.dataset.id`);
   const idle = () => until("the turn to end", `document.body.dataset.busy === "0" && !document.querySelector("[data-streaming='1']")`);
+  const ctrl = (keyCode: string) => {
+    wc.sendInputEvent({ type: "keyDown", keyCode, modifiers: ["control"] });
+    wc.sendInputEvent({ type: "keyUp", keyCode, modifiers: ["control"] });
+  };
+  const menuOpen = () => until("the model menu to open", `document.body.dataset.menu === "open" && document.activeElement?.id === "model-menu" && document.querySelector("#model-menu [data-model-row]")`);
+  const menuClosed = () => until("the model menu to close", `document.body.dataset.menu === "closed" && document.getElementById("model-menu").hidden`);
+  const levelRow = (level: string) => until(`the keys on level ${level}`, `document.querySelector("#model-menu .mrow.kf")?.dataset.levelRow === ${JSON.stringify(level)}`);
 
   win.focus();
   step("window security");
@@ -291,6 +304,43 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await count("#stream img, #stream script, #stream a, #stream iframe")) === 0, "hostile text became elements");
   check((await js<string>("document.title")) === title, "hostile text ran");
   check((await js<string>(`[...document.querySelectorAll("[data-role=user]")].at(-1)?.textContent ?? ""`)) === hostile, "the user message is not shown verbatim");
+
+  step("model picker: Ctrl+M opens the menu on the catalog; Esc closes it and changes nothing");
+  await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
+  ctrl("M");
+  await menuOpen();
+  const rows = await js<string>(`[...document.querySelectorAll("#model-menu [data-model-row]")].map((r) => r.dataset.modelRow + "=" + r.querySelector("[data-clarity]").textContent + (r.textContent.includes(" default") ? " (default)" : "")).join("|")`);
+  check(rows === "faux-1=128k-token context · no reasoning (default)|faux-2=200k-token context · reasoning off, minimal, low, medium, high", `menu rows: ${rows}`);
+  check((await text("[data-menu-applies]")).includes("next message"), "the menu does not say the pick applies to the next message");
+  check((await text("#model-menu .mrow.kf")).includes("faux-1"), "the keys do not start on the model in use");
+  key("Escape");
+  await menuClosed();
+  check((await text("#model")) === "faux-1 · off" && (await js<string>(`document.body.dataset.busy`)) === "0", "Esc changed the model or the session");
+
+  step("model picker: choose faux-2 at high by keyboard; the bar shows it pending, then confirmed; it is remembered");
+  await js(`window.__chip = []; new MutationObserver(() => window.__chip.push(document.getElementById("model").textContent)).observe(document.getElementById("model"), { childList: true, characterData: true, subtree: true })`);
+  ctrl("M");
+  await menuOpen();
+  key("Down");
+  await until("the keys on faux-2", `document.querySelector("#model-menu .mrow.kf")?.dataset.modelRow === "faux-2"`);
+  key("Enter");
+  await levelRow("off");
+  for (const level of ["minimal", "low", "medium", "high"]) {
+    key("Down");
+    await levelRow(level);
+  }
+  await capture("a3-model-picker");
+  await js(`document.getElementById("model-menu").focus()`);
+  key("Enter");
+  await menuClosed();
+  await until("the confirmed pick", `document.getElementById("model").textContent === "faux-2 · high" && document.getElementById("model").dataset.pending === "0"`);
+  const chip = await js<string[]>(`window.__chip`);
+  check(chip.includes("faux-2 · high · pending") && chip.indexOf("faux-2 · high · pending") < chip.lastIndexOf("faux-2 · high"), `the bar did not show the pick pending first: ${chip.join(" > ")}`);
+  await until("the settings panel", `document.querySelector("[data-setting=in-use]")?.textContent.includes("faux-2 · high")`);
+  const saved = JSON.parse(await fs.readFile(opts.userConfigFile, "utf8")) as { models?: { default?: string; reasoning_default?: string } };
+  check(saved.models?.default === "faux-2" && saved.models.reasoning_default === "high", `the pick was not remembered: ${JSON.stringify(saved)}`);
+  check((await text("[data-setting=default]")).includes("faux-2 · yours"), `the panel does not show the remembered default as yours: ${await text("[data-setting=default]")}`);
+  check((await count("[data-role-row]")) === 4 && (await text("[data-role-row=explorer]")).endsWith("· off"), "the roles are not listed as configuration");
 
   step("demo turn: production card and ordinary approval");
   await typeAndSend(DEMO_PROMPT);
@@ -397,6 +447,58 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the long approval resolved", `document.querySelector('[data-id="${longId}"][data-state=approved]')`);
   await until("the long run", `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes("Ran the long check once"))`);
   await idle();
+
+  step("model picker: a change while a turn waits is refused (409) and shown; the bar keeps the model");
+  await typeAndSend(DEMO_PROMPT);
+  await until("the production card", `document.querySelector("[data-kind=prod][data-state=pending]")`);
+  await until("the approval card", `document.querySelector("[data-kind=approval][data-state=pending]")`);
+  await armed("the production card", "[data-kind=prod][data-state=pending]");
+  key("Escape"); // leaves the composer
+  key("Escape"); // dismisses the production card: it still holds the turn
+  await until("the card dismissed", `document.querySelector("[data-kind=prod][data-dismissed='1']")`);
+  await armed("the approval", "[data-kind=approval][data-state=pending]");
+  const declines = `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].filter((e) => e.textContent.includes("Nothing was run for that request")).length`;
+  const declinesBefore = await js<number>(declines);
+  key("n");
+  await until("the decline's answer", `${declines} > ${declinesBefore}`);
+  await until("the turn waiting on the dismissed card, with no card taking keys", `document.body.dataset.busy === "1" && document.body.dataset.keysFor === "" && !document.querySelector("[data-kind=approval][data-state=pending]")`);
+  ctrl("M");
+  await menuOpen();
+  await until("the menu's busy line", `document.querySelector("[data-menu-busy]")`);
+  key("Up");
+  await until("the keys on faux-1", `document.querySelector("#model-menu .mrow.kf")?.dataset.modelRow === "faux-1"`);
+  key("Enter");
+  await levelRow("off");
+  key("Enter");
+  await menuClosed();
+  await until("the refusal", `[...document.querySelectorAll("[data-item=notice]")].some((e) => e.textContent.startsWith("Model not changed (409)"))`);
+  await until("the bar back on the model in use", `document.getElementById("model").textContent === "faux-2 · high" && document.getElementById("model").dataset.pending === "0"`);
+  check((await count("[data-kind=prod][data-state=pending]")) === 1, "the refused change touched the production card");
+  await js(`document.getElementById("stream").focus()`);
+  key("Escape"); // stops the turn
+  await idle();
+
+  step("model picker: a card that arrives while the menu is open closes it, and its keys reach the card");
+  await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
+  ctrl("M");
+  await menuOpen();
+  // Another client starts a turn: the window learns of it from the stream only.
+  const other = await opts.daemon({ method: "POST", path: `/v1/sessions/${opts.sessionId()}/turns`, body: { requestId: "smoke-other-client", text: DEMO_PROMPT } });
+  check(other.status === 200, `the other client's turn: ${other.status}`);
+  await until("the production card", `document.querySelector("[data-kind=prod][data-state=pending]")`);
+  await menuClosed();
+  await until("the closing notice", `[...document.querySelectorAll("[data-item=notice]")].some((e) => e.textContent.startsWith("The model menu closed: a card is waiting"))`);
+  await armed("the production card", "[data-kind=prod][data-state=pending]");
+  ctrl("M");
+  await until("the refusal to open over the card", `[...document.querySelectorAll("[data-item=notice]")].some((e) => e.textContent.startsWith("A card is waiting for you: answer it first"))`);
+  check((await js<string>("document.body.dataset.menu")) === "closed", "the menu opened over a card");
+  key("n");
+  await until("the production card declined by its key", `document.querySelector("[data-kind=prod][data-state=declined]")`);
+  await armed("the next approval", "[data-kind=approval][data-state=pending]");
+  key("n");
+  await until("the approval declined by its key", `[...document.querySelectorAll("[data-kind=approval]")].every((e) => e.dataset.state !== "pending")`);
+  await idle();
+  check((await text("#model")) === "faux-2 · high", "the model changed without a pick");
 
   step("sign out, then cancel a sign-in with esc");
   await click("#auth [data-action=sign-out]");
