@@ -78,8 +78,17 @@ async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Pro
   return (await readSizedJsonBody<T>(req, maxBytes)).value;
 }
 
-/** `readJsonBody`, with the body's size in bytes. */
-async function readSizedJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Promise<{ value: T; size: number }> {
+/**
+ * `readJsonBody`, with the body's size in bytes. An oversized body is drained for up to `drainBytes`
+ * past the cap, so the client reads the 413; past that the connection is dropped. Default: 15 times the
+ * cap (16 times in all, as always). A route whose cap is raised by an allowance passes its own bound,
+ * so the allowance does not multiply the drain.
+ */
+async function readSizedJsonBody<T>(
+  req: http.IncomingMessage,
+  maxBytes: number,
+  drainBytes = maxBytes * 15,
+): Promise<{ value: T; size: number }> {
   const chunks: Buffer[] = [];
   let size = 0;
   let tooLarge = Number(req.headers["content-length"]) > maxBytes;
@@ -88,7 +97,7 @@ async function readSizedJsonBody<T>(req: http.IncomingMessage, maxBytes: number)
     size += buf.length;
     if (size > maxBytes) tooLarge = true;
     // Drain a moderately oversized body so the client reads the 413; drop the connection past that.
-    if (size > maxBytes * 16) {
+    if (size > maxBytes + drainBytes) {
       req.destroy();
       break;
     }
@@ -235,7 +244,8 @@ export class CoopDaemonServer {
         if (req.method === "POST" && turnMatch) {
           const sessionId = segment(turnMatch[1]!);
           // Attachment data may add up to the allowance; the rest of the body (the text) keeps the usual cap.
-          const { value: body, size } = await readSizedJsonBody<SubmitTurnRequest>(req, maxBody + ATTACHMENT_BODY_ALLOWANCE);
+          // The drain past the raised cap stays what it was for the text alone (15 x maxBody).
+          const { value: body, size } = await readSizedJsonBody<SubmitTurnRequest>(req, maxBody + ATTACHMENT_BODY_ALLOWANCE, maxBody * 15);
           if (size - attachmentDataBytes(body) > maxBody) {
             throw new DaemonHttpError(413, `Request body is larger than ${maxBody} bytes.`);
           }

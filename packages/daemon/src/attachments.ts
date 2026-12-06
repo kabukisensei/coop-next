@@ -42,8 +42,15 @@ const TEXT_MEDIA_TYPES = new Set([
 const DEFERRED_EXTENSIONS = new Set(["pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx", "pptm", "odt", "ods", "odp", "rtf"]);
 const DEFERRED_MEDIA_TYPES = /^application\/(?:pdf|msword|rtf|vnd\.ms-|vnd\.openxmlformats-officedocument\.|vnd\.oasis\.opendocument\.)/;
 
-/** Characters a display name must not hold: path separators, controls, bidi and invisible format characters. */
-const BAD_NAME_CHARS = /[/\\\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+/**
+ * Characters a display name must not hold: path separators and `:` (drive letters, NTFS streams),
+ * controls, Unicode line and paragraph separators (they break the one-line header), bidi and invisible
+ * format characters.
+ */
+const BAD_NAME_CHARS = /[/\\:\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]/;
+
+/** Windows device names: a file named like one (any extension) opens the device. Refused, for any later export. */
+const WINDOWS_DEVICE_STEM = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
 
 /** Attachments checked and turned into what the model reads and what the transcript shows. */
 export interface PreparedAttachments {
@@ -79,6 +86,10 @@ function base64Length(data: string): number | undefined {
 export function prepareAttachments(raw: unknown): PreparedAttachments {
   if (raw === undefined) return { chips: [], parts: [] };
   if (!Array.isArray(raw)) refuse(400, "attachment_invalid", "attachments must be a list of { name, mediaType, data }.");
+  // A list longer than both limits together can never pass: refused before any entry is decoded or scanned.
+  if (raw.length > MAX_IMAGES + MAX_TEXT_DOCUMENTS) {
+    refuse(413, "attachment_too_many", `At most ${MAX_IMAGES} images and ${MAX_TEXT_DOCUMENTS} documents per message.`);
+  }
   let images = 0;
   let documents = 0;
   let total = 0;
@@ -99,6 +110,7 @@ export function prepareAttachments(raw: unknown): PreparedAttachments {
       BAD_NAME_CHARS.test(name) ||
       BAD_NAME_CHARS.test(normalized) ||
       /^\.+$/.test(name) ||
+      WINDOWS_DEVICE_STEM.test(normalized.split(".")[0]!.trim()) ||
       // Padding and trailing dots hide a name's real start or extension (Windows drops trailing dots and spaces).
       name !== name.trim() ||
       normalized !== normalized.trim() ||
@@ -107,7 +119,7 @@ export function prepareAttachments(raw: unknown): PreparedAttachments {
       refuse(
         400,
         "attachment_name_invalid",
-        `${which}: the name must be 1-${MAX_ATTACHMENT_NAME_CHARS} characters with no path separator, control or bidi character, no leading or trailing space and no trailing dot. It is shown only, never used as a path.`,
+        `${which}: the name must be 1-${MAX_ATTACHMENT_NAME_CHARS} characters with no path separator, ':', control, line-separator or bidi character, no leading or trailing space and no trailing dot, and not a Windows device name. It is shown only, never used as a path.`,
       );
     }
     const nameRule = secretNameRule(name);
