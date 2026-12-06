@@ -332,6 +332,82 @@ test("desktop queue: queued messages can be edited (new requestId) and removed, 
   assert.deepEqual(outbox.items.map((m) => m.text), ["two, edited"]);
 });
 
+test("desktop queue: Enter sends what the box holds when the page handles it; two Enters cannot send one message twice", async () => {
+  // The smoke's flake: a second message's text reached the box before the first Enter was handled, so
+  // that Enter took both texts as one message and the second Enter found an empty box. That is the
+  // page acting on what it was given; here the order is the page's own, and nothing is lost or doubled.
+  const { outbox, sent } = harness();
+  outbox.sync(true); // a turn runs: Enter queues
+  outbox.submit("after the demo, say hello");
+  outbox.retry(); // a second Enter on an empty box
+  outbox.submit("remove me");
+  outbox.retry();
+  assert.deepEqual(outbox.items.map((m) => m.text), ["after the demo, say hello", "remove me"]);
+  assert.equal(sent.length, 0, "Enter on an empty box sends nothing while busy");
+
+  outbox.turnEnded();
+  outbox.retry(); // Enter again while the head is out
+  outbox.retry();
+  assert.equal(sent.length, 1, "the head goes out once");
+  sent[0]!.answer(200);
+  await settle();
+  outbox.turnEnded();
+  outbox.retry();
+  assert.deepEqual(sent.map((s) => s.text), ["after the demo, say hello", "remove me"]);
+});
+
+test("desktop queue: a 409 whose turn ended while the request was out goes out again at once, same requestId, once", async () => {
+  const { outbox, sent } = harness();
+  outbox.submit("hello");
+  outbox.submit("then this");
+  outbox.turnEnded(); // the turn that refused it ends before the 409 is back
+  sent[0]!.answer(409, { error: "Session is busy" });
+  await settle();
+  assert.equal(sent.length, 2, "no turn_ended is left to wait for");
+  assert.equal(sent[1]!.requestId, sent[0]!.requestId);
+  assert.equal(sent[1]!.text, "hello");
+  sent[1]!.answer(200);
+  await settle();
+  assert.equal(sent.length, 2, "the next waits for this turn");
+  assert.deepEqual(outbox.items.map((m) => m.text), ["then this"]);
+});
+
+test("desktop queue: a retry the daemon already took (duplicate) does not wait for a turn_ended that came before it", async () => {
+  // The first answer was lost after the daemon admitted the turn; the turn ran and ended while the
+  // message sat marked; turn_ended sends it again with the same requestId and the daemon says duplicate.
+  const { outbox, sent, started } = harness();
+  outbox.submit("first");
+  outbox.submit("second");
+  sent[0]!.answer(0, { error: "The daemon could not be reached." });
+  await settle();
+  assert.match(outbox.items[0]!.error!, /no answer/);
+  outbox.turnEnded(); // the turn "first" started is over
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.requestId, sent[0]!.requestId);
+  sent[1]!.answer(200, { accepted: true, duplicate: true });
+  await settle();
+  assert.equal(started(), 0, "no new turn started");
+  assert.equal(sent.length, 3, "the queue goes on: nothing else will end");
+  assert.equal(sent[2]!.text, "second");
+  sent[2]!.answer(200, { accepted: true, duplicate: false });
+  await settle();
+  assert.equal(started(), 1);
+  assert.deepEqual(outbox.items, []);
+});
+
+test("desktop queue: Stop with a queue: the aborted turn's turn_ended sends the head once; the rest wait their turn", async () => {
+  const { outbox, sent } = harness();
+  outbox.sync(true);
+  outbox.submit("one");
+  outbox.submit("two");
+  outbox.turnEnded(); // reason "aborted": the session is free all the same
+  assert.deepEqual(sent.map((s) => s.text), ["one"]);
+  sent[0]!.answer(200);
+  await settle();
+  assert.deepEqual(outbox.items.map((m) => m.text), ["two"]);
+  assert.equal(sent.length, 1);
+});
+
 // ---------------------------------------------------------------- keys
 
 const key = (k: string, mods: Partial<KeyInput> = {}): KeyInput => ({
@@ -508,6 +584,12 @@ test("desktop keys: an auto-repeated key does nothing anywhere; composing and mo
   assert.equal(commandForKey(key("y", { isComposing: true }), ctx({ card })), null, "composing on the page");
   assert.equal(commandForKey(key("y", { shiftKey: false, altKey: true }), ctx({ card })), null);
   assert.deepEqual(commandForKey(key("y", { repeat: false }), ctx({ card })), { type: "approve", approvalId: "apr_o" }, "a fresh press still acts");
+});
+
+test("desktop keys: Enter during an IME composition neither sends nor saves: it belongs to the composition", () => {
+  assert.equal(commandForKey(key("Enter", { isComposing: true }), ctx({ focus: { zone: "composer" }, busy: true })), null, "composer");
+  assert.equal(commandForKey(key("Enter", { isComposing: true }), ctx({ focus: { zone: "queue-edit", id: "q1" } })), null, "queued edit");
+  assert.deepEqual(commandForKey(key("Enter"), ctx({ focus: { zone: "composer" } })), { type: "send" }, "after the composition, Enter sends");
 });
 
 /** The page's loop, by hand: a frame draws the state; the frame after it marks that draw painted. */

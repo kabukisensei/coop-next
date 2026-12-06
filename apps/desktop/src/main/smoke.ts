@@ -76,7 +76,12 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   const typeAndSend = async (message: string) => {
     await js(`document.getElementById("composer").focus()`);
     await wc.insertText(message);
+    // insertText and sendInputEvent reach the page by different routes, and neither waits for the
+    // page: the next message's text can overtake this Enter and land in this box. So wait until the
+    // text is in the box, and after Enter until the page took it (the box is empty again).
+    await until("the typed text", `document.getElementById("composer").value === ${JSON.stringify(message)}`);
     key("Enter");
+    await until("Enter to take the typed text", `document.getElementById("composer").value === ""`);
   };
   const click = async (selector: string) => {
     const at = await js<{ x: number; y: number } | null>(`(() => {
@@ -147,6 +152,7 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   await until("the edit box", `document.activeElement?.matches("[data-queue-edit] input")`);
   await js(`document.activeElement.select()`);
   await wc.insertText("after the demo, say hi");
+  await until("the edited text", `document.activeElement?.value === "after the demo, say hi"`);
   key("Enter");
   await until("the edited row", `document.querySelector("[data-queued] .qt")?.textContent === "after the demo, say hi"`);
   if (opts.screenshot) {
