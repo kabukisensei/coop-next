@@ -91,7 +91,9 @@ machine directories in a temp folder) and its own profile directory, and starts 
   then `n` to decline the production card;
 - Esc to dismiss a card, then Esc to stop a turn;
 - a long request cut short: neither `y` nor a click approves it until `a` (Show all);
-- Sign out, then Ctrl+S and Esc to cancel a sign-in.
+- Sign out, then Ctrl+S and Esc to cancel a sign-in;
+- last, it asks the window to open DevTools. A development run must open them (and close them
+  again), which proves the check can see them; a packaged build must keep them closed.
 
 It runs six turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
 production card), a message queued while the demo runs, a stopped turn, and the long request. It asserts the DOM after
@@ -196,7 +198,8 @@ at Electron's defaults. Electron 45 has no remote module.
 - Every permission request, permission check and device permission is denied.
 - The same handlers are installed on every web contents the app creates (`web-contents-created`), not
   only on the window's own.
-- DevTools are off unless the app runs unpackaged (a development run). There is no default menu: none
+- DevTools are off unless the run is a development run (see [Packaged or not](#packaged-or-not-the-build-stamp)).
+  The self-test asks the window to open them and checks the answer. There is no default menu: none
   on Windows and Linux, and on macOS only the app menu (hide, quit) and Edit, so there is no Reload,
   Toggle Developer Tools or Help item.
 - The page's CSP is
@@ -390,7 +393,8 @@ brings the first window to the front. The second launch's command line and folde
 from the process's own argv. Nothing the window can call takes a flag. No pack field reads them. The
 app registers no URL protocol. A second launch's argv is ignored. `--fake-auth` alone is refused. A
 packaged build refuses all three unless `COOP_APP_ALLOW_FAKES=1` is set in its environment, which the
-CI smoke of the unpacked archive does. ("Packaged" is Electron's judgement, by the executable's name: see Known limits.)
+CI smoke of the unpacked archive does. ("Packaged" means Electron's flag or the build stamp: see
+[Packaged or not](#packaged-or-not-the-build-stamp).)
 
 ## First run (A2)
 
@@ -459,8 +463,11 @@ Next to that folder it writes `coop-next-desktop-<version>-win-x64.zip` (Windows
 the rest is Electron. The Windows and macOS sizes are reported by the CI job's log.
 
 `smoke-package` unpacks the archive into a new temp directory outside the checkout and runs from
-there. It first checks that the build refuses `--smoke` without `COOP_APP_ALLOW_FAKES=1` (exit 2), then
-runs the full self-test with it. It also reads the fuses back and runs the fuse probes (next section).
+there. It checks the build stamp is there and well-formed. It checks that the build refuses `--smoke`
+without `COOP_APP_ALLOW_FAKES=1` (exit 2), then runs the full self-test with it, which must report
+DevTools kept closed. On Windows and Linux it does both again on a copy of the executable named
+`electron` (`electron.exe`) (see [Packaged or not](#packaged-or-not-the-build-stamp)). It also reads the
+fuses back and runs the fuse probes (next section).
 The CI job `package-desktop` does this on all three OSes and keeps the
 archive and its checksum as a workflow artifact for 14 days. No release or tag is created.
 
@@ -485,7 +492,8 @@ The development binary in `node_modules` is never touched.
 
 **The order in `package.ts`** (nothing after step 2 writes into the staged app):
 
-1. Stage everything: Electron, `resources/app`, `README.txt`, `PACKAGE.json`.
+1. Stage everything: Electron, `resources/app` with its build stamp `coop-build.json`, `README.txt`,
+   `PACKAGE.json`.
 2. Flip the fuses in the staged executable (`coop-next.exe`, `coop-next`; on macOS
    `coop-next.app/Contents/Frameworks/Electron Framework.framework/Electron Framework`).
 3. **macOS only:** re-sign. The flip changed bytes in a signed Mach-O, which voids its signature, and
@@ -513,7 +521,8 @@ The development binary in `node_modules` is never touched.
   - reads the fuses back;
   - starts the packaged executable directly with `NODE_OPTIONS=--require=<probe>`. The probe writes a
     marker file; the marker must not appear and the app must run as itself;
-  - the same on a copy named `electron` (`electron.exe`), on Windows and Linux. Electron already drops
+  - the same on a copy named `electron` (`electron.exe`), on Windows and Linux, with `--smoke` (which
+    the copy refuses, being packaged by its stamp). Electron already drops
     `--require` from `NODE_OPTIONS` in a packaged app, and decides "packaged" by the executable's
     name (anything but `electron`). So only this copy shows the fuse at work: with the fuse on, its
     marker is written (tried). The macOS bundle's executable is named `Electron`, so there the run
@@ -523,6 +532,60 @@ The development binary in `node_modules` is never touched.
 
   Each probe first runs under plain Node, where it must write its marker, so a broken probe fails
   instead of passing.
+
+### Packaged or not (the build stamp)
+
+Electron's `app.isPackaged` is decided by the executable's name: anything but `electron`
+(`electron.exe`) counts as packaged. The macOS bundle's executable is `coop-next.app/Contents/MacOS/Electron`,
+so the macOS package counted as a development run. CI showed it: the macOS self-test of the unpacked
+archive failed with `the packaged build ran --smoke without COOP_APP_ALLOW_FAKES=1 (exit 0)`. A copy of
+the Windows or Linux executable renamed to `electron` did the same (tried on Linux): it ran the fakes
+without the variable and allowed DevTools.
+
+So the app does not rely on `app.isPackaged` alone:
+
+- `package.ts` writes a **build stamp**, `coop-build.json`, into the app directory:
+  `resources/app/coop-build.json` (macOS: `coop-next.app/Contents/Resources/app/coop-build.json`). It
+  holds `{"packaged": true, "version": "<version>", "commit": "<git commit, or unknown>"}`, and no paths
+  or machine names. It is written with the rest of the app, before the fuse flip, so on macOS the
+  ad-hoc re-sign seals it with the bundle's other resources.
+- `src/main/packaged.ts` (no Electron import, unit-tested under plain Node) decides once, at startup:
+  **packaged if Electron's flag is true, or if the stamp file exists.** It looks only at
+  `<app.getAppPath()>/coop-build.json`. `app.getAppPath()` is the app directory Electron loaded, which
+  in a package is always `resources/app` beside the executable (the package has no default app, so no
+  other app can be named on the command line). Never the working directory, never an environment
+  variable.
+- **Fail closed.** A stamp file that exists but cannot be read, or is malformed (not JSON, wrong shape,
+  `packaged` not `true`), still means packaged. Only "Electron says no, and there is no stamp file" is a
+  development run. The development run has no stamp: `apps/desktop` never gets one.
+- Every packaged-only rule uses that one answer: the refusal of `--fake-model`/`--fake-auth`/`--smoke`
+  without `COOP_APP_ALLOW_FAKES=1` and its error dialog, and DevTools. The application menu is the same
+  in both kinds of run (none on Windows and Linux; app and Edit on macOS), and nothing else (first run,
+  recent folders, the launcher) depends on it. `main.ts` no longer reads `app.isPackaged`.
+
+**macOS executable name: not renamed.** Renaming the bundle's executable to `coop` would also make
+Electron's own flag true. That means changing `CFBundleExecutable` and the binary's name, and probably
+`CFBundleName`, then re-signing. Electron finds its helper apps (`… Helper.app` in
+`Contents/Frameworks`) by name, and the usual packagers rename the helpers and their `Info.plist`s
+together with the executable. Whether renaming only the main executable is safe could not be tried
+without a Mac, so it is not done. The stamp alone is the fix. The only visible effect is the process
+name `Electron` in Activity Monitor.
+
+**Checks:**
+
+- `tests/desktop-packaged.test.ts`: `isPackagedBuild()` with the flag true; flag false with a stamp;
+  flag false with a malformed or unreadable stamp (packaged); flag false and no stamp (development).
+  The reader on real files: a stamp in the working directory, or named by an environment variable,
+  changes nothing. A guard fails if `isPackaged` is read anywhere in the apps' or packages' sources
+  outside `packaged.ts`.
+- `tests/desktop-devtools.test.ts`: the self-test's DevTools check, on fakes.
+- `tests/desktop-package.test.ts`: the package script's output carries a well-formed stamp for this
+  version, written before the fuse flip, naming no path; the archive carries it too.
+- CI `package-desktop`, step **Self-test the unpacked archive, outside the checkout**
+  (`smoke-package.ts`): the stamp is there and well-formed; the executable as shipped refuses the
+  fakes and its self-test keeps DevTools closed. On macOS that run is the case that failed before. On
+  Windows and Linux the same two checks run on a copy named `electron` (`electron.exe`), which Electron
+  calls unpackaged.
 
 ## Trying it on the Windows VM
 
@@ -599,12 +662,13 @@ Report anything else: the step, what you saw, and the screenshot.
 - The packaged build's fuses are set (see [Fuses](#fuses-packaged-build)). It still has no ASAR, so
   `OnlyLoadAppFromAsar` and ASAR integrity are not set, and `GrantFileProtocolExtraPrivileges` stays
   on (the `file://` page needs it).
-- Electron calls the app "packaged" by the executable's name. A copy renamed to `electron.exe`
-  (`electron` on Linux) is not packaged: it runs `--fake-model`/`--smoke` without
-  `COOP_APP_ALLOW_FAKES=1` and enables DevTools (seen on Linux). The fuses still hold in that copy.
-  The macOS bundle's executable is named `Electron`, so the macOS build is probably treated as not
-  packaged as shipped (not verified: no Mac here). The CI step **Self-test the unpacked archive** on
-  macOS will show it: its first check expects the packaged build to refuse `--smoke`.
+- "Packaged" no longer depends on the executable's name. The build stamp makes the macOS bundle
+  (executable `Electron`) and any copy renamed to `electron` (`electron.exe`) packaged: they refuse the
+  fakes without `COOP_APP_ALLOW_FAKES=1` and have no DevTools. A damaged stamp still counts as
+  packaged. Deleting the stamp from an unpacked copy *and* renaming its executable to `electron` gives
+  a development run; that needs write access to the app folder, which already lets someone change the
+  app itself. The macOS fix is proven by CI only (no Mac here). The macOS executable keeps the name
+  `Electron` (see [Packaged or not](#packaged-or-not-the-build-stamp)).
 - **Linux:** the archive's `chrome-sandbox` is not setuid. Chromium needs unprivileged user
   namespaces. Without a keyring (GNOME Keyring or KWallet), sign-in is off.
 - **macOS:** the zip is unsigned and not notarised. Gatekeeper needs right-click, Open (or removing
@@ -633,7 +697,8 @@ Report anything else: the step, what you saw, and the screenshot.
   set and checked (see [Fuses](#fuses-packaged-build)). Still to do here: an ASAR, with
   `OnlyLoadAppFromAsar` on and ASAR integrity on; `GrantFileProtocolExtraPrivileges` off, once the
   window's page no longer loads from `file://` (a privileged custom scheme); a macOS executable named
-  after the app, so the build counts as packaged. The development run keeps the unfused shared binary
+  after the app, with its helpers, once it can be tried on a Mac (the build already counts as
+  packaged through its stamp). The development run keeps the unfused shared binary
   in `node_modules`: flipping fuses there would rewrite the downloaded binary in place (and on Apple
   Silicon void its signature). There the launcher's flag allowlist and environment scrubbing are the
   enforcement.
