@@ -111,6 +111,13 @@ export interface SessionHubOptions {
    * the turn saying what was left open, and `turn_ended` carries a line saying so. Default 30 minutes.
    */
   idleLimitMs?: number;
+  /**
+   * Accept the legacy first `ask_user` form (no `kind`; `question_requested` frames and the
+   * `/questions/:id` route). Off by default, and no daemon the product starts turns it on: it is kept for
+   * old clients and tests. Opted in, the first form still gets every control of the charter form
+   * (validation, unattended answers at once, one open question, anti-nag, the idle limit, answer checks).
+   */
+  legacyAskUser?: boolean;
 }
 
 /** Default session idle limit (see `SessionHubOptions.idleLimitMs`). */
@@ -121,6 +128,13 @@ export const ANSWER_LIMITS = { text: 2000, requestId: 128, remembered: 256 } as 
 
 /** Characters an answer's free text may not hold (it is shown to people and given to the model). */
 const ANSWER_HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}]/u;
+
+/** Why an answer's free text (already trimmed) is refused, or undefined when it is fine. */
+function answerTextProblem(text: string): string | undefined {
+  if (text === "" || text.length > ANSWER_LIMITS.text) return `text must be 1-${ANSWER_LIMITS.text} characters.`;
+  if (ANSWER_HIDDEN.test(text.replace(/[\n\t]/g, " "))) return "text holds a control, invisible or direction character.";
+  return undefined;
+}
 
 const QUESTION_OPEN_MESSAGE =
   "ask_user refused: another question is already open in this session. Ask one question at a time; wait for its answer.";
@@ -308,8 +322,8 @@ function validateAnswerShape(body: unknown): ValidAnswerShape {
   }
   if (typeof b.text !== "string") throw bad("text must be a string.");
   const text = b.text.trim();
-  if (text === "" || text.length > ANSWER_LIMITS.text) throw bad(`text must be 1-${ANSWER_LIMITS.text} characters.`);
-  if (ANSWER_HIDDEN.test(text.replace(/[\n\t]/g, " "))) throw bad("text holds a control, invisible or direction character.");
+  const problem = answerTextProblem(text);
+  if (problem) throw bad(problem);
   return { questionId: b.questionId, requestId: b.requestId, text, decidedBy };
 }
 
@@ -398,6 +412,9 @@ interface ManagedSession {
       req: UserDecisionRequest;
       resolve: (res: UserDecisionResponse) => void;
       reject: (error: Error) => void;
+      /** Anti-nag key (`questionKey`); the idle-limit timer. */
+      key?: string;
+      timer?: NodeJS.Timeout;
     }
   >;
   /** The open charter question (`ask_user` with a `kind`): one at a time. Memory only. */
@@ -444,10 +461,12 @@ export class SessionHub {
   private readonly probes: SessionHubOptions["probes"];
   private readonly platform: NodeJS.Platform;
   private readonly idleLimitMs: number;
+  private readonly legacyAskUser: boolean;
 
   constructor(options: SessionHubOptions = {}) {
     this.platform = options.platform ?? process.platform;
     this.idleLimitMs = options.idleLimitMs ?? DEFAULT_IDLE_LIMIT_MS;
+    this.legacyAskUser = options.legacyAskUser === true;
     const credentials = options.credentials;
     this.modelFactory = options.modelFactory ?? (() => createConfiguredModels({}, credentials ? { credentials } : {}));
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
@@ -597,7 +616,9 @@ export class SessionHub {
       rawEnv: NO_IN_PROCESS_ENV,
       cwd: repoRoot,
       modelCandidates: [],
-      requestUserDecision: this.createQuestionHandler(sessionId),
+      // The legacy first form only on an explicit opt-in: without a handler, a first-form call is a
+      // charter call without a kind, and is refused.
+      ...(this.legacyAskUser ? { requestUserDecision: this.createQuestionHandler(sessionId) } : {}),
       askPerson: this.createAskHandler(sessionId),
       ...(this.probes ? { probes: this.probes } : {}),
     });
@@ -692,6 +713,7 @@ export class SessionHub {
       // the call so the close can finish instead of waiting for a person forever. ask_user is
       // replay-unsafe, so the resumed run reports the call as interrupted.
       for (const entry of s.pendingQuestions.values()) {
+        clearTimeout(entry.timer);
         entry.reject(new Error("The daemon stopped before a person answered this question; ask again if it still matters."));
       }
       s.pendingQuestions.clear();
@@ -1194,6 +1216,7 @@ export class SessionHub {
     // An open ask_user question holds its tool call, and pi-durable's abort waits for running tools:
     // close the question as unanswered first, or the abort would wait for a person forever.
     for (const [questionId, entry] of [...s.pendingQuestions]) {
+      clearTimeout(entry.timer);
       const response = abortedAnswer(questionId);
       s.pendingQuestions.delete(questionId);
       this.emitDelta(s, { kind: "question_resolved", response });
@@ -1402,11 +1425,55 @@ export class SessionHub {
       // A question asked while its turn is being aborted gets no person: answer it at once, or the
       // abort (which waits for running tools) would wait for it forever.
       if (s.turn?.aborted) return Promise.resolve(abortedAnswer(req.questionId));
+      if (s.closing) return Promise.reject(new Error("The daemon stopped before a person answered this question; ask again if it still matters."));
+      // The legacy form gets the charter form's controls (fix round 1), in the same order.
+      const key = questionKey(req);
+      const prior = s.answeredQuestions.get(key);
+      if (prior) {
+        const byLabel = new Map(req.options.map((o) => [normaliseText(o.label), o.id]));
+        const selected = prior.labels?.[0] !== undefined ? byLabel.get(prior.labels[0]) : undefined;
+        if (prior.labels === undefined || (prior.labels.length === 1 && selected !== undefined)) {
+          return Promise.resolve({
+            questionId: req.questionId,
+            ...(selected !== undefined ? { selectedOptionId: selected } : {}),
+            ...(prior.text !== undefined ? { freeText: prior.text } : {}),
+            answeredAt: new Date().toISOString(),
+            repeated: true,
+          });
+        }
+      }
+      if (s.subscribers.size === 0) {
+        return Promise.resolve({ questionId: req.questionId, freeText: `[coop] ${UNATTENDED_MESSAGE}`, answeredAt: new Date().toISOString(), unavailable: true });
+      }
+      if (s.openQuestion || s.pendingQuestions.size > 0) return Promise.reject(new Error(QUESTION_OPEN_MESSAGE));
       return new Promise<UserDecisionResponse>((resolve, reject) => {
-        s.pendingQuestions.set(req.questionId, { req, resolve, reject });
+        const timer = setTimeout(() => {
+          void this.locked(s, () => this.withdrawLegacyQuestion(s, req.questionId)).catch(() => undefined);
+        }, this.idleLimitMs);
+        timer.unref();
+        s.pendingQuestions.set(req.questionId, { req, resolve, reject, key, timer });
         this.emitDelta(s, { kind: "question_requested", question: req });
       });
     };
+  }
+
+  /** The idle limit passed on a legacy question: it is resolved unanswered and the turn says so at its end. */
+  private withdrawLegacyQuestion(s: ManagedSession, questionId: string): void {
+    const entry = s.pendingQuestions.get(questionId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    s.pendingQuestions.delete(questionId);
+    if (s.turn) {
+      s.turn.leftOpen = `A question (${questionId}) got no answer within the idle limit and was withdrawn; it is still open.`;
+    }
+    const response: UserDecisionResponse = {
+      questionId,
+      freeText: `[coop] ${withdrawnQuestionMessage("timeout", this.idleLimitMs)}`,
+      answeredAt: new Date().toISOString(),
+      withdrawn: true,
+    };
+    this.emitDelta(s, { kind: "question_resolved", response });
+    entry.resolve(response);
   }
 
   answerQuestion(
@@ -1427,13 +1494,39 @@ export class SessionHub {
     if (!entry) {
       return { ok: false, error: `Unknown questionId: ${questionId}` };
     }
+    // Checked like a charter answer (fix round 1): a known option, free text only where allowed, capped
+    // and with no hidden character.
+    const bad = (message: string) => new DaemonHttpError(400, message, "answer_invalid");
+    if (body === null || typeof body !== "object" || Array.isArray(body)) throw bad("The body must be a JSON object.");
+    const { selectedOptionId } = body;
+    if (selectedOptionId !== undefined && (typeof selectedOptionId !== "string" || !entry.req.options.some((o) => o.id === selectedOptionId))) {
+      throw bad("selectedOptionId must name an option of this question.");
+    }
+    let freeText: string | undefined;
+    if (body.freeText !== undefined) {
+      if (typeof body.freeText !== "string") throw bad("freeText must be a string.");
+      if (!entry.req.allowFreeText) throw bad("This question takes one of its options, not free text.");
+      freeText = body.freeText.trim();
+      const problem = answerTextProblem(freeText);
+      if (problem) throw bad(problem.replace(/^text/, "freeText"));
+    }
+    if (selectedOptionId === undefined && freeText === undefined) throw bad("Send selectedOptionId or freeText.");
     const response: UserDecisionResponse = {
       questionId,
-      ...(body.selectedOptionId ? { selectedOptionId: body.selectedOptionId } : {}),
-      ...(body.freeText ? { freeText: body.freeText } : {}),
+      ...(selectedOptionId ? { selectedOptionId } : {}),
+      ...(freeText ? { freeText } : {}),
       answeredAt: new Date().toISOString(),
     };
+    clearTimeout(entry.timer);
     s.pendingQuestions.delete(questionId);
+    if (entry.key !== undefined) {
+      const label = entry.req.options.find((o) => o.id === selectedOptionId)?.label;
+      remember(s.answeredQuestions, entry.key, {
+        ...(label !== undefined ? { labels: [normaliseText(label)] } : {}),
+        ...(freeText !== undefined ? { text: freeText } : {}),
+        decidedBy: "person",
+      });
+    }
     this.emitDelta(s, { kind: "question_resolved", response });
     entry.resolve(response);
     return { ok: true, response };

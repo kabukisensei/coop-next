@@ -311,7 +311,7 @@ Additions are appended after every core rule, under a line saying they never ove
 
 - **Validation** (`validateAskUserCharterArgs`, before anyone is asked): ids are 1-32 of `[A-Za-z0-9_-]` and unique; labels (at most 80 characters) are unique ignoring case and spacing; `detail` at most 300 characters. A single option needs `allowFreeText` (a yes/no about one action is a permission question). Nothing a person is shown may hold a control character, a format character (bidi controls, zero-width characters, the soft hyphen, tags), a line or paragraph separator, a surrogate, private use, a space other than the ASCII space, or a default-ignorable filler (variation selectors, Hangul fillers, the Braille blank); `context` and `detail` may hold line feeds. The first form's `tradeoff` and `recommendedOptionId` are refused in the charter form. A refused call fails with a message the model reads.
 - **Result, as data:** `{ optionIds?, text?, decidedBy: "person" | "default" }` (plus `repeated: true` when answered from an earlier answer), `{ unavailable: true, message }`, or `{ withdrawn: true, reason, message }`.
-- **The first form** (no `kind`, with `context`, `tradeoff`, `recommendedOptionId`; 2-5 options) still runs unchanged through `requestUserDecision`, the `question_requested` / `question_resolved` frames and `POST .../questions/:questionId`. The model is offered and taught the charter form only (tool description and schema); stored runs and earlier clients keep working. Any call carrying a charter field (`kind`, `multi`, an option's `detail` or `recommended`) or lacking `context` is judged as the charter form, so it needs a `kind`.
+- **The first form is legacy and opt-in (fix round 1).** The model is offered and taught the charter form only: the tool description, and a schema in which `kind` is required and the first form's `tradeoff` and `recommendedOptionId` do not exist, so a first-form call fails before it reaches anyone. The first form (no `kind`, with `context`, `tradeoff`, `recommendedOptionId`; 2-5 options; `requestUserDecision`, the `question_requested` / `question_resolved` frames and `POST .../questions/:questionId`) runs only where a caller opts in: a harness opened with `requestUserDecision`, which a daemon passes only with `SessionHubOptions.legacyAskUser`. No daemon the product starts (the desktop host, the CLI) sets it; it is kept for old clients and tests. Opted in, the first form gets every control of the charter form: the same validation (`validateLegacyAskUserArgs`: caps, no hidden character, well-formed unique ids), an answer at once when nobody is attached (`unavailable: true`), one open question per session across both forms, anti-nag, the idle limit, answer checks (a known option, free text only where allowed, capped, no hidden character) under the 16 KiB body cap, and escaped text in the TUI.
 
 #### Protocol
 
@@ -348,7 +348,7 @@ Additions are appended after every core rule, under a line saying they never ove
 - **"Attached" means an open stream.** A client that only polls the snapshot counts as absent: its agent gets `unavailable`. A stream that drops after a question opened leaves the question open until it is answered, stopped or the idle limit passes.
 - **Near-identical is lexical.** A rephrased question with other words is a new question.
 - **The charter is guidance to the model, not a gate.** The validation, the one-question rule, anti-nag and the approval separation are enforced; whether the model asks only when it should is measured by the evals, not enforced.
-- **The first form keeps its old rules.** A first-form question is not refused while a charter question is open, is not checked by the anti-nag rule, and still waits for a person with no client attached (unchanged from before this slice).
+- **The first form is opt-in only** (above). Where opted in, its question and answer still use the first form's frames and route; the window does not answer either form yet.
 - **The pack's word check is a heuristic** (above): an addition that weakens a rule in other words passes it, but is still shown after the core rules under the line that they win.
 
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
@@ -452,6 +452,7 @@ Adopt the local-daemon architecture demonstrated in [`disler/durable-pi`](https:
   - `WS /v1/sessions/:id/stream` — wraps `Conversation.watch()`, sending `hello -> snapshot -> Chord deltas`. Reconnecting starts from a fresh snapshot with zero lost state.
   - `POST /v1/sessions/:id/approvals/:approvalId` — approve, reject, or supply a typed production permit for a paused Policy Kernel task.
   - `POST /v1/sessions/:id/answers` — answer the open `ask_user` question (charter form; never an approval, §4.8).
+  - `POST /v1/sessions/:id/questions/:questionId` — answer a legacy first-form question; only on a daemon opted into the first form (`legacyAskUser`, §4.8).
 - **Clients:** Build `apps/tui` (`@earendil-works/pi-tui`) first, then point `apps/desktop` and `apps/cli --headless` at the exact same daemon endpoints.
 
 ## 11. Phased Implementation Plan & Acceptance Criteria

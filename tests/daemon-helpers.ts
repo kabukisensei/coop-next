@@ -62,6 +62,7 @@ export async function startDaemon(
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
+    legacyAskUser: true, // fix round 1: these tests drive the legacy first form of ask_user (opt-in only)
     ...extra.hub,
   });
   const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, ...(extra.maxBodyBytes ? { maxBodyBytes: extra.maxBodyBytes } : {}) });

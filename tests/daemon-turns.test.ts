@@ -77,6 +77,7 @@ async function startDaemon(fx: Fixture, extra: { maxBodyBytes?: number } = {}): 
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
+    legacyAskUser: true, // fix round 1: these tests drive the legacy first form of ask_user (opt-in only)
   });
   const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, ...extra });
   const { url } = await server.start();
@@ -799,6 +800,8 @@ test("daemon questions: ask_user in a harness turn round-trips over the question
     assert.match(answers[0] ?? "", /"selectedOptionId":"line"/);
 
     // A question still open when the person aborts: the abort answers it as "no answer" and returns.
+    // Fix round 1: anti-nag answers an identical question from the stored answer, so this one differs.
+    ask.question = "Grain of the orders fact, for the returns too?";
     fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", ask), { stopReason: "toolUse" })]);
     await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "ask-2", text: "Again" });
     const open = await waitFor("second question", () => opsOf(stream, "question_requested")[1]?.question);
@@ -1249,6 +1252,7 @@ async function startDaemonWith(fx: Fixture, options: Partial<ConstructorParamete
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
+    legacyAskUser: true, // fix round 1: these tests drive the legacy first form of ask_user (opt-in only)
     ...options,
   });
   const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });
@@ -1497,11 +1501,21 @@ test("daemon restart: closing the daemon while a resumed session opens or runs l
     // 2. hub.close() after the open, while the resumed run waits for a person again.
     await leaveUnfinishedRun(fx, "s_close_run");
     fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("ask_user", question), { stopReason: "toolUse" })]);
+    // Fix round 1: an unattended run never waits for a person (ask_user answers at once), so the resumed
+    // run asks only once a stream is attached.
+    let attached: Awaited<ReturnType<typeof openStream>> | undefined;
+    fx.faux.setResponses([
+      async () => {
+        await waitFor("an attached stream", () => attached);
+        return fauxAssistantMessage(fauxToolCall("ask_user", question), { stopReason: "toolUse" });
+      },
+    ]);
     d2 = await startDaemon(fx);
     const running = d2;
     const duringRun = await unhandledRejectionsDuring(async () => {
       const reopened = await createSession(running, fx, "s_close_run");
       assert.equal(reopened.snapshot.busy, true);
+      attached = await openStream(running, "s_close_run");
       await waitForAsync("the resumed run's question", async () => (await snapshotOf(running, "s_close_run")).pendingQuestions[0]);
       d2 = undefined;
       await running.stop();

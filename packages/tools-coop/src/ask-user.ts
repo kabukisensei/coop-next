@@ -7,10 +7,16 @@ import {
   type AskResult,
   type RegisteredCoopTool,
   type UserDecisionOption,
+  type UserDecisionRequest,
   type UserDecisionResponse,
 } from "./types.ts";
 
-/** The first `ask_user` form (no `kind`). Still accepted unchanged; the model is taught the charter form only. */
+/**
+ * The first `ask_user` form (no `kind`). Legacy, opt-in only: it is taken only when the caller supplies
+ * `requestUserDecision` (a daemon does so only with `SessionHubOptions.legacyAskUser`, which no daemon the
+ * product starts sets). The model is offered and taught the charter form only. Opted in, it is still
+ * validated like the charter form (`validateLegacyAskUserArgs`).
+ */
 export interface AskUserArgs {
   question: string;
   context: string;
@@ -87,6 +93,61 @@ export function isLegacyAskUserCall(args: Record<string, unknown>): boolean {
   if (args.kind !== undefined || args.multi !== undefined || typeof args.context !== "string") return false;
   const options = Array.isArray(args.options) ? args.options : [];
   return !options.some((o) => o !== null && typeof o === "object" && ("recommended" in o || "detail" in o));
+}
+
+/**
+ * Validates a first-form (legacy) `ask_user` call with the charter form's controls: the same length caps,
+ * no control, invisible or direction character in anything shown (line feeds only in `context` and a
+ * `tradeoff`), 2-5 options with unique well-formed ids and unique labels, a `recommendedOptionId` that
+ * names one of them. Returns the request a person is shown.
+ */
+export function validateLegacyAskUserArgs(args: AskUserArgs, questionId: string): UserDecisionRequest {
+  if (typeof args.question !== "string" || !args.question.trim()) {
+    throw new AskUserValidationError("ask_user requires a non-empty question.");
+  }
+  if (typeof args.context !== "string" || !args.context.trim()) {
+    throw new AskUserValidationError("ask_user requires brief context explaining why a decision is needed.");
+  }
+  if (!Array.isArray(args.options) || args.options.length < 2 || args.options.length > 5) {
+    throw new AskUserValidationError("ask_user requires between 2 and 5 concrete options.");
+  }
+  if (args.recommendedOptionId !== undefined && !args.options.some((o) => o?.id === args.recommendedOptionId)) {
+    throw new AskUserValidationError(
+      `recommendedOptionId "${String(args.recommendedOptionId)}" must match one of the provided option IDs.`,
+    );
+  }
+  if (args.allowFreeText !== undefined && typeof args.allowFreeText !== "boolean") {
+    throw new AskUserValidationError("ask_user: allowFreeText must be true or false.");
+  }
+  const question = visibleText(args.question, "question", ASK_LIMITS.question, false);
+  const context = visibleText(args.context, "context", ASK_LIMITS.context, true);
+  const ids = new Set<string>();
+  const labels = new Set<string>();
+  const options: UserDecisionOption[] = args.options.map((o: unknown, i: number) => {
+    if (o === null || typeof o !== "object" || Array.isArray(o)) {
+      throw new AskUserValidationError(`ask_user: options[${i}] must be an object.`);
+    }
+    const opt = o as Record<string, unknown>;
+    if (typeof opt.id !== "string" || !OPTION_ID.test(opt.id)) {
+      throw new AskUserValidationError(`ask_user: options[${i}].id must be 1-32 letters, digits, '_' or '-'.`);
+    }
+    if (ids.has(opt.id)) throw new AskUserValidationError(`ask_user: option id "${opt.id}" is used twice.`);
+    ids.add(opt.id);
+    const label = visibleText(opt.label, `options[${i}].label`, ASK_LIMITS.label, false);
+    const key = label.toLowerCase().replace(/\s+/g, " ");
+    if (labels.has(key)) throw new AskUserValidationError(`ask_user: options[${i}].label repeats another option's label.`);
+    labels.add(key);
+    const tradeoff = opt.tradeoff === undefined ? undefined : visibleText(opt.tradeoff, `options[${i}].tradeoff`, ASK_LIMITS.detail, true);
+    return { id: opt.id, label, ...(tradeoff !== undefined ? { tradeoff } : {}) };
+  });
+  return {
+    questionId,
+    question,
+    context,
+    options,
+    allowFreeText: args.allowFreeText ?? true,
+    ...(args.recommendedOptionId !== undefined ? { recommendedOptionId: args.recommendedOptionId } : {}),
+  };
 }
 
 /**
@@ -171,7 +232,9 @@ const UNAVAILABLE_MESSAGE =
 /**
  * Durable decision-escalation tool for pi-durable. The charter form (with `kind`) asks a person through
  * `ctx.askPerson` and returns the answer as data, or `{ unavailable: true }` at once when nobody can be
- * asked. The first form (no `kind`) keeps its old behaviour through `ctx.requestUserDecision`.
+ * asked. The first form (no `kind`) is legacy and opt-in: only a caller that supplies
+ * `ctx.requestUserDecision` takes it, validated by `validateLegacyAskUserArgs`; for anyone else a
+ * first-form call is a charter call without a `kind`, and is refused.
  */
 export function createAskUserTool(): RegisteredCoopTool<AskUserArgs | AskUserCharterArgs, UserDecisionResponse | AskResult> {
   return {
@@ -184,50 +247,13 @@ export function createAskUserTool(): RegisteredCoopTool<AskUserArgs | AskUserCha
     },
     description: ASK_USER_DESCRIPTION,
     async execute(rawArgs, ctx) {
-      if (!isLegacyAskUserCall(rawArgs as unknown as Record<string, unknown>)) {
+      if (!ctx.requestUserDecision || !isLegacyAskUserCall(rawArgs as unknown as Record<string, unknown>)) {
         const question = validateAskUserCharterArgs(rawArgs);
         if (!ctx.askPerson) return { unavailable: true, message: UNAVAILABLE_MESSAGE };
         return ctx.askPerson(question);
       }
-      const args = rawArgs as AskUserArgs;
-      if (!args.question?.trim()) {
-        throw new AskUserValidationError("ask_user requires a non-empty question.");
-      }
-      if (!args.context?.trim()) {
-        throw new AskUserValidationError(
-          "ask_user requires brief context explaining why a decision is needed.",
-        );
-      }
-      if (!Array.isArray(args.options) || args.options.length < 2 || args.options.length > 5) {
-        throw new AskUserValidationError(
-          "ask_user requires between 2 and 5 concrete options.",
-        );
-      }
-      if (
-        args.recommendedOptionId &&
-        !args.options.some((o) => o.id === args.recommendedOptionId)
-      ) {
-        throw new AskUserValidationError(
-          `recommendedOptionId "${args.recommendedOptionId}" must match one of the provided option IDs.`,
-        );
-      }
-      if (!ctx.requestUserDecision) {
-        throw new AskUserValidationError(
-          "No interactive decision handler attached (cannot ask_user in non-interactive mode without a pending-question queue).",
-        );
-      }
-
       const questionId = `q_${crypto.randomUUID().slice(0, 8)}`;
-      return ctx.requestUserDecision({
-        questionId,
-        question: args.question.trim(),
-        context: args.context.trim(),
-        options: args.options,
-        allowFreeText: args.allowFreeText ?? true,
-        ...(args.recommendedOptionId
-          ? { recommendedOptionId: args.recommendedOptionId }
-          : {}),
-      });
+      return ctx.requestUserDecision(validateLegacyAskUserArgs(rawArgs as AskUserArgs, questionId));
     },
   };
 }

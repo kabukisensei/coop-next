@@ -286,7 +286,8 @@ export class CoopDaemonServer {
         if (req.method === "POST" && qMatch) {
           const sessionId = segment(qMatch[1]!);
           const questionId = segment(qMatch[2]!);
-          const body = await readJsonBody<QuestionAnswerBody>(req, maxBody);
+          // The legacy route has the answers route's cap (fix round 1).
+          const body = await readJsonBody<QuestionAnswerBody>(req, Math.min(maxBody, MAX_ANSWER_BODY_BYTES));
           const result = await opts.hub.answerQuestion(sessionId, questionId, body);
           return sendJson(res, result.ok ? 200 : 404, result);
         }

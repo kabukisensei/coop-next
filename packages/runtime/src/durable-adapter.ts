@@ -576,10 +576,11 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     host: opt(oneOf(PBI_REPORT_HOSTS)),
   }),
   web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
-  // The charter form (slice 1d): `kind` is required by the handler. The first form (`context` required,
-  // `tradeoff`, `recommendedOptionId`) is still accepted for clients and stored runs that predate it.
+  // The charter form only (slice 1d, fix round 1): `kind` required; no first-form fields. A first-form
+  // call fails here (invalid arguments) unless the harness opted into the legacy form
+  // (`requestUserDecision`), which takes ASK_USER_LEGACY_PARAMETERS instead.
   ask_user: obj({
-    kind: opt(oneOf(ASK_KINDS, { description: "Required: conflict, ambiguity or decision." })),
+    kind: oneOf(ASK_KINDS, { description: "Required: conflict, ambiguity or decision." }),
     question: str({ description: "One question, one line, at most 300 characters." }),
     options: arr(
       obj({
@@ -587,16 +588,38 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
         label: str(),
         detail: opt(str({ description: "What choosing this option implies." })),
         recommended: opt(bool({ description: "Exactly one option is recommended; it is shown first." })),
-        tradeoff: opt(str()),
       }),
       { description: "1-4 options." },
     ),
     allowFreeText: opt(bool()),
     multi: opt(bool()),
     context: opt(str()),
-    recommendedOptionId: opt(str()),
   }),
 };
+
+/**
+ * `ask_user` with the legacy first form accepted too (`kind` optional, `tradeoff`, `recommendedOptionId`).
+ * Used only by a harness opened with `requestUserDecision` (an explicit opt-in for old clients and
+ * tests); the handler still validates either form strictly.
+ */
+export const ASK_USER_LEGACY_PARAMETERS: object = obj({
+  kind: opt(oneOf(ASK_KINDS, { description: "Required: conflict, ambiguity or decision." })),
+  question: str({ description: "One question, one line, at most 300 characters." }),
+  options: arr(
+    obj({
+      id: str(),
+      label: str(),
+      detail: opt(str({ description: "What choosing this option implies." })),
+      recommended: opt(bool({ description: "Exactly one option is recommended; it is shown first." })),
+      tradeoff: opt(str()),
+    }),
+    { description: "1-4 options." },
+  ),
+  allowFreeText: opt(bool()),
+  multi: opt(bool()),
+  context: opt(str()),
+  recommendedOptionId: opt(str()),
+});
 
 /** Tools without a schema of their own take no arguments. */
 const NO_ARGS = obj({});
@@ -815,6 +838,10 @@ export interface OpenCoopHarnessOptions {
   codingTools?: boolean;
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
+  /**
+   * Legacy opt-in: the first `ask_user` form (no `kind`) is offered and taken only when this is set. The
+   * daemon sets it only with `SessionHubOptions.legacyAskUser`, which no daemon the product starts sets.
+   */
   requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
   /**
    * Asks a person a charter question (`ask_user` with a `kind`). Absent: `ask_user` answers
@@ -1089,7 +1116,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       defineTool({
         name: contract.name,
         description: tool.description ?? `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
-        parameters: tool.parameters ?? COOP_TOOL_PARAMETERS[contract.name] ?? NO_ARGS,
+        parameters:
+          tool.parameters ??
+          (contract.name === "ask_user" && opts.requestUserDecision ? ASK_USER_LEGACY_PARAMETERS : undefined) ??
+          COOP_TOOL_PARAMETERS[contract.name] ??
+          NO_ARGS,
         replay: contract.replay,
         callers: allowedCallers(contract),
         execute: async (args, api, ctx) => {

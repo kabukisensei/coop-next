@@ -21,6 +21,12 @@ export interface UserDecisionResponse {
   selectedOptionId?: string;
   freeText?: string;
   answeredAt: string;
+  /** Fix round 1 (legacy form): answered from an earlier answer in this session, nobody was asked. */
+  repeated?: true;
+  /** Nobody is attached to answer: `freeText` says to continue without it. */
+  unavailable?: true;
+  /** Withdrawn at the idle limit: `freeText` says to stop the dependent work. */
+  withdrawn?: true;
 }
 
 /** Why the agent asks a person (operating charter): the only three reasons. */
