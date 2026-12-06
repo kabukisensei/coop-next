@@ -764,6 +764,33 @@ export class SessionHub {
     s.modelNotes.push(`This session's stored model ${stored.modelId} · ${stored.reasoning} ${why}: it now uses ${start.modelId} · ${level}.`);
   }
 
+  /**
+   * Before a turn starts: a session whose model the account's live catalog lacks (it opened before
+   * sign-in, on the last-known catalog) moves to the settings' choice against the live catalog. The move
+   * is reported as `model_changed` and noted. Nothing changes while signed out (no live catalog) or when
+   * the model is in it; when no model of the live catalog can be used, the turn is refused in words.
+   */
+  private async refitToLive(s: ManagedSession, coop: CoopHarness): Promise<void> {
+    const src = s.modelSource;
+    const current = s.model;
+    if (!src || !current) return;
+    const live = await accountCatalog(src.models, src.provider);
+    if (live.length === 0 || (current.provider === src.provider && live.some((m) => m.modelId === current.modelId))) return;
+    const user = await userModels(src.clientDir);
+    const settings = resolveModelSettings({ catalog: live, builtIn: src.builtIn, pack: src.pack, user });
+    const start = sessionStartChoice(settings, live, src.builtIn.reasoning);
+    const levels = start ? (live.find((m) => m.modelId === start.modelId)?.levels ?? []) : [];
+    const level = start ? (start.reasoning ?? fitReasoning(levels, settings.reasoningDefault.value, settings.reasoningMax.value)) : undefined;
+    if (!start || level === undefined) {
+      const why = settings.noModel?.why ?? "no model of it can be used.";
+      throw new DaemonHttpError(422, `No turn was started: ${current.modelId} is not in the live catalog for this account, and ${why} ${NO_USABLE_MODEL_HINT}`, "model_none_usable");
+    }
+    await coop.configureRoot({ provider: src.provider, modelId: start.modelId }, level);
+    s.model = await coop.rootModel();
+    this.emitDelta(s, { kind: "model_changed", model: { ...s.model! } });
+    s.modelNotes.push(`This session's model ${current.modelId} is not in the live catalog for this account: it now uses ${start.modelId} · ${level}.`);
+  }
+
   private newManagedSession(runtime: CoopSessionRuntime): ManagedSession {
     return {
       runtime,
@@ -920,6 +947,7 @@ export class SessionHub {
     if (s.noUsableModel !== undefined) {
       throw new DaemonHttpError(422, `No turn was started: ${s.noUsableModel} ${NO_USABLE_MODEL_HINT}`, "model_none_usable");
     }
+    await this.refitToLive(s, coop);
     const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
     s.seenRequestIds.add(input.requestId);
     const turn = newTurn();
@@ -1498,6 +1526,15 @@ export class SessionHub {
       unavailable = settings.noModel?.why ?? "No model of the live catalog is allowed by the model settings.";
     }
     const def = settings.defaultModel;
+    // A session opened before sign-in may run a model the account's live catalog lacks: said, with what
+    // its next message uses (the move happens when that turn starts).
+    const current = s.model;
+    const outOfLive = current !== undefined && live.length > 0 && (current.provider !== src.provider || !live.some((m) => m.modelId === current.modelId));
+    const fallback = outOfLive
+      ? `${current.modelId} is not in the live catalog for this account; ${def ? `your next message uses ${def.value}` : "no model of it can be used"}`
+      : def?.why && current?.modelId === def.value
+        ? def.why
+        : undefined;
     const roles: ModelRoleInfo[] = (Object.keys(settings.roles) as ModelRoleInfo["role"][]).map((role) => {
       const r = settings.roles[role];
       return {
@@ -1515,7 +1552,7 @@ export class SessionHub {
       ...base,
       options,
       ...(unavailable ? { unavailable: displayText(unavailable) } : {}),
-      ...(def?.why && s.model?.modelId === def.value ? { fallback: displayText(def.why) } : {}),
+      ...(fallback ? { fallback: displayText(fallback) } : {}),
       settings: [
         { name: "allow", value: settings.allow.value === null ? "every model in the live catalog" : settings.allow.value.join(", "), source: settings.allow.source },
         { name: "default", value: def?.value ?? "none", source: def?.source ?? "default" },

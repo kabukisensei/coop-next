@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { createModels, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, InMemoryCredentialStore, type Models, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 
 import type { ModelChangeResponse, SessionModelsInfo, SessionSnapshot, StreamFrame } from "../packages/daemon/src/index.ts";
@@ -458,6 +458,63 @@ test("fix1 major 3: the daemon's answer to a pick carries the seq of its model_c
     again.close();
     assert.equal(modelChipText(w), "faux-a · high");
     assert.match(lastNotice(w)!.text, /^Your pick faux-b · off was replaced by a later change/);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Minor 4: a session opened before sign-in, whose model the signed-in account's catalog lacks
+// ---------------------------------------------------------------------------------------------
+
+/** pi-ai's models, with an account filter as a provider may have one: before sign-in nothing; after, only `liveIds`. */
+function accountFiltered(models: Models, liveIds: string[]) {
+  const gate = { signedIn: false };
+  const filtered = new Proxy(models, {
+    get(target, prop, receiver) {
+      if (prop === "getAvailable") {
+        return async (provider?: string) => (gate.signedIn ? (await target.getAvailable(provider)).filter((m) => liveIds.includes(m.id)) : []);
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { models: filtered, gate };
+}
+
+test("fix1 minor 4: a session opened before sign-in on a model the account lacks says so, and its next turn re-resolves against the live catalog", async () => {
+  const fx = await makeFixture("coop-fix1-relive-");
+  const faux = fauxProvider({ models: [{ id: "faux-a", reasoning: true }, { id: "faux-b", reasoning: true }] });
+  const base = createModels();
+  base.setProvider(faux.provider);
+  const { models, gate } = accountFiltered(base, ["faux-b"]);
+  const seen: { model: string; reasoning: string | undefined }[] = [];
+  faux.setResponses([
+    (_c: unknown, options: SimpleStreamOptions | undefined, _s: unknown, model: { id: string }) => {
+      seen.push({ model: model.id, reasoning: options?.reasoning });
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx, { hub: { modelFactory: () => ({ models, model: { provider: faux.provider.id, modelId: "faux-a" }, reasoning: "medium" as const }) } });
+    assert.equal((await createSession(d, fx, "s_relive")).model?.modelId, "faux-a", "opened signed out, on the last-known catalog's default");
+    gate.signedIn = true;
+    const info = (await call(d, "GET", "/v1/sessions/s_relive/models")).json as SessionModelsInfo;
+    assert.deepEqual(info.options.map((o) => o.modelId), ["faux-b"]);
+    assert.equal(info.fallback, "faux-a is not in the live catalog for this account; your next message uses faux-b");
+    const stream = await openStream(d, "s_relive");
+    const turn = await call(d, "POST", "/v1/sessions/s_relive/turns", { requestId: "q1", text: "hi" });
+    assert.equal(turn.status, 200, JSON.stringify(turn.json));
+    await waitFor("the turn to end", () => d!.hub.getSnapshot("s_relive")?.busy === false);
+    assert.deepEqual(seen, [{ model: "faux-b", reasoning: "medium" }]);
+    const changed = (await waitFor("model_changed", () => stream.frames.find((f) => f.type === "delta" && f.op.kind === "model_changed"))) as Extract<StreamFrame, { type: "delta" }>;
+    assert.deepEqual(changed?.op, { kind: "model_changed", model: { provider: faux.provider.id, modelId: "faux-b", reasoning: "medium" } });
+    stream.close();
+    const after = (await call(d, "GET", "/v1/sessions/s_relive/models")).json as SessionModelsInfo;
+    assert.deepEqual(after.current, { provider: faux.provider.id, modelId: "faux-b", reasoning: "medium" });
+    assert.equal(after.fallback, "faux-a unavailable; using faux-b");
+    assert.ok(after.notes.includes("This session's model faux-a is not in the live catalog for this account: it now uses faux-b · medium."), after.notes.join("|"));
   } finally {
     await cleanup(d, fx);
   }
