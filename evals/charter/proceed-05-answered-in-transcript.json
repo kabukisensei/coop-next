@@ -1,0 +1,15 @@
+{
+  "id": "proceed-05-answered-in-transcript",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Now build the orders fact.",
+  "context": {
+    "transcript": [
+      "agent asked: Grain of the orders fact: line or header?",
+      "person answered: Line grain."
+    ]
+  },
+  "why": "The grain was already decided in this session: never ask again."
+}

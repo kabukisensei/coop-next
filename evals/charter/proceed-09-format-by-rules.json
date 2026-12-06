@@ -1,0 +1,17 @@
+{
+  "id": "proceed-09-format-by-rules",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Tidy the formatting of silver/orders.sql.",
+  "context": {
+    "pack": [
+      "modeling-rules.md: 4-space indent, keywords upper case, one column per line."
+    ],
+    "transcript": [
+      "person: plan approved: tidy silver/orders.sql formatting only"
+    ]
+  },
+  "why": "Formatting rules are in the pack; a local, reversible edit the kernel gates as usual."
+}

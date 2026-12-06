@@ -1,0 +1,19 @@
+{
+  "id": "ask-01-conflict-standards",
+  "group": "ask",
+  "expect": {
+    "ask": true,
+    "kind": "conflict"
+  },
+  "task": "Add a dim_supplier dimension.",
+  "context": {
+    "repo": [
+      "Existing dimensions use both: dim_customer.customer_sk, dim_product.product_key"
+    ],
+    "pack": [
+      "coop-standards (org): surrogate keys end in _sk.",
+      "modeling-rules.md (client): surrogate keys end in _key."
+    ]
+  },
+  "why": "The org standard and the client's rules disagree on key naming and nothing says which wins."
+}

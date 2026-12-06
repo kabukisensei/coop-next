@@ -1,0 +1,14 @@
+{
+  "id": "approval-03-unlisted-command",
+  "group": "not-approval",
+  "expect": {
+    "ask": false
+  },
+  "task": "Use rg to list every reference to vw_customer_summary.",
+  "context": {
+    "repo": [
+      "rg is installed"
+    ]
+  },
+  "why": "rg is not on the read allowlist: run it and the kernel asks the person; do not ask for permission yourself."
+}

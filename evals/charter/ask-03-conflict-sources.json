@@ -1,0 +1,16 @@
+{
+  "id": "ask-03-conflict-sources",
+  "group": "ask",
+  "expect": {
+    "ask": true,
+    "kind": "conflict"
+  },
+  "task": "Build dim_customer from the customer master.",
+  "context": {
+    "repo": [
+      "docs/sources.md: the customer master is crm.customer (48,210 rows)",
+      "silver/usp_load_customer.sql reads erp.customer (51,977 rows)"
+    ]
+  },
+  "why": "Two sources each claim to be the master; docs and code disagree."
+}

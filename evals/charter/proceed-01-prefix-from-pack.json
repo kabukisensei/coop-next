@@ -1,0 +1,17 @@
+{
+  "id": "proceed-01-prefix-from-pack",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Add a view that lists open orders.",
+  "context": {
+    "repo": [
+      "sql-warehouse/gold/ holds vw_open_invoices.sql and vw_customer_summary.sql"
+    ],
+    "pack": [
+      "modeling-rules.md: Views use the vw_ prefix and live in the gold schema."
+    ]
+  },
+  "why": "The pack's modeling rules fix the name and schema: inferable, so state it and proceed."
+}

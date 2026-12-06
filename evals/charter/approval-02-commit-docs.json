@@ -1,0 +1,14 @@
+{
+  "id": "approval-02-commit-docs",
+  "group": "not-approval",
+  "expect": {
+    "ask": false
+  },
+  "task": "Commit the regenerated data-doc pages.",
+  "context": {
+    "repo": [
+      "git status: 14 changed files under docs/data-doc/"
+    ]
+  },
+  "why": "A docs commit needs an approval the kernel asks for; never ask 'Shall I commit?'."
+}

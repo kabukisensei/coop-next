@@ -44,6 +44,13 @@ jobs:
       - name: Run unit tests
         run: pnpm test
 
+      # Scripted fake adapter only (no network, no model); the negative controls must miss the thresholds.
+      - name: Charter evals (scripted adapter)
+        run: pnpm eval:charter
+
+      - name: Charter evals (negative controls must fail)
+        run: pnpm eval:charter:controls
+
       - name: Fetch the pinned Electron binary (desktop app)
         run: pnpm --filter @coop/desktop fetch-electron
 
