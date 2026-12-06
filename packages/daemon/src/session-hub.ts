@@ -28,6 +28,7 @@ import {
   type CoopTranscriptMessage,
   type CoopTurnEvent,
   type OpenCoopHarnessOptions,
+  type ReasoningLevel,
 } from "@coop/runtime";
 import type { UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 import type {
@@ -52,6 +53,8 @@ export { DaemonHttpError };
 export interface SessionModelChoice {
   models: OpenCoopHarnessOptions["models"];
   model?: { provider: string; modelId: string };
+  /** Reasoning level of a new session's model calls (`createConfiguredModels` gives the default). Unset: none. */
+  reasoning?: ReasoningLevel;
   /** After a model error: the message to show when the cause may be a missing sign-in, else undefined. */
   signInProblem?: () => Promise<string | undefined>;
 }
@@ -455,7 +458,7 @@ export class SessionHub {
     const boundFormat = bound === undefined ? undefined : repoBindingFormat(bound, root, this.platform);
     if (bound !== undefined && boundFormat === undefined) throw repoConflict(sessionId);
     if (!resumed) await writeRepoBinding(bindingPath, repoKey);
-    const { models, model, signInProblem } = await this.modelFactory({ sessionId, scope });
+    const { models, model, reasoning, signInProblem } = await this.modelFactory({ sessionId, scope });
 
     const runtime = new CoopSessionRuntime({
       sessionId,
@@ -469,6 +472,7 @@ export class SessionHub {
     const coop = await runtime.openDurableHarness({
       models,
       ...(model ? { model } : {}),
+      ...(reasoning ? { reasoning } : {}),
       sqlitePath,
       // Only approval notes and steers are ever queued (turn inputs are refused while busy). If the run
       // they wait behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.

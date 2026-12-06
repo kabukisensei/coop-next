@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 
 import {
   BusinessAuthRequiredError,
+  chooseReasoningLevel,
   CODEX_DEFAULT_ORDER,
   createConfiguredModels,
   DEFAULT_CODEX_MODEL_ID,
+  DEFAULT_REASONING_LEVEL,
   formatRouterDiagnostics,
   selectModelForRole,
   type ModelCandidate,
@@ -116,4 +118,37 @@ test("model default: an explicit openai-codex override wins; one naming another 
 
   // /router shows the policy's answer per role.
   assert.match(formatRouterDiagnostics(CATALOG_1_8), /- coder: openai-codex\/gpt-6\.2-sol \(Default model gpt-6\.2-sol/);
+});
+
+test("reasoning default: medium, validated against the chosen model; an unsupported level falls to the nearest supported one", () => {
+  assert.equal(DEFAULT_REASONING_LEVEL, "medium");
+
+  // The real gpt-6.2-sol of the pinned catalog supports medium.
+  const live = createConfiguredModels();
+  const sol = live.models.getModels("openai-codex").find((m) => m.id === "gpt-6.2-sol")!;
+  assert.equal(sol.thinkingLevelMap?.medium, "medium");
+  assert.deepEqual(chooseReasoningLevel(sol), { level: "medium", reason: "Reasoning medium: supported by gpt-6.2-sol." });
+  assert.equal(live.reasoning, "medium");
+  assert.match(live.reason, /^Default model gpt-6\.2-sol .* Reasoning medium: supported by gpt-6\.2-sol\.$/);
+
+  // A missing key uses the provider default: still supported.
+  assert.equal(chooseReasoningLevel({ id: "m", reasoning: true, thinkingLevelMap: { minimal: "low" } }).level, "medium");
+
+  // null marks medium unsupported: the nearest supported level, the lower on a tie (low and high are both one away).
+  const tie = chooseReasoningLevel({ id: "m-tie", reasoning: true, thinkingLevelMap: { medium: null } });
+  assert.equal(tie.level, "low");
+  assert.match(tie.reason, /^Reasoning low: m-tie does not support medium \(it supports off, minimal, low, high\); low is the nearest supported level\.$/);
+  const above = chooseReasoningLevel({ id: "m-up", reasoning: true, thinkingLevelMap: { minimal: null, low: null, medium: null } });
+  assert.equal(above.level, "high", "high is one away, off three");
+  // xhigh and max exist only when mapped: asking for max gives the highest mapped level.
+  assert.equal(chooseReasoningLevel({ id: "m", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } }, "max").level, "xhigh");
+  assert.equal(chooseReasoningLevel({ id: "m", reasoning: true }, "max").level, "high");
+
+  // A model that does not reason: off, and the reason says why.
+  const none = chooseReasoningLevel({ id: "plain", reasoning: false });
+  assert.deepEqual(none, { level: "off", reason: "Reasoning off: plain does not support medium (it does not reason); off is the nearest supported level." });
+
+  // The override's model is validated the same way.
+  const overridden = createConfiguredModels({ explicitOverride: { provider: "openai-codex", modelId: "gpt-5.6-sol" } });
+  assert.deepEqual([overridden.model.modelId, overridden.reasoning], ["gpt-5.6-sol", "medium"]);
 });

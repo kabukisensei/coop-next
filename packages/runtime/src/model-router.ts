@@ -1,3 +1,5 @@
+import { getSupportedThinkingLevels, type Api, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+
 export type AgentRole = "planner" | "coder" | "explorer" | "reflector";
 
 /**
@@ -153,6 +155,50 @@ export function selectModelForRole(
     modelId: winner.modelId,
     reason: overrideNote + defaultReason(role, winner),
   };
+}
+
+/** A reasoning (thinking) level as pi-ai names it; `"off"` sends no reasoning option. */
+export type ReasoningLevel = ModelThinkingLevel;
+
+/** The default reasoning level of a model call (owner decision). */
+export const DEFAULT_REASONING_LEVEL: ReasoningLevel = "medium";
+
+/** pi-ai's levels, lowest first (its `clampThinkingLevel` order). */
+const REASONING_LEVELS: readonly ReasoningLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+export interface ReasoningChoice {
+  level: ReasoningLevel;
+  /** Why: the wanted level, or which supported level was taken instead. */
+  reason: string;
+}
+
+/**
+ * The reasoning level for `model`: `wanted` (default `DEFAULT_REASONING_LEVEL`) when the model supports it,
+ * judged by its `reasoning` flag and `thinkingLevelMap` as pi-ai does (`getSupportedThinkingLevels`: `null`
+ * marks a level unsupported, a missing key uses the provider default); otherwise the nearest supported level,
+ * the lower one on a tie (it never spends more than was asked for when it can help it).
+ */
+export function chooseReasoningLevel(
+  model: Pick<Model<Api>, "id" | "reasoning" | "thinkingLevelMap">,
+  wanted: ReasoningLevel = DEFAULT_REASONING_LEVEL,
+): ReasoningChoice {
+  const supported = getSupportedThinkingLevels(model as Model<Api>);
+  if (supported.includes(wanted)) {
+    return { level: wanted, reason: `Reasoning ${wanted}: supported by ${model.id}.` };
+  }
+  const at = REASONING_LEVELS.indexOf(wanted);
+  let best: ReasoningLevel = "off";
+  let bestDistance = Infinity;
+  for (const level of REASONING_LEVELS) {
+    if (!supported.includes(level)) continue;
+    const distance = Math.abs(REASONING_LEVELS.indexOf(level) - at);
+    if (distance < bestDistance) {
+      best = level;
+      bestDistance = distance;
+    }
+  }
+  const why = model.reasoning ? `supports ${supported.join(", ")}` : "does not reason";
+  return { level: best, reason: `Reasoning ${best}: ${model.id} does not support ${wanted} (it ${why}); ${best} is the nearest supported level.` };
 }
 
 /** Diagnostic report for the /router command. */

@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Models } from "@earendil-works/pi-ai";
+import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   ConversationBusy,
   ConversationIdle,
@@ -788,6 +788,11 @@ export interface OpenCoopHarnessOptions {
   models: Models;
   /** Model of the root conversation when it is first created. */
   model?: { provider: string; modelId: string };
+  /**
+   * Reasoning level of the root conversation when it is first created (pi-durable's `thinkingLevel`,
+   * sent as pi-ai's `reasoning` option of every model call). Default pi-durable's "off": none is sent.
+   */
+  reasoning?: ModelThinkingLevel;
   /** Default "sqlite" at `sqlitePath` (default `scope.paths.sqlitePath`); "memory" for unit tests. */
   storage?: "sqlite" | "memory";
   sqlitePath?: string;
@@ -1244,7 +1249,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
 
   const root = (): Promise<Conversation> =>
     harness.root(context, {
-      agent: { cwd: opts.cwd, ...(opts.model ? { model: opts.model } : {}) },
+      agent: {
+        cwd: opts.cwd,
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.reasoning ? { thinkingLevel: opts.reasoning } : {}),
+      },
     });
 
   return {
