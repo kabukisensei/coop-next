@@ -5,7 +5,7 @@ import { CoopDaemonServer, DaemonHttpError, SessionHub, type SessionModelChoice,
 import { createConfiguredModels } from "@coop/runtime";
 import type { DaemonRequest, DaemonResponse, EnvironmentLabel, HostStatus } from "../shared/bridge.ts";
 import { createFakeModel } from "./fake-model.ts";
-import { assertNoProductionScope, judgePackDocument, PackRefusal } from "./pack-gate.ts";
+import { assertOpenedScope, judgePackDocument, judgeRepositoryPacks, PackRefusal } from "./pack-gate.ts";
 import { openEventStream } from "./events.ts";
 
 export interface HostOptions {
@@ -38,9 +38,9 @@ function packProblem(error: unknown): string {
 }
 
 /**
- * Opens a client: reads its pack, refuses it unless it passes the production gate (`judgePackDocument`),
- * then starts the daemon in-process on loopback with a random port and a per-run token, and opens one
- * session.
+ * Opens a client: reads its pack and every declared repository's own pack, refuses unless all of them
+ * pass the production gate (`judgePackDocument`), then starts the daemon in-process on loopback with a
+ * random port and a per-run token, and opens one session.
  */
 export async function openHost(opts: HostOptions): Promise<OpenResult> {
   let realRoot: string;
@@ -49,6 +49,10 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
     realRoot = (await verifyRepositoryRoot(path.resolve(opts.repoRoot))).path;
     const { config, document } = await loadProjectPack(realRoot);
     verdict = judgePackDocument(config, document);
+    if (verdict.refusal === undefined) {
+      const nested = await judgeRepositoryPacks(realRoot, config.repositories);
+      if (nested !== undefined) verdict = { ...verdict, refusal: nested };
+    }
   } catch (error) {
     return { kind: "closed", status: { state: "none", message: packProblem(error) } };
   }
@@ -57,9 +61,9 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
     return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: verdict.refusal } };
   }
 
-  // Again on what the daemon actually opened: its own read of the pack.
+  // Again on what the daemon actually opened: its own read of the pack, and the repositories it lists.
   const modelFactory = async ({ scope }: { scope: ResolvedScope }): Promise<SessionModelChoice> => {
-    assertNoProductionScope(scope);
+    await assertOpenedScope(realRoot, scope);
     return opts.fakeModel ? createFakeModel() : createConfiguredModels();
   };
   const hub = new SessionHub({

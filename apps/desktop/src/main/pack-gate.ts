@@ -1,4 +1,5 @@
-import type { ProjectConfig, ResolvedScope } from "@coop/config";
+import path from "node:path";
+import { ConfigSecurityError, loadProjectPack, ProjectConfigError, verifyRepositoryRoot, type ProjectConfig, type ResolvedScope } from "@coop/config";
 import type { EnvironmentLabel } from "../shared/bridge.ts";
 
 /** What the window may show of a pack: its client id and environment names, nothing else. */
@@ -162,4 +163,52 @@ export function assertNoProductionScope(scope: ResolvedScope): void {
   const nonprod = scope.guardrails.nonproductionTargets ?? [];
   if (nonprod.length === 0) throw new PackRefusal(NO_NONPROD_REFUSAL);
   if (nonprod.some(namesProduction)) throw new PackRefusal(namedProductionRefusal());
+}
+
+function inside(root: string, p: string): boolean {
+  const rel = path.relative(root, p);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/**
+ * Every declared repository's own `.coop/project.yml` (a multi-repository client), judged like the
+ * root's: loaded by the same loader, then `judgePackDocument`. The repository's verified real
+ * directory is judged, so a link is followed to what the tools would reach. A repository whose folder
+ * does not exist, or that has no pack, adds nothing. Returns a one-line refusal, or undefined.
+ */
+export async function judgeRepositoryPacks(realRoot: string, repositories: readonly { name: string; path: string }[]): Promise<string | undefined> {
+  for (const repo of repositories) {
+    const name = label(repo.name, 40);
+    let dir: string;
+    try {
+      dir = (await verifyRepositoryRoot(path.resolve(realRoot, repo.path))).path;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue;
+      return `Repository "${name}" cannot be checked for its own pack (${code ?? "unknown error"}), so no session was opened.`;
+    }
+    if (dir === realRoot) continue;
+    if (!inside(realRoot, dir)) return `Repository "${name}" is not inside the client folder, so no session was opened.`;
+    let verdict: PackVerdict;
+    try {
+      const { config, document } = await loadProjectPack(dir);
+      verdict = judgePackDocument(config, document);
+    } catch (error) {
+      if (error instanceof ProjectConfigError && error.code === "missing") continue;
+      const why = error instanceof ProjectConfigError || error instanceof ConfigSecurityError ? error.message : `${(error as NodeJS.ErrnoException).code ?? "unknown error"}`;
+      return `Repository "${name}" has its own pack, and it cannot be read: ${why}`;
+    }
+    if (verdict.refusal !== undefined) return `Repository "${name}" has its own pack, and it was refused. ${verdict.refusal}`;
+  }
+  return undefined;
+}
+
+/**
+ * Everything the host re-checks on the scope the daemon actually opened (TOCTOU): the scope itself
+ * (`assertNoProductionScope`), then the own pack of every repository that scope lists.
+ */
+export async function assertOpenedScope(realRoot: string, scope: ResolvedScope): Promise<void> {
+  assertNoProductionScope(scope);
+  const nested = await judgeRepositoryPacks(realRoot, scope.repositories);
+  if (nested !== undefined) throw new PackRefusal(nested);
 }

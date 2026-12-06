@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 
 import type { StreamFrame } from "../packages/daemon/src/index.ts";
-import type { ProjectConfig, ResolvedScope } from "../packages/config/src/index.ts";
+import { loadProjectConfig, resolveScope, type ProjectConfig, type ResolvedScope } from "../packages/config/src/index.ts";
 import { SIGN_IN_MESSAGE } from "../packages/runtime/src/index.ts";
 import { DEMO_COMMAND, DEMO_PROD_COMMAND, DEMO_PROMPT } from "../apps/desktop/src/main/fake-model.ts";
 import { openHost, type OpenHost } from "../apps/desktop/src/main/host.ts";
 import { IpcRefusal, MAX_IPC_BODY_BYTES, validateDaemonRequest } from "../apps/desktop/src/main/ipc.ts";
-import { assertNoProductionScope, inspectPackDocument, judgePack, judgePackDocument, namesProduction, NO_NONPROD_REFUSAL, PackRefusal, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
+import { assertNoProductionScope, assertOpenedScope, inspectPackDocument, judgePack, judgePackDocument, namesProduction, NO_NONPROD_REFUSAL, PackRefusal, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
 import { parseSse } from "../apps/desktop/src/main/events.ts";
 import { createMainWindow } from "../apps/desktop/src/main/window.ts";
 
@@ -489,5 +489,102 @@ test("desktop host: packs that fail open in A1 are refused before any session or
     } finally {
       await cleanup(fx);
     }
+  }
+});
+
+// ---------------------------------------------------------------- fix round 1: nested repository packs
+
+const ROOT_WITH_REPO = (repoPath: string) => [
+  "schema_version: 1",
+  "client_id: acme",
+  "repositories:",
+  "  - name: warehouse",
+  `    path: ${repoPath}`,
+  "    role: tsql",
+  "fabric:",
+  "  environments:",
+  "    dev: { workspace: Acme-Dev, tier: nonprod }",
+];
+
+async function nestedPack(dir: string, lines: string[] | undefined): Promise<void> {
+  await fs.mkdir(path.join(dir, ".coop"), { recursive: true });
+  if (lines) await fs.writeFile(path.join(dir, ".coop", "project.yml"), [...lines, ""].join("\n"), "utf8");
+}
+
+const NESTED_HEAD = ["schema_version: 1", "client_id: acme-warehouse", "repositories: []"];
+
+test("desktop host: a declared repository's own pack is judged like the root's; one refusal refuses the session", async () => {
+  const cases: [string, string[], RegExp][] = [
+    ["production environment", [...NESTED_HEAD, "fabric:", "  environments:", "    live: { workspace: Acme-Live, tier: production }"], /declares production/],
+    ["production target", [...NESTED_HEAD, "fabric:", "  environments:", "    dev: { workspace: Acme-Dev, tier: nonprod }", "guardrails:", "  production_targets: [Acme-Live]"], /declares production/],
+    ["mis-cased key", [...NESTED_HEAD, "fabric:", "  environments:", "    dev: { workspace: Acme-Dev, tier: nonprod }", "Guardrails:", "  production_targets: [Acme-Live]"], /"Guardrails"/],
+    ["no nonprod environment", [...NESTED_HEAD], /declares no nonprod environment/],
+    ["invalid pack", ["schema_version: 2", "client_id: acme-warehouse"], /cannot be read: .*schema_version/],
+    ["duplicate key", [...NESTED_HEAD, "fabric: {}", "fabric: {}"], /cannot be read: .*not valid YAML/],
+  ];
+  for (const [what, lines, why] of cases) {
+    const fx = await rawFixture("coop-desk-nested-", ROOT_WITH_REPO("./sql-warehouse"));
+    try {
+      await nestedPack(path.join(fx.repoRoot, "sql-warehouse"), lines);
+      const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+      if (result.kind === "open") await result.host.close();
+      assert.ok(result.kind === "closed" && result.status.state === "refused", what);
+      assert.match(result.status.message, /^Repository "warehouse" has its own pack/, what);
+      assert.match(result.status.message, why, what);
+      assert.ok(!result.status.message.includes(fx.tmp), "no path in the message");
+      await assert.rejects(fs.access(fx.clientBaseDir), `${what}: no session storage was created`);
+    } finally {
+      await cleanup(fx);
+    }
+  }
+});
+
+test("desktop host: a repository without its own pack, or not there yet, adds nothing; a nonprod one passes", async () => {
+  for (const [what, setup] of [
+    ["folder without a pack", (dir: string) => nestedPack(dir, undefined)],
+    ["no folder", async () => undefined],
+    ["nonprod pack", (dir: string) => nestedPack(dir, [...NESTED_HEAD, "fabric:", "  environments:", "    test: { workspace: Acme-Test, tier: nonprod }"])],
+  ] as const) {
+    const fx = await rawFixture("coop-desk-nested-ok-", ROOT_WITH_REPO("./sql-warehouse"));
+    let host: OpenHost | undefined;
+    try {
+      await setup(path.join(fx.repoRoot, "sql-warehouse"));
+      const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+      host = result.kind === "open" ? result.host : undefined;
+      assert.equal(result.kind, "open", `${what}: ${result.kind === "closed" ? JSON.stringify(result.status) : ""}`);
+    } finally {
+      await cleanup(fx, host);
+    }
+  }
+});
+
+test("desktop host: a repository path that is a link is judged at the directory it reaches", async () => {
+  const fx = await rawFixture("coop-desk-nested-link-", ROOT_WITH_REPO("./linked"));
+  try {
+    const real = path.join(fx.repoRoot, "real-warehouse");
+    await nestedPack(real, [...NESTED_HEAD, "fabric:", "  environments:", "    live: { workspace: Acme-Live, tier: production }"]);
+    // A junction needs no privilege on Windows; elsewhere a directory link.
+    await fs.symlink(real, path.join(fx.repoRoot, "linked"), process.platform === "win32" ? "junction" : "dir");
+    const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+    if (result.kind === "open") await result.host.close();
+    assert.ok(result.kind === "closed" && result.status.state === "refused");
+    assert.match(result.status.message, /^Repository "warehouse" has its own pack, and it was refused\. This pack declares production/);
+  } finally {
+    await cleanup(fx);
+  }
+});
+
+test("desktop production gate: the opened scope's repositories are judged again (a pack added after the host's check)", async () => {
+  const fx = await rawFixture("coop-desk-nested-toctou-", ROOT_WITH_REPO("./sql-warehouse"));
+  try {
+    const realRoot = await fs.realpath(fx.repoRoot);
+    const scope = resolveScope({ repoRoot: realRoot, project: await loadProjectConfig(realRoot), clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+    await assertOpenedScope(realRoot, scope);
+    await nestedPack(path.join(fx.repoRoot, "sql-warehouse"), [...NESTED_HEAD, "fabric:", "  environments:", "    live: { workspace: Acme-Live, tier: production }"]);
+    await assert.rejects(assertOpenedScope(realRoot, scope), (e: unknown) => e instanceof PackRefusal && /^Repository "warehouse" has its own pack/.test(e.message));
+    const noNonprod = { ...scope, guardrails: { ...scope.guardrails, nonproductionTargets: [] } };
+    await assert.rejects(assertOpenedScope(realRoot, noNonprod), (e: unknown) => e instanceof PackRefusal && e.message === NO_NONPROD_REFUSAL, "the scope itself is checked first");
+  } finally {
+    await cleanup(fx);
   }
 });
