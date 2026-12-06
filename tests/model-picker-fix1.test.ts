@@ -5,17 +5,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createModels, fauxProvider } from "@earendil-works/pi-ai";
+import fs from "node:fs/promises";
+import path from "node:path";
+
+import { createModels, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 
 import type { ModelChangeResponse, SessionModelsInfo, SessionSnapshot, StreamFrame } from "../packages/daemon/src/index.ts";
 import { displayText as daemonDisplayText } from "../packages/daemon/src/index.ts";
-import { accountCatalog, lastKnownCatalog } from "../packages/runtime/src/index.ts";
+import { accountCatalog, fitReasoning, lastKnownCatalog, offeredModels, resolveModelSettings, sessionStartChoice, SIGN_IN_MESSAGE, type CatalogModel } from "../packages/runtime/src/index.ts";
 import { formatModelsInfo, runModelCommand, type TuiDaemon } from "../apps/tui/src/index.ts";
 import { mount, type DocLike, type VNode } from "../apps/desktop/src/renderer/dom.ts";
 import { displayText as rendererDisplayText } from "../apps/desktop/src/renderer/display-text.ts";
-import { modelChipText, modelNoteText, openMenu, renderMenu, renderModelSettings, selectModel } from "../apps/desktop/src/renderer/picker.ts";
+import { clarityLine, modelChipText, modelNoteText, openMenu, renderMenu, renderModelSettings, selectModel } from "../apps/desktop/src/renderer/picker.ts";
 import { initialViewState, reduce } from "../apps/desktop/src/renderer/state.ts";
-import { call, cleanup, createSession, makeFixture, startDaemon, type Daemon } from "./daemon-helpers.ts";
+import { call, cleanup, createSession, makeFixture, snapshotOf, startDaemon, type Daemon, type Fixture } from "./daemon-helpers.ts";
 
 /** Hostile catalog ids: a line break that spoofs rows, a bidi override, ANSI and OSC escapes, oversized, empty. */
 const HOSTILE = [
@@ -184,4 +188,127 @@ test("fix1 major 1: the window's and the terminal's display helpers are one rule
   assert.equal(rendererDisplayText("x".repeat(400)), daemonDisplayText("x".repeat(400)));
   assert.equal([...rendererDisplayText("x".repeat(400))].length, 300);
   assert.equal(rendererDisplayText("plain gpt-6.2-sol · medium"), "plain gpt-6.2-sol · medium", "ordinary text is unchanged");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Major 2: a reasoning cap below a model's lowest level
+// ---------------------------------------------------------------------------------------------
+
+/** As pi-ai 1.8's catalog has them: gpt-6.2-sol and gpt-6.1-sol have no "off"; gpt-6-luna has it. */
+const NO_OFF = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const cm = (modelId: string, levels: readonly string[]): CatalogModel => ({ modelId, levels: [...levels] }) as CatalogModel;
+const REAL_LIKE = [cm("gpt-6.2-sol", NO_OFF), cm("gpt-6.1-sol", NO_OFF), cm("gpt-6-luna", ["off", ...NO_OFF])];
+const BUILT_IN = { model: "gpt-6.2-sol", reasoning: "medium" as const };
+
+test("fix1 major 2: fitReasoning gives no level when none the model supports is within the cap", () => {
+  assert.equal(fitReasoning(NO_OFF, "medium", "off"), undefined);
+  assert.equal(fitReasoning(NO_OFF, "off", "off"), undefined);
+  assert.equal(fitReasoning(NO_OFF, "medium", "minimal"), "minimal");
+  assert.equal(fitReasoning(["off", ...NO_OFF], "medium", "off"), "off");
+});
+
+test("fix1 major 2: reasoning_max off leaves gpt-6.2-sol out; the default falls back to a model that fits, and says why", () => {
+  const s = resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, pack: { reasoning_max: "off" } });
+  assert.deepEqual([s.defaultModel?.value, s.defaultModel?.wanted], ["gpt-6-luna", "gpt-6.2-sol"]);
+  assert.equal(s.defaultModel?.why, "gpt-6.2-sol has no level within reasoning_max off; using gpt-6-luna");
+  assert.ok(s.notes.includes("reasoning_max off leaves no level for gpt-6.2-sol, gpt-6.1-sol: they are not offered."), s.notes.join("|"));
+  assert.deepEqual(offeredModels(REAL_LIKE, s), [{ modelId: "gpt-6-luna", levels: ["off"], isDefault: true }]);
+  assert.deepEqual(sessionStartChoice(s, REAL_LIKE, "medium"), { modelId: "gpt-6-luna", reasoning: "off" });
+  // A pack default that does not fit is named, with why.
+  const named = resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, pack: { default: "gpt-6.1-sol", reasoning_max: "off" } });
+  assert.ok(named.notes.includes("The pack's default gpt-6.1-sol has no level within reasoning_max off: it is not used."), named.notes.join("|"));
+  assert.equal(named.defaultModel?.value, "gpt-6-luna");
+  // A role's model that does not fit is not shown as the role's.
+  const role = resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, pack: { reasoning_max: "off", roles: { reviewer: { model: "gpt-6.1-sol" } } } });
+  assert.equal(role.roles.reviewer.model.value, "gpt-6-luna");
+  assert.ok(role.notes.some((n) => n.startsWith("roles.reviewer.model gpt-6.1-sol (pack) has no level within reasoning_max off")), role.notes.join("|"));
+});
+
+test("fix1 major 2: when no model fits the cap there is no default, nothing is offered, and it is said in words", () => {
+  const s = resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, pack: { allow: ["gpt-6.2-sol", "gpt-6.1-sol"], reasoning_max: "off" } });
+  assert.equal(s.defaultModel, undefined);
+  assert.deepEqual(offeredModels(REAL_LIKE, s), []);
+  assert.equal(sessionStartChoice(s, REAL_LIKE, "medium"), undefined);
+  assert.equal(s.noModel?.cause, "cap");
+  assert.equal(s.noModel?.why, "reasoning_max off leaves no level for any model the settings allow (gpt-6.2-sol, gpt-6.1-sol): nothing can be picked.");
+  // Allowed but out of the catalog is the other cause.
+  assert.equal(resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, pack: { allow: ["gpt-9-sol"] } }).noModel?.cause, "allow");
+  // The clarity line never prints an empty list of levels.
+  assert.equal(clarityLine({ modelId: "gpt-6.2-sol", levels: [], isDefault: false }), "no reasoning level within the cap");
+});
+
+async function writePackModels(fx: Fixture, lines: string[]): Promise<void> {
+  const file = path.join(fx.repoRoot, ".coop", "project.yml");
+  const base = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, `${base.split("models:")[0]!.trimEnd()}\n${["models:", ...lines].join("\n")}\n`, "utf8");
+}
+
+function codex() {
+  const credentials = new InMemoryCredentialStore();
+  const models = createModels({ credentials });
+  models.setProvider(openaiCodexProvider());
+  const factory = () => ({ models, model: { provider: "openai-codex", modelId: "gpt-6.2-sol" }, reasoning: "medium" as const, signInProblem: async () => SIGN_IN_MESSAGE });
+  const signIn = () => credentials.modify("openai-codex", async () => ({ type: "oauth", access: "fake-access", refresh: "fake-refresh", expires: Date.now() + 3_600_000 }));
+  return { factory, signIn };
+}
+
+test("fix1 major 2: on pi-ai's real catalog, reasoning_max off opens the session on a model that has off, never on gpt-6.2-sol · off", async () => {
+  const fx = await makeFixture("coop-fix1-cap-off-");
+  const c = codex();
+  let d: Daemon | undefined;
+  try {
+    await writePackModels(fx, ["  reasoning_max: off"]);
+    d = await startDaemon(fx, { hub: { modelFactory: c.factory } });
+    const snap = await createSession(d, fx, "s_off");
+    assert.equal(snap.model?.reasoning, "off");
+    assert.notEqual(snap.model?.modelId, "gpt-6.2-sol");
+    await c.signIn();
+    const info = (await call(d, "GET", "/v1/sessions/s_off/models")).json as SessionModelsInfo;
+    assert.ok(info.options.length > 0);
+    for (const o of info.options) assert.deepEqual(o.levels, ["off"], o.modelId);
+    assert.ok(!info.options.some((o) => o.modelId === "gpt-6.2-sol"));
+    assert.equal(info.fallback, `gpt-6.2-sol has no level within reasoning_max off; using ${snap.model?.modelId}`);
+    assert.ok(info.notes.some((n) => n.startsWith("reasoning_max off leaves no level for ") && n.includes("gpt-6.2-sol")), info.notes.join("|"));
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("fix1 major 2: when the cap leaves no model, GET /models says so, a turn is refused in plain words, and /model offers no empty level list", async () => {
+  const fx = await makeFixture("coop-fix1-cap-none-");
+  const c = codex();
+  let d: Daemon | undefined;
+  try {
+    await writePackModels(fx, ["  allow: [gpt-6.2-sol, gpt-6.1-sol]", "  reasoning_max: off"]);
+    d = await startDaemon(fx, { hub: { modelFactory: c.factory } });
+    await createSession(d, fx, "s_none");
+    await c.signIn();
+    const info = (await call(d, "GET", "/v1/sessions/s_none/models")).json as SessionModelsInfo;
+    assert.deepEqual(info.options, []);
+    assert.equal(info.unavailable, "reasoning_max off leaves no level for any model the settings allow (gpt-6.1-sol, gpt-6.2-sol): nothing can be picked.");
+    const turn = await call(d, "POST", "/v1/sessions/s_none/turns", { requestId: "q1", text: "hi" });
+    assert.deepEqual([turn.status, turn.json.code], [422, "model_none_usable"]);
+    assert.equal(
+      turn.json.error,
+      "No turn was started: reasoning_max off leaves no level for any model the settings allow (gpt-6.1-sol, gpt-6.2-sol): nothing can be picked. Change the model settings (.coop/project.yml, or your user-config.json), then pick a model.",
+    );
+    assert.equal((await snapshotOf(d, "s_none")).messages.length, 0, "nothing was stored");
+    const pick = await call(d, "POST", "/v1/sessions/s_none/model", { modelId: "gpt-6.2-sol", reasoning: "minimal" });
+    assert.deepEqual([pick.status, pick.json.code], [403, "reasoning_above_max"]);
+    const tui: TuiDaemon = {
+      get: async (p) => {
+        const r = await call(d!, "GET", p);
+        return { status: r.status, body: r.json };
+      },
+      post: async (p, body) => {
+        const r = await call(d!, "POST", p, body);
+        return { status: r.status, body: r.json };
+      },
+    };
+    const out = (await runModelCommand("/model gpt-6.2-sol", tui, "s_none"))!.join("\n");
+    assert.ok(!out.includes("<>"), out);
+    assert.match(out, /reasoning_max off leaves no level/);
+  } finally {
+    await cleanup(d, fx);
+  }
 });

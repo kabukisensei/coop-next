@@ -28,7 +28,9 @@ import {
 const ALL = ["off", "minimal", "low", "medium", "high"] as const;
 const m = (modelId: string, levels: readonly string[] = ALL, contextWindow?: number): CatalogModel =>
   ({ modelId, levels: [...levels], ...(contextWindow ? { contextWindow } : {}) }) as CatalogModel;
-const CATALOG = [m("gpt-6.2-sol", ALL, 400_000), m("gpt-6.1-sol"), m("gpt-6-luna", ["off"]), m("gpt-6.2-astra", [...ALL, "xhigh"])];
+/** gpt-6.2-sol has no "off", as in pi-ai 1.8's catalog. */
+const SOL_LEVELS = ["minimal", "low", "medium", "high"] as const;
+const CATALOG = [m("gpt-6.2-sol", SOL_LEVELS, 400_000), m("gpt-6.1-sol"), m("gpt-6-luna", ["off"]), m("gpt-6.2-astra", [...ALL, "xhigh"])];
 const BUILT_IN = { model: "gpt-6.2-sol", reasoning: "medium" as const };
 
 test("model settings: with nothing configured, the built-in default applies, everything allowed, no cap", () => {
@@ -143,7 +145,7 @@ test("model settings: roles are configuration only, resolved with their sources;
 test("model settings: what may be picked, and why a pick is refused", () => {
   const s = resolveModelSettings({ catalog: CATALOG, builtIn: BUILT_IN, pack: { allow: ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"], reasoning_max: "high" } });
   assert.deepEqual(offeredModels(CATALOG, s), [
-    { modelId: "gpt-6.2-sol", levels: [...ALL], contextWindow: 400_000, isDefault: true },
+    { modelId: "gpt-6.2-sol", levels: [...SOL_LEVELS], contextWindow: 400_000, isDefault: true },
     { modelId: "gpt-6-luna", levels: ["off"], isDefault: false },
     { modelId: "gpt-6.2-astra", levels: [...ALL], isDefault: false },
   ]);

@@ -46,7 +46,7 @@ const levelsText = (levels: readonly string[]) => t(levels.join(", "));
 function optionLine(o: ModelOptionInfo, currentId: string | undefined): string {
   const facts: string[] = [];
   if (o.contextWindow !== undefined) facts.push(`${o.contextWindow / 1000}k-token context`);
-  facts.push(o.levels.length === 1 && o.levels[0] === "off" ? "no reasoning" : `reasoning ${levelsText(o.levels)}`);
+  facts.push(o.levels.length === 0 ? "no reasoning level within the cap" : o.levels.length === 1 && o.levels[0] === "off" ? "no reasoning" : `reasoning ${levelsText(o.levels)}`);
   return `${o.modelId === currentId ? "*" : " "} ${t(o.modelId)}${o.isDefault ? " (default)" : ""}: ${facts.join(" · ")}`;
 }
 
@@ -101,6 +101,7 @@ export async function runModelCommand(line: string, daemon: TuiDaemon, sessionId
     const option = info.options.find((o) => o.modelId === command.modelId);
     const level = command.reasoning ?? (option && info.current && option.levels.includes(info.current.reasoning) ? info.current.reasoning : undefined);
     if (level === undefined) {
+      if (option && option.levels.length === 0) return [`${t(option.modelId)} has no reasoning level within the cap; it cannot be picked.`];
       return option
         ? [`${t(option.modelId)} does not have the level in use; name one: /model ${t(option.modelId)} <${t(option.levels.join("|"))}>`]
         : [`${t(command.modelId)} is not offered${info.unavailable ? `: ${t(info.unavailable)}` : ""}. /model lists what may be picked.`];

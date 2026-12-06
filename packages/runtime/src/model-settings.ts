@@ -90,6 +90,11 @@ export interface EffectiveModelSettings {
   roles: Record<ModelRoleName, RoleSetting>;
   /** Settings that were set and could not apply, each with why. */
   notes: string[];
+  /**
+   * Why no model of the catalog can be used, when none can (and the catalog is not empty): none is
+   * allowed (`allow`), or every allowed one has no level within `reasoning_max` (`cap`). In words.
+   */
+  noModel?: { cause: "allow" | "cap"; why: string };
 }
 
 /** Built-in levels of the roles that are configuration only (their intended use: docs/DESIGN.md §8). */
@@ -143,6 +148,12 @@ export function resolveModelSettings(input: ResolveModelSettingsInput): Effectiv
     if (level.source !== "default") notes.push(`${what} ${level.value} is above reasoning_max ${reasoningMax.value}: ${reasoningMax.value} is used.`);
     return { value: reasoningMax.value, source: reasoningMax.source };
   };
+  // A model fits when it supports at least one level within the cap: one that does not (gpt-6.2-sol
+  // under reasoning_max off: it has no "off") is never a default, never offered, and never run.
+  const fits = (id: string) => (catalog.find((m) => m.modelId === id)?.levels ?? []).some((l) => levelAtMost(l, reasoningMax.value));
+  const noLevel = `has no level within reasoning_max ${reasoningMax.value}`;
+  const allowedInCatalog = catalog.map((m) => m.modelId).filter(allowed);
+  const unfit = allowedInCatalog.filter((id) => !fits(id));
 
   // The default model: the person's, then the pack's, then the built-in one; then the fallback order.
   const layers: { source: SettingSource; id: string | undefined; field: string }[] = [
@@ -154,18 +165,35 @@ export function resolveModelSettings(input: ResolveModelSettingsInput): Effectiv
   let firstMiss: { id: string; reason: string } | undefined;
   for (const layer of layers) {
     if (layer.id === undefined) continue;
-    const reason = !allowed(layer.id) ? `not allowed by ${allow.source === "user" ? "your allow list" : "the pack"}` : !inCatalog(layer.id) ? "unavailable" : undefined;
+    const reason = !allowed(layer.id)
+      ? `not allowed by ${allow.source === "user" ? "your allow list" : "the pack"}`
+      : !inCatalog(layer.id)
+        ? "unavailable"
+        : !fits(layer.id)
+          ? noLevel
+          : undefined;
     if (reason === undefined) {
       defaultModel = { value: layer.id, source: layer.source, wanted: firstMiss?.id ?? layer.id };
       break;
     }
     firstMiss ??= { id: layer.id, reason };
-    if (layer.source !== "default") notes.push(`${layer.field} ${layer.id} is ${reason === "unavailable" ? "not in the live catalog" : reason}: it is not used.`);
+    const said = reason === "unavailable" ? "is not in the live catalog" : reason === noLevel ? reason : `is ${reason}`;
+    if (layer.source !== "default") notes.push(`${layer.field} ${layer.id} ${said}: it is not used.`);
   }
+  let noModel: EffectiveModelSettings["noModel"];
   if (defaultModel === undefined) {
-    const candidates = orderByDefaultPolicy(catalog.map((m) => m.modelId).filter(allowed));
+    const candidates = orderByDefaultPolicy(allowedInCatalog.filter(fits));
     if (candidates[0] !== undefined) defaultModel = { value: candidates[0], source: "default", wanted: firstMiss?.id ?? candidates[0] };
-    else if (catalog.length > 0) notes.push("No model of the live catalog is allowed: nothing can be picked.");
+    else if (allowedInCatalog.length > 0) {
+      noModel = { cause: "cap", why: `reasoning_max ${reasoningMax.value} leaves no level for any model the settings allow (${allowedInCatalog.join(", ")}): nothing can be picked.` };
+      notes.push(noModel.why);
+    } else if (catalog.length > 0) {
+      noModel = { cause: "allow", why: "No model of the live catalog is allowed: nothing can be picked." };
+      notes.push(noModel.why);
+    }
+  }
+  if (noModel === undefined && unfit.length > 0) {
+    notes.push(`reasoning_max ${reasoningMax.value} leaves no level for ${unfit.join(", ")}: ${unfit.length === 1 ? "it is" : "they are"} not offered.`);
   }
   if (defaultModel && firstMiss && defaultModel.wanted !== defaultModel.value) {
     defaultModel.why = `${firstMiss.id} ${firstMiss.reason}; using ${defaultModel.value}`;
@@ -196,6 +224,7 @@ export function resolveModelSettings(input: ResolveModelSettingsInput): Effectiv
       if (id === undefined) continue;
       if (!allowed(id)) notes.push(`roles.${name}.model ${id} (${source}) is not allowed: the main model is shown instead.`);
       else if (!inCatalog(id)) notes.push(`roles.${name}.model ${id} (${source}) is not in the live catalog: the main model is shown instead.`);
+      else if (!fits(id)) notes.push(`roles.${name}.model ${id} (${source}) ${noLevel}: the main model is shown instead.`);
       else model = { value: id, source };
     }
     let reasoning: Setting<ReasoningLevel> = { value: ROLE_REASONING_DEFAULT[name], source: "default" };
@@ -212,19 +241,20 @@ export function resolveModelSettings(input: ResolveModelSettingsInput): Effectiv
     roles[name] = { model, reasoning, enabled };
   }
 
-  return { allow, defaultModel, reasoningDefault, reasoningMax, roles, notes };
+  return { allow, defaultModel, reasoningDefault, reasoningMax, roles, notes, ...(noModel ? { noModel } : {}) };
 }
 
 /**
  * The level used for `wanted` on a model that supports `levels`, at most `max`: `wanted` when it is
  * supported and within the cap, else the nearest such level (the lower one on a tie), as
- * `chooseReasoningLevel` does.
+ * `chooseReasoningLevel` does. Undefined when the model supports no level within the cap: such a model
+ * cannot be used at all (never a level it does not support).
  */
-export function fitReasoning(levels: readonly ReasoningLevel[], wanted: ReasoningLevel, max: ReasoningLevel): ReasoningLevel {
+export function fitReasoning(levels: readonly ReasoningLevel[], wanted: ReasoningLevel, max: ReasoningLevel): ReasoningLevel | undefined {
   const usable = levels.filter((l) => levelAtMost(l, max));
   if (usable.includes(wanted)) return wanted;
   const at = REASONING_LEVEL_NAMES.indexOf(wanted);
-  let best: ReasoningLevel = "off";
+  let best: ReasoningLevel | undefined;
   let bestDistance = Infinity;
   for (const level of usable) {
     const distance = Math.abs(REASONING_LEVEL_NAMES.indexOf(level) - at);
@@ -250,10 +280,14 @@ export function sessionStartChoice(
   if (modelId === undefined) return undefined;
   if (settings.reasoningDefault.source === "default" && hostReasoning === undefined) return { modelId };
   const levels = catalog.find((m) => m.modelId === modelId)?.levels ?? ["off"];
-  return { modelId, reasoning: fitReasoning(levels, settings.reasoningDefault.value, settings.reasoningMax.value) };
+  const reasoning = fitReasoning(levels, settings.reasoningDefault.value, settings.reasoningMax.value);
+  return reasoning === undefined ? undefined : { modelId, reasoning };
 }
 
-/** What may be picked now: the allowed models of `catalog`, in its order, each with its levels up to the cap. */
+/**
+ * What may be picked now: the allowed models of `catalog`, in its order, each with its levels up to the
+ * cap. A model with no level within the cap is not offered (never a row with no level to pick).
+ */
 export interface ModelOffer extends CatalogModel {
   isDefault: boolean;
 }
@@ -261,7 +295,8 @@ export interface ModelOffer extends CatalogModel {
 export function offeredModels(catalog: readonly CatalogModel[], settings: EffectiveModelSettings): ModelOffer[] {
   return catalog
     .filter((m) => settings.allow.value === null || settings.allow.value.includes(m.modelId))
-    .map((m) => ({ ...m, levels: m.levels.filter((l) => levelAtMost(l, settings.reasoningMax.value)), isDefault: m.modelId === settings.defaultModel?.value }));
+    .map((m) => ({ ...m, levels: m.levels.filter((l) => levelAtMost(l, settings.reasoningMax.value)), isDefault: m.modelId === settings.defaultModel?.value }))
+    .filter((m) => m.levels.length > 0);
 }
 
 export type ModelChoiceRefusal = { status: 403 | 422; code: string; message: string };

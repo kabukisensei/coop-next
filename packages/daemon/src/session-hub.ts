@@ -149,6 +149,8 @@ const STEER_NO_TURN_MESSAGE =
 const STEER_TURN_ENDED_MESSAGE =
   "The turn ended before the steer could be placed; nothing was sent. Send it as a new turn instead.";
 
+const NO_USABLE_MODEL_HINT = "Change the model settings (.coop/project.yml, or your user-config.json), then pick a model.";
+
 const MODEL_BUSY_MESSAGE =
   "A turn is running or waiting for an approval: the model can change only between turns. Nothing was changed; pick again once the turn ends.";
 
@@ -347,6 +349,11 @@ interface ManagedSession {
   modelSource?: ModelSource | undefined;
   /** What the open decided about the model that a person should read (a stored model the settings no longer allow). */
   modelNotes: string[];
+  /**
+   * Why no model can be used (the cap leaves every allowed model without a level), in words: no turn
+   * starts until a pick succeeds. Never run on a model and level the settings or the catalog rule out.
+   */
+  noUsableModel?: string | undefined;
   seq: number;
   messages: TranscriptMessage[];
   seenRequestIds: Set<string>;
@@ -545,6 +552,8 @@ export class SessionHub {
     let reasoning = hostReasoning;
     let modelSource: ModelSource | undefined;
     let settingsFor: ((catalog: ReturnType<typeof lastKnownCatalog>) => ReturnType<typeof resolveModelSettings>) | undefined;
+    // The cap leaves no model a level: the session opens (so the window can say why) but starts no turn.
+    let noUsableModel: string | undefined;
     if (hostModel) {
       const user = await userModels(scope.paths.clientDir);
       modelSource = {
@@ -563,6 +572,8 @@ export class SessionHub {
         if (start) {
           model = { provider: hostModel.provider, modelId: start.modelId };
           reasoning = start.reasoning;
+        } else if (settings.noModel?.cause === "cap") {
+          noUsableModel = settings.noModel.why;
         } else if (catalog.length > 0) {
           throw new DaemonHttpError(422, `No model can be used with this client's model settings. ${settings.notes.join(" ")}`.trim(), "model_none_allowed");
         }
@@ -608,6 +619,7 @@ export class SessionHub {
       managed.model = await coop.rootModel();
       managed.signInProblem = signInProblem;
       managed.modelSource = modelSource;
+      managed.noUsableModel = noUsableModel;
       managed.repoRoot = repoRoot;
       managed.repoKey = repoKey;
       managed.follower = await coop.follow((event) => this.onTurnEvent(managed, event));
@@ -740,12 +752,13 @@ export class SessionHub {
             : undefined;
     if (why === undefined) return;
     const start = sessionStartChoice(settings, catalog, src.builtIn.reasoning);
-    if (unfinished || !start) {
+    const levels = start ? (catalog.find((m) => m.modelId === start.modelId)?.levels ?? ["off"]) : [];
+    const level = start ? (start.reasoning ?? fitReasoning(levels, settings.reasoningDefault.value, settings.reasoningMax.value)) : undefined;
+    if (settings.noModel?.cause === "cap") s.noUsableModel = settings.noModel.why;
+    if (unfinished || !start || level === undefined) {
       s.modelNotes.push(`This session's stored model ${stored.modelId} ${why}; it was not changed because ${unfinished ? "a turn was left unfinished" : "no model can be used"}. Pick a model once the turn ends.`);
       return;
     }
-    const levels = catalog.find((m) => m.modelId === start.modelId)?.levels ?? ["off"];
-    const level = start.reasoning ?? fitReasoning(levels, settings.reasoningDefault.value, settings.reasoningMax.value);
     await coop.configureRoot({ provider: src.provider, modelId: start.modelId }, level);
     s.model = await coop.rootModel();
     s.modelNotes.push(`This session's stored model ${stored.modelId} · ${stored.reasoning} ${why}: it now uses ${start.modelId} · ${level}.`);
@@ -904,6 +917,9 @@ export class SessionHub {
     const duplicate = await this.duplicateOf(s, coop, input.requestId);
     if (duplicate) return duplicate;
     if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
+    if (s.noUsableModel !== undefined) {
+      throw new DaemonHttpError(422, `No turn was started: ${s.noUsableModel} ${NO_USABLE_MODEL_HINT}`, "model_none_usable");
+    }
     const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
     s.seenRequestIds.add(input.requestId);
     const turn = newTurn();
@@ -1479,7 +1495,7 @@ export class SessionHub {
       const signIn = await Promise.resolve().then(() => s.signInProblem?.()).catch(() => undefined);
       unavailable = signIn ?? "The live catalog lists no model for this account.";
     } else if (options.length === 0) {
-      unavailable = "No model of the live catalog is allowed by the model settings.";
+      unavailable = settings.noModel?.why ?? "No model of the live catalog is allowed by the model settings.";
     }
     const def = settings.defaultModel;
     const roles: ModelRoleInfo[] = (Object.keys(settings.roles) as ModelRoleInfo["role"][]).map((role) => {
@@ -1539,6 +1555,7 @@ export class SessionHub {
       await coop.configureRoot({ provider: src.provider, modelId: choice.modelId }, choice.reasoning);
       const model = (await coop.rootModel())!;
       s.model = model;
+      s.noUsableModel = undefined; // a pick that passed every check is a model and level that may run
       this.emitDelta(s, { kind: "model_changed", model: { ...model } });
       try {
         await saveUserModelChoice(src.clientDir, choice);

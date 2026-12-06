@@ -144,6 +144,12 @@ export function modelNoteText(info: SessionModelsInfo | undefined): string {
   return info?.fallback ? displayText(info.fallback) : "";
 }
 
+/** The levels part of a clarity line; never an empty list (a model without a level is not offered). */
+function levelsLine(levels: readonly string[]): string {
+  if (levels.length === 0) return "no reasoning level within the cap";
+  return levels.length === 1 && levels[0] === "off" ? "no reasoning" : `reasoning ${levels.join(", ")}`;
+}
+
 /** One plain line of what the catalog says about a model: its context window if given, and its levels. No prices. */
 export function clarityLine(option: ModelOptionInfo): string {
   const parts: string[] = [];
@@ -151,7 +157,7 @@ export function clarityLine(option: ModelOptionInfo): string {
     const k = option.contextWindow / 1000;
     parts.push(`${Number.isInteger(k) ? k : k.toFixed(1)}k-token context`);
   }
-  parts.push(option.levels.length === 1 && option.levels[0] === "off" ? "no reasoning" : `reasoning ${option.levels.join(", ")}`);
+  parts.push(levelsLine(option.levels));
   return displayText(parts.join(" · "));
 }
 
