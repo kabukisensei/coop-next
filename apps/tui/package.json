@@ -9,7 +9,7 @@
   "dependencies": {
     "@coop/daemon": "workspace:*",
     "@coop/tools-coop": "workspace:*",
-    "@earendil-works/pi-tui": "~1.5.2"
+    "@earendil-works/pi-tui": "~1.8.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

@@ -262,6 +262,11 @@ export function renderTop(status: HostStatus): { client: VNode[]; session: strin
   return { client, session: status.state === "open" ? `session ${status.sessionId.replace(/^s_/, "").slice(0, 4)}` : "" };
 }
 
+/** The top bar's model line, plain text: "gpt-6.2-sol · medium"; empty when the snapshot names no model. */
+export function modelLabel(state: ViewState): string {
+  return state.model ? `${state.model.modelId} · ${state.model.reasoning}` : "";
+}
+
 /**
  * The sign-in, at the right of the top bar: a Sign in button (signed out), the device code and Cancel
  * (signing in), "signed in" with Sign out, or why sign-in is off on this machine.
@@ -306,6 +311,16 @@ export function renderSide(status: HostStatus, connection: string): VNode[] {
 }
 
 /** The pane shown while no session is open: why, and the way to open one. */
+/**
+ * What the stream pane shows: the chat once a client is open, else the gate. Nothing before the host's
+ * first answer (`status` undefined, see host-status.ts): the gate is drawn from the host's status only,
+ * so the first-run card always comes with the remembered folders.
+ */
+export function renderMain(status: HostStatus | undefined, state: ViewState, auth: AuthState): VNode[] {
+  if (status === undefined) return [];
+  return status.state === "open" ? renderStream(state, auth) : renderGate(status);
+}
+
 export function renderGate(status: HostStatus): VNode[] {
   if (status.state === "open") return [];
   if (status.state === "refused") {

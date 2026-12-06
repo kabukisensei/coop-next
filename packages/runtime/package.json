@@ -15,10 +15,10 @@
     "@coop/config": "workspace:*",
     "@coop/policy": "workspace:*",
     "@coop/tools-coop": "workspace:*",
-    "@earendil-works/chord": "~1.5.2",
-    "@earendil-works/pi-ai": "~1.5.2",
-    "@earendil-works/pi-durable": "~1.5.2",
-    "@earendil-works/pi-schema": "~1.5.2"
+    "@earendil-works/chord": "~1.8.0",
+    "@earendil-works/pi-ai": "~1.8.0",
+    "@earendil-works/pi-durable": "~1.8.0",
+    "@earendil-works/pi-schema": "~1.8.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

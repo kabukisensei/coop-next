@@ -131,7 +131,7 @@ Linux (electron#24573). The app never does that itself: tokens come from the
 ## Risks
 
 - `pi-durable` is marked experimental; its API can change between releases.
-  Mitigation: keep it behind `@coop/runtime` and pin `~1.5.x` with coop-agent.
+  Mitigation: keep it behind `@coop/runtime` and pin `~1.8.x` (coop-next may lead coop-agent's pin).
 - Two backends in one window doubles the parity surface until Pi mode retires.
 - Prod permits must never travel over the daemon or phone path; keep the
   existing "separate go-ahead, given outside this session" rule.

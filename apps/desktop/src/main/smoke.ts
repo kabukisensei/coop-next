@@ -227,6 +227,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await recentLabels()) === "acme-repo 1|bare-repo 2", `recent buttons: ${await recentLabels()}`);
   check((await text("[data-action=open-client]")).includes("^O"), "the open button shows Ctrl+O");
   check(await js<boolean>(`document.getElementById("composer").disabled`), "the composer is usable with no client");
+  // The window's own starting value is also signedOut: wait until it has drawn the host's revision.
+  await authSettles("signed out at first", (a) => a.state === "signedOut");
   check((await js<string>("document.body.dataset.auth")) === "signedOut", "signed out at first");
   check((await text("#auth [data-action=sign-in] kbd")) === "^S", "the Sign in button shows its key");
   await capture("a2-first-run");
@@ -249,6 +251,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the first snapshot", `document.body.dataset.ready === "1"`);
   check((await text("[data-client]")) === "acme-dw", "client chip");
   check((await text("[data-env]")) === "DEV", "environment pill");
+  // From the snapshot's model field: the fake model does not reason, so its level is off.
+  check((await text("#model")) === "faux-1 · off", "the top bar shows the session's model and reasoning level");
   check((await count(".tab.off[title='soon']")) === 3, "the three later tabs are disabled with a 'soon' tooltip");
 
   step("signed out: the first turn ends with the sign-in line, and Sign in right there");

@@ -121,6 +121,19 @@ export interface SessionSnapshot {
   pendingSteers?: PendingSteer[];
   /** The open charter question, if any: at most one (added in slice 1d; older daemons omit it). */
   questions?: SessionQuestion[];
+  /**
+   * The model and reasoning level the session's model calls use (added with pi-ai 1.8; older daemons
+   * omit it, and so does a session with no model known). Display only: nothing is chosen from it.
+   */
+  model?: SessionModel;
+}
+
+/** A session's model, as the window shows it ("gpt-6.2-sol · medium"). */
+export interface SessionModel {
+  provider: string;
+  modelId: string;
+  /** pi-ai's thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. */
+  reasoning: string;
 }
 
 /**

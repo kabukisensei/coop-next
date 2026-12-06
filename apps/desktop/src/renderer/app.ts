@@ -1,11 +1,12 @@
 import type { AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { connectAuth } from "./auth-sync.ts";
 import { draw } from "./dom.ts";
+import { HostStatusCopy } from "./host-status.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
-import { authWord, elapsedText, renderAuth, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
+import { authWord, elapsedText, modelLabel, renderAuth, renderMain, renderQueue, renderSide, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
@@ -13,7 +14,8 @@ const stream = $("stream");
 const composer = $("composer") as HTMLTextAreaElement;
 const sendButton = $("send");
 
-let status: HostStatus = { state: "none" };
+// The host's status, undefined until its first answer: nothing is drawn from a status it did not send.
+const host = new HostStatusCopy();
 let auth: AuthState = { state: "signedOut" };
 let authRevision = -1;
 let state: ViewState = initialViewState();
@@ -42,7 +44,7 @@ function dispatch(action: ViewAction): void {
 // What was last drawn: the stream is redrawn only when the state changed, and the queue only when it
 // changed, so a redraw never takes a person's text selection or a half-edited queued message.
 let drawnState: ViewState | null = null;
-let drawnStatus: HostStatus | null = null;
+let drawnStatus: HostStatus | undefined | null = null;
 let drawnAuth: AuthState | null = null;
 let queueDirty = true;
 // The card the keys may answer: taken from what was drawn, and only once it has been on screen a frame.
@@ -64,10 +66,12 @@ function schedule(): void {
 }
 
 function render(): void {
-  const top = renderTop(status);
+  const status = host.current;
+  const top = status ? renderTop(status) : { client: [], session: "" };
   draw(document, $("client"), top.client);
   $("session").textContent = top.session;
-  draw(document, $("side"), renderSide(status, connection));
+  $("model").textContent = status?.state === "open" ? modelLabel(state) : "";
+  draw(document, $("side"), status ? renderSide(status, connection) : []);
   draw(document, $("auth"), renderAuth(auth));
   document.body.dataset.auth = auth.state;
   // The host's revision this drawing shows (the smoke waits on it).
@@ -77,10 +81,10 @@ function render(): void {
     drawnStatus = status;
     drawnAuth = auth;
     const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40;
-    draw(document, stream, status.state === "open" ? renderStream(state, auth) : renderGate(status));
+    draw(document, stream, renderMain(status, state, auth));
     if (atBottom) stream.scrollTop = stream.scrollHeight;
     const working = $("working");
-    working.hidden = !(status.state === "open" && state.busy);
+    working.hidden = !(status?.state === "open" && state.busy);
     draw(document, working, working.hidden ? [] : renderWorking(state, Date.now() - busySince));
   }
   const generation = keys.drew(drawnState!, drawnStatus?.state === "open");
@@ -99,10 +103,10 @@ function render(): void {
   }
   const queueing = state.busy || outbox.isBusy || outbox.items.length > 0;
   sendButton.firstChild!.textContent = queueing ? "Queue " : "Send ";
-  composer.disabled = status.state !== "open";
-  (sendButton as HTMLButtonElement).disabled = status.state !== "open";
-  $("status").textContent = `${status.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
-  document.body.dataset.ready = status.state === "open" && state.ready ? "1" : "0";
+  composer.disabled = status?.state !== "open";
+  (sendButton as HTMLButtonElement).disabled = status?.state !== "open";
+  $("status").textContent = `${status?.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
+  document.body.dataset.ready = status?.state === "open" && state.ready ? "1" : "0";
   document.body.dataset.busy = state.busy ? "1" : "0";
 }
 setInterval(() => {
@@ -134,7 +138,8 @@ async function run(cmd: Command): Promise<void> {
       return post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { approved: cmd.type === "approve" });
     case "copy": {
       const a = approvalById(cmd.approvalId);
-      if (a) await coop.copy(`coop-next production request\nclient: ${status.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${shownRequest(requestText(a)).text}`);
+      const status = host.current;
+      if (a) await coop.copy(`coop-next production request\nclient: ${status?.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${shownRequest(requestText(a)).text}`);
       return dispatch({ type: "notice", tone: "info", text: "Request copied. It still needs a person's go-ahead, given outside this session." });
     }
     case "dismiss":
@@ -172,10 +177,10 @@ async function run(cmd: Command): Promise<void> {
     case "remove-queued":
       return outbox.remove(cmd.id);
     case "open-client":
-      status = await coop.openClient();
+      await host.take(coop.openClient());
       return start();
     case "open-recent":
-      status = await coop.openRecent(cmd.index);
+      await host.take(coop.openRecent(cmd.index));
       return start();
     case "sign-in":
       return authSync.act(() => coop.signIn());
@@ -197,8 +202,9 @@ function focusZone(): FocusZone {
 }
 
 document.addEventListener("keydown", (event) => {
-  const cmd = keys.command(event, focusZone(), state, status.state !== "open", {
-    recent: status.state === "open" ? 0 : (status.recent?.length ?? 0),
+  const status = host.current;
+  const cmd = keys.command(event, focusZone(), state, status?.state !== "open", {
+    recent: status?.state === "open" ? 0 : (status?.recent?.length ?? 0),
     auth: keyAuth(auth),
   });
   if (!cmd) return;
@@ -235,7 +241,7 @@ const authSync = connectAuth(coop, (update) => {
 
 async function start(): Promise<void> {
   state = initialViewState();
-  status = await coop.start();
+  const status = await host.take(coop.start());
   await authSync.refresh();
   schedule();
   if (status.state === "open") composer.focus();

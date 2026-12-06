@@ -16,7 +16,7 @@
     "eval:charter:controls": "node --experimental-strip-types evals/run-charter.ts --adapter over-asker --expect-fail && node --experimental-strip-types evals/run-charter.ts --adapter under-asker --expect-fail && node --experimental-strip-types evals/run-charter.ts --adapter wrong-kind --expect-fail"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "~1.5.2",
+    "@earendil-works/pi-ai": "~1.8.0",
     "@types/node": "^22.10.0",
     "typescript": "^5.7.0",
     "yaml": "^2.7.0"
