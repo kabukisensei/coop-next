@@ -10,6 +10,8 @@ import {
 } from "@coop/policy";
 import {
   registerAllCoopCliTools,
+  type AskQuestion,
+  type AskResult,
   type RegisteredCoopTool,
   type UserDecisionRequest,
   type UserDecisionResponse,
@@ -44,6 +46,8 @@ export interface CoopRuntimeOptions {
   resolvedSkills?: SkillEntry[];
   isAtDeskSession?: boolean;
   requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
+  /** Asks a person a charter question (`ask_user` with a `kind`); absent: `ask_user` answers unavailable. */
+  askPerson?: (question: AskQuestion) => Promise<AskResult>;
   probes?: {
     getStagedFiles?: () => Promise<string[]>;
     getPowerBiDesktopStatus?: () => Promise<{
@@ -80,6 +84,7 @@ export class CoopSessionRuntime {
   private readonly requestUserDecision:
     | ((req: UserDecisionRequest) => Promise<UserDecisionResponse>)
     | undefined;
+  private readonly askPerson: ((question: AskQuestion) => Promise<AskResult>) | undefined;
   private readonly probes: CoopRuntimeOptions["probes"] | undefined;
   private workflow: WorkflowState;
 
@@ -91,6 +96,7 @@ export class CoopSessionRuntime {
     this.routerConfig = opts.routerConfig ?? {};
     this.resolvedSkills = opts.resolvedSkills ?? [];
     this.requestUserDecision = opts.requestUserDecision;
+    this.askPerson = opts.askPerson;
     this.probes = opts.probes;
 
     this.registry = new CoopToolRegistry();
@@ -200,6 +206,7 @@ export class CoopSessionRuntime {
         }
       },
       ...(this.requestUserDecision ? { requestUserDecision: this.requestUserDecision } : {}),
+      ...(this.askPerson ? { askPerson: this.askPerson } : {}),
     });
 
     return { decision, executed: true, result };
@@ -213,7 +220,7 @@ export class CoopSessionRuntime {
   async openDurableHarness(
     opts: Omit<
       OpenCoopHarnessOptions,
-      "sessionId" | "scope" | "cwd" | "workflow" | "coopTools" | "probes" | "requestUserDecision"
+      "sessionId" | "scope" | "cwd" | "workflow" | "coopTools" | "probes" | "requestUserDecision" | "askPerson"
     > & { cwd?: string },
   ): Promise<CoopHarness> {
     return openCoopHarness({
@@ -235,6 +242,7 @@ export class CoopSessionRuntime {
       },
       ...(this.probes ? { probes: this.probes } : {}),
       ...(this.requestUserDecision ? { requestUserDecision: this.requestUserDecision } : {}),
+      ...(this.askPerson ? { askPerson: this.askPerson } : {}),
     });
   }
 

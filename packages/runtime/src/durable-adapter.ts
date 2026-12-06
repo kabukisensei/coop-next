@@ -81,6 +81,7 @@ import {
   type WorkflowState,
 } from "@coop/policy";
 import {
+  ASK_KINDS,
   DATA_DOC_READ_SUBCOMMANDS,
   LINEAGE_DIRECTIONS,
   PBI_REPORT_HOSTS,
@@ -90,6 +91,8 @@ import {
   SQLSC_MUTATE_SUBCOMMANDS,
   SQLSC_READ_SUBCOMMANDS,
   TE_MUTATE_MODES,
+  type AskQuestion,
+  type AskResult,
   type RegisteredCoopTool,
   type UserDecisionRequest,
   type UserDecisionResponse,
@@ -573,11 +576,24 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     host: opt(oneOf(PBI_REPORT_HOSTS)),
   }),
   web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
+  // The charter form (slice 1d): `kind` is required by the handler. The first form (`context` required,
+  // `tradeoff`, `recommendedOptionId`) is still accepted for clients and stored runs that predate it.
   ask_user: obj({
-    question: str(),
-    context: str(),
-    options: arr(obj({ id: str(), label: str(), tradeoff: opt(str()) })),
+    kind: opt(oneOf(ASK_KINDS, { description: "Required: conflict, ambiguity or decision." })),
+    question: str({ description: "One question, one line, at most 300 characters." }),
+    options: arr(
+      obj({
+        id: str(),
+        label: str(),
+        detail: opt(str({ description: "What choosing this option implies." })),
+        recommended: opt(bool({ description: "Exactly one option is recommended; it is shown first." })),
+        tradeoff: opt(str()),
+      }),
+      { description: "1-4 options." },
+    ),
     allowFreeText: opt(bool()),
+    multi: opt(bool()),
+    context: opt(str()),
     recommendedOptionId: opt(str()),
   }),
 };
@@ -800,6 +816,11 @@ export interface OpenCoopHarnessOptions {
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
   requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
+  /**
+   * Asks a person a charter question (`ask_user` with a `kind`). Absent: `ask_user` answers
+   * `{ unavailable: true }` at once (an unattended run never blocks on a question).
+   */
+  askPerson?: (question: AskQuestion) => Promise<AskResult>;
   /**
    * The operating charter's text, shown to the model as the system prompt section `coop_charter`.
    * Default `renderCharter(scope.charterAdditions)`: the core rules plus the pack's additions.
@@ -1067,7 +1088,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     durableTools.push(
       defineTool({
         name: contract.name,
-        description: `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
+        description: tool.description ?? `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
         parameters: tool.parameters ?? COOP_TOOL_PARAMETERS[contract.name] ?? NO_ARGS,
         replay: contract.replay,
         callers: allowedCallers(contract),
@@ -1083,6 +1104,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               workflow.recordLineage(normalizeToolPathArg(target, api.env!.cwd));
             },
             ...(opts.requestUserDecision ? { requestUserDecision: opts.requestUserDecision } : {}),
+            ...(opts.askPerson ? { askPerson: opts.askPerson } : {}),
           });
           return { output: [{ type: "text", text: resultText(result) }] };
         },
