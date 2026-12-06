@@ -46,14 +46,20 @@ function notice(state: ViewState, tone: "info" | "error", text: string, signIn =
   return { ...state, notices: state.notices + 1, items: [...state.items, { kind: "notice", id, tone, text, ...(signIn ? { signIn: true as const } : {}) }] };
 }
 
+/** What the window says while a question is open: it has no question card yet (slice A4). */
+const QUESTION_NOTICE = "The model asked a question. This version of the app cannot answer questions yet; Stop ends the turn.";
+
 /** A model error whose line is the daemon's sign-in message: the window offers Sign in right there. */
 export function isSignInEnd(reason: string, message: string | undefined): boolean {
   return reason === "model_error" && typeof message === "string" && /\bsign[- ]in\b/i.test(message);
 }
 
-/** Why a turn ended, as one line; `answered` needs none. */
+/**
+ * Why a turn ended, as one line. `answered` needs none, unless it carries a line of its own (fix round
+ * 1: a question left open by the idle limit).
+ */
 function turnEndLine(reason: string, message: string | undefined): { tone: "info" | "error"; text: string } | undefined {
-  if (reason === "answered") return undefined;
+  if (reason === "answered") return message ? { tone: "info", text: message } : undefined;
   if (reason === "aborted") return { tone: "info", text: "Stopped. The turn was aborted; anything it was waiting on was withdrawn." };
   return { tone: "error", text: `The turn ended: ${reason}${message ? `. ${message}` : ""}` };
 }
@@ -103,7 +109,9 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
     const snap = frame.snapshot;
     const items: ChatItem[] = snap.messages.map((m) => ({ kind: "message", id: m.id, role: m.role, text: m.text, streaming: false }));
     for (const approval of snap.pendingApprovals) items.push({ kind: "approval", approval, outcome: "pending", dismissed: false });
-    return { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices };
+    const fresh: ViewState = { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices };
+    // (Re)connected while a question is open (fix round 1): say so, as when it was asked.
+    return (snap.questions?.length ?? 0) > 0 || snap.pendingQuestions.length > 0 ? notice(fresh, "info", QUESTION_NOTICE) : fresh;
   }
   if (!state.ready || frame.seq <= state.seq) return state;
   const next = { ...state, seq: frame.seq };
@@ -167,10 +175,16 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
       };
     case "question_requested":
     case "question": // slice 1d's charter question: the card is slice A4; until then, the same notice
+      return notice({ ...next, busy: true }, "info", QUESTION_NOTICE);
+    case "question_withdrawn":
+      // Stop says so in its own turn-end line; the idle limit and a daemon stop are said here.
+      if (op.reason === "aborted") return next;
       return notice(
-        { ...next, busy: true },
+        next,
         "info",
-        "The model asked a question. This version of the app cannot answer questions yet; Stop ends the turn.",
+        op.reason === "timeout"
+          ? "The question got no answer within the idle limit and was withdrawn; the agent was told to stop the work that depends on it."
+          : "The question was withdrawn: the daemon stopped.",
       );
     case "turn_ended": {
       const ended: ViewState = {

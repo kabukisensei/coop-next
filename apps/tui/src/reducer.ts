@@ -24,6 +24,8 @@ export function applyStreamFrame(
     return { connected: true, snapshot: frame.snapshot };
   }
   if (!state.snapshot) return state;
+  // A delta at or below the seq already held is stale or replayed (fix round 1): it changes nothing.
+  if (frame.seq <= state.snapshot.seq) return state;
 
   const snap = state.snapshot;
   const op = frame.op;
@@ -106,7 +108,7 @@ export function applyStreamFrame(
         },
       };
     default:
-      // Ops this client does not render (streaming, tool status, turn end, or newer ones): ignored.
-      return state;
+      // Ops this client does not render (streaming, tool status, turn end, or newer ones): only seq moves.
+      return { ...state, snapshot: { ...snap, seq: frame.seq } };
   }
 }

@@ -116,9 +116,15 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
     queue.push(q);
     wake?.();
   };
+  /** The seq of the last snapshot or delta taken: a delta at or below it is stale or replayed (fix round 1). */
+  let seq = -1;
   const onFrame = (frame: StreamFrame) => {
-    if (frame.type === "snapshot") for (const q of frame.snapshot.questions ?? []) push(q);
-    if (frame.type !== "delta") return;
+    if (frame.type === "snapshot") {
+      seq = frame.snapshot.seq;
+      for (const q of frame.snapshot.questions ?? []) push(q);
+    }
+    if (frame.type !== "delta" || frame.seq <= seq) return;
+    seq = frame.seq;
     if (frame.op.kind === "question") push(frame.op.question);
     if (frame.op.kind === "question_answered" || frame.op.kind === "question_withdrawn") {
       closed.add(frame.op.questionId);
