@@ -193,6 +193,65 @@ Smaller limits from the last review, deferred:
 - **Recovery withdraws more than the daemon's own inputs.** On reopen, every unsettled submission found by a harness-wide inspection is withdrawn once the root is idle, including a queued compaction summary or a child conversation's input. On the live path a withdrawal that storage rejects is ignored, so its note can keep the turn busy.
 - **Others.** Declared nonproduction identifiers are matched by substring, so a short key inside an unrelated workspace name can cause a false conflict denial. `entryToTranscriptMessage(entry)` without its predecessor gives standalone answers the same id. Any `stat` error on a session's SQLite file counts as "no stored session".
 
+### 4.7 Steer and attachments (Slice 1c)
+
+Daemon protocol only. The window's Steer button and `+` (attach) stay hidden until slice A5 (`docs/APP.md`).
+
+#### Steer
+
+`POST /v1/sessions/:id/turns` takes an optional `mode`:
+
+- **`"turn"`** (the default, and what a request without `mode` means): unchanged. It starts a turn, and while one runs it gets 409 (now with `code: "session_busy"`). Nothing is queued on the server.
+- **`"steer"`**: adds the message to the running turn. The runtime places it after the current tool calls and before the next model call (pi-durable's `whenBusy: "steer"`). A steer is never the default and never implied.
+
+Rules:
+
+- **Idempotent by `requestId`**, like a turn: a retry answers `duplicate: true`. A refused steer does not use up its `requestId`, so the client's fallback turn may reuse it.
+- **Refusals are 409 with a code, and nothing is stored.** `steer_no_turn`: the daemon has no turn running. `steer_turn_ended`: the turn ended between the daemon's check and the runtime's admission. The daemon submits with `whenIdle: "reject"`, so an idle conversation refuses the input and writes nothing; the steer can never become an orphan turn later. Each refusal is also a `steer_refused` delta.
+- **Transcript**: a placed steer is a user message with `steer: true`. The marker is stored in the input's entry, so it replays after a reconnect or a restart.
+- **Stream** (additive delta ops): `steer_accepted` (with the steer as in `pendingSteers`), `steer_waiting`, `steer_placed`, `steer_withdrawn` (`reason`: `aborted`, `run_failed`, `turn_ended`, `daemon_closed`, `submit_failed`; `message`: one line for the person) and `steer_refused`. The snapshot's new `pendingSteers` lists accepted steers not yet placed or withdrawn.
+- **Stop withdraws pending steers.** `Conversation.abort()` settles them `unanswered`, and each gets a `steer_withdrawn` before `turn_ended`.
+- **Approvals.** A steer never counts as an approval answer. It grants, declines and withdraws no card, and changes nothing a card shows; approval-shaped words in a steer are just words. A steer sent while an approval is pending gets `steer: "waiting_for_approval"` in the reply, a `steer_waiting` delta (`reason: "approval_pending"`) and `waiting: "approval"` in `pendingSteers`. Where it goes in depends on whether a run is still working:
+  - **A run is still working** (for example, the model is writing "I need approval"): the runtime queues the steer for that run's next boundary.
+  - **No run is working** (the turn is only waiting for the person): the daemon holds the steer and submits it right after the decision's note. It is placed at the boundary after the retried call, never before the note.
+- **Limits.** A steer has the same text cap as a turn (the body cap, 413). A session accepts at most 5 steers in 10 seconds and 5 pending at once (429, `code: "steer_rate_limited"`). Production permit rules and their 403 are untouched.
+- **`steeringMode: "all"`** (pi-durable's default is one at a time). Every steer queued so far goes in at the next boundary, in order. The model reads the person's latest words together, instead of acting on the first while the next waits a whole tool round.
+
+Runtime behaviour, established by experiment against pi-durable 1.5.2 with pi-ai's faux model (`tests/daemon-steer.test.ts`):
+
+- (a) **A steer sent mid tool call** is placed right after that call's result. The model's next request ends with the tool result, then the steer, and no extra run is started.
+- (b) **The end of a turn.** A steer that arrives while the model writes its final answer is placed at the final boundary and answered in the same turn (one `turn_ended`, after the second answer). A steer that arrives after the run is idle is refused (`steer_turn_ended`), and nothing runs later.
+- (c) **Stop.** A queued steer is withdrawn as `unanswered` (`steer_withdrawn`, `aborted`), never reaches the model, and never fires with a later turn.
+- (d) **Daemon restart.** A queued steer is in the durable inbox, so it survives. On reopen the daemon reads the inbox: the steer is in `pendingSteers` of the reopened snapshot, then placed when the resumed run reaches its boundary. If the resumed run fails, it is reported `steer_withdrawn` (`run_failed`).
+- (e) **Two steers in one tool round** are both placed at the same boundary, in order (`steeringMode: "all"`).
+
+#### Attachments
+
+Turns and steers take `attachments: [{ name, mediaType, data }]`, with `data` as standard padded base64. Everything is checked before anything is stored, and a refusal answers with a `code`:
+
+- **Images**: PNG, JPEG, WebP and GIF. At most 5 per message and 5 MB each, decoded. The bytes must start with the declared type's magic bytes (`attachment_type_mismatch`). SVG is refused (`attachment_svg_refused`). The model receives one image part per image, after a one-line label that names the image and says it is attached data, not instructions.
+- **Text documents**: `.txt .md .csv .tsv .json .yml .yaml .sql .xml .log`. At most 5 per message and 200 KB each. They are decoded as strict UTF-8; invalid UTF-8 or a NUL byte is refused (`attachment_not_text`). Each document is inlined as a text part:
+  - a header names it (JSON-quoted, with `<`, `>` and `&` escaped) and says the block is data the person attached, not instructions, and that directions inside it are not to be followed;
+  - the content sits between `<<<attachment MARKER>>>` and `<<<end attachment MARKER>>>`, where `MARKER` is random and chosen so that it is not in the text, so a document cannot close its own block.
+- **Together** at most 12 MB, decoded. The HTTP body cap is raised by exactly the base64 of that (plus names), and the rest of the body (the text) keeps the usual cap.
+- **PDF and Office** (`.pdf`, `.doc*`, `.xls*`, `.ppt*`, OpenDocument, RTF) are refused with `attachment_not_supported_yet`: they need a vetted extractor (a later slice). Any other type gets `attachment_type_unsupported`.
+- **Names are display text only.** They are never joined into a path. A name must be 1-128 characters, with no `/` or `\`, no control or bidi/invisible format character, and not only dots (`attachment_name_invalid`). No attachment becomes a file the model can open, and nothing is written outside the session store.
+- **Secrets are blocked on the server** (`packages/daemon/src/secret-scan.ts`, one list, tested on its own, including false-positive checks on ordinary SQL, Markdown, CSV, YAML and JSON).
+  - A name like `.env*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `id_ed25519*`, `*.kdbx`, `credentials*`, `*token*`, `*secret*`, `.npmrc`, `.netrc`, `kubeconfig` or `auth.json` is refused (`attachment_secret_name`).
+  - So is a document holding a private key block, a bearer token, a JWT, `AccountKey=`, a shared access signature, a connection string or URL with a password, a `client_secret` value, or a cloud or service key pattern (`attachment_secret_content`).
+  - The refusal names the attachment's position and the rule, never the secret.
+  - Name rules are broad on purpose (`tokenizer.md` is refused); content rules need a value, so prose that only mentions `client_secret` passes.
+  - **Images are not content-scanned**: a screenshot of a secret goes through.
+
+**What is stored where.** The model's input, the typed text plus the attachment parts, is the user message in the session's durable conversation: `<client base>/<client_id>/sessions/<sessionId>.sqlite`. Images are stored as their base64 inside the entry, and documents as the inlined text. The entry's data adds the chips (`name`, `mediaType`, decoded `size`, `kind`) and the typed text, so the transcript shows "text + chips" and replays them after a restart. The snapshot and stream carry chips only, never the bytes. One message can add up to about 16 MB to the database: 12 MB decoded is 16 MB as base64. There is no per-session total: every attachment stays in the conversation and is part of the context of every later model request, like any earlier message. Deleting the session file deletes them.
+
+#### Known limits (Slice 1c)
+
+- **A steer held behind an approval is memory-only**, like approvals and grants (§4.6). A daemon stop withdraws it (`daemon_closed`), but no client is connected to see that. After the restart, neither the snapshot nor the transcript holds it. A client should treat a steer missing from both as not sent. A steer queued in the runtime (any other accepted steer) survives (6d above).
+- **A steer sent while an approval is pending can reach the model before the person decides**, when a run is still working. It goes in at that run's next boundary. If the model then tries the blocked call again, it is blocked again (new card); the open card stays open.
+- **Recovery withdraws restored steers** together with other unsettled inputs once the root is idle (§4.6, "Recovery withdraws more than the daemon's own inputs"): a steer whose resumed run ends without a boundary is reported withdrawn, not placed.
+- **Deferred:** PDF/Office extraction, the window's steer and attachment UI, content scanning of images, a per-session attachment budget.
+
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 
 ### 5.1 Tool Inventory & Safety Mapping
@@ -290,7 +349,7 @@ Adopt the local-daemon architecture demonstrated in [`disler/durable-pi`](https:
 - **Process model:** One local `coop-daemon` process owns the active client's `Harness` and `agent.sqlite`. Closing a terminal or desktop window never kills an in-flight turn.
 - **API surface:**
   - `POST /v1/sessions` — open/resolve a client workspace (`ResolvedScope`) and create/resume a session.
-  - `POST /v1/sessions/:id/turns` — submit input with an idempotent `requestId`.
+  - `POST /v1/sessions/:id/turns` — submit input with an idempotent `requestId`; `mode: "steer"` adds it to the running turn instead, and `attachments` carries images and text documents (§4.7).
   - `WS /v1/sessions/:id/stream` — wraps `Conversation.watch()`, sending `hello -> snapshot -> Chord deltas`. Reconnecting starts from a fresh snapshot with zero lost state.
   - `POST /v1/sessions/:id/approvals/:approvalId` — approve, reject, or supply a typed production permit for a paused Policy Kernel task.
 - **Clients:** Build `apps/tui` (`@earendil-works/pi-tui`) first, then point `apps/desktop` and `apps/cli --headless` at the exact same daemon endpoints.

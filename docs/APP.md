@@ -677,7 +677,7 @@ Report anything else: the step, what you saw, and the screenshot.
 ## What A1 does not do
 
 - No review-before-apply, lineage view, runs view, attachments or steering. Steer and the attach (+)
-  button are hidden, because the daemon cannot do either yet.
+  button are hidden. The daemon can do both now (`DESIGN.md` 4.7); the window's UI is A5.
 - No answers to `ask_user` questions. The window says a question was asked; Stop ends the turn.
 - One client per run, one session per client. Switching clients means restarting the app.
 - Tool lines are not part of the daemon's snapshot, so a reconnect redraws messages and pending cards
@@ -689,9 +689,9 @@ Report anything else: the step, what you saw, and the screenshot.
 - **A2 (done): real sign-in, first run, portable build.**
 - **A3: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply.
 - **A4: lineage.** The lineage tab (mockup 3), from `coop-data-doc`'s `lineage_impact`.
-- **A5: attachments and steer.** Mockup 5's `+` and Steer. This needs daemon work first:
-  - an attachment input on turns;
-  - a steer endpoint that adds input to a running turn at a safe point.
+- **A5: attachments and steer.** Mockup 5's `+` and Steer. The daemon work is done (`DESIGN.md` 4.7):
+  - an attachment input on turns and steers (images and text documents; PDF/Office not yet);
+  - `mode: "steer"` on the turns route, which adds input to a running turn at a safe point.
 - **Installers and signing.** Installers per OS (Windows first), with code signing (Authenticode;
   Apple Developer ID and notarisation) and a decided update channel. The portable build's fuses are
   set and checked (see [Fuses](#fuses-packaged-build)). Still to do here: an ASAR, with
