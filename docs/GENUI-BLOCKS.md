@@ -88,10 +88,20 @@ Each slice follows the repo's baseline (`pnpm build`, `typecheck`, `test`) and t
 
 ## Open questions (decide with the owner; do not assume)
 
-1. Should boards appear in the TUI and CLI? Proposal: no; they get the text result of the tool (a Markdown table), as with the source plugin outside Desktop.
-2. Does the model prompt cost of the block menu fit the lean setup planned for the main model? Measure token cost before and after, with the real provider.
-3. Is `diff` a block, or does it belong to the review-before-apply card only? If the latter, drop it from this list and keep one implementation.
-4. Is it worth a persistent "keep this board" or sidebar page? The source plugin has dashboards and a mail-driven Today page; both need scheduled model calls and are out of scope here.
+**When to ask.** Each question has a slice it blocks. Before you start that slice, and not earlier or mid-run, ask the owner once, with the question, your recommended answer and why (use `ask_user` in a session, or the QUESTIONS section of a builder report). Ask all questions due at that slice in one batch, then continue without further interruption. Do not build the affected part until the owner has answered; do not pick a default silently. Questions that do not block the slice you are on are not asked yet (the owner dislikes an agent that stops to ask what it does not need). Record each answer in the "Decisions" list at the end of this section in the same PR as the slice, so the next agent does not ask again.
+
+| # | Question | Ask before | Recommended answer to offer |
+|---|---|---|---|
+| 1 | Should boards appear in the TUI and CLI? | G1 (it decides what `show_blocks` returns to the model outside the desktop app) | No. Return a Markdown table as the tool's text result there, as the source plugin does outside Desktop. |
+| 2 | Does the model prompt cost of the block menu fit the lean setup planned for the main model? | G1 (measure with the real provider first, then ask only if the cost is material) | Keep the menu short and fetch fields through `block_guide`; report tokens per message before and after. |
+| 3 | Is `diff` a block, or does it belong to the review-before-apply card only? | G5 (do not build a second diff renderer before this is answered) | One implementation: reuse the review card's renderer and expose it as a block only if that costs nothing extra. |
+| 4 | Is a persistent "keep this board" or sidebar page wanted? | Only if the owner raises it. Out of scope for G1 to G6: it needs scheduled model calls. | Not now. |
+
+Also ask before adding a dependency (including any charting library) or a new permission. The design above assumes neither.
+
+### Decisions
+
+None recorded yet.
 
 ## Acceptance for the whole feature
 
