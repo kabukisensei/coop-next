@@ -112,8 +112,8 @@ test("tui: an approval and a question in the same round are prompted one at a ti
 
     const terminal = new FakeTerminal();
     const client = runTuiClient({ daemonUrl: d.url, bearerToken: TOKEN, sessionId: sid, terminal });
-    // Both prompts are due: the question is printed, and the approval prompt is asked.
-    await waitFor("both prompts due", () => (log.lines.some((l) => l.includes("--- QUESTION (decision)")) && terminal.asked.length >= 1) || undefined);
+    // Both prompts are due; the first is asked (fix round 2: the other card prints only after it is answered).
+    await waitFor("the first prompt", () => terminal.asked.length >= 1 || undefined);
     assert.equal(terminal.pending.length, 1, "only one prompt reads the terminal");
     const first = terminal.type(terminal.pending[0]!.prompt.startsWith("Approve") ? "n" : "2");
     await waitFor("the second prompt", () => terminal.pending[0]);

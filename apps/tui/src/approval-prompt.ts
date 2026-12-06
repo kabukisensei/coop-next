@@ -1,9 +1,28 @@
 import type { ApprovalDecisionBody, PendingApproval, QuestionAnswerBody } from "@coop/daemon";
 import type { UserDecisionRequest } from "@coop/tools-coop";
-import { escapeShown } from "./question-prompt.ts";
+import { escapeShown, type PromptTurn } from "./question-prompt.ts";
+
+/**
+ * Where a prompt reads its lines: a plain reader, or the terminal's prompt queue. Given the queue, the
+ * whole prompt (card and read) runs in one exclusive turn (fix round 2), so no other card prints or
+ * reads in between.
+ */
+export interface PromptReader {
+  question(prompt: string): Promise<string>;
+  exclusive?: PromptTurn;
+}
+
+/** Runs `body` with `rl`, in one exclusive turn when `rl` is the terminal's prompt queue. */
+function inTurn<T>(rl: PromptReader, body: (rl: { question(prompt: string): Promise<string> }) => Promise<T>): Promise<T> {
+  return rl.exclusive ? rl.exclusive((ask) => body({ question: (prompt) => ask(prompt) })) : body(rl);
+}
 
 /** Renders a clear at-desk approval or production-permit prompt in the terminal. */
-export async function promptApproval(
+export function promptApproval(approval: PendingApproval, rl: PromptReader): Promise<ApprovalDecisionBody> {
+  return inTurn(rl, (reader) => approvalPrompt(approval, reader));
+}
+
+async function approvalPrompt(
   approval: PendingApproval,
   rl: { question(prompt: string): Promise<string> },
 ): Promise<ApprovalDecisionBody> {
@@ -28,7 +47,11 @@ export async function promptApproval(
 }
 
 /** Renders a structured ask_user decision prompt with numbered options + free-text fallback. */
-export async function promptUserQuestion(
+export function promptUserQuestion(q: UserDecisionRequest, rl: PromptReader): Promise<QuestionAnswerBody> {
+  return inTurn(rl, (reader) => userQuestionPrompt(q, reader));
+}
+
+async function userQuestionPrompt(
   q: UserDecisionRequest,
   rl: { question(prompt: string): Promise<string> },
 ): Promise<QuestionAnswerBody> {

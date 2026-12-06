@@ -92,6 +92,11 @@ export interface QuestionClientOptions {
    * the question is withdrawn or answered elsewhere, or the client closes.
    */
   ask: AskLine;
+  /**
+   * The terminal's exclusive turn (fix round 2): each question's card, its retries and its post run as
+   * one turn, so no other prompt prints or reads in between. Default: none (a headless reader).
+   */
+  turn?: PromptTurn;
   print?: (line: string) => void;
 }
 
@@ -106,6 +111,7 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
   const res = await fetch(`${base}/stream`, { headers, signal: controller.signal });
   if (!res.ok || !res.body) throw new Error(`Failed to attach to the daemon stream (${res.status})`);
   const print = opts.print ?? console.log;
+  const turn: PromptTurn = opts.turn ?? ((fn) => fn(opts.ask));
   const queue: SessionQuestion[] = [];
   const closed = new Set<string>();
   /** The question being prompted, and the controller that aborts its prompt. */
@@ -167,10 +173,13 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
       const prompt = new AbortController();
       current = { questionId: q.questionId, controller: prompt };
       try {
-        const body = await promptCharterQuestion(q, opts.ask, print, prompt.signal);
-        if (closed.has(q.questionId) || stopped) continue;
-        const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body) });
-        if (!answer.ok) print(`The answer was not taken (${answer.status}): ${escapeShown(((await answer.json().catch(() => ({}))) as { error?: string }).error ?? "")}`);
+        // The card, every retry and the post in one turn: no other prompt prints or reads in between.
+        await turn(async (ask) => {
+          const body = await promptCharterQuestion(q, ask, print, prompt.signal);
+          if (closed.has(q.questionId) || stopped) return;
+          const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body) });
+          if (!answer.ok) print(`The answer was not taken (${answer.status}): ${escapeShown(((await answer.json().catch(() => ({}))) as { error?: string }).error ?? "")}`);
+        }, prompt.signal);
       } catch (error) {
         // A withdrawn question or a closed client aborts its prompt: move on. Anything else is said once.
         if (!prompt.signal.aborted && !stopped) print(`The question could not be answered here: ${escapeShown((error as Error).message ?? String(error))}`);
@@ -202,33 +211,57 @@ function abortError(): Error {
   return error;
 }
 
-/**
- * One prompt at a time on one terminal (fix round 1): approvals and questions queue here, so two
- * prompts never read the same typed line. A prompt whose signal aborts while it waits in the queue is
- * dropped without being shown; one already shown is aborted through the reader. `close()` aborts every
- * prompt, shown or queued: `readline/promises` leaves a shown `question()` pending when the interface
- * closes (Node 22), so without it Ctrl+D during an approval prompt would never let the client end.
- */
-export function createPromptQueue(reader: LineReader): {
+/** One exclusive turn on the terminal: `fn` prints its card and reads its lines with `ask` (fix round 2). */
+export type PromptTurn = <T>(fn: (ask: AskLine) => Promise<T>, signal?: AbortSignal) => Promise<T>;
+
+/** The terminal's prompts, one turn at a time (`createPromptQueue`). */
+export interface PromptQueue {
+  /** One line in a turn of its own. */
   ask: AskLine;
   question(prompt: string): Promise<string>;
+  /** A whole prompt (card, option lines, every retry, the post) in one exclusive turn. */
+  exclusive: PromptTurn;
+  /** Aborts every turn, running or waiting (Ctrl+D). */
   close(): void;
-} {
+}
+
+/** A promise that rejects with an AbortError when `signal` aborts (handled, so never unhandled). */
+function abortedBy(signal: AbortSignal): Promise<never> {
+  const aborted = new Promise<never>((_, reject) => {
+    if (signal.aborted) reject(abortError());
+    else signal.addEventListener("abort", () => reject(abortError()), { once: true });
+  });
+  aborted.catch(() => undefined);
+  return aborted;
+}
+
+/**
+ * One prompt at a time on one terminal. Fix round 1 queued single reads; fix round 2 queues whole
+ * prompts: `exclusive(fn, signal)` runs all of `fn` (the card it prints, its option lines, every retry
+ * of an invalid answer, and the post) as one turn, so at most one card is on screen and waiting, and a
+ * line typed for one card is never read by another. The next turn starts only when `fn` settles or
+ * the turn is aborted: by its signal (a withdrawn question) or by `close()` (Ctrl+D). A turn aborted
+ * while it waits never prints. `readline/promises` leaves a shown `question()` pending when the
+ * interface closes (Node 22), so every read also races the turn's abort: no waiter hangs.
+ */
+export function createPromptQueue(reader: LineReader): PromptQueue {
   const stop = new AbortController();
   let tail: Promise<unknown> = Promise.resolve();
-  const ask: AskLine = (prompt, own) => {
-    const signal = own ? AbortSignal.any([own, stop.signal]) : stop.signal;
-    const asked = tail.then(() => {
-      if (signal.aborted) throw abortError();
-      return reader.question(prompt, { signal });
+  const exclusive: PromptTurn = (fn, own) => {
+    const turn = own ? AbortSignal.any([own, stop.signal]) : stop.signal;
+    const aborted = abortedBy(turn);
+    const run = tail.then(() => {
+      if (turn.aborted) throw abortError();
+      const read: AskLine = (prompt, signal) => {
+        const lineSignal = signal ? AbortSignal.any([signal, turn]) : turn;
+        if (lineSignal.aborted) return Promise.reject(abortError());
+        return Promise.race([reader.question(prompt, { signal: lineSignal }), abortedBy(lineSignal)]);
+      };
+      return Promise.race([fn(read), aborted]);
     });
-    tail = asked.catch(() => undefined);
-    const aborted = new Promise<never>((_, reject) => {
-      if (signal.aborted) reject(abortError());
-      else signal.addEventListener("abort", () => reject(abortError()), { once: true });
-    });
-    aborted.catch(() => undefined);
-    return Promise.race([asked, aborted]);
+    tail = run.catch(() => undefined);
+    return Promise.race([run, aborted]);
   };
-  return { ask, question: (prompt) => ask(prompt), close: () => stop.abort() };
+  const ask: AskLine = (prompt, own) => exclusive((read) => read(prompt), own);
+  return { ask, question: (prompt) => ask(prompt), exclusive, close: () => stop.abort() };
 }

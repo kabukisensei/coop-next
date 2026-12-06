@@ -20,7 +20,8 @@ export interface TuiTerminal extends LineReader {
 
 /**
  * Connects to a session in the terminal. Every prompt (an approval, a first-form question, a charter
- * question) goes through one queue, so two prompts never read the same typed line. A withdrawn
+ * question) takes one exclusive turn on the terminal: its card, every retry and its post, so at most
+ * one card is on screen and waiting, and two prompts never read the same typed line. A withdrawn
  * question's prompt is aborted. Ctrl+D (the terminal closing) ends the client cleanly.
  */
 export async function runTuiClient(opts: {
@@ -64,6 +65,7 @@ export async function runTuiClient(opts: {
     bearerToken: opts.bearerToken,
     sessionId: opts.sessionId,
     ask: prompts.ask,
+    turn: prompts.exclusive,
   });
   // Handled from the start, and awaited on exit below.
   questions.done.catch(() => undefined);
@@ -78,21 +80,27 @@ export async function runTuiClient(opts: {
     }),
   );
 
+  // Each prompt and its post in one exclusive turn (fix round 2): no other card prints or reads until
+  // this one is answered, so a line typed for one card never answers another.
   const pending = (async () => {
     for (const approval of state.snapshot?.pendingApprovals ?? []) {
-      const body = await promptApproval(approval, prompts);
-      await fetch(
-        `${opts.daemonUrl}/v1/sessions/${encodeURIComponent(opts.sessionId)}/approvals/${approval.approvalId}`,
-        { method: "POST", headers, body: JSON.stringify(body) },
-      );
+      await prompts.exclusive(async (ask) => {
+        const body = await promptApproval(approval, { question: (prompt) => ask(prompt) });
+        await fetch(
+          `${opts.daemonUrl}/v1/sessions/${encodeURIComponent(opts.sessionId)}/approvals/${approval.approvalId}`,
+          { method: "POST", headers, body: JSON.stringify(body) },
+        );
+      });
     }
 
     for (const q of state.snapshot?.pendingQuestions ?? []) {
-      const body = await promptUserQuestion(q, prompts);
-      await fetch(
-        `${opts.daemonUrl}/v1/sessions/${encodeURIComponent(opts.sessionId)}/questions/${q.questionId}`,
-        { method: "POST", headers, body: JSON.stringify(body) },
-      );
+      await prompts.exclusive(async (ask) => {
+        const body = await promptUserQuestion(q, { question: (prompt) => ask(prompt) });
+        await fetch(
+          `${opts.daemonUrl}/v1/sessions/${encodeURIComponent(opts.sessionId)}/questions/${q.questionId}`,
+          { method: "POST", headers, body: JSON.stringify(body) },
+        );
+      });
     }
   })().catch((error: unknown) => {
     // Ctrl+D while an approval prompt waits aborts it; anything else is said once.
