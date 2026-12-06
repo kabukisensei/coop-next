@@ -124,7 +124,9 @@ function start(): void {
     const attachments = new AttachmentStore({ thumbnail: (bytes) => makeThumbnail((b) => nativeImage.createFromBuffer(b), bytes) });
     // The self-test's stand-in for the file picker: the paths the next pick answers (never a native dialog).
     const smokePicks: string[][] = [];
-    const forward = (event: HostEvent) => send(CHANNELS.event, event);
+    // The self-test can hold the stream's frames back (a window that has not heard the turn end yet).
+    let heldEvents: HostEvent[] | undefined;
+    const forward = (event: HostEvent) => (heldEvents ? heldEvents.push(event) : send(CHANNELS.event, event));
 
     let smokeDirs: Pick<HostOptions, "clientBaseDir" | "machineDir"> = {};
     const withRecent = (s: HostStatus): HostStatus => (s.state === "open" ? s : { ...s, recent: recent.labels() });
@@ -251,6 +253,27 @@ function start(): void {
         releaseSignIn: () => releaseSignIn?.(),
         authUpdate: () => auth.update,
         packaged,
+        attach: {
+          files: fixture.attach,
+          pickNext: (paths: string[]) => smokePicks.push(paths),
+          releaseModel: () => modelHold.open(),
+          holdFrames: (on: boolean) => {
+            if (on) {
+              heldEvents ??= [];
+              return;
+            }
+            const held = heldEvents ?? [];
+            heldEvents = undefined;
+            for (const event of held) send(CHANNELS.event, event);
+          },
+          daemonBusy: async () => {
+            const open = host;
+            if (!open) return false;
+            const res = await open.request({ method: "GET", path: `/v1/sessions/${open.status.sessionId}/snapshot` });
+            return (res.body as { busy?: unknown } | null)?.busy === true;
+          },
+          held: () => attachments.count,
+        },
       });
     } catch (error) {
       code = 1;
