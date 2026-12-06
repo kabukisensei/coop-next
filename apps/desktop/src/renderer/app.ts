@@ -224,6 +224,7 @@ async function run(cmd: Command): Promise<void> {
     case "stop":
       return post(sessionPath("/abort"), {});
     case "send": {
+      if (sendPath("send", pathState()) === "none") return;
       const text = composer.value.trim();
       if (text) {
         composer.value = "";
@@ -256,10 +257,12 @@ async function run(cmd: Command): Promise<void> {
       return outbox.remove(cmd.id);
     case "open-client":
       dialogs++;
+      schedule();
       try {
         status = await coop.openClient();
       } finally {
         dialogs--;
+        schedule();
       }
       return start();
     case "attach":

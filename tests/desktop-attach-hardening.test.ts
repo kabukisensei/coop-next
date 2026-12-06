@@ -643,3 +643,86 @@ test("desktop attach: droppedItem rejects bytes at index >= 10, concurrent pendi
   );
   assert.equal(store3.pendingBytes, 0);
 });
+
+// ---------------------------------------------------------------- Fix round 2, Minor 4: clear() generation & scoped dialog picker
+
+test("desktop attach: clear() while an intake is in flight or queued aborts before holding any orphaned attachment", async () => {
+  const content = Buffer.from("# notes\n");
+  let releaseRead: (() => void) | undefined;
+  let readStarted: (() => void) | undefined;
+  const reading = new Promise<void>((r) => (readStarted = r));
+  const resume = new Promise<void>((r) => (releaseRead = r));
+  const slowFs: IntakeFs = {
+    lstat: (async () => fileStat(content.length)) as never,
+    realpath: (async (p: string) => p) as never,
+    stat: (async (_p: string, opts?: { bigint?: boolean }) => fileStat(content.length, 1n, 2n, opts)) as never,
+    open: (async () => {
+      const handle = fakeHandle(content, (opts) => fileStat(content.length, 1n, 2n, opts));
+      return {
+        ...handle,
+        read: async (...args: Parameters<typeof handle.read>) => {
+          readStarted!();
+          await resume;
+          return handle.read(...args);
+        },
+      };
+    }) as never,
+  };
+  const store = new AttachmentStore({ platform: "linux", fs: slowFs });
+  const inFlightPath = store.addPaths(["/home/p/notes.md"], []);
+  const queuedDrop = store.addDropped([{ name: "later.md", bytes: new Uint8Array(Buffer.from("# later\n")) }], []);
+  const queuedImage = store.addImage({ name: "shot.png", size: pngHeader(4, 3).length, bytes: pngHeader(4, 3) }, []);
+  await reading;
+  // Window reloads (app:start -> attachments.clear()) while the read is awaiting.
+  store.clear();
+  releaseRead!();
+  const [pathChips, dropChips, imageChips] = await Promise.all([inFlightPath, queuedDrop, queuedImage]);
+  assert.equal(store.count, 0, "no orphaned attachment may be held after clear()");
+  assert.equal(store.bytes, 0);
+  assert.ok(pathChips[0]!.refused, "in-flight addPaths must abort rather than insert into held");
+  assert.ok(dropChips[0]!.refused, "queued addDropped from before clear() must abort");
+  assert.ok(imageChips[0]!.refused, "queued addImage from before clear() must abort");
+
+  // After clear(), new intakes succeed normally.
+  const [fresh] = await store.addDropped([{ name: "fresh.md", bytes: new Uint8Array(Buffer.from("# fresh\n")) }], []);
+  assert.equal(fresh!.refused, undefined);
+  assert.equal(store.count, 1);
+});
+
+test("desktop attach: createFilePicker scopes oneAtATime to the dialog so a slow addPaths does not lock out the next pick", async () => {
+  const { createFilePicker } = await import("../apps/desktop/src/main/attach.ts");
+  let releaseDialog: (() => void) | undefined;
+  let dialogCalls = 0;
+  let releaseAdd: (() => void) | undefined;
+  let addCalls = 0;
+  const pick = createFilePicker(
+    async () => {
+      dialogCalls++;
+      if (dialogCalls === 1) await new Promise<void>((r) => (releaseDialog = r));
+      return [`/home/p/f${dialogCalls}.md`];
+    },
+    async (paths) => {
+      addCalls++;
+      if (addCalls === 1) await new Promise<void>((r) => (releaseAdd = r));
+      return paths;
+    },
+  );
+
+  const first = pick([]);
+  // While the dialog is open, a second call is ignored without opening another dialog.
+  assert.deepEqual(await pick([]), []);
+  assert.equal(dialogCalls, 1);
+
+  // Dialog closes, but addPaths is still waiting on a slow (e.g. cloud) file read.
+  releaseDialog!();
+  for (let i = 0; i < 50 && addCalls === 0; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(addCalls, 1);
+
+  // A new pick MUST NOT be locked out by the first call's slow addPaths.
+  const second = await pick([]);
+  assert.equal(dialogCalls, 2);
+  assert.deepEqual(second, ["/home/p/f2.md"]);
+
+  releaseAdd!();
+  assert.deepEqual(await first, ["/home/p/f1.md"]);
+});

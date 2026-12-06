@@ -6,7 +6,7 @@ import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, na
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { defaultClientBaseDir, defaultMachineDir } from "@coop/config";
-import { AttachmentStore, clipboardJpeg, makeThumbnail, MAX_LIST_LENGTH, sendWithAttachments } from "./attach.ts";
+import { AttachmentStore, clipboardJpeg, createFilePicker, makeThumbnail, sendWithAttachments } from "./attach.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
@@ -61,6 +61,7 @@ function start(): void {
   }
 
   let host: OpenHost | undefined;
+  let attachments: AttachmentStore | undefined;
   let opening = false;
   let status: HostStatus = { state: "none" };
   let stopStream: (() => void) | undefined;
@@ -134,10 +135,11 @@ function start(): void {
       }
     }
     // Attachments the window has not sent yet: bytes stay here, the window holds ids (attach.ts).
-    const attachments = new AttachmentStore({
+    const store = new AttachmentStore({
       thumbnail: (bytes) => makeThumbnail((b) => nativeImage.createFromBuffer(b), bytes),
       deniedDirs: () => [...appDirs, smokeDirs.clientBaseDir ?? defaultClientBaseDir(), smokeDirs.machineDir ?? defaultMachineDir()],
     });
+    attachments = store;
     // A pasted screenshot is read from the clipboard only right after a real paste key (paste-gate.ts).
     const pasteGate = new PasteGate({ platform: process.platform });
     // The self-test's stand-in for the file picker: the paths the next pick answers (never a native dialog).
@@ -175,7 +177,7 @@ function start(): void {
     handle(CHANNELS.start, () => {
       stopStream?.();
       // A window that starts over holds no draft: what it attached before is forgotten.
-      attachments.clear();
+      store.clear();
       stopStream = host?.subscribe(
         (frame) => forward({ kind: "frame", frame }),
         (state) => forward({ kind: "connection", state }),
@@ -208,7 +210,7 @@ function start(): void {
       const open = host;
       try {
         // Attachment ids become the held bytes here, on the way to this host's own daemon.
-        return await sendWithAttachments(validateDaemonRequest(req, open.status.sessionId), attachments, (r) => open.request(r));
+        return await sendWithAttachments(validateDaemonRequest(req, open.status.sessionId), store, (r) => open.request(r));
       } catch (error) {
         if (error instanceof IpcRefusal) return { status: 0, body: { error: error.message } };
         return { status: 0, body: { error: "The daemon could not be reached." } };
@@ -217,31 +219,29 @@ function start(): void {
     for (const [channel, fn] of authIpcHandlers(auth)) handle(channel, fn);
 
     // Attachments: chosen and read here, never in the window. Only while a session is open.
-    const pickFiles = oneAtATime(
-      async (draft: unknown): Promise<AttachmentView[]> => {
-        if (!host || !win) return [];
-        let paths: string[];
+    // oneAtATime spans only the dialog itself (createFilePicker), not addPaths.
+    const pickFiles = createFilePicker<unknown, AttachmentView>(
+      async () => {
+        if (!host || !win) return undefined;
         if (args.smoke) {
           if (holdPicks) await pickHold.wait();
-          paths = smokePicks.shift() ?? [];
-        } else {
-          const picked = await dialog.showOpenDialog(win, { title: "Attach files", properties: ["openFile", "multiSelections"] });
-          paths = picked.canceled ? [] : picked.filePaths;
+          return smokePicks.shift() ?? [];
         }
-        return attachments.addPaths(paths.slice(0, MAX_LIST_LENGTH), draft);
+        const picked = await dialog.showOpenDialog(win, { title: "Attach files", properties: ["openFile", "multiSelections"] });
+        return picked.canceled ? [] : picked.filePaths;
       },
-      () => [],
+      (paths, draft) => (host ? store.addPaths(paths, draft) : Promise.resolve([])),
     );
     handle(CHANNELS.attachPick, (draft) => pickFiles(draft));
     // A drop is name and bytes the preload read through Chromium; the host opens no path for it.
-    handle(CHANNELS.attachDrop, (items, draft) => (host ? attachments.addDropped(items, draft) : []));
+    handle(CHANNELS.attachDrop, (items, draft) => (host ? store.addDropped(items, draft) : []));
     handle(CHANNELS.attachPaste, async (draft) => {
       // Only right after a real paste key in this focused window, once per paste (paste-gate.ts).
       if (!host || !pasteGate.take(win)) return [];
-      return attachments.addClipboard(() => clipboard.read(), (png) => clipboardJpeg((b) => nativeImage.createFromBuffer(b), png), draft);
+      return store.addClipboard(() => clipboard.read(), (png) => clipboardJpeg((b) => nativeImage.createFromBuffer(b), png), draft);
     });
     handle(CHANNELS.attachRelease, (ids) => {
-      attachments.release(ids);
+      store.release(ids);
     });
 
     let fixture: Awaited<ReturnType<typeof makeSmokeFixture>> | undefined;
@@ -294,7 +294,7 @@ function start(): void {
             const res = await open.request({ method: "GET", path: `/v1/sessions/${open.status.sessionId}/snapshot` });
             return (res.body as { busy?: unknown } | null)?.busy === true;
           },
-          held: () => attachments.count,
+          held: () => store.count,
           denied: path.join(userData, "recent-clients.json"),
           holdPick: (on: boolean) => {
             holdPicks = on;
@@ -331,6 +331,7 @@ function start(): void {
   async function shutdown(): Promise<void> {
     stopStream?.();
     stopStream = undefined;
+    attachments?.clear();
     const h = host;
     host = undefined;
     await h?.close();

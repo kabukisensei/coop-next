@@ -15,6 +15,7 @@ import {
 import type { AttachmentView, DaemonRequest, DaemonResponse } from "../shared/bridge.ts";
 import { shownName } from "../shared/hidden-chars.ts";
 import { attachmentIdList as attachmentIds, IpcRefusal, MAX_ATTACHMENT_IDS } from "./ipc.ts";
+import { oneAtATime } from "./one-at-a-time.ts";
 import { clientPathProblem } from "./recent.ts";
 
 /**
@@ -364,6 +365,8 @@ export class AttachmentStore {
   private pending = 0;
   /** Dropped-item arrays currently retained by pending or running `addDropped` calls. */
   private readonly pendingBatches = new Set<DroppedItem[]>();
+  /** Incremented on `clear()` so in-flight or queued intakes from before a reload never insert into `held`. */
+  private generation = 0;
   private readonly readTimeoutMs: number;
   /** A read given up on that has not ended yet: it holds one of the process's few file threads. */
   private stuck = false;
@@ -408,6 +411,7 @@ export class AttachmentStore {
    */
   async addPaths(rawPaths: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
     if (!Array.isArray(rawPaths) || rawPaths.length > MAX_LIST_LENGTH) throw new IpcRefusal(`paths must be a list of at most ${MAX_LIST_LENGTH}.`);
+    const gen = this.generation;
     return this.oneAtATime(
       async () => {
         const draft = this.draftOf(rawDraft);
@@ -418,7 +422,7 @@ export class AttachmentStore {
             chips.push(this.refused(name || "file", undefined, new Refusal("attachment_too_many", `At most ${MAX_FILES_PER_CALL} files at once.`)));
             continue;
           }
-          chips.push(await this.addPath(p, name, draft));
+          chips.push(await this.addPath(p, name, draft, gen));
         }
         return chips;
       },
@@ -443,6 +447,7 @@ export class AttachmentStore {
       items.length = 0;
       throw new IpcRefusal("Too many attachment intakes are already in progress. Try again in a moment.");
     }
+    const gen = this.generation;
     this.pendingBatches.add(items);
     return this.oneAtATime(
       async () => {
@@ -453,7 +458,7 @@ export class AttachmentStore {
             const item = items[index]!;
             // Drop the batch array's reference to this item's bytes as the loop advances.
             items[index] = { name: item.name };
-            chips.push(await this.addDroppedOne(item, index, draft));
+            chips.push(await this.addDroppedOne(item, index, draft, gen));
           }
           return chips;
         } finally {
@@ -469,9 +474,10 @@ export class AttachmentStore {
     );
   }
 
-  private async addDroppedOne(item: DroppedItem, index: number, draft: Held[]): Promise<AttachmentView> {
+  private async addDroppedOne(item: DroppedItem, index: number, draft: Held[], gen: number): Promise<AttachmentView> {
     const { mediaType, kind } = declaredType(item.name);
     try {
+      if (gen !== this.generation) throw changed();
       if (index >= MAX_FILES_PER_CALL) throw new Refusal("attachment_too_many", `At most ${MAX_FILES_PER_CALL} files at once.`);
       if (item.problem === "not_local") throw new Refusal("attachment_not_local", "This item cannot be attached: it is not a file on this computer.");
       if (item.problem === "unreadable" || !item.bytes) throw unavailable();
@@ -482,7 +488,7 @@ export class AttachmentStore {
       }
       const bytes = Buffer.from(item.bytes.buffer, item.bytes.byteOffset, item.bytes.byteLength);
       this.limits(kind, bytes.length, draft);
-      return await this.accept(item.name, mediaType, kind, bytes, draft);
+      return await this.accept(item.name, mediaType, kind, bytes, draft, gen);
     } catch (error) {
       return this.refused(item.name || "dropped item", undefined, fromDaemon(error), kind);
     }
@@ -493,15 +499,17 @@ export class AttachmentStore {
    * one without `bytes` was too large to read, and is refused by its size.
    */
   async addImage(image: { name: string; size: number; bytes?: Buffer }, rawDraft: unknown): Promise<AttachmentView[]> {
+    const gen = this.generation;
     return this.oneAtATime(
       async () => {
         const draft = this.draftOf(rawDraft);
         const { mediaType, kind } = declaredType(image.name);
         try {
+          if (gen !== this.generation) throw changed();
           await this.probe(image.name, mediaType);
           this.limits(kind, image.size, draft);
           if (!image.bytes) throw new Refusal("attachment_too_large", "This image is too large to attach.");
-          return [await this.accept(image.name, mediaType, kind, image.bytes, draft)];
+          return [await this.accept(image.name, mediaType, kind, image.bytes, draft, gen)];
         } catch (error) {
           return [this.refused(image.name, image.size, fromDaemon(error), kind)];
         }
@@ -556,8 +564,9 @@ export class AttachmentStore {
     for (const id of attachmentIds(rawIds)) this.held.delete(id);
   }
 
-  /** Forgets everything (the window started over). */
+  /** Forgets everything (the window started over or shut down); aborts any in-flight intake before holding. */
   clear(): void {
+    this.generation++;
     this.held.clear();
   }
 
@@ -614,7 +623,8 @@ export class AttachmentStore {
   }
 
   /** Judges one path; reads the file only once everything that can be judged without reading it passed. */
-  private async addPath(p: unknown, name: string, draft: Held[]): Promise<AttachmentView> {
+  private async addPath(p: unknown, name: string, draft: Held[], gen: number): Promise<AttachmentView> {
+    if (gen !== this.generation) return this.refused(name || "file", undefined, changed());
     const lib = this.platform === "win32" ? path.win32 : path.posix;
     if (typeof p !== "string" || p === "" || p.length > 4096 || p.includes("\u0000") || !lib.isAbsolute(p)) {
       return this.refused(name || "dropped item", undefined, new Refusal("attachment_not_local", "This item cannot be attached: it is not a file on this computer."));
@@ -640,7 +650,7 @@ export class AttachmentStore {
       this.limits(kind, size, draft);
       const bytes = await this.readInTime(real, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES);
       size = bytes.length;
-      return await this.accept(name, mediaType, kind, bytes, draft);
+      return await this.accept(name, mediaType, kind, bytes, draft, gen);
     } catch (error) {
       return this.refused(name, size, fromDaemon(error), kind);
     }
@@ -747,11 +757,12 @@ export class AttachmentStore {
   }
 
   /** The daemon's full check on the bytes (type, UTF-8, secret content), then held under a new id. */
-  private async accept(name: string, mediaType: string, kind: "image" | "text", bytes: Buffer, draft: Held[]): Promise<AttachmentView> {
+  private async accept(name: string, mediaType: string, kind: "image" | "text", bytes: Buffer, draft: Held[], gen: number): Promise<AttachmentView> {
     this.limits(kind, bytes.length, draft);
     const data = bytes.toString("base64");
     await prepareAttachmentsAsync([{ name, mediaType, data }]);
-    // Again, with nothing awaited between this check and holding it.
+    // Again, with nothing awaited between these checks and holding it (nor a clear() in between).
+    if (gen !== this.generation) throw changed();
     this.limits(kind, bytes.length, draft);
     const id = this.newId();
     const held: Held = { id, name, mediaType, kind, size: bytes.length, data };
@@ -761,6 +772,22 @@ export class AttachmentStore {
     const thumbnail = kind === "image" && decodable(bytes) ? checkedThumbnail(this.thumbnail?.(bytes)) : undefined;
     return { id, name: shownName(name), kind, size: bytes.length, ...(thumbnail ? { thumbnail } : {}) };
   }
+}
+
+/**
+ * Runs a file-picker dialog one at a time, then hands the chosen paths to `addPaths` after the dialog
+ * lock is released so a slow read (e.g. a cloud placeholder) never locks out the picker.
+ */
+export function createFilePicker<D, R>(
+  choose: () => Promise<string[] | undefined>,
+  addPaths: (paths: string[], draft: D) => Promise<R[]>,
+): (draft: D) => Promise<R[]> {
+  const pick = oneAtATime(choose, () => undefined);
+  return async (draft: D) => {
+    const paths = await pick();
+    if (!paths || paths.length === 0) return [];
+    return addPaths(paths.slice(0, MAX_LIST_LENGTH), draft);
+  };
 }
 
 /**
