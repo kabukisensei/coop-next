@@ -14,6 +14,7 @@ import { assertNoProductionScope, assertOpenedScope, inspectPackDocument, judgeP
 import { parseSse } from "../apps/desktop/src/main/events.ts";
 import { createMainWindow } from "../apps/desktop/src/main/window.ts";
 import { appMenuTemplate, hardenEveryWebContents } from "../apps/desktop/src/main/window.ts";
+import { fromOurPage, type PageWindow } from "../apps/desktop/src/main/window.ts";
 import { oneAtATime } from "../apps/desktop/src/main/one-at-a-time.ts";
 import { loadProjectPack } from "../packages/config/src/index.ts";
 import { makeSmokeFixture } from "../apps/desktop/src/main/smoke.ts";
@@ -963,4 +964,52 @@ test("desktop production gate: the root pack's raw document is read again when t
   } finally {
     await cleanup(fx);
   }
+});
+
+test("desktop IPC sender check: a window that is gone or closing refuses the call, never throws", () => {
+  const page = "file:///app/static/index.html";
+  const ours = (url: string | undefined) => url === page;
+  // A fake window that, like Electron's, throws on webContents once destroyed.
+  const fakeWindow = (state: { destroyed?: boolean; contents?: "live" | "destroyed" | null } = {}) => {
+    const mainFrame = { url: page };
+    const contents = { isDestroyed: () => state.contents === "destroyed", mainFrame };
+    const win: PageWindow = {
+      isDestroyed: () => state.destroyed === true,
+      get webContents() {
+        if (state.destroyed) throw new TypeError("Object has been destroyed");
+        return state.contents === null ? null : (contents as PageWindow["webContents"]);
+      },
+    };
+    return { win, contents, mainFrame };
+  };
+
+  const live = fakeWindow();
+  assert.equal(fromOurPage(live.win, { sender: live.contents, senderFrame: live.mainFrame }, ours), true, "our page, main frame");
+  assert.equal(fromOurPage(live.win, { sender: live.contents, senderFrame: { url: page } }, ours), false, "a subframe");
+  assert.equal(fromOurPage(live.win, { sender: {}, senderFrame: live.mainFrame }, ours), false, "another web contents");
+  assert.equal(fromOurPage(live.win, { sender: live.contents, senderFrame: null }, ours), false, "no frame");
+  assert.equal(fromOurPage(undefined, { sender: live.contents, senderFrame: live.mainFrame }, ours), false, "no window yet");
+
+  const gone = fakeWindow({ destroyed: true });
+  assert.equal(fromOurPage(gone.win, { sender: gone.contents, senderFrame: gone.mainFrame }, ours), false, "destroyed window");
+  const noContents = fakeWindow({ contents: null });
+  assert.equal(fromOurPage(noContents.win, { sender: null, senderFrame: null }, ours), false, "null webContents");
+  const closing = fakeWindow({ contents: "destroyed" });
+  assert.equal(fromOurPage(closing.win, { sender: closing.contents, senderFrame: closing.mainFrame }, ours), false, "destroyed webContents");
+});
+
+test("desktop IPC sender check: a null sender frame and a null main frame refuse on their own, even with a predicate that accepts anything", () => {
+  const anything = () => true;
+  // A fake event and window in teardown: Electron gives null for both frames, so they compare equal.
+  const contents = { isDestroyed: () => false, mainFrame: null as unknown };
+  const win: PageWindow = { isDestroyed: () => false, webContents: contents };
+  assert.equal(fromOurPage(win, { sender: contents, senderFrame: null }, anything), false, "both frames null");
+  assert.equal(fromOurPage(win, { sender: contents, senderFrame: undefined }, anything), false, "sender frame undefined, main frame null");
+  const asked: (string | undefined)[] = [];
+  fromOurPage(win, { sender: contents, senderFrame: null }, (url) => (asked.push(url), true));
+  assert.deepEqual(asked, [], "the predicate is not consulted for a missing frame");
+  // The same window with a live main frame still passes its own page.
+  const frame = { url: "file:///app/static/index.html" };
+  const live = { isDestroyed: () => false, mainFrame: frame as unknown };
+  assert.equal(fromOurPage({ isDestroyed: () => false, webContents: live }, { sender: live, senderFrame: frame }, anything), true);
 });

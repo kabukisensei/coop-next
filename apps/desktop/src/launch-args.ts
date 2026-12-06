@@ -56,12 +56,13 @@ export function planLaunch(argv: readonly string[]): LaunchPlan {
  * (`NODE_OPTIONS` would load code into the main process that holds the daemon's token;
  * `NODE_EXTRA_CA_CERTS` and `NODE_TLS_REJECT_UNAUTHORIZED` change whom it trusts) and without every
  * `ELECTRON_*` one (`ELECTRON_RUN_AS_NODE`, `ELECTRON_NO_ASAR`, `ELECTRON_ENABLE_LOGGING`,
- * `ELECTRON_ENABLE_STACK_DUMPING`, ...). Names compare without case: Windows does.
+ * `ELECTRON_ENABLE_STACK_DUMPING`, ...), and without `PI_OAUTH_CALLBACK_HOST` (pi-ai would bind the
+ * sign-in callback there, 0.0.0.0 included). Names compare without case: Windows does.
  */
 export function childEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, value] of Object.entries(env)) {
-    if (value === undefined || /^(?:NODE|ELECTRON)_/i.test(name)) continue;
+    if (value === undefined || /^(?:NODE|ELECTRON)_|^PI_OAUTH_CALLBACK_HOST$/i.test(name)) continue;
     out[name] = value;
   }
   return out;

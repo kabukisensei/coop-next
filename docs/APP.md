@@ -34,7 +34,9 @@ pnpm --filter @coop/desktop start --client <repoRoot> --fake-model
 ```
 
 - `--client <repoRoot>`: a repository that holds `.coop/project.yml`. Without it, the window opens on
-  the first-run card (below).
+  the first-run card (below). A local folder only: a network share (`\\server\share`), a device path
+  and, on Windows, any path without a drive letter are refused from their text before anything is
+  read, as for a folder picked in the window or remembered as recent.
 - `--fake-model`: a scripted model with no network use. Type `demo` to see an ordinary approval and a
   production card; anything else is echoed back.
 - `--fake-auth` (only together with `--fake-model`): a sign-in that never leaves the machine. Sign in

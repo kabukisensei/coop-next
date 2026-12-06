@@ -151,12 +151,15 @@ function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boo
   );
 }
 
-/** A notice; the daemon's sign-in line carries the Sign in action while nobody is signed in. */
+/**
+ * A notice; the daemon's sign-in line carries the Sign in action while nobody is signed in (Sign out
+ * instead while the stored sign-in cannot be read: only Sign out clears it, as in the top bar).
+ */
 function noticeLine(item: Extract<ChatItem, { kind: "notice" }>, auth: AuthState | undefined): VNode {
   const action =
     item.signIn && auth
       ? auth.state === "signedOut"
-        ? h("span", { class: "na" }, button("sign-in", "Sign in", "^S", "p"))
+        ? h("span", { class: "na" }, auth.unreadable ? button("sign-out", "Sign out", "", "no") : button("sign-in", "Sign in", "^S", "p"))
         : auth.state === "signingIn"
           ? h("span", { class: "na dim" }, "signing in… finish in your browser")
           : auth.state === "signedIn"

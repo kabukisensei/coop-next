@@ -16,7 +16,7 @@ import { packagedBuild } from "./packaged.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { claimSingleInstance } from "./single-instance.ts";
 import { makeSmokeFixture, runSmoke, smokeSecureStorage } from "./smoke.ts";
-import { appMenuTemplate, createMainWindow, hardenEveryWebContents } from "./window.ts";
+import { appMenuTemplate, createMainWindow, fromOurPage, hardenEveryWebContents } from "./window.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const preload = path.join(appDir, "dist", "preload", "preload.cjs");
@@ -84,14 +84,10 @@ function start(): void {
     }
   }
 
-  /** Only this window's own page, in its main frame, may call the host. */
-  function fromOurPage(event: IpcMainInvokeEvent): boolean {
-    return win !== undefined && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame && isOurPage(event.senderFrame?.url);
-  }
-
   function handle(channel: string, fn: (...args: unknown[]) => unknown): void {
-    ipcMain.handle(channel, (event, ...args) => {
-      if (!fromOurPage(event)) throw new Error("Refused: not the coop window.");
+    ipcMain.handle(channel, (event: IpcMainInvokeEvent, ...args) => {
+      // Only this window's own page, in its main frame, may call the host (window.ts).
+      if (!fromOurPage(win, event, isOurPage)) throw new Error("Refused: not the coop window.");
       return fn(...args);
     });
   }

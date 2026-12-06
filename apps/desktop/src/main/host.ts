@@ -7,6 +7,7 @@ import type { DaemonRequest, DaemonResponse, EnvironmentLabel, HostStatus } from
 import { createFakeModel } from "./fake-model.ts";
 import { assertOpenedScope, judgePackDocument, judgeRepositoryPacks, PackRefusal, refusedStatus } from "./pack-gate.ts";
 import { openEventStream } from "./events.ts";
+import { clientPathProblem } from "./recent.ts";
 
 export interface HostOptions {
   repoRoot: string;
@@ -19,6 +20,8 @@ export interface HostOptions {
   /** Where client directories live. Default the daemon's (`~/.coop/clients`); the smoke run uses a temp dir. */
   clientBaseDir?: string;
   machineDir?: string;
+  /** Whose path rules apply (`clientPathProblem`). Default this machine's; tests play Windows on Linux. */
+  platform?: NodeJS.Platform;
 }
 
 /** A client opened by this host: its daemon, its session, and nothing the window may not see. */
@@ -48,6 +51,9 @@ function packProblem(error: unknown): string {
  * random port and a per-run token, and opens one session.
  */
 export async function openHost(opts: HostOptions): Promise<OpenResult> {
+  // From the text alone, before anything is resolved or read: a UNC share would be an SMB connection.
+  const pathProblem = clientPathProblem(opts.repoRoot, opts.platform ?? process.platform);
+  if (pathProblem) return { kind: "closed", status: { state: "none", message: `The folder cannot be opened as a client: it ${pathProblem}.` } };
   let realRoot: string;
   let verdict: ReturnType<typeof judgePackDocument>;
   try {
