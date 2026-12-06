@@ -206,3 +206,71 @@ test("desktop paste: window blur and minimize clear an unused paste allowance so
   now += 100;
   assert.equal(gate.take(win), false, "minimize must clear any unused paste allowance");
 });
+
+// ---------------------------------------------------------------- macOS CI: the smoke clicks Edit > Paste by its id
+
+test("desktop paste: the macOS Paste item has an id the menu finds; its click arms the gate once and pastes once; the page's own calls never arm it", async () => {
+  const { appMenuTemplate, PASTE_MENU_ID } = await import("../apps/desktop/src/main/window.ts");
+  let now = 1_000;
+  const gate = new PasteGate({ platform: "darwin", now: () => now });
+  let pasted = 0;
+  const base = fakeWindow();
+  const win = Object.assign(base, {
+    webContents: { ...base.webContents, paste: () => (pasted++, undefined) },
+  });
+  gate.watch(win);
+  const template = appMenuTemplate("darwin", () => gate.pasteFromMenu(win))!;
+  assert.equal(appMenuTemplate("darwin")!.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : [])).some((i) => i.id === PASTE_MENU_ID), false, "no id without our own Paste action");
+
+  // A stand-in for Menu.buildFromTemplate(template).getMenuItemById(id): every item of every submenu, by id.
+  const items = template.flatMap((m) => [m, ...(Array.isArray(m.submenu) ? m.submenu : [])]);
+  const withId = items.filter((i) => i.id === PASTE_MENU_ID);
+  assert.equal(withId.length, 1, "exactly one item carries the Paste id");
+  const menu = { getMenuItemById: (id: string) => items.find((i) => i.id === id) ?? null };
+  const item = menu.getMenuItemById(PASTE_MENU_ID);
+  assert.ok(item);
+  assert.equal(item.label, "Paste");
+  assert.equal(item.accelerator, "CmdOrCtrl+V");
+  assert.equal(item.role, undefined, "our own action, not the built-in paste role");
+
+  // The page's bridge (attach:paste) only ever calls take(): however often, it neither reads nor arms.
+  for (let i = 0; i < 3; i++) assert.equal(gate.take(win), false, "the page's call with no paste");
+  assert.deepEqual(gate.tally(), { armed: 0, asked: 3, granted: 0 });
+  assert.equal(pasted, 0);
+
+  // The menu's click (Cmd+V on macOS, or Edit > Paste) arms once and pastes once.
+  (item.click as () => void)();
+  assert.equal(pasted, 1, "webContents.paste() once");
+  assert.deepEqual(gate.tally(), { armed: 1, asked: 3, granted: 0 });
+  now += 300;
+  assert.equal(gate.take(win), true, "the paste the click made may read the clipboard");
+  assert.equal(gate.take(win), false, "and only once");
+  assert.deepEqual(gate.tally(), { armed: 1, asked: 5, granted: 1 });
+
+  // Unfocused: the click neither arms nor pastes, and the tally says so.
+  win.focused = false;
+  (item.click as () => void)();
+  win.focused = true;
+  assert.equal(pasted, 1);
+  assert.equal(gate.tally().armed, 1);
+  assert.equal(gate.take(win), false);
+
+  // The tally is a copy: a caller cannot change what the gate counts.
+  const copy = gate.tally();
+  copy.armed = 99;
+  copy.granted = 99;
+  assert.equal(gate.tally().armed, 1);
+  assert.equal(gate.tally().granted, 1);
+});
+
+test("desktop paste: a paste key also counts in the tally (Windows, Linux)", () => {
+  const gate = new PasteGate({ platform: "linux", now: () => 0 });
+  const win = fakeWindow();
+  gate.watch(win);
+  win.press({ key: "v", code: "KeyV" });
+  assert.equal(gate.tally().armed, 0, "a plain v");
+  win.press(ctrlV);
+  assert.deepEqual(gate.tally(), { armed: 1, asked: 0, granted: 0 });
+  assert.equal(gate.take(win), true);
+  assert.deepEqual(gate.tally(), { armed: 1, asked: 1, granted: 1 });
+});

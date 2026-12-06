@@ -309,6 +309,8 @@ function start(): void {
             if (!on) pickHold.open();
           },
           imageOnClipboard: () => clipboard.write([new ClipboardItem({ "image/png": new Blob([new Uint8Array(smokePng())], { type: "image/png" }) })]),
+          appMenu: () => Menu.getApplicationMenu(),
+          pasteTally: () => pasteGate.tally(),
         },
       });
     } catch (error) {

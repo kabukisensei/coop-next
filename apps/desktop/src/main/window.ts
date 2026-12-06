@@ -59,10 +59,13 @@ export function hardenEveryWebContents(app: { on(event: "web-contents-created", 
  * only the app menu (hide, quit) and Edit (so Cmd+C/V/X/A/Z work in text fields): no View menu with
  * Reload or Toggle Developer Tools, no Help menu opening web pages.
  */
+/** The id of the macOS Edit > Paste item, so the self-test can click it as the menu does (`Menu.getMenuItemById`). */
+export const PASTE_MENU_ID = "edit-paste";
+
 export function appMenuTemplate(platform: string, onPaste?: () => void): MenuItemConstructorOptions[] | null {
   if (platform !== "darwin") return null;
   const pasteItem: MenuItemConstructorOptions = onPaste
-    ? { label: "Paste", accelerator: "CmdOrCtrl+V", click: () => onPaste() }
+    ? { id: PASTE_MENU_ID, label: "Paste", accelerator: "CmdOrCtrl+V", click: () => onPaste() }
     : { role: "paste" };
   return [
     { label: "coop·next", submenu: [{ role: "hide" }, { role: "hideOthers" }, { role: "unhide" }, { type: "separator" }, { role: "quit" }] },

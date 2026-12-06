@@ -45,8 +45,19 @@ export function isPasteKey(input: PasteInput, platform: NodeJS.Platform): boolea
   return input.key === "Insert" && input.shift && !input.control;
 }
 
+/**
+ * What the gate has done so far, read-only (the self-test reports it when a paste does not arrive):
+ * how often a real paste armed it, how often the page asked, and how often it said yes.
+ */
+export interface PasteTally {
+  armed: number;
+  asked: number;
+  granted: number;
+}
+
 export class PasteGate {
   private armedAt: number | undefined;
+  private readonly counts: PasteTally = { armed: 0, asked: 0, granted: 0 };
   private readonly platform: NodeJS.Platform;
   private readonly now: () => number;
 
@@ -58,7 +69,7 @@ export class PasteGate {
   /** Watches the window's own key input for a paste key, and clears any unused allowance on blur or minimize. */
   watch(win: PasteWindow): void {
     win.webContents.on("before-input-event", (_event, input) => {
-      if (isPasteKey(input, this.platform)) this.armedAt = this.now();
+      if (isPasteKey(input, this.platform)) this.arm();
     });
     const clear = () => {
       this.armedAt = undefined;
@@ -73,17 +84,30 @@ export class PasteGate {
    */
   pasteFromMenu(win: PasteWindow | undefined): boolean {
     if (!win || win.isDestroyed() || !win.isFocused() || win.isMinimized()) return false;
-    this.armedAt = this.now();
+    this.arm();
     win.webContents.paste?.();
     return true;
   }
 
   /** Whether the clipboard may be read now. Uses the allowance up, whatever the answer. */
   take(win: PasteWindow | undefined): boolean {
+    this.counts.asked++;
     const armedAt = this.armedAt;
     this.armedAt = undefined;
     if (armedAt === undefined || !win || win.isDestroyed() || !win.isFocused() || win.isMinimized()) return false;
     const age = this.now() - armedAt;
-    return age >= 0 && age <= PASTE_WINDOW_MS;
+    const ok = age >= 0 && age <= PASTE_WINDOW_MS;
+    if (ok) this.counts.granted++;
+    return ok;
+  }
+
+  /** A copy of the tally (`PasteTally`); reading it changes nothing. */
+  tally(): PasteTally {
+    return { ...this.counts };
+  }
+
+  private arm(): void {
+    this.armedAt = this.now();
+    this.counts.armed++;
   }
 }

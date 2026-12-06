@@ -3,9 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
-import type { BrowserWindow } from "electron";
+import type { BrowserWindow, Menu } from "electron";
 import type { AuthState, AuthUpdate } from "../shared/bridge.ts";
 import { SafeStorageCredentialStore, type SafeStorageLike } from "./credential-store.ts";
+import type { PasteTally } from "./paste-gate.ts";
+import { PASTE_MENU_ID } from "./window.ts";
 import { DEMO_COMMAND, DEMO_LONG_COMMAND, DEMO_LONG_PROMPT, DEMO_PROD_COMMAND, DEMO_PROMPT } from "./fake-model.ts";
 import { DEMO_STEER_PROMPT } from "./fake-model.ts";
 
@@ -171,6 +173,10 @@ export interface SmokeOptions {
     holdPick(on: boolean): void;
     /** Puts a small PNG on the system clipboard (and nothing else). */
     imageOnClipboard(): Promise<void>;
+    /** The application menu (`Menu.getApplicationMenu()`): on macOS the paste step clicks its Edit > Paste item. */
+    appMenu(): Menu | null;
+    /** What the paste gate has done so far (paste-gate.ts), to say which side failed when a paste does not arrive. */
+    pasteTally(): PasteTally;
   };
 }
 
@@ -599,17 +605,49 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     for (let i = 0; i < 200 && A.held() !== 2; i++) await new Promise((r) => setTimeout(r, 25));
     check(A.held() === 2, `the host still holds the removed drop (${A.held()})`);
 
-    step("a pasted screenshot is read only right after a real paste key: the page's own call reads nothing, Ctrl+V attaches it");
+    step("a pasted screenshot is read only right after a real paste key: the page's own call reads nothing, Ctrl+V (macOS: Edit > Paste, where Cmd+V goes) attaches it");
     await A.imageOnClipboard();
     const shots = `${chipsShown}.filter((c) => c.querySelector(".nm").textContent.startsWith("screenshot-"))`;
     const direct = await js<number>(`window.coop.attachClipboard([]).then((chips) => chips.length)`);
     check(direct === 0 && A.held() === 2, `the host read the clipboard for a call with no paste key (${direct} chips, ${A.held()} held)`);
     win.focus();
     await js(`document.getElementById("composer").focus()`);
-    const paste = process.platform === "darwin" ? "meta" : "control";
-    wc.sendInputEvent({ type: "keyDown", keyCode: "V", modifiers: [paste] });
-    wc.sendInputEvent({ type: "keyUp", keyCode: "V", modifiers: [paste] });
-    await until("the pasted screenshot's chip", `${shots}.length === 1 && !${shots}[0].dataset.refused`);
+    const pastedChip = `${shots}.length === 1 && !${shots}[0].dataset.refused`;
+    if (process.platform === "darwin") {
+      // On macOS AppKit hands Cmd+V to the Edit > Paste menu item; a key from sendInputEvent goes
+      // straight to the page and skips that menu, and Chromium's page does not paste on Cmd+V by itself.
+      // So the self-test clicks that item, as Cmd+V and Edit > Paste do: the path a person's paste takes.
+      const before = A.pasteTally();
+      const item = A.appMenu()?.getMenuItemById(PASTE_MENU_ID);
+      if (!item) throw new Error(`macOS: the application menu has no Edit > Paste item (id ${PASTE_MENU_ID})`);
+      item.click();
+      const clicked = A.pasteTally();
+      check(
+        clicked.armed === before.armed + 1,
+        `macOS: the Edit > Paste item did not arm the paste gate (armed ${clicked.armed - before.armed} times; window focused: ${win.isFocused()}, minimized: ${win.isMinimized()})`,
+      );
+      try {
+        await until("the pasted screenshot's chip", pastedChip);
+      } catch (error) {
+        const after = A.pasteTally();
+        const asked = after.asked - before.asked;
+        const granted = after.granted - before.granted;
+        const side =
+          asked === 0
+            ? "the paste did not reach the page (no paste event in the composer asked the host)"
+            : granted === 0
+              ? "the page asked but the gate refused (window focus lost, or more than 2 s)"
+              : "the gate allowed the read, but no chip came of it";
+        // The diagnosis first, on the FAILED line itself: the wait's own message ends in the stream's text.
+        throw new Error(
+          `macOS paste: ${side} (the Edit > Paste item armed the gate; then the page asked ${asked} time(s), granted ${granted}; window focused: ${win.isFocused()}) | ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } else {
+      wc.sendInputEvent({ type: "keyDown", keyCode: "V", modifiers: ["control"] });
+      wc.sendInputEvent({ type: "keyUp", keyCode: "V", modifiers: ["control"] });
+      await until("the pasted screenshot's chip", pastedChip);
+    }
     check(A.held() === 3, `the host holds ${A.held()} after the paste, not 3`);
     check((await js<number>(`window.coop.attachClipboard([]).then((chips) => chips.length)`)) === 0, "one paste key allowed a second read");
     await js(`${shots}[0].focus()`);
