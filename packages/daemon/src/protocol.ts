@@ -160,6 +160,14 @@ export interface SubmitTurnResponse {
   messageId?: string;
   /** Steers only: `queued` for the next boundary, or `waiting_for_approval` behind a pending approval. */
   steer?: "queued" | "waiting_for_approval";
+  /**
+   * Duplicates the session's store still knows (added in slice 1c, fix round 1): what became of the
+   * first request with this requestId. `pending` (queued, not placed yet), `placed` (in the
+   * conversation, being answered), `answered`, `unanswered` (placed, but its run ended without an
+   * answer; `reason` says why) or `withdrawn` (it never reached the model: Stop or a failed run;
+   * `reason` says which). Nothing is sent again for a duplicate: send it with a new requestId.
+   */
+  prior?: { status: "pending" | "placed" | "answered" | "unanswered" | "withdrawn"; reason?: string };
 }
 
 export interface ApprovalDecisionBody {

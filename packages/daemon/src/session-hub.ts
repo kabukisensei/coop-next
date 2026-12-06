@@ -712,11 +712,38 @@ export class SessionHub {
     };
   }
 
+  /**
+   * The reply to a request whose requestId this session already used, or undefined for a new one (under
+   * the lock, before any refusal). The session's store decides: it keeps every submission's requestId,
+   * so a restart forgets none (a steer still queued, one withdrawn by Stop or a failed run). A steer
+   * held behind an approval is in memory only, so `seenRequestIds` answers for it.
+   */
+  private async duplicateOf(s: ManagedSession, coop: CoopHarness, requestId: string): Promise<SubmitTurnResponse | undefined> {
+    const stored = await coop.findRequest(requestId);
+    if (stored) {
+      const status = stored.withdrawn
+        ? "withdrawn"
+        : stored.status === "queued"
+          ? "pending"
+          : stored.status === "done"
+            ? "answered"
+            : stored.status;
+      return {
+        accepted: true,
+        duplicate: true,
+        ...(stored.messageId ? { messageId: stored.messageId } : {}),
+        prior: { status, ...(stored.reason && status !== "answered" ? { reason: stored.reason } : {}) },
+      };
+    }
+    if (!s.seenRequestIds.has(requestId)) return undefined;
+    const held = s.pendingSteers.get(requestId);
+    return { accepted: true, duplicate: true, ...(held ? { messageId: held.messageId, prior: { status: "pending" as const } } : {}) };
+  }
+
   /** submitTurn on a harness session; runs under the session's lock. */
   private async submitHarnessTurn(s: ManagedSession, coop: CoopHarness, input: SessionInput): Promise<SubmitTurnResponse> {
-    if (s.seenRequestIds.has(input.requestId)) {
-      return { accepted: true, duplicate: true };
-    }
+    const duplicate = await this.duplicateOf(s, coop, input.requestId);
+    if (duplicate) return duplicate;
     if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
     const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`;
     s.seenRequestIds.add(input.requestId);
@@ -756,9 +783,8 @@ export class SessionHub {
    * touches an approval: it grants, declines, withdraws and changes none.
    */
   private async submitHarnessSteer(s: ManagedSession, coop: CoopHarness, input: SessionInput): Promise<SubmitTurnResponse> {
-    if (s.seenRequestIds.has(input.requestId)) {
-      return { accepted: true, duplicate: true };
-    }
+    const duplicate = await this.duplicateOf(s, coop, input.requestId);
+    if (duplicate) return duplicate;
     const turn = s.turn;
     if (!turn || turn.aborted) this.refuseSteer(s, input.requestId, "steer_no_turn", STEER_NO_TURN_MESSAGE);
     const now = Date.now();
@@ -897,10 +923,11 @@ export class SessionHub {
       .then(async (outcome) => {
         if (note) turn.notes.delete(note.withdraw);
         if (note && outcome.status !== "done") note.onUnanswered(outcome);
-        if (outcome.status !== "done") {
+        if (outcome.status !== "done" && !outcome.withdrawn) {
           // A run that ended unanswered leaves no live run to place a note still queued behind it: a
           // failed run withdraws its queued inputs, but a scheduler fault (or an orphaned task) does
-          // not. Withdraw such notes, so their grants are revoked and the turn can end.
+          // not. Withdraw such notes, so their grants are revoked and the turn can end. An input that
+          // was itself withdrawn (never placed) ended no run: the turn's other notes and steers stay.
           await Promise.allSettled([...turn.notes].map((withdraw) => withdraw()));
         }
         if (outcome.reason === "model_error" && s.signInProblem && turn.message === undefined) {

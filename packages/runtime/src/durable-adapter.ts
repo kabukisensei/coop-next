@@ -897,6 +897,18 @@ export interface CoopRunOutcome {
   withdrawn?: true;
 }
 
+/**
+ * What the root conversation stored for a request ID (`CoopHarness.findRequest`): how far the input
+ * got, and the message ID it was submitted for display under when that is still stored.
+ */
+export interface CoopStoredRequest {
+  status: "queued" | "placed" | "done" | "unanswered";
+  reason?: string;
+  /** Settled unanswered without ever reaching the transcript (withdrawn while queued). */
+  withdrawn?: true;
+  messageId?: string;
+}
+
 export interface CoopFollower {
   /** The stored transcript when `follow()` attached, oldest first. */
   readonly messages: CoopTranscriptMessage[];
@@ -966,6 +978,13 @@ export interface CoopHarness {
     content: CoopInputContent,
     options?: { requestId?: string; whenBusy?: "reject" | "steer"; whenIdle?: "reject"; display?: CoopInputDisplay },
   ): Promise<{ settled: Promise<CoopRunOutcome>; withdraw(): Promise<boolean> }>;
+  /**
+   * The submission the root conversation stored for `requestId` (pi-durable's `submissionByRequest`),
+   * whatever its status, or undefined when the ID was never used (or no root exists yet). Reads only.
+   * A known request ID is never admitted again: `submit()` would return the stored submission as is,
+   * even one long settled, so a host asks here first to answer a retry as a duplicate.
+   */
+  findRequest(requestId: string): Promise<CoopStoredRequest | undefined>;
   /**
    * The root conversation's stored transcript, then its changes as `CoopTurnEvent`s: completed
    * messages, the streamed partial answer, and tool call status. Events come one at a time, in order.
@@ -1287,6 +1306,30 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
         settled: handle.wait(context).then(runOutcome),
         withdraw: async () => (await handle.abort(context)) === "aborted",
       };
+    },
+    async findRequest(requestId) {
+      const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
+      if (!conversation) return undefined;
+      return conversation.commit(async (tx): Promise<CoopStoredRequest | undefined> => {
+        const record = await tx.submissionByRequest(conversation.id, requestId);
+        if (!record) return undefined;
+        // The display data the input was submitted with: on its transcript entry once placed, on its
+        // inbox item while queued; a withdrawn input has neither any more.
+        let data: unknown;
+        if (record.entry !== undefined) data = (await tx.entry(record.entry))?.data;
+        else if (record.status === "queued") {
+          const items = (await tx.doc(InboxDoc, conversation.id)).items as ReadonlyArray<{ id: unknown; entry?: { data?: unknown } }>;
+          data = items.find((item) => item.id === record.id)?.entry?.data;
+        }
+        const messageId = (data as { messageId?: unknown } | undefined)?.messageId;
+        const reason = (record as { reason?: unknown }).reason;
+        return {
+          status: record.status === "queued" || record.status === "placed" || record.status === "done" ? record.status : "unanswered",
+          ...(typeof reason === "string" ? { reason } : {}),
+          ...(record.status === "unanswered" && record.entry === undefined ? { withdrawn: true as const } : {}),
+          ...(typeof messageId === "string" ? { messageId } : {}),
+        };
+      }, context);
     },
     follow: async (listener) => followConversation(await root(), context, listener),
     async abort() {
