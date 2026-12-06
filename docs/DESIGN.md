@@ -366,7 +366,7 @@ Most of this is automatic: with nothing configured, a session starts on the defa
 **Where the settings live.** The same `models:` section in two files:
 
 - the client pack, `.coop/project.yml` in the client repository: the team's limits;
-- the person's own `user-config.json` in the client directory (`~/.coop/clients/<client_id>/`, `%USERPROFILE%\.coop\clients\<client_id>\` on Windows): what this person prefers for this client. The picker writes only `default` and `reasoning_default` here (every other setting is kept as written). It never writes the pack.
+- the person's own `user-config.json` in the client directory (`~/.coop/clients/<client_id>/`, `%USERPROFILE%\.coop\clients\<client_id>\` on Windows): what this person prefers for this client. The picker writes only `default` and `reasoning_default` here, and `roles.main.model` / `roles.main.reasoning` when the person set them (they stand for the same two and come first, so a pick is never shadowed). Every other setting is kept as written. It never writes the pack.
 
 ```yaml
 models:

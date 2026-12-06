@@ -6,6 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import { createModels, fauxAssistantMessage, fauxProvider, InMemoryCredentialStore, type Models, type SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -13,6 +14,7 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 
 import type { ModelChangeResponse, SessionModelsInfo, SessionSnapshot, StreamFrame } from "../packages/daemon/src/index.ts";
 import { displayText as daemonDisplayText } from "../packages/daemon/src/index.ts";
+import { loadUserConfig, saveUserModelChoice } from "../packages/config/src/index.ts";
 import { accountCatalog, fitReasoning, lastKnownCatalog, offeredModels, resolveModelSettings, sessionStartChoice, SIGN_IN_MESSAGE, type CatalogModel } from "../packages/runtime/src/index.ts";
 import { formatModelsInfo, runModelCommand, type TuiDaemon } from "../apps/tui/src/index.ts";
 import { mount, type DocLike, type VNode } from "../apps/desktop/src/renderer/dom.ts";
@@ -517,5 +519,28 @@ test("fix1 minor 4: a session opened before sign-in on a model the account lacks
     assert.ok(after.notes.includes("This session's model faux-a is not in the live catalog for this account: it now uses faux-b · medium."), after.notes.join("|"));
   } finally {
     await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Minor 5: a remembered pick is not shadowed by roles.main
+// ---------------------------------------------------------------------------------------------
+
+test("fix1 minor 5: a pick saved over a person's roles.main updates it too, so the next session opens on the pick", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "coop-fix1-rolesmain-"));
+  try {
+    await fs.writeFile(path.join(dir, "user-config.json"), JSON.stringify({ models: { roles: { main: { model: "gpt-6.1-sol", reasoning: "low" }, explorer: { model: "gpt-6-luna" } } } }));
+    await saveUserModelChoice(dir, { modelId: "gpt-6.2-sol", reasoning: "high" });
+    const saved = await loadUserConfig(dir);
+    assert.deepEqual(saved.models?.roles?.main, { model: "gpt-6.2-sol", reasoning: "high" });
+    assert.deepEqual(saved.models?.roles?.explorer, { model: "gpt-6-luna" }, "other roles are kept");
+    const s = resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, user: saved.models });
+    assert.deepEqual([s.defaultModel?.value, s.defaultModel?.source, s.reasoningDefault.value], ["gpt-6.2-sol", "user", "high"]);
+    // Only the fields a person set are written: a roles.main with only a model keeps no level of its own.
+    await fs.writeFile(path.join(dir, "user-config.json"), JSON.stringify({ models: { roles: { main: { model: "gpt-6.1-sol" } } } }));
+    await saveUserModelChoice(dir, { modelId: "gpt-6-luna", reasoning: "off" });
+    assert.deepEqual((await loadUserConfig(dir)).models, { roles: { main: { model: "gpt-6-luna" } }, default: "gpt-6-luna", reasoning_default: "off" });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
   }
 });

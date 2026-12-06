@@ -193,13 +193,22 @@ export async function loadUserConfig(clientDir: string): Promise<UserConfig> {
 
 /**
  * Remembers a person's model pick for this client: `models.default` and `models.reasoning_default` in
- * `<clientDir>/user-config.json`, every other setting kept as it is. Never touches the pack. The file
- * is read and validated first (an invalid file is left alone and the save fails), then replaced whole
- * (write, then rename).
+ * `<clientDir>/user-config.json`, every other setting kept as it is. `roles.main.model` and
+ * `roles.main.reasoning` stand for `default` and `reasoning_default` and come first, so when the person
+ * set them they are updated to the pick too (a remembered pick is never shadowed). Never touches the
+ * pack. The file is read and validated first (an invalid file is left alone and the save fails), then
+ * replaced whole (write, then rename).
  */
 export async function saveUserModelChoice(clientDir: string, choice: { modelId: string; reasoning: ReasoningLevelName }): Promise<void> {
   const current = await loadUserConfig(clientDir);
   const models: ModelsSettings = { ...(current.models ?? {}), default: choice.modelId, reasoning_default: choice.reasoning };
+  const main = models.roles?.main;
+  if (main && (main.model !== undefined || main.reasoning !== undefined)) {
+    models.roles = {
+      ...models.roles,
+      main: { ...main, ...(main.model !== undefined ? { model: choice.modelId } : {}), ...(main.reasoning !== undefined ? { reasoning: choice.reasoning } : {}) },
+    };
+  }
   // What is written must load again: a person's own allow or cap the pick does not fit is refused here
   // (the daemon checks the pick against the effective settings first, so this is a last guard).
   validateUserConfig({ models });
