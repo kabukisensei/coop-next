@@ -300,6 +300,23 @@ macOS, `~/.config/coop-next` on Linux (`productName` is `coop-next`).
   **Sign out**, the one button shown in that state.
 - **Sign out** deletes the credential, and the file with it.
 - `--fake-auth` uses an in-memory store with the same surface: fake credentials never reach the disk.
+- **Why the synchronous `safeStorage` calls stay (Electron 45.6.1).** Electron 45.6.1 marks
+  `isEncryptionAvailable`, `encryptString` and `decryptString` deprecated, and logs a warning for each
+  on first use (seen in the macOS CI log). Its docs point to `isAsyncEncryptionAvailable`,
+  `encryptStringAsync` and `decryptStringAsync`, which are not marked experimental. The store keeps the
+  synchronous calls, and the stored format does not change, for three reasons:
+  - The docs promise one direction only: data from `encryptString` can be read by `decryptStringAsync`.
+    Nothing says a file written by `encryptStringAsync` reads back the same way on Windows (DPAPI) or
+    macOS (Keychain), and neither could be tried here.
+  - On Linux (Xvfb, no keyring, the `basic_text` backend) the two disagree about availability:
+    `isEncryptionAvailable()` is false, while `isAsyncEncryptionAvailable()` resolves true. Switching
+    would change what "no secure storage, no sign-in" rests on.
+  - With Chromium's plain-text key forced on both sides (`setUsePlainTextEncryption(true)`, Linux),
+    both write `v10` blobs of the same length and each reads the other's. That shows the format is
+    unchanged on Linux only.
+
+  Moving to the async calls means: test the round trip both ways on Windows and macOS (the CI smoke's
+  secure-storage step does this), keep the Linux `basic_text` refusal, then switch the whole store at once.
 
 **Single instance.** `app.requestSingleInstanceLock()` makes one process own the store and its token
 refreshes, so two processes never race a refresh that rotates the token. A second launch quits and
@@ -340,11 +357,32 @@ pnpm --filter @coop/desktop smoke-package apps/desktop/out/<archive>   # Linux: 
 - Electron's prebuilt runtime, renamed: `coop-next.exe` on Windows, `coop-next` on Linux,
   `coop-next.app` on macOS. Electron's sample app is removed.
 - `resources/app`: the compiled app (`dist/`, `static/` with the fonts and `OFL.txt`) and its
-  production dependencies only. These come from
-  `pnpm deploy --prod --offline --config.node-linker=hoisted --config.inject-workspace-packages=true`:
-  the lockfile's versions from the local store, as real directories with no symlinks, so the zip
-  unpacks the same on Windows. pnpm's bookkeeping and `.bin` shims are removed, and the manifest is cut
-  to what Electron reads, so nothing names the build machine.
+  production dependencies only, as real directories with no symlinks, so the zip unpacks the same on
+  Windows. The script assembles this itself (`scripts/package-plan.ts` is the pure part):
+  - the workspace packages the app needs (`@coop/config`, `daemon`, `policy`, `runtime`,
+    `tools-coop`) are found from the manifests. Their `dist/` is copied to `node_modules/@coop/<name>`
+    with a manifest cut to what Node resolves;
+  - their registry dependencies install from a lockfile pruned out of `pnpm-lock.yaml` (exact
+    versions, integrity kept), in a standalone temp directory:
+    `pnpm install --frozen-lockfile --prod --ignore-scripts --ignore-workspace --config.node-linker=hoisted`;
+  - the install uses the store the repository's install used. What that store lacks is fetched
+    (`--prefer-offline`), so a fresh machine works; `--offline` and `--store-dir <dir>` are options;
+  - every copy target is a fixed relative name under `resources/app`. An absolute or drive-qualified
+    segment is refused.
+  - pnpm's bookkeeping and `.bin` shims are removed, and the app manifest is cut to what Electron
+    reads, so nothing names the build machine.
+
+  **Why not `pnpm deploy`.** With a shared lockfile, pnpm 10 joins `path.relative(deployDir, pkgDir)`
+  onto the deploy directory. On Windows CI the checkout is on `D:` and the temp directory on `C:`.
+  Across drives that "relative" path is absolute, so the join named
+  `C:\...\Temp\coop-desktop-deploy-x\D:\a\...\packages\config` (ENOENT). pnpm's own workaround,
+  `forceLegacyDeploy`, is the deploy that "doesn't use the shared lockfile", so the package would no
+  longer hold the lockfile's versions. It also could not be tried on Windows here.
+
+  **Tests.** `tests/desktop-package-plan.test.ts` covers the pure part on fixtures for both path flavours,
+  including that `D:`/`C:` layout. `tests/desktop-package.test.ts` runs the real script `--offline` and
+  skips, saying why, when the store cannot serve it. The `package-desktop` CI job runs that test with
+  the network (`COOP_PACKAGE_TEST_NETWORK=1`), never skipped.
 - `LICENSE` and `LICENSES.chromium.html` (Electron's), a `README.txt` (how to run, the unsigned
   warning, where data lives, how to sign out and delete data, licences), and `PACKAGE.json` (version,
   executable).
