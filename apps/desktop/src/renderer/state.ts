@@ -1,0 +1,219 @@
+import type { PendingApproval, StreamFrame } from "@coop/daemon";
+import { requestClips } from "./request.ts";
+
+export type ApprovalOutcome = "pending" | "approved" | "declined";
+
+export type ChatItem =
+  | { kind: "message"; id: string; role: "user" | "assistant" | "system"; text: string; streaming: boolean }
+  | { kind: "tool"; callId: string; tool: string; status: "running" | "done" | "error"; summary: string }
+  /** `expanded`: the person asked to see all of a request too long to show whole (`requestClips`). */
+  | { kind: "approval"; approval: PendingApproval; outcome: ApprovalOutcome; dismissed: boolean; expanded?: boolean }
+  | { kind: "notice"; id: string; tone: "info" | "error"; text: string };
+
+export interface ViewState {
+  /** A snapshot arrived since the stream (re)connected. */
+  ready: boolean;
+  sessionId: string | null;
+  seq: number;
+  /** A turn runs or waits for a person: a new turn would be refused (409), so messages queue. */
+  busy: boolean;
+  items: ChatItem[];
+  /** For notice ids. */
+  notices: number;
+}
+
+export type ViewAction =
+  | { type: "frame"; frame: StreamFrame }
+  /** The daemon accepted a turn this window sent, and it has not ended yet. */
+  | { type: "turn_started" }
+  | { type: "dismiss"; approvalId: string }
+  /** Show all of a long request ("Show all"). */
+  | { type: "expand"; approvalId: string }
+  | { type: "notice"; tone: "info" | "error"; text: string }
+  | { type: "disconnected" };
+
+export function initialViewState(): ViewState {
+  return { ready: false, sessionId: null, seq: 0, busy: false, items: [], notices: 0 };
+}
+
+/** The production card: the kernel wants a production go-ahead, which this app can never give. */
+export function isProductionApproval(approval: PendingApproval): boolean {
+  return approval.decision.action === "require_prod_permit";
+}
+
+function notice(state: ViewState, tone: "info" | "error", text: string): ViewState {
+  const id = `notice-${state.notices + 1}`;
+  return { ...state, notices: state.notices + 1, items: [...state.items, { kind: "notice", id, tone, text }] };
+}
+
+/** Why a turn ended, as one line; `answered` needs none. */
+function turnEndLine(reason: string, message: string | undefined): { tone: "info" | "error"; text: string } | undefined {
+  if (reason === "answered") return undefined;
+  if (reason === "aborted") return { tone: "info", text: "Stopped. The turn was aborted; anything it was waiting on was withdrawn." };
+  return { tone: "error", text: `The turn ended: ${reason}${message ? `. ${message}` : ""}` };
+}
+
+function upsert(items: ChatItem[], match: (item: ChatItem) => boolean, next: (prev: ChatItem | undefined) => ChatItem): ChatItem[] {
+  const index = items.findIndex(match);
+  if (index < 0) return [...items, next(undefined)];
+  const copy = items.slice();
+  copy[index] = next(items[index]);
+  return copy;
+}
+
+/**
+ * The renderer's state: a pure function of the stream frames (and a few local actions). A snapshot
+ * replaces everything; a delta at or below the current seq is a repeat and is ignored.
+ */
+export function reduce(state: ViewState, action: ViewAction): ViewState {
+  switch (action.type) {
+    case "turn_started":
+      return { ...state, busy: true };
+    case "dismiss":
+      return {
+        ...state,
+        items: state.items.map((item) =>
+          item.kind === "approval" && item.approval.approvalId === action.approvalId ? { ...item, dismissed: true } : item,
+        ),
+      };
+    case "expand":
+      return {
+        ...state,
+        items: state.items.map((item) =>
+          item.kind === "approval" && item.approval.approvalId === action.approvalId ? { ...item, expanded: true } : item,
+        ),
+      };
+    case "notice":
+      return notice(state, action.tone, action.text);
+    case "disconnected":
+      return { ...state, ready: false };
+    case "frame":
+      return applyFrame(state, action.frame);
+  }
+}
+
+function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
+  if (frame.type === "hello") return { ...state, sessionId: frame.sessionId };
+  if (frame.type === "snapshot") {
+    const snap = frame.snapshot;
+    const items: ChatItem[] = snap.messages.map((m) => ({ kind: "message", id: m.id, role: m.role, text: m.text, streaming: false }));
+    for (const approval of snap.pendingApprovals) items.push({ kind: "approval", approval, outcome: "pending", dismissed: false });
+    return { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices };
+  }
+  if (!state.ready || frame.seq <= state.seq) return state;
+  const next = { ...state, seq: frame.seq };
+  const op = frame.op;
+  switch (op.kind) {
+    case "message_added": {
+      const m = op.message;
+      return {
+        ...next,
+        items: upsert(
+          next.items,
+          (item) => item.kind === "message" && item.id === m.id,
+          () => ({ kind: "message", id: m.id, role: m.role, text: m.text, streaming: false }),
+        ),
+      };
+    }
+    case "assistant_text":
+      return {
+        ...next,
+        busy: true,
+        items: upsert(
+          next.items,
+          (item) => item.kind === "message" && item.id === op.messageId,
+          () => ({ kind: "message", id: op.messageId, role: "assistant", text: op.text, streaming: !op.final }),
+        ),
+      };
+    case "tool_status":
+      return {
+        ...next,
+        busy: true,
+        items: upsert(
+          next.items,
+          (item) => item.kind === "tool" && item.callId === op.callId,
+          () => ({ kind: "tool", callId: op.callId, tool: op.tool, status: op.status, summary: op.summary }),
+        ),
+      };
+    case "approval_requested": {
+      const a = op.approval;
+      // The blocked call's tool line comes first, as in the stream it belongs to; its status follows.
+      const withTool = next.items.some((item) => item.kind === "tool" && item.callId === a.turnId)
+        ? next.items
+        : [...next.items, { kind: "tool" as const, callId: a.turnId, tool: a.toolName, status: "running" as const, summary: "" }];
+      return {
+        ...next,
+        busy: true,
+        items: upsert(
+          withTool,
+          (item) => item.kind === "approval" && item.approval.approvalId === a.approvalId,
+          () => ({ kind: "approval", approval: a, outcome: "pending", dismissed: false }),
+        ),
+      };
+    }
+    case "approval_resolved":
+      return {
+        ...next,
+        items: next.items.map((item) =>
+          item.kind === "approval" && item.approval.approvalId === op.approvalId && item.outcome === "pending"
+            ? { ...item, outcome: op.approved ? "approved" : "declined" }
+            : item,
+        ),
+      };
+    case "question_requested":
+      return notice(
+        { ...next, busy: true },
+        "info",
+        "The model asked a question. This version of the app cannot answer questions yet; Stop ends the turn.",
+      );
+    case "turn_ended": {
+      const ended: ViewState = {
+        ...next,
+        busy: false,
+        items: next.items.map((item) => (item.kind === "message" && item.streaming ? { ...item, streaming: false } : item)),
+      };
+      const line = turnEndLine(op.reason, op.message);
+      return line ? notice(ended, line.tone, line.text) : ended;
+    }
+    default:
+      // workflow_updated, question_resolved, and ops added later: nothing to draw in A1.
+      return next;
+  }
+}
+
+/** A card whose request is too long to show whole, and that the person has not asked to see all of. */
+export function isClipped(item: Extract<ChatItem, { kind: "approval" }>): boolean {
+  return item.expanded !== true && requestClips(item.approval);
+}
+
+/**
+ * The card the keyboard acts on: the oldest pending approval that was not dismissed. `clipped` is set
+ * while its request is cut short on the card: then nothing may approve it.
+ */
+export function activeCard(state: ViewState): { kind: "approval" | "prod"; approvalId: string; clipped?: true } | null {
+  for (const item of state.items) {
+    if (item.kind === "approval" && item.outcome === "pending" && !item.dismissed) {
+      return { kind: isProductionApproval(item.approval) ? "prod" : "approval", approvalId: item.approval.approvalId, ...(isClipped(item) ? { clipped: true as const } : {}) };
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether an approval may be approved from the window: its card, as last drawn, showed the whole
+ * request (it was short enough, or the person had shown all of it). Checked on top of `answerable`.
+ */
+export function shownWhole(drawn: ViewState | null, approvalId: string): boolean {
+  const item = drawn?.items.find((i) => i.kind === "approval" && i.approval.approvalId === approvalId);
+  return item?.kind === "approval" && !isClipped(item);
+}
+
+/**
+ * Whether an approval may be answered from the window: it is a pending card in the state last drawn
+ * (so the id is one a person saw) and still pending in the live state (so it is not already answered).
+ */
+export function answerable(drawn: ViewState | null, live: ViewState, approvalId: string): boolean {
+  const pending = (state: ViewState) =>
+    state.items.some((item) => item.kind === "approval" && item.outcome === "pending" && item.approval.approvalId === approvalId);
+  return drawn !== null && pending(drawn) && pending(live);
+}

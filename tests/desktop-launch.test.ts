@@ -1,0 +1,94 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { childEnv, LAUNCH_FLAGS, planLaunch, retryWithoutSandbox } from "../apps/desktop/src/launch-args.ts";
+
+// Fix round 1, finding 3: the launcher forwards only its own flags and starts Electron without
+// NODE_* / ELECTRON_* variables.
+
+test("desktop launcher: exactly its own four flags are accepted, and forwarded one argument each", () => {
+  assert.deepEqual(Object.keys(LAUNCH_FLAGS).sort(), ["--client", "--fake-model", "--screenshot", "--smoke"]);
+  assert.deepEqual(planLaunch([]), { ok: true, mode: "normal", forward: [] });
+  assert.deepEqual(planLaunch(["--client", "/work/acme repo", "--fake-model"]), { ok: true, mode: "normal", forward: ["--client=/work/acme repo", "--fake-model"] });
+  assert.deepEqual(planLaunch(["--client=C:\\work\\acme-repo"]), { ok: true, mode: "normal", forward: ["--client=C:\\work\\acme-repo"] });
+  assert.deepEqual(planLaunch(["--smoke", "--screenshot", "/tmp/a1.png"]), { ok: true, mode: "smoke", forward: ["--smoke", "--screenshot=/tmp/a1.png"] });
+});
+
+test("desktop launcher: Electron, Chromium and Node switches, and anything else, are refused with one line", () => {
+  for (const argv of [
+    ["--inspect"],
+    ["--inspect=9229"],
+    ["--inspect-brk"],
+    ["--inspect-port=9229"],
+    ["--remote-debugging-port=9222"],
+    ["--remote-debugging-port", "9222"],
+    ["--no-sandbox"],
+    ["--disable-web-security"],
+    ["--js-flags=--allow-natives-syntax"],
+    ["--user-data-dir=/tmp/x"],
+    ["--enable-logging"],
+    ["--require", "/tmp/x.js"],
+    ["-r", "/tmp/x.js"],
+    ["--client", "/work/acme", "--no-sandbox"],
+    ["--smoke", "--no-sandbox"],
+    ["--CLIENT=/work/acme"],
+    ["/work/acme"],
+    ["--fake-model=yes"],
+    ["--client"],
+    ["--client="],
+    ["--client", "--inspect"],
+    ["--client=--inspect"],
+    ["--screenshot", "/tmp/a.png"],
+    ["--constructor"],
+    ["--__proto__"],
+  ]) {
+    const plan = planLaunch(argv);
+    assert.equal(plan.ok, false, argv.join(" "));
+    assert.ok(!plan.ok && plan.message.startsWith("coop-desktop: ") && !plan.message.includes("\n"), argv.join(" "));
+  }
+});
+
+test("desktop launcher: the no-sandbox retry belongs to the self-test only", () => {
+  const fatal = "[123:FATAL:zygote_host_impl_linux.cc] No usable sandbox!";
+  assert.equal(retryWithoutSandbox("smoke", "linux", 133, fatal), true);
+  assert.equal(retryWithoutSandbox("normal", "linux", 133, fatal), false, "a normal launch never runs without the sandbox");
+  assert.equal(retryWithoutSandbox("smoke", "win32", 133, fatal), false);
+  assert.equal(retryWithoutSandbox("smoke", "linux", 0, fatal), false);
+  assert.equal(retryWithoutSandbox("smoke", "linux", 1, "some other failure"), false);
+  // And a normal launch's plan cannot carry it in.
+  const normal = planLaunch(["--client", "/work/acme"]);
+  assert.ok(normal.ok && normal.mode === "normal" && !normal.forward.some((a) => /sandbox|user-data-dir/.test(a)));
+});
+
+test("desktop launcher: Electron starts without NODE_* and ELECTRON_* variables, whatever their case", () => {
+  const env = childEnv({
+    PATH: "/usr/bin",
+    HOME: "/home/someone",
+    DISPLAY: ":99",
+    NODE_OPTIONS: "--require /tmp/inject.js",
+    NODE_EXTRA_CA_CERTS: "/tmp/ca.pem",
+    NODE_TLS_REJECT_UNAUTHORIZED: "0",
+    node_options: "--inspect",
+    Node_Path: "/tmp",
+    ELECTRON_RUN_AS_NODE: "1",
+    ELECTRON_NO_ASAR: "1",
+    ELECTRON_ENABLE_LOGGING: "1",
+    ELECTRON_ENABLE_STACK_DUMPING: "1",
+    electron_run_as_node: "1",
+    UNSET: undefined,
+  });
+  assert.deepEqual(env, { PATH: "/usr/bin", HOME: "/home/someone", DISPLAY: ":99" });
+});
+
+test("desktop launcher: the real launcher exits 2 on a forbidden switch, before looking for Electron", () => {
+  const launcher = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "apps", "desktop", "src", "launch.ts");
+  for (const argv of [["--remote-debugging-port=9222"], ["--client", "/work/acme", "--inspect"], ["--no-sandbox"]]) {
+    const run = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", launcher, ...argv], { encoding: "utf8", timeout: 30_000 });
+    assert.equal(run.status, 2, argv.join(" "));
+    assert.match(run.stderr, /^coop-desktop: ".*" is not an option of this app\. usage: /, argv.join(" "));
+    assert.equal(run.stderr.trim().split("\n").length, 1, "one line");
+  }
+});

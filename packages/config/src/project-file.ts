@@ -268,6 +268,14 @@ function lexicalRepositoryPathProblem(p: string, repoRoot: string): string | und
 
 /** Reads and validates `<repoRoot>/.coop/project.yml`. */
 export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig> {
+  return (await loadProjectPack(repoRoot)).config;
+}
+
+/**
+ * `loadProjectConfig`, also returning the parsed document it validated (same single read, same strict
+ * YAML rules): for a host that inspects keys the validated config drops.
+ */
+export async function loadProjectPack(repoRoot: string): Promise<{ config: ProjectConfig; document: unknown }> {
   const file = path.join(repoRoot, ".coop", "project.yml");
   const realRoot = await realPathOfNearest(repoRoot).catch(() => path.resolve(repoRoot));
   const text = await readPackFile(file, realRoot);
@@ -298,5 +306,5 @@ export async function loadProjectConfig(repoRoot: string): Promise<ProjectConfig
       throw invalid(PACK_NAME, `repositories[${i}].path ${shown(repo.path)} must be inside the repository that holds .coop/`);
     }
   }
-  return config;
+  return { config, document: raw };
 }

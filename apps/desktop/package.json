@@ -1,0 +1,26 @@
+{
+  "name": "@coop/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/main/main.js",
+  "bin": {
+    "coop-desktop": "./dist/launch.js"
+  },
+  "dependencies": {
+    "@coop/config": "workspace:*",
+    "@coop/daemon": "workspace:*",
+    "@coop/runtime": "workspace:*",
+    "@earendil-works/pi-ai": "~1.5.2"
+  },
+  "devDependencies": {
+    "electron": "45.6.1"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "fetch-electron": "install-electron",
+    "start": "node dist/launch.js",
+    "smoke": "node dist/launch.js --smoke"
+  }
+}
