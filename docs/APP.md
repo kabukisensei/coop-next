@@ -436,9 +436,15 @@ are ordinary buttons: with one focused, the page's keys are what they were.
 4. Its size, from `stat`, against the limits above and what the message already holds.
 5. Only then is it opened (without following a link or waiting on a pipe swapped in since), checked
    to be the same file (64-bit ids), and read: at most its limit plus one byte, and exactly the size
-   it had when opened (a file that grew or shrank is refused, never cut short). A read that takes
-   more than 30 s (an online-only OneDrive file, offline) is given up, and no other file is read until
-   it ends.
+   it had when opened (a file that grew or shrank is refused, never cut short).
+
+   Steps 3 to 5 are one filesystem operation under one 30 s deadline: lstat, the realpaths (the file,
+   its folder, the places the app keeps), stat, open and every read. One that takes longer (an
+   online-only OneDrive file offline, a disconnected mapped drive, a hung filesystem provider) is given
+   up with "took too long to read", and makes no further call once its stalled one ends. While that
+   call is still out, no picked file is looked at (one plain line says so); dropped files and pasted
+   screenshots, which carry their bytes, go on. A window that starts over lets go of intakes waiting in
+   the queue at once.
 6. The bytes go through the daemon's full check (magic bytes, UTF-8, secret content). A refusal
    there is a red chip too, before anything is sent.
 

@@ -336,3 +336,96 @@ test("desktop attach: a clear() while the file picker is open leaves the new sto
   assert.deepEqual(codes(await later), ["ok"]);
   assert.equal(store.count, 1);
 });
+
+// ---------------------------------------------------------------- Major 3: a deadline over every filesystem call
+
+/**
+ * `oneFileFs`, except that the call `stall` names never answers until `release()`: lstat, realpath of
+ * the file, of its folder or of a place the app keeps, stat, or open. Counts every call.
+ */
+function stallingFs(stall: "lstat" | "realpath-file" | "realpath-parent" | "realpath-denied" | "stat" | "open") {
+  const base = oneFileFs();
+  let release: () => void = () => undefined;
+  const never = new Promise<void>((r) => (release = r));
+  let calls = 0;
+  const hold = async <T>(stalls: boolean, answer: () => Promise<T>): Promise<T> => {
+    calls++;
+    if (stalls) await never;
+    return answer();
+  };
+  const fs: IntakeFs = {
+    lstat: ((p: string) => hold(stall === "lstat" && p.includes("slow"), () => (base.lstat as (p: string) => Promise<unknown>)(p))) as never,
+    realpath: ((p: string) =>
+      hold(
+        (stall === "realpath-file" && p.endsWith("slow.md")) || (stall === "realpath-parent" && p === "/home/p/slow") || (stall === "realpath-denied" && p === "/home/p/.config/coop"),
+        () => (base.realpath as (p: string) => Promise<string>)(p),
+      )) as never,
+    stat: ((p: string, o?: { bigint?: boolean }) => hold(stall === "stat" && p.includes("slow"), () => (base.stat as (p: string, o?: unknown) => Promise<unknown>)(p, o))) as never,
+    open: ((p: string, f?: number) => hold(stall === "open" && p.includes("slow"), () => (base.open as (p: string, f?: number) => Promise<unknown>)(p, f))) as never,
+  };
+  return { fs, release: () => release(), calls: () => calls };
+}
+
+test("desktop attach: a filesystem call that never answers (lstat, realpath, a kept place's realpath, stat, open) is given up at the deadline; then no path is taken until it ends, while drops and pastes go on", { timeout: 20_000 }, async () => {
+  const png = pngHeader(4, 3);
+  for (const stall of ["lstat", "realpath-file", "realpath-parent", "realpath-denied", "stat", "open"] as const) {
+    const slow = stallingFs(stall);
+    const store = new AttachmentStore({ platform: "linux", fs: slow.fs, readTimeoutMs: 50, deniedDirs: () => ["/home/p/.config/coop"] });
+    const started = Date.now();
+    const [given] = await store.addPaths(["/home/p/slow/slow.md"], []);
+    assert.equal(given!.refused?.code, "attachment_unreadable", stall);
+    assert.match(given!.refused!.message, /took too long/, stall);
+    assert.ok(Date.now() - started < 2000, `${stall}: given up after ${Date.now() - started} ms`);
+
+    // The call is still out (it holds one of the few file threads): no further path is looked at.
+    const before = slow.calls();
+    const [paused] = await store.addPaths(["/home/p/work/notes.md"], []);
+    assert.equal(paused!.refused?.code, "attachment_unreadable", stall);
+    assert.match(paused!.refused!.message, /drop|paste/i, `${stall}: the refusal says what still works`);
+    assert.equal(slow.calls(), before, `${stall}: a path was looked at while a call is stalled`);
+    // Drops and pastes carry their bytes: they do not wait for it.
+    assert.deepEqual(codes(await store.addDropped([{ name: "dropped.md", bytes: new Uint8Array(Buffer.from("# dropped\n")) }], [])), ["ok"], stall);
+    assert.deepEqual(codes(await store.addImage({ name: "shot.png", size: png.length, bytes: png }, [])), ["ok"], stall);
+
+    // Once the call ends, paths are taken again; the late answer holds nothing.
+    slow.release();
+    let again: AttachmentView | undefined;
+    for (let i = 0; i < 200 && (again === undefined || again.refused); i++) {
+      [again] = await store.addPaths(["/home/p/work/notes.md"], []);
+      if (again!.refused) await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(again!.refused, undefined, `${stall}: the intake did not recover`);
+    assert.equal(store.count, 3, `${stall}: the stalled file was held when its call ended late`);
+  }
+});
+
+test("desktop attach: clear() lets go of intakes waiting behind a stalled call: they end at once, and a new window's drop does not wait", { timeout: 20_000 }, async () => {
+  const slow = stallingFs("lstat");
+  const store = new AttachmentStore({ platform: "linux", fs: slow.fs, readTimeoutMs: 60_000 });
+  const png = pngHeader(4, 3);
+  const stuck = store.addPaths(["/home/p/slow/slow.md"], []);
+  await until("the stalled lstat", () => slow.calls() === 1);
+  const waiting = [
+    store.addPaths(["/home/p/work/notes.md"], []),
+    store.addDropped([{ name: "queued.md", bytes: new Uint8Array(Buffer.from("# queued\n")) }], []),
+    store.addImage({ name: "shot.png", size: png.length, bytes: png }, []),
+  ];
+  let ended = 0;
+  for (const w of waiting) void w.then(() => ended++, () => ended++);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ended, 0, "the queue was not waiting");
+  store.clear();
+  await until("the waiting intakes to end after clear()", () => ended === 3, 1000);
+  for (const chips of await Promise.all(waiting)) assert.ok(chips.every((c) => c.refused), "an intake from before clear() was accepted");
+  assert.equal(store.pendingCount, 1, "only the stalled call is still out");
+  // The new window's drop goes through now, not after the stalled call's deadline.
+  const fresh = store.addDropped([{ name: "fresh.md", bytes: new Uint8Array(Buffer.from("# fresh\n")) }], []);
+  let freshDone = false;
+  void fresh.then(() => (freshDone = true));
+  await until("the new window's drop", () => freshDone, 1000);
+  assert.deepEqual(codes(await fresh), ["ok"]);
+  slow.release();
+  assert.ok((await stuck).every((c) => c.refused));
+  assert.equal(store.count, 1);
+  assert.equal(store.pendingCount, 0);
+});

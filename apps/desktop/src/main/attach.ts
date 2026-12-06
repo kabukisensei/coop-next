@@ -157,11 +157,57 @@ function droppedItem(raw: unknown, index: number): DroppedItem {
 /** The one reason given for a file the host will not say more about (missing, a folder, a place the app keeps). */
 const unavailable = () => new Refusal("attachment_unavailable", "This file cannot be attached.");
 /**
- * How long one file's read may take before it is given up (default `READ_TIMEOUT_MS`). A OneDrive
- * online-only file is downloaded by the read itself; offline, that read may never end, and the intake
- * (one at a time) must not wait for it.
+ * How long all of one file's filesystem calls together (lstat, realpath of the file, its folder and the
+ * places the app keeps, stat, open, read) may take before it is given up (default `READ_TIMEOUT_MS`).
+ * A OneDrive online-only file is downloaded by the read itself, and a disconnected mapped drive or a
+ * hung filesystem provider can stall any of those calls; the intake (one at a time) must not wait for it.
  */
 export const READ_TIMEOUT_MS = 30_000;
+/**
+ * Most filesystem calls given up on whose native call has not ended yet. Each one holds one of the few
+ * threads every file call in this process shares (the daemon's included), so once this many are out no
+ * path is looked at until one ends. Drops and pastes, which carry their bytes, go on.
+ */
+export const MAX_STALLED_FS = 1;
+
+const tooSlow = () =>
+  new Refusal("attachment_unreadable", "This file took too long to read (a cloud file that is not on this computer yet?). Try again once it is.");
+const fsPaused = () =>
+  new Refusal(
+    "attachment_unreadable",
+    "Files cannot be taken from a folder right now: an earlier one is still not answering (a disconnected drive, or a cloud file not on this computer yet?). Dropping or pasting a file still works.",
+  );
+
+/**
+ * `fs` with `live` asked before and after every call, so an operation given up on (or from before a
+ * `clear()`) makes no further call once its stalled one ends. A handle opened too late is closed.
+ */
+function guardedFs(fs: IntakeFs, live: () => void): IntakeFs {
+  const guard =
+    <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
+    async (...args: A): Promise<R> => {
+      live();
+      const result = await call(...args);
+      live();
+      return result;
+    };
+  return {
+    lstat: guard((...a: Parameters<IntakeFs["lstat"]>) => fs.lstat(...a)) as IntakeFs["lstat"],
+    stat: guard((...a: Parameters<IntakeFs["stat"]>) => fs.stat(...a)) as IntakeFs["stat"],
+    realpath: guard((...a: Parameters<IntakeFs["realpath"]>) => fs.realpath(...a)) as IntakeFs["realpath"],
+    open: (async (...a: Parameters<IntakeFs["open"]>) => {
+      live();
+      const handle = await fs.open(...a);
+      try {
+        live();
+      } catch (error) {
+        void handle.close().catch(() => undefined);
+        throw error;
+      }
+      return handle;
+    }) as IntakeFs["open"],
+  };
+}
 /** How long room reserved for a drop is kept for the bytes to follow (`reserve`); then it lapses. */
 export const RESERVATION_MS = 60_000;
 
@@ -175,6 +221,13 @@ interface Reservation {
 }
 
 const busy = () => "Too many attachment intakes are already in progress. Try again in a moment.";
+
+/** A promise and the function that settles it. */
+function settler(): { promise: Promise<void>; settle: () => void } {
+  let settle: () => void = () => undefined;
+  const promise = new Promise<void>((resolve) => (settle = resolve));
+  return { promise, settle };
+}
 
 interface Held {
   id: string;
@@ -389,8 +442,10 @@ export class AttachmentStore {
   /** Incremented on `clear()` so in-flight or queued intakes from before a reload never insert into `held`. */
   private generation = 0;
   private readonly readTimeoutMs: number;
-  /** A read given up on that has not ended yet: it holds one of the process's few file threads. */
-  private stuck = false;
+  /** Filesystem operations given up on whose native call has not ended yet (`MAX_STALLED_FS`). */
+  private stalled = 0;
+  /** Settled by `clear()`: intakes waiting in the queue stop waiting (and, being stale, end at once). */
+  private cleared = settler();
   private readonly deniedDirs: () => readonly string[];
   /** Room reserved for drops whose bytes have not arrived yet, by ticket. Each one holds a pending place. */
   private readonly reservations = new Map<string, Reservation>();
@@ -635,7 +690,8 @@ export class AttachmentStore {
   private oneAtATime<T>(work: () => Promise<T>, onBusy: () => T | Promise<T>): Promise<T> {
     if (this.pending >= MAX_PENDING_INTAKES) return Promise.resolve().then(onBusy);
     this.pending++;
-    const run = this.queue.then(work);
+    // Waits for the intakes before it, or for a clear(): then it is stale and ends without a call.
+    const run = Promise.race([this.queue, this.cleared.promise]).then(work);
     const done = run.finally(() => {
       this.pending--;
     });
@@ -676,6 +732,10 @@ export class AttachmentStore {
     this.generation++;
     this.held.clear();
     for (const ticket of [...this.reservations.keys()]) this.endReservation(ticket);
+    // Queued intakes stop waiting; the new window's intakes do not queue behind a stale one still running.
+    this.cleared.settle();
+    this.cleared = settler();
+    this.queue = Promise.resolve();
   }
 
   /** The attachments a body names, in its order, as the daemon takes them. An id not held is refused. */
@@ -745,18 +805,21 @@ export class AttachmentStore {
     try {
       // The daemon's rules for the name and type (secret-file names, PDF/Office, SVG, ...): nothing read yet.
       await this.probe(name, mediaType);
-      const real = await this.realFile(p, lib);
-      // The name the file really has is judged too: a link's target (notes.txt -> .env), or the long
-      // name behind a Windows 8.3 short name (MY_SEC~1.TXT -> my_secret.txt).
-      const realName = lib.basename(real);
-      if (!samePath(realName, name, this.platform)) await this.probe(realName, declaredType(realName).mediaType);
-      // 64-bit: a Windows file id can be beyond what a plain number holds exactly.
-      const stat = await this.fs.stat(real, { bigint: true });
-      if (stat.isDirectory()) throw new Refusal("attachment_not_file", "This is a folder: attach the files in it one by one.");
-      if (!stat.isFile()) throw new Refusal("attachment_not_file", "This item cannot be attached: it is not a regular file (a device, pipe or socket).");
-      size = Number(stat.size);
-      this.limits(kind, size, draft);
-      const bytes = await this.readInTime(real, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES);
+      // Every filesystem call for this file, from lstat to the last read, under one deadline.
+      const bytes = await this.fsInTime(gen, async (fs, live) => {
+        const real = await this.realFile(p, lib, fs);
+        // The name the file really has is judged too: a link's target (notes.txt -> .env), or the long
+        // name behind a Windows 8.3 short name (MY_SEC~1.TXT -> my_secret.txt).
+        const realName = lib.basename(real);
+        if (!samePath(realName, name, this.platform)) await this.probe(realName, declaredType(realName).mediaType);
+        // 64-bit: a Windows file id can be beyond what a plain number holds exactly.
+        const stat = await fs.stat(real, { bigint: true });
+        if (stat.isDirectory()) throw new Refusal("attachment_not_file", "This is a folder: attach the files in it one by one.");
+        if (!stat.isFile()) throw new Refusal("attachment_not_file", "This item cannot be attached: it is not a regular file (a device, pipe or socket).");
+        size = Number(stat.size);
+        this.limits(kind, size, draft);
+        return this.readCapped(real, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES, fs, live);
+      });
       size = bytes.length;
       return await this.accept(name, mediaType, kind, bytes, draft, gen);
     } catch (error) {
@@ -769,10 +832,10 @@ export class AttachmentStore {
    * folder as the link (`a.txt` -> `b.txt`); a link out of it (a home directory, another drive, a share)
    * is refused. The real path must be a local path too (a junction above it may lead to a share).
    */
-  private async realFile(p: string, lib: typeof path.posix): Promise<string> {
+  private async realFile(p: string, lib: typeof path.posix, fs: IntakeFs): Promise<string> {
     let link: Awaited<ReturnType<IntakeFs["lstat"]>>;
     try {
-      link = await this.fs.lstat(p);
+      link = await fs.lstat(p);
     } catch {
       throw new Refusal("attachment_unreadable", "This file cannot be attached: it is not there, or it cannot be read.");
     }
@@ -780,15 +843,15 @@ export class AttachmentStore {
     let real: string;
     let realParent: string;
     try {
-      real = await this.fs.realpath(p);
-      realParent = await this.fs.realpath(lib.dirname(p));
+      real = await fs.realpath(p);
+      realParent = await fs.realpath(lib.dirname(p));
     } catch {
       throw new Refusal("attachment_unreadable", "This file cannot be attached: the place it links to cannot be read.");
     }
     // A place the app keeps to itself (its profile, the client store, the machine folder): one plain
     // reason, whatever is there. The places are compared as they are named and as they really are.
     for (const dir of this.deniedDirs()) {
-      const realDir = await this.fs.realpath(dir).catch(() => dir);
+      const realDir = await fs.realpath(dir).catch(() => dir);
       if (insideDir(dir, real, this.platform) || insideDir(realDir, real, this.platform)) throw unavailable();
     }
     // The canonical path is kept as realpath gives it (on Windows the long name, not an 8.3 alias).
@@ -803,28 +866,31 @@ export class AttachmentStore {
   }
 
   /**
-   * `readCapped`, given up after `readTimeoutMs`. The read itself cannot be cancelled: until it ends, no
-   * other file is read (each stuck read would hold one of the few threads all file calls in this
-   * process, the daemon's included, share).
+   * One file's filesystem operation (`op`), given up after `readTimeoutMs` in all. A native call cannot
+   * be cancelled: the one that stalled is counted (`stalled`) until it ends, and while `MAX_STALLED_FS`
+   * are out no path is looked at. `op` gets the filesystem guarded by `live`, which fails once the
+   * operation was given up on or the window started over, so it makes no further call after that.
    */
-  private async readInTime(real: string, judged: { dev: number | bigint; ino: number | bigint }, cap: number): Promise<Buffer> {
-    const slow = () => new Refusal("attachment_unreadable", "This file took too long to read (a cloud file that is not on this computer yet?). Try again once it is.");
-    if (this.stuck) throw slow();
+  private async fsInTime<T>(gen: number, op: (fs: IntakeFs, live: () => void) => Promise<T>): Promise<T> {
+    if (this.stalled >= MAX_STALLED_FS) throw fsPaused();
+    let abandoned = false;
+    const live = () => {
+      if (abandoned || gen !== this.generation) throw changed();
+    };
+    const running = op(guardedFs(this.fs, live), live);
     let timer: NodeJS.Timeout | undefined;
-    let late = false;
-    const reading = this.readCapped(real, judged, cap);
-    void reading.then(
-      () => (late ? (this.stuck = false) : undefined),
-      () => (late ? (this.stuck = false) : undefined),
-    );
     try {
       return await Promise.race([
-        reading,
+        running,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            late = true;
-            this.stuck = true;
-            reject(slow());
+            abandoned = true;
+            this.stalled++;
+            const ended = () => {
+              this.stalled--;
+            };
+            running.then(ended, ended);
+            reject(tooSlow());
           }, this.readTimeoutMs);
         }),
       ]);
@@ -837,10 +903,10 @@ export class AttachmentStore {
    * Reads the file that was judged: the same file (dev and ino, as 64-bit numbers), still a regular file,
    * within the cap when opened, and exactly the size it had then. Never more than `cap + 1` bytes.
    */
-  private async readCapped(real: string, judged: { dev: number | bigint; ino: number | bigint }, cap: number): Promise<Buffer> {
+  private async readCapped(real: string, judged: { dev: number | bigint; ino: number | bigint }, cap: number, fs: IntakeFs, live: () => void): Promise<Buffer> {
     let handle: Awaited<ReturnType<IntakeFs["open"]>>;
     try {
-      handle = await this.fs.open(real, OPEN_FLAGS);
+      handle = await fs.open(real, OPEN_FLAGS);
     } catch (error) {
       // A link swapped in since the check (O_NOFOLLOW).
       if ((error as NodeJS.ErrnoException).code === "ELOOP") throw changed();
@@ -848,12 +914,14 @@ export class AttachmentStore {
     }
     try {
       const now = await handle.stat({ bigint: true });
+      live();
       if (!now.isFile() || BigInt(now.dev) !== BigInt(judged.dev) || BigInt(now.ino) !== BigInt(judged.ino)) throw changed();
       const size = Number(now.size);
       if (size > cap) throw new Refusal("attachment_too_large", `This file is larger than ${cap} bytes (${mb(cap)}).`);
       const buffer = Buffer.alloc(size + 1);
       let read = 0;
       while (read < buffer.length) {
+        live();
         const { bytesRead } = await handle.read(buffer, read, buffer.length - read, read);
         if (bytesRead === 0) break;
         read += bytesRead;
