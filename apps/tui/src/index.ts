@@ -4,11 +4,13 @@ import { stdin as input, stdout as output } from "node:process";
 import type { StreamFrame } from "@coop/daemon";
 import { promptApproval, promptUserQuestion } from "./approval-prompt.ts";
 import { formatCoopFooter } from "./branding.ts";
+import { runModelCommand, type TuiDaemon } from "./model-commands.ts";
 import { applyStreamFrame, createInitialViewState } from "./reducer.ts";
 
 export * from "./reducer.ts";
 export * from "./branding.ts";
 export * from "./approval-prompt.ts";
+export * from "./model-commands.ts";
 
 export async function runTuiClient(opts: {
   daemonUrl: string;
@@ -59,5 +61,27 @@ export async function runTuiClient(opts: {
     );
   }
 
+  // Commands until /exit or end of input: /model and /reasoning (the window's picker, in text).
+  const daemon: TuiDaemon = {
+    get: async (p) => {
+      const res = await fetch(`${opts.daemonUrl}${p}`, { headers });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    },
+    post: async (p, body) => {
+      const res = await fetch(`${opts.daemonUrl}${p}`, { method: "POST", headers, body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    },
+  };
+  for (;;) {
+    let line: string;
+    try {
+      line = (await rl.question("coop> ")).trim();
+    } catch {
+      break; // input closed
+    }
+    if (line === "" || line === "/exit") break;
+    const out = await runModelCommand(line, daemon, opts.sessionId).catch((error: unknown) => [`The daemon could not be reached: ${String(error)}`]);
+    console.log((out ?? ["This terminal client runs /model, /reasoning and /exit for now."]).join("\n"));
+  }
   rl.close();
 }
