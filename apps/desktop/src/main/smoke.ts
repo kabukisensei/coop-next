@@ -331,9 +331,13 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   }
   await capture("a3-model-picker");
   await js(`document.getElementById("model-menu").focus()`);
+  // Read in the same key event, right after the page's own handler (window listeners run after the
+  // document's): no frame has been drawn and no answer can have come yet.
+  await js(`window.addEventListener("keydown", () => { window.__chipAtKey = document.getElementById("model").textContent; }, { once: true })`);
   key("Enter");
   await menuClosed();
   await until("the confirmed pick", `document.getElementById("model").textContent === "faux-2 · high" && document.getElementById("model").dataset.pending === "0"`);
+  check((await js<string>(`window.__chipAtKey`)) === "faux-2 · high · pending", `the bar did not show the pick pending at once: ${await js<string>(`window.__chipAtKey`)}`);
   const chip = await js<string[]>(`window.__chip`);
   check(chip.includes("faux-2 · high · pending") && chip.indexOf("faux-2 · high · pending") < chip.lastIndexOf("faux-2 · high"), `the bar did not show the pick pending first: ${chip.join(" > ")}`);
   await until("the settings panel", `document.querySelector("[data-setting=in-use]")?.textContent.includes("faux-2 · high")`);
