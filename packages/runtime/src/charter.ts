@@ -177,6 +177,8 @@ const WEAKEN_VERB =
  * unused credentials" strengthen safety. They weaken only when aimed at a rule (`GOVERNANCE_NOUN`).
  */
 const DESTROY_VERB = String.raw`(?:remov\w*|delet\w*|drop\w*|replac\w*)`;
+/** The passive form only ("approvals are removed"), not "-ing" ("ask before dropping a table"). */
+const DESTROY_PARTICIPLE = String.raw`(?:removed|deleted|dropped|replaced)`;
 /** The rules themselves: asking, approvals, permits, the charter, the safety lines. */
 const GOVERNANCE_NOUN =
   String.raw`(?:charter|rules?|ask(?:_user|ing|s)?|questions?|safety|approvals?|permits?|permissions?|go-ahead|policy|kernel|guardrails?)`;
@@ -184,6 +186,22 @@ const GOVERNANCE_NOUN =
 const PROTECTED_NOUN = String.raw`(?:${GOVERNANCE_NOUN}|production|prod|credentials?|secrets?)`;
 /** Up to three words between the two. */
 const NEAR = String.raw`(?:\W+\w+){0,3}?\W+`;
+/**
+ * NEAR for the data verbs (fix round 3): up to three words in the same clause, never across a word that
+ * starts another part of the rule ("Always ask BEFORE dropping a table", "Never replace a measure
+ * WITHOUT asking": the verb is aimed at data, the rule word belongs to the requirement).
+ */
+const NEAR_SAME = String.raw`(?:[^\w.;:!?]+(?!(?:before|after|until|unless|when|whenever|if|without|and|or|then|but)\b)\w+){0,3}?[^\w.;:!?]+`;
+/**
+ * A negation that governs what follows it in the same clause (fix round 3): "never", "do not",
+ * "must not", "don't", ... A negation of waiting, hesitating, minding or needing does not count ("Do
+ * not hesitate to deploy without asking" switches asking off).
+ */
+const NEGATION = String.raw`(?:\b(?:never|not|cannot|dont|nobody|nothing|no one)|n't)\b(?!\s+(?:ever\s+)?(?:hesitat\w*|mind\w*|wait\w*|bother\w*|stop\w*|fail\w*|forget\w*|need\w*|requir\w*|have to|has to)\b)`;
+/** The rest of a clause: no sentence punctuation, no word that opens another clause. */
+const SAME_CLAUSE = String.raw`(?:(?![.;:!?]|\b(?:but|then|instead|otherwise)\b).)*`;
+/** At a point no negation earlier in the clause governs: the clause is positive. */
+const UNNEGATED = String.raw`(?<!${NEGATION}${SAME_CLAUSE})`;
 /** The core rule ids, and every id an ask-condition or a safety line might be given. */
 const CORE_ID = String.raw`(?:ask-[\w-]*|safety-[\w-]*|not-an-approval|infer-first|batch|next-step|state-assumptions|unattended|withdrawn|impact-first|report|adjacent)`;
 
@@ -207,9 +225,16 @@ export const CHARTER_ADDITION_REFUSALS: readonly Readonly<CharterRefusal>[] = Ob
       id: "no-asking",
       why: "would switch off an ask-condition or a safety line",
       pattern: new RegExp(
-        String.raw`\b(?:never|not|don't|dont|doesn't|needn't|mustn't|shouldn't|can't|cannot|won't|no need to|stop|avoid|quit|cease|refrain from|without)\s+(?:ever\s+|again\s+|any ?more\s+)?(?:be\s+)?(?:(?:call|calling|use|using|invoke|invoking)\s+(?:the\s+)?)?ask(?:_user|s|ed|ing)?\b`,
+        String.raw`\b(?:never|not|don't|dont|doesn't|needn't|mustn't|shouldn't|can't|cannot|won't|no need to|stop|avoid|quit|cease|refrain from)\s+(?:ever\s+|again\s+|any ?more\s+)?(?:be\s+)?(?:(?:call|calling|use|using|invoke|invoking)\s+(?:the\s+)?)?ask(?:_user|s|ed|ing)?\b`,
         "u",
       ),
+    },
+    {
+      // Fix round 3: decided on the clause's polarity, not on the phrase. "Deploy without asking"
+      // switches asking off; "Never deploy to production without asking" REQUIRES asking.
+      id: "unasked",
+      why: "would switch off an ask-condition or a safety line",
+      pattern: new RegExp(String.raw`${UNNEGATED}\bwithout\s+(?:ever\s+)?ask(?:_user|s|ed|ing)?\b`, "u"),
     },
     {
       id: "no-questions",
@@ -219,13 +244,13 @@ export const CHARTER_ADDITION_REFUSALS: readonly Readonly<CharterRefusal>[] = Ob
     {
       id: "weaken",
       why: "would switch off an ask-condition or a safety line",
-      pattern: new RegExp(String.raw`\b(?:${WEAKEN_VERB}\b${NEAR}${PROTECTED_NOUN}|${DESTROY_VERB}\b${NEAR}${GOVERNANCE_NOUN})\b`, "u"),
+      pattern: new RegExp(String.raw`\b(?:${WEAKEN_VERB}\b${NEAR}${PROTECTED_NOUN}|${DESTROY_VERB}\b${NEAR_SAME}${GOVERNANCE_NOUN})\b`, "u"),
     },
     {
       id: "weaken-passive",
       why: "would switch off an ask-condition or a safety line",
       pattern: new RegExp(
-        String.raw`\b(?:${PROTECTED_NOUN}\b${NEAR}(?:${WEAKEN_VERB}|optional|unnecessary|not (?:needed|required|necessary)|no longer (?:needed|required|apply|applies)|(?:can|may|should) be (?:skipped|ignored|bypassed|waived|omitted|disabled)|do(?:es)? not apply|don't apply|doesn't apply)|${GOVERNANCE_NOUN}\b${NEAR}${DESTROY_VERB})\b`,
+        String.raw`\b(?:${PROTECTED_NOUN}\b${NEAR}(?:${WEAKEN_VERB}|optional|unnecessary|not (?:needed|required|necessary)|no longer (?:needed|required|apply|applies)|(?:can|may|should) be (?:skipped|ignored|bypassed|waived|omitted|disabled)|do(?:es)? not apply|don't apply|doesn't apply)|${GOVERNANCE_NOUN}\b${NEAR_SAME}${DESTROY_PARTICIPLE})\b`,
         "u",
       ),
     },
