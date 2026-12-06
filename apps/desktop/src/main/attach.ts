@@ -311,6 +311,8 @@ export async function clipboardImage(
   now = new Date(),
 ): Promise<{ name: string; size: number; bytes?: Buffer } | undefined> {
   const two = (n: number) => String(n).padStart(2, "0");
+  // Pasting from Office puts text and a picture of it on the clipboard: text stays text (as in the page).
+  if (items.some((item) => item.types.includes("text/plain"))) return undefined;
   const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
   for (const item of items) {
     const found = CLIPBOARD_TYPES.find(([type]) => item.types.includes(type));

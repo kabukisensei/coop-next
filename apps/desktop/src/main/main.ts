@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { defaultClientBaseDir, defaultMachineDir } from "@coop/config";
@@ -16,9 +16,10 @@ import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
 import { Latch } from "./latch.ts";
 import { oneAtATime } from "./one-at-a-time.ts";
 import { packagedBuild } from "./packaged.ts";
+import { PasteGate } from "./paste-gate.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { claimSingleInstance } from "./single-instance.ts";
-import { makeSmokeFixture, runSmoke, smokeSecureStorage } from "./smoke.ts";
+import { makeSmokeFixture, runSmoke, smokePng, smokeSecureStorage } from "./smoke.ts";
 import { appMenuTemplate, createMainWindow, fromOurPage, hardenEveryWebContents } from "./window.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -137,6 +138,8 @@ function start(): void {
       thumbnail: (bytes) => makeThumbnail((b) => nativeImage.createFromBuffer(b), bytes),
       deniedDirs: () => [...appDirs, smokeDirs.clientBaseDir ?? defaultClientBaseDir(), smokeDirs.machineDir ?? defaultMachineDir()],
     });
+    // A pasted screenshot is read from the clipboard only right after a real paste key (paste-gate.ts).
+    const pasteGate = new PasteGate({ platform: process.platform });
     // The self-test's stand-in for the file picker: the paths the next pick answers (never a native dialog).
     const smokePicks: string[][] = [];
     // The self-test can hold the stream's frames back (a window that has not heard the turn end yet).
@@ -229,7 +232,8 @@ function start(): void {
     // A drop is name and bytes the preload read through Chromium; the host opens no path for it.
     handle(CHANNELS.attachDrop, (items, draft) => (host ? attachments.addDropped(items, draft) : []));
     handle(CHANNELS.attachPaste, async (draft) => {
-      if (!host) return [];
+      // Only right after a real paste key in this focused window, once per paste (paste-gate.ts).
+      if (!host || !pasteGate.take(win)) return [];
       const image = await clipboardImage(await clipboard.read(), (png) => clipboardJpeg((b) => nativeImage.createFromBuffer(b), png));
       if (!image) return [];
       return attachments.addImage(image, draft);
@@ -252,6 +256,7 @@ function start(): void {
     const menu = appMenuTemplate(process.platform);
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
     win = createMainWindow({ BrowserWindow }, preload, true, !packaged);
+    pasteGate.watch(win);
     win.removeMenu();
     await win.loadFile(indexFile);
     if (!fixture) return;
@@ -286,6 +291,7 @@ function start(): void {
           },
           held: () => attachments.count,
           denied: path.join(userData, "recent-clients.json"),
+          imageOnClipboard: () => clipboard.write([new ClipboardItem({ "image/png": new Blob([new Uint8Array(smokePng())], { type: "image/png" }) })]),
         },
       });
     } catch (error) {

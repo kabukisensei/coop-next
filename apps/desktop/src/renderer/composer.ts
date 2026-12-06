@@ -47,6 +47,21 @@ export function sendPath(action: "send" | "steer", s: { open: boolean; ready: bo
   return s.busy || s.queueing ? "queue" : "turn";
 }
 
+/**
+ * Whether a paste event in the composer asks the host for the clipboard's image: a real paste (not an
+ * event the page made, `isTrusted`), of an image, with no text (text stays text). The host checks the
+ * paste again for itself (main/paste-gate.ts) before it reads the clipboard.
+ */
+export function pastedImageOnly(event: {
+  isTrusted: boolean;
+  clipboardData: { types: ArrayLike<string>; items: ArrayLike<{ kind: string; type: string }> } | null;
+}): boolean {
+  const data = event.clipboardData;
+  if (!event.isTrusted || !data) return false;
+  const image = Array.from(data.items).some((item) => item.kind === "file" && item.type.startsWith("image/"));
+  return image && !Array.from(data.types).includes("text/plain");
+}
+
 /** The key shown in the Steer button: ⌥↵ on macOS, Alt+↵ elsewhere. */
 export function steerKeyLabel(platform: string): string {
   return /^mac/i.test(platform) ? "⌥↵" : "Alt+↵";

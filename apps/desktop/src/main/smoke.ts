@@ -167,6 +167,8 @@ export interface SmokeOptions {
     held(): number;
     /** A file in a place the app keeps to itself (its profile): picking it is refused. */
     denied: string;
+    /** Puts a small PNG on the system clipboard (and nothing else). */
+    imageOnClipboard(): Promise<void>;
   };
 }
 
@@ -570,6 +572,25 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     // The window tells the host to forget it (attach:release): wait on the host, with a bound.
     for (let i = 0; i < 200 && A.held() !== 2; i++) await new Promise((r) => setTimeout(r, 25));
     check(A.held() === 2, `the host still holds the removed drop (${A.held()})`);
+
+    step("a pasted screenshot is read only right after a real paste key: the page's own call reads nothing, Ctrl+V attaches it");
+    await A.imageOnClipboard();
+    const shots = `${chipsShown}.filter((c) => c.querySelector(".nm").textContent.startsWith("screenshot-"))`;
+    const direct = await js<number>(`window.coop.attachClipboard([]).then((chips) => chips.length)`);
+    check(direct === 0 && A.held() === 2, `the host read the clipboard for a call with no paste key (${direct} chips, ${A.held()} held)`);
+    win.focus();
+    await js(`document.getElementById("composer").focus()`);
+    const paste = process.platform === "darwin" ? "meta" : "control";
+    wc.sendInputEvent({ type: "keyDown", keyCode: "V", modifiers: [paste] });
+    wc.sendInputEvent({ type: "keyUp", keyCode: "V", modifiers: [paste] });
+    await until("the pasted screenshot's chip", `${shots}.length === 1 && !${shots}[0].dataset.refused`);
+    check(A.held() === 3, `the host holds ${A.held()} after the paste, not 3`);
+    check((await js<number>(`window.coop.attachClipboard([]).then((chips) => chips.length)`)) === 0, "one paste key allowed a second read");
+    await js(`${shots}[0].focus()`);
+    key("Delete");
+    await until("the pasted chip removed", `${shots}.length === 0`);
+    for (let i = 0; i < 200 && A.held() !== 2; i++) await new Promise((r) => setTimeout(r, 25));
+    check(A.held() === 2, `the host still holds the removed paste (${A.held()})`);
 
     step("a file in a place the app keeps to itself (its profile) is refused with one plain reason");
     A.pickNext([A.denied]);

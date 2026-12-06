@@ -1,6 +1,6 @@
 import type { AttachmentView, AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { connectAuth } from "./auth-sync.ts";
-import { Draft, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
+import { Draft, pastedImageOnly, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
 import { draw } from "./dom.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
@@ -364,10 +364,7 @@ document.addEventListener("drop", (event) => {
 });
 // A pasted screenshot (an image with no text) is attached; pasted text stays text.
 composer.addEventListener("paste", (event) => {
-  const data = event.clipboardData;
-  if (!data) return;
-  const image = Array.from(data.items).some((item) => item.kind === "file" && item.type.startsWith("image/"));
-  if (!image || data.types.includes("text/plain")) return;
+  if (!pastedImageOnly(event)) return;
   event.preventDefault();
   void attach(() => coop.attachClipboard(draft.ids()), false);
 });

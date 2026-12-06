@@ -105,8 +105,9 @@ machine directories in a temp folder) and its own profile directory, and starts 
   dropped `File` the page made itself is refused (it has no path) and Delete removes its chip; a real
   file dropped through Chromium's own drag (DevTools protocol `Input.dispatchDragEvent`) crosses as the
   bytes Chromium read and is accepted, with no path in the page; a pick of a file in the app's own
-  profile is refused with one plain reason; Enter sends, and the model reports one image and one
-  document; nothing of the fake key reaches the page;
+  profile is refused with one plain reason; with a PNG on the clipboard, the page's own call to the
+  paste channel reads nothing, Ctrl+V (Cmd+V) attaches it once, and a second call reads nothing; Enter
+  sends, and the model reports one image and one document; nothing of the fake key reaches the page;
 - steer (A3): `demo steer` holds its first answer; Alt+Enter steers it with an image; the strip says
   accepted; the steer is placed and answered in the same turn. Then the window's frames are held back
   while the daemon ends the next turn, so a steer goes out to a turn that has ended: the strip says
@@ -820,8 +821,13 @@ Report anything else: the step, what you saw, and the screenshot.
 - **A dropped link is judged by its own name.** The host has no path for a drop, so a link dropped as
   `notes.txt` that leads to `.env` is judged as `notes.txt` (its content is still scanned). A picked
   link is judged by both names.
-- A pasted image is read by the host from the system clipboard when the page reports a paste with an
-  image in it; the page cannot pass image bytes itself.
+- **A pasted image** is read by the host from the system clipboard, never passed by the page, and only
+  when the host itself saw the paste: its window is focused and not minimized, and a real paste key
+  (Ctrl+V or Shift+Insert; Cmd+V on macOS) reached that window in the last 2 s, once per key
+  (`src/main/paste-gate.ts`). The page also asks only for a trusted paste event. Nothing is taken
+  from a clipboard that also holds plain text, by the page or the host. On macOS, choosing **Edit >
+  Paste** with the mouse pastes text as before but does not attach an image (a menu role item cannot
+  tell the host); Cmd+V does.
 - Images are not scanned for secrets (no OCR); see DESIGN 4.7 for what the text scan cannot catch.
 - A file attached and then changed before it is sent goes as it was when attached.
 - A steer withdrawn by Stop or a failed run offers no resend: its attachments were sent with it and
