@@ -165,7 +165,7 @@ test("ask_user through the durable harness: the charter description and schema r
     const stream = await openStream(d, "s_ask_unattended");
     assert.ok(seen[0]!.includes("Never for permission"), "the tool's charter description is offered to the model");
     assert.ok(seen[0]!.includes("Required: conflict, ambiguity or decision."), "the schema describes kind");
-    assert.match(seen[1]!, /^toolResult: \{"unavailable":true,"message":"Nobody can be asked/);
+    assert.match(seen[1]!, /^toolResult: \{"unavailable":true,"message":"Nobody is attached to this session/);
     assert.equal(opsOf(stream, "question_requested").length, 0, "nothing was surfaced as a first-form question");
   } finally {
     await cleanup(d, fx);

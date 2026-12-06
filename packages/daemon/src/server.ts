@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { MAX_ATTACHMENT_TOTAL_BYTES } from "./attachments.ts";
 import { DaemonHttpError, type SessionHub } from "./session-hub.ts";
 import type {
+  AnswerQuestionRequest,
   ApprovalDecisionBody,
   CreateSessionRequest,
   QuestionAnswerBody,
@@ -40,6 +41,9 @@ export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 
 /** Default cap on what an SSE stream buffers for a client that does not read. */
 export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+
+/** Cap on an answer's body (`POST .../answers`): far above 2000 characters of text, far below a turn. */
+export const MAX_ANSWER_BODY_BYTES = 16 * 1024;
 
 /** Default time an SSE stream may stay above its buffer cap before it is closed. */
 export const DEFAULT_STREAM_DRAIN_TIMEOUT_MS = 30_000;
@@ -267,6 +271,15 @@ export class CoopDaemonServer {
           const body = await readJsonBody<ApprovalDecisionBody>(req, maxBody);
           const { status, ...result } = await opts.hub.resolveApproval(sessionId, approvalId, body);
           return sendJson(res, status ?? (result.ok ? 200 : 403), result);
+        }
+
+        // Charter questions (slice 1d). Never an approval route: it takes question ids only, and the
+        // approval route never takes a question id.
+        const answerMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/answers$/);
+        if (req.method === "POST" && answerMatch) {
+          const sessionId = segment(answerMatch[1]!);
+          const body = await readJsonBody<AnswerQuestionRequest>(req, Math.min(maxBody, MAX_ANSWER_BODY_BYTES));
+          return sendJson(res, 200, await opts.hub.answerQuestionCharter(sessionId, body));
         }
 
         const qMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/questions\/([^/]+)$/);
