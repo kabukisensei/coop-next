@@ -306,6 +306,16 @@ export function renderSide(status: HostStatus, connection: string): VNode[] {
 }
 
 /** The pane shown while no session is open: why, and the way to open one. */
+/**
+ * What the stream pane shows: the chat once a client is open, else the gate. Nothing before the host's
+ * first answer (`status` undefined, see host-status.ts): the gate is drawn from the host's status only,
+ * so the first-run card always comes with the remembered folders.
+ */
+export function renderMain(status: HostStatus | undefined, state: ViewState, auth: AuthState): VNode[] {
+  if (status === undefined) return [];
+  return status.state === "open" ? renderStream(state, auth) : renderGate(status);
+}
+
 export function renderGate(status: HostStatus): VNode[] {
   if (status.state === "open") return [];
   if (status.state === "refused") {
