@@ -1,6 +1,8 @@
-import type { PendingApproval } from "@coop/daemon";
-import type { AuthState, HostStatus, RecentClient } from "../shared/bridge.ts";
-import { h, type VNode } from "./dom.ts";
+import type { AttachmentChip, PendingApproval } from "@coop/daemon";
+import type { AttachmentView, AuthState, HostStatus, RecentClient } from "../shared/bridge.ts";
+import { shownName } from "../shared/hidden-chars.ts";
+import type { SteerRow } from "./composer.ts";
+import { h, thumbnail, type VNode } from "./dom.ts";
 import { parseMarkdownLite } from "./markup.ts";
 import type { QueuedMessage } from "./queue.ts";
 import { markBlankRuns, requestSize, requestText, shownRequest } from "./request.ts";
@@ -179,6 +181,18 @@ export function renderStream(state: ViewState, auth?: AuthState): VNode[] {
   return state.items.map((item) => {
     switch (item.kind) {
       case "message":
+        if (item.role === "user" && item.steer) {
+          // A steer the daemon placed in the turn: marked as one, never drawn like a card.
+          return h(
+            "div",
+            { class: "msg u steer", "data-role": "user", "data-steer": "placed" },
+            h("span", { class: "y" }, "steer "),
+            item.text,
+            h("span", { class: "dim" }, " · placed at a safe point"),
+            item.attachments && messageChips(item.attachments),
+          );
+        }
+        if (item.role === "user" && item.attachments) return h("div", { class: "msg u", "data-role": "user" }, item.text, messageChips(item.attachments));
         if (item.role === "user") return h("div", { class: "msg u", "data-role": "user" }, item.text);
         if (item.role === "system") return h("div", { class: "msg sys", "data-role": "system" }, item.text);
         return h(
@@ -224,6 +238,109 @@ export function renderWorking(state: ViewState, elapsedMs: number): VNode[] {
   ];
 }
 
+/** A size for a person: bytes, KB or MB. */
+export function sizeText(bytes: number | undefined): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 102.4) / 10} KB`;
+  return `${Math.round(bytes / 104857.6) / 10} MB`;
+}
+
+/** The short type label of a chip: the name's extension (letters and digits only), else the kind. */
+export function chipLabel(name: string, kind: "image" | "text" | "file"): string {
+  const ext = /\.([A-Za-z0-9]{1,5})$/.exec(name)?.[1];
+  return ext ? ext.toUpperCase() : kind === "image" ? "IMG" : kind === "text" ? "TXT" : "FILE";
+}
+
+/** The chips under a sent message (from the daemon's transcript: name, type, size; never the bytes). */
+function messageChips(chips: AttachmentChip[]): VNode {
+  return h(
+    "div",
+    { class: "att sent", "data-attachments": String(chips.length) },
+    ...chips.map((c) => {
+      const name = shownName(c.name);
+      return h(
+        "span",
+        { class: "chipf", "data-sent-chip": c.kind, title: `${name} · ${c.mediaType} · ${sizeText(c.size)}` },
+        h("span", { class: "ft" }, chipLabel(name, c.kind)),
+        h("span", { class: "nm" }, name),
+        h("span", { class: "dim" }, sizeText(c.size)),
+      );
+    }),
+  );
+}
+
+/**
+ * The attachments of the message being written, above the composer: name, kind, size, a preview for an
+ * image, and a remove button (`del` on a focused chip). A refused chip is red, says the daemon's reason,
+ * and is never sent.
+ */
+export function renderDraft(chips: AttachmentView[]): VNode[] {
+  return chips.map((c) => {
+    const name = shownName(c.name);
+    const preview = c.kind === "image" && c.thumbnail ? thumbnail(c.thumbnail) : null;
+    return h(
+      "span",
+      {
+        class: `chipf${c.refused ? " bad" : ""}`,
+        "data-chip": c.id,
+        "data-kind": c.kind,
+        tabindex: "0",
+        title: c.refused ? `${name}: not sent. ${c.refused.message}` : `${name} · ${sizeText(c.size)}`,
+        ...(c.refused ? { "data-refused": c.refused.code } : {}),
+      },
+      preview ?? h("span", { class: "ft" }, chipLabel(name, c.kind)),
+      h("span", { class: "nm" }, name),
+      c.size !== undefined && h("span", { class: "dim" }, sizeText(c.size)),
+      c.refused && h("span", { class: "why", "data-why": "" }, `not sent: ${c.refused.message}`),
+      button("remove-chip", "✕", "del", "no x", c.id, { "aria-label": `Remove ${name}` }),
+    );
+  });
+}
+
+/** What a steer row says after its text, by state. The daemon's own line where it gives one. */
+function steerWords(row: SteerRow): string {
+  switch (row.status) {
+    case "sending":
+      return "sending…";
+    case "accepted":
+      return "accepted · goes in at the next safe point";
+    case "waiting":
+      return row.message ?? "waiting behind a pending approval";
+    case "placed":
+      return "placed";
+    case "withdrawn":
+      return `withdrawn${row.code === "aborted" ? " by Stop" : ""} · ${row.message ?? "it was not sent"}`;
+    case "refused":
+      return `refused · ${row.message ?? "nothing was sent"}`;
+  }
+}
+
+/**
+ * The steers in the running strip: each one's state as the daemon reports it. A refused steer offers
+ * "Send as a new message" and "Queue it" (nothing is sent again by itself); a refused or withdrawn one
+ * can be put away. Steer rows are never cards: they carry no approval id and no approval action.
+ */
+export function renderSteers(rows: SteerRow[]): VNode[] {
+  return rows.map((row) => {
+    const settled = row.status === "refused" || row.status === "withdrawn";
+    const tone = row.status === "refused" ? " bad" : row.status === "withdrawn" ? " gone" : "";
+    return h(
+      "div",
+      { class: `steerrow${tone}`, "data-steer": row.requestId, "data-steer-status": row.status, ...(settled ? { tabindex: "0" } : {}), ...(row.canResend ? { "data-can-resend": "1" } : {}) },
+      h("span", { class: "dot" }, "●"),
+      h("span", { class: "y" }, "steer"),
+      h("span", { class: "st" }, oneLine(row.text, 160)),
+      row.attachments.length > 0 && h("span", { class: "dim" }, `+${row.attachments.length} attached`),
+      h("span", { class: row.status === "refused" ? "r why" : "dim why", "data-steer-words": "" }, steerWords(row)),
+      h("span", { class: "sp" }),
+      row.canResend && button("steer-send", "Send as a new message", "↵", "", row.requestId),
+      row.canResend && button("steer-queue", "Queue it", "q", "", row.requestId),
+      settled && button("steer-dismiss", "✕", "del", "no", row.requestId, { "aria-label": "Put this away" }),
+    );
+  });
+}
+
 export function renderQueue(items: QueuedMessage[], editingId: string | null): VNode[] {
   return items.map((m, i) => {
     const label = h("span", { class: "t" }, `queued ${i + 1}`);
@@ -242,6 +359,9 @@ export function renderQueue(items: QueuedMessage[], editingId: string | null): V
       { class: `q${m.error ? " err" : ""}`, "data-queued": m.id, tabindex: "0" },
       label,
       h("span", { class: "qt" }, m.text),
+      m.attachments !== undefined &&
+        m.attachments.length > 0 &&
+        h("span", { class: "dim qa", "data-queued-attachments": String(m.attachments.length), title: m.attachments.map((a) => shownName(a.name)).join(", ") }, `+${m.attachments.length} attached`),
       m.sending ? h("span", { class: "dim" }, "sending…") : m.error ? h("span", { class: "r" }, oneLine(m.error, 160)) : null,
       !m.sending && button("edit-queued", "edit ✎", "e", "no", m.id),
       !m.sending && button("remove-queued", "✕", "del", "no", m.id),

@@ -207,8 +207,9 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   const csp = await js<string>(`document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content ?? ""`);
   check(csp.includes("default-src 'none'") && csp.includes("connect-src 'none'"), "the CSP is missing or weak");
   check(await js<boolean>(`window.open("https://example.invalid/") === null`), "window.open was allowed");
-  const bridge = "auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,request,signIn,signOut,start";
-  check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes more than its eleven calls");
+  const bridge =
+    "attachClipboard,attachDropped,attachPick,auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,releaseAttachments,request,signIn,signOut,start";
+  check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes more than its fifteen calls");
   const refused = await js<{ status: number }>(`window.coop.request({ method: "GET", path: "/v1/health" })`);
   check(refused.status === 0, "the window reached a daemon route outside its allowlist");
 

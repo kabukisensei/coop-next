@@ -17,6 +17,10 @@ export type FocusZone =
   | { zone: "composer" }
   | { zone: "queue-edit"; id: string }
   | { zone: "queued"; id: string }
+  /** An attachment chip of the message being written (the chip or its remove button). */
+  | { zone: "chip"; id: string }
+  /** A refused or withdrawn steer's row in the running strip (the row itself, not one of its buttons). */
+  | { zone: "steer"; id: string; canResend: boolean }
   | { zone: "page" };
 
 export interface KeyContext {
@@ -38,6 +42,10 @@ export interface KeyContext {
    * progress. `unreadable` is signed out with a stored sign-in that cannot be read: no Ctrl+S.
    */
   auth?: "signedOut" | "signingIn" | "signedIn" | "unavailable" | "unreadable";
+  /** A dialog (the file or folder picker) is on top of the window: no key acts on the page. */
+  dialog?: boolean;
+  /** A session is open and its stream drawn: Ctrl+U attaches a file. */
+  canAttach?: boolean;
 }
 
 /** The sign-in state as the keys see it: an unreadable stored sign-in is not "signed out". */
@@ -56,7 +64,12 @@ export type Command =
   | { type: "approve" | "deny" | "copy" | "decline" | "dismiss" | "expand"; approvalId: string }
   | { type: "stop" | "send" | "leave-composer" | "open-client" | "sign-in" | "cancel-sign-in" | "sign-out" }
   | { type: "open-recent"; index: number }
-  | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string };
+  | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string }
+  /** Attach files (`+`, Ctrl+U), and steer the running turn (Alt+Enter in the composer, while a turn runs). */
+  | { type: "attach" | "steer" }
+  | { type: "remove-chip"; id: string }
+  /** A refused steer: send it as a new message, queue it, or put its row away. Never an approval. */
+  | { type: "steer-send" | "steer-queue" | "steer-dismiss"; id: string };
 
 const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
 
@@ -72,14 +85,21 @@ const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
  */
 export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
   if (k.repeat || k.isComposing) return null;
-  // The two app shortcuts with a modifier (Ctrl, or Cmd on macOS), from any focus: they type nothing.
+  // A picker on top of the window has the keys; nothing on the page may act behind it.
+  if (ctx.dialog) return null;
+  // The app shortcuts with a modifier (Ctrl, or Cmd on macOS), from any focus: they type nothing.
   if ((k.ctrlKey || k.metaKey) && !k.altKey && !k.shiftKey) {
     const key = k.key.toLowerCase();
     if (key === "o" && ctx.canOpenClient) return { type: "open-client" };
     if (key === "s" && ctx.auth === "signedOut") return { type: "sign-in" };
+    if (key === "u" && ctx.canAttach) return { type: "attach" };
+  }
+  const { focus, card } = ctx;
+  // Alt+Enter (Option+Enter) in the composer steers the running turn; with no turn running it does nothing.
+  if (focus.zone === "composer" && k.key === "Enter" && k.altKey && !k.ctrlKey && !k.metaKey && !k.shiftKey) {
+    return ctx.busy ? { type: "steer" } : null;
   }
   if (modified(k)) return null;
-  const { focus, card } = ctx;
   if (focus.zone === "composer") {
     if (k.key === "Enter" && !k.shiftKey) return { type: "send" };
     if (k.key === "Escape") return { type: "leave-composer" };
@@ -93,6 +113,15 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
   if (focus.zone === "queued") {
     if (k.key === "e") return { type: "edit-queued", id: focus.id };
     if (k.key === "Delete") return { type: "remove-queued", id: focus.id };
+    return null;
+  }
+  // A chip and a steer row take their own keys only; no card key reaches past them.
+  if (focus.zone === "chip") return k.key === "Delete" ? { type: "remove-chip", id: focus.id } : null;
+  if (focus.zone === "steer") {
+    if (k.key === "Delete") return { type: "steer-dismiss", id: focus.id };
+    if (!focus.canResend) return null;
+    if (k.key === "Enter" && !k.shiftKey) return { type: "steer-send", id: focus.id };
+    if (k.key === "q") return { type: "steer-queue", id: focus.id };
     return null;
   }
   if (ctx.settling) return null;

@@ -2,15 +2,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { CHANNELS, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
+import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
+import { AttachmentStore, clipboardImage, makeThumbnail, sendWithAttachments } from "./attach.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
 import { fakeFlagsRefusal, parseArgs } from "./flags.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
 import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
+import { Latch } from "./latch.ts";
 import { oneAtATime } from "./one-at-a-time.ts";
 import { packagedBuild } from "./packaged.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
@@ -113,7 +115,16 @@ function start(): void {
 
     const recent = new RecentClients(path.join(userData, "recent-clients.json"));
     await recent.load();
-    const hostOptions: Omit<HostOptions, "repoRoot"> = { fakeModel: args.fakeModel || args.smoke, credentials };
+    // The steer demo's first answer waits: in the self-test until the test lets it go; otherwise a few
+    // seconds, so a person trying --fake-model can steer it.
+    const modelHold = new Latch();
+    const fakeHold = args.smoke ? () => modelHold.wait() : () => new Promise<void>((resolve) => setTimeout(resolve, 4_000));
+    const hostOptions: Omit<HostOptions, "repoRoot"> = { fakeModel: args.fakeModel || args.smoke, credentials, fakeHold };
+    // Attachments the window has not sent yet: bytes stay here, the window holds ids (attach.ts).
+    const attachments = new AttachmentStore({ thumbnail: (bytes) => makeThumbnail((b) => nativeImage.createFromBuffer(b), bytes) });
+    // The self-test's stand-in for the file picker: the paths the next pick answers (never a native dialog).
+    const smokePicks: string[][] = [];
+    const forward = (event: HostEvent) => send(CHANNELS.event, event);
 
     let smokeDirs: Pick<HostOptions, "clientBaseDir" | "machineDir"> = {};
     const withRecent = (s: HostStatus): HostStatus => (s.state === "open" ? s : { ...s, recent: recent.labels() });
@@ -141,9 +152,11 @@ function start(): void {
 
     handle(CHANNELS.start, () => {
       stopStream?.();
+      // A window that starts over holds no draft: what it attached before is forgotten.
+      attachments.clear();
       stopStream = host?.subscribe(
-        (frame) => send(CHANNELS.event, { kind: "frame", frame }),
-        (state) => send(CHANNELS.event, { kind: "connection", state }),
+        (frame) => forward({ kind: "frame", frame }),
+        (state) => forward({ kind: "connection", state }),
       );
       return withRecent(status);
     });
@@ -170,14 +183,46 @@ function start(): void {
     });
     handle(CHANNELS.request, async (req) => {
       if (!host) return { status: 0, body: { error: "No session is open." } };
+      const open = host;
       try {
-        return await host.request(validateDaemonRequest(req, host.status.sessionId));
+        // Attachment ids become the held bytes here, on the way to this host's own daemon.
+        return await sendWithAttachments(validateDaemonRequest(req, open.status.sessionId), attachments, (r) => open.request(r));
       } catch (error) {
         if (error instanceof IpcRefusal) return { status: 0, body: { error: error.message } };
         return { status: 0, body: { error: "The daemon could not be reached." } };
       }
     });
     for (const [channel, fn] of authIpcHandlers(auth)) handle(channel, fn);
+
+    // Attachments: chosen and read here, never in the window. Only while a session is open.
+    const pickFiles = oneAtATime(
+      async (draft: unknown): Promise<AttachmentView[]> => {
+        if (!host || !win) return [];
+        let paths: string[];
+        if (args.smoke) {
+          paths = smokePicks.shift() ?? [];
+        } else {
+          const picked = await dialog.showOpenDialog(win, { title: "Attach files", properties: ["openFile", "multiSelections"] });
+          paths = picked.canceled ? [] : picked.filePaths;
+        }
+        return attachments.addPaths(paths, draft);
+      },
+      () => [],
+    );
+    handle(CHANNELS.attachPick, (draft) => pickFiles(draft));
+    handle(CHANNELS.attachDrop, (paths, draft) => (host ? attachments.addPaths(paths, draft) : []));
+    handle(CHANNELS.attachPaste, async (draft) => {
+      if (!host) return [];
+      const image = await clipboardImage(await clipboard.read(), (png) => {
+        const decoded = nativeImage.createFromBuffer(png);
+        return decoded.isEmpty() ? undefined : decoded.toJPEG(85);
+      });
+      if (!image) return [];
+      return attachments.addImage(image, draft);
+    });
+    handle(CHANNELS.attachRelease, (ids) => {
+      attachments.release(ids);
+    });
 
     let fixture: Awaited<ReturnType<typeof makeSmokeFixture>> | undefined;
     if (args.smoke) {

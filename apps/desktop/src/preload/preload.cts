@@ -2,7 +2,10 @@
 // spelled here rather than imported (they match CHANNELS in ../shared/bridge.ts; the smoke run proves it).
 import type { AuthUpdate, CoopBridge, DaemonRequest, HostEvent } from "../shared/bridge.ts";
 
-const { contextBridge, ipcRenderer } = require("electron") as typeof import("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron") as typeof import("electron");
+
+/** Ids as a plain list of strings (the host checks them again). */
+const ids = (list: unknown): string[] => (Array.isArray(list) ? list.slice(0, 64).map((id) => String(id)) : []);
 
 const bridge: CoopBridge = {
   start: () => ipcRenderer.invoke("app:start"),
@@ -23,6 +26,17 @@ const bridge: CoopBridge = {
   onAuth: (listener: (update: AuthUpdate) => void) => {
     ipcRenderer.on("auth:state", (_event, update: AuthUpdate) => listener(update));
   },
+  // Attachments: the host picks, reads and holds the files; the page gets chips (id, name, kind, size).
+  attachPick: (draft: string[]) => ipcRenderer.invoke("attach:pick", ids(draft)),
+  // A dropped File's path is looked up here, in the isolated preload, and sent to the host: it is never
+  // returned to the page. A File the page made itself has no path ("") and is refused by the host.
+  attachDropped: (files: ArrayLike<unknown>, draft: string[]) => {
+    const paths: string[] = [];
+    for (let i = 0; i < Math.min(files?.length ?? 0, 32); i++) paths.push(webUtils.getPathForFile(files[i] as File));
+    return ipcRenderer.invoke("attach:drop", paths, ids(draft));
+  },
+  attachClipboard: (draft: string[]) => ipcRenderer.invoke("attach:paste", ids(draft)),
+  releaseAttachments: (list: string[]) => ipcRenderer.invoke("attach:release", ids(list)),
 };
 
 contextBridge.exposeInMainWorld("coop", bridge);

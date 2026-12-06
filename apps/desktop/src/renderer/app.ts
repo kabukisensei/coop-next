@@ -1,17 +1,26 @@
-import type { AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
+import type { AttachmentView, AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { connectAuth } from "./auth-sync.ts";
+import { Draft, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
 import { draw } from "./dom.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
-import { authWord, elapsedText, renderAuth, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
+import { authWord, elapsedText, renderAuth, renderDraft, renderGate, renderQueue, renderSide, renderSteers, renderStream, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
 const stream = $("stream");
 const composer = $("composer") as HTMLTextAreaElement;
 const sendButton = $("send");
+const steerButton = $("steer") as HTMLButtonElement;
+const attachButton = $("attach") as HTMLButtonElement;
+steerButton.querySelector("kbd")!.textContent = steerKeyLabel(navigator.platform);
+// The message being written: its attachments (ids; the host holds the bytes), and the steers sent.
+const draft = new Draft();
+const steers = new SteerBook();
+// A picker (file or folder) is on top of the window: no key acts on the page behind it.
+let dialogs = 0;
 
 let status: HostStatus = { state: "none" };
 let auth: AuthState = { state: "signedOut" };
@@ -26,7 +35,9 @@ const newId = () => `d${Date.now().toString(36)}${(ids++).toString(36)}${Math.ra
 const sessionPath = (rest: string) => `/v1/sessions/${state.sessionId ?? ""}${rest}`;
 
 const outbox = new Outbox({
-  send: (requestId, text) => coop.request({ method: "POST", path: sessionPath("/turns"), body: { requestId, text } }),
+  send: (requestId, text, attachments) =>
+    coop.request({ method: "POST", path: sessionPath("/turns"), body: { requestId, text, ...(attachments.length > 0 ? { attachments } : {}) } }),
+  release: (ids) => void coop.releaseAttachments(ids),
   newId,
   onChange: () => redrawQueue(),
   onStarted: () => dispatch({ type: "turn_started" }),
@@ -45,6 +56,8 @@ let drawnState: ViewState | null = null;
 let drawnStatus: HostStatus | null = null;
 let drawnAuth: AuthState | null = null;
 let queueDirty = true;
+let draftDirty = true;
+let drawnSteers = "";
 // The card the keys may answer: taken from what was drawn, and only once it has been on screen a frame.
 const keys = new PageKeys();
 
@@ -97,14 +110,80 @@ function render(): void {
     draw(document, $("queue"), renderQueue(outbox.items, editingId));
     if (editingId) (document.querySelector("[data-queue-edit] input") as HTMLInputElement | null)?.focus();
   }
+  if (draftDirty) {
+    draftDirty = false;
+    keepFocus("data-chip", () => draw(document, $("chips"), renderDraft(draft.chips)));
+  }
+  // Steer rows are redrawn only when they change, so a focused row keeps its focus.
+  const rows = status.state === "open" ? steers.rows(state) : [];
+  const rowsKey = JSON.stringify(rows);
+  if (rowsKey !== drawnSteers) {
+    drawnSteers = rowsKey;
+    keepFocus("data-steer", () => draw(document, $("steers"), renderSteers(rows)));
+  }
   const queueing = state.busy || outbox.isBusy || outbox.items.length > 0;
   sendButton.firstChild!.textContent = queueing ? "Queue " : "Send ";
+  // Steer is offered only while a turn runs, beside Queue (which stays what Enter does).
+  const steerable = sendPath("steer", pathState()) === "steer";
+  steerButton.hidden = !(status.state === "open" && state.ready && state.busy);
+  steerButton.disabled = !steerable;
+  sendButton.classList.toggle("p", steerButton.hidden);
+  attachButton.disabled = status.state !== "open" || dialogs > 0;
+  document.body.dataset.dialog = dialogs > 0 ? "1" : "0";
   composer.disabled = status.state !== "open";
   (sendButton as HTMLButtonElement).disabled = status.state !== "open";
   $("status").textContent = `${status.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
   document.body.dataset.ready = status.state === "open" && state.ready ? "1" : "0";
   document.body.dataset.busy = state.busy ? "1" : "0";
 }
+/** Redraws a region, then gives the focus back to the element that had it (same `attr` value), if it is still there. */
+function keepFocus(attr: string, redraw: () => void): void {
+  const had = document.activeElement?.closest(`[${attr}]`)?.getAttribute(attr);
+  redraw();
+  if (had) (document.querySelector(`[${attr}="${CSS.escape(had)}"]`) as HTMLElement | null)?.focus();
+}
+
+function pathState() {
+  return { open: status.state === "open", ready: state.ready, busy: state.busy, queueing: outbox.isBusy || outbox.items.length > 0, dialog: dialogs > 0 };
+}
+
+/** Takes in files the host chose and read (the picker, a drop, a pasted screenshot) as chips. */
+async function attach(call: () => Promise<AttachmentView[]>, dialog: boolean): Promise<void> {
+  if (status.state !== "open" || dialogs > 0) return;
+  if (dialog) dialogs++;
+  schedule();
+  try {
+    draft.add(await call());
+  } catch (error) {
+    dispatch({ type: "notice", tone: "error", text: `Nothing was attached: ${error instanceof Error ? error.message : String(error)}` });
+  } finally {
+    if (dialog) dialogs--;
+    draftDirty = true;
+    schedule();
+  }
+}
+
+/** Alt+Enter or the Steer button: the composer's text and attachments into the running turn. Only while one runs. */
+async function steer(): Promise<void> {
+  if (sendPath("steer", pathState()) !== "steer") return;
+  const text = composer.value.trim();
+  if (!text) return;
+  composer.value = "";
+  const attachments = draft.take();
+  draftDirty = true;
+  const requestId = newId();
+  steers.start(requestId, text, attachments);
+  schedule();
+  const ids = attachments.map((a) => a.id);
+  const res = await coop
+    .request({ method: "POST", path: sessionPath("/turns"), body: { requestId, text, mode: "steer", ...(ids.length > 0 ? { attachments: ids } : {}) } })
+    .catch((e: unknown) => ({ status: 0, body: { error: String(e) } }));
+  // Refused (no turn to take it, or the turn ended first): kept, with "Send as a new message" and
+  // "Queue it". Nothing is sent again by itself.
+  steers.reply(requestId, res, state.busy);
+  schedule();
+}
+
 setInterval(() => {
   const elapsed = document.querySelector("[data-elapsed]");
   if (elapsed && state.busy) elapsed.textContent = elapsedText(Date.now() - busySince);
@@ -147,7 +226,10 @@ async function run(cmd: Command): Promise<void> {
       const text = composer.value.trim();
       if (text) {
         composer.value = "";
-        outbox.submit(text);
+        // The attachments go with the message, also while it waits in the queue.
+        const attachments = draft.take();
+        draftDirty = true;
+        outbox.submit(text, attachments);
       } else {
         outbox.retry();
       }
@@ -172,8 +254,41 @@ async function run(cmd: Command): Promise<void> {
     case "remove-queued":
       return outbox.remove(cmd.id);
     case "open-client":
-      status = await coop.openClient();
+      dialogs++;
+      try {
+        status = await coop.openClient();
+      } finally {
+        dialogs--;
+      }
       return start();
+    case "attach":
+      return attach(() => coop.attachPick(draft.ids()), true);
+    case "steer":
+      return steer();
+    case "remove-chip": {
+      const chip = draft.remove(cmd.id);
+      if (chip && !chip.refused) void coop.releaseAttachments([chip.id]);
+      draftDirty = true;
+      schedule();
+      // After the redraw (frame callbacks run in order), back to the message being written.
+      requestAnimationFrame(() => composer.focus());
+      return;
+    }
+    case "steer-send":
+    case "steer-queue": {
+      // The person's choice for a refused steer: a new message (first in line), or the end of the queue.
+      // It keeps its requestId: a refused steer did not use it up.
+      const refused = steers.take(cmd.id);
+      dispatch({ type: "forget_steer", requestId: cmd.id });
+      if (refused) outbox.submit(refused.text, refused.attachments, { requestId: refused.requestId, front: cmd.type === "steer-send" });
+      return;
+    }
+    case "steer-dismiss": {
+      const gone = steers.take(cmd.id);
+      if (gone?.status === "refused" && gone.attachments.length > 0) void coop.releaseAttachments(gone.attachments.map((a) => a.id));
+      dispatch({ type: "forget_steer", requestId: cmd.id });
+      return;
+    }
     case "open-recent":
       status = await coop.openRecent(cmd.index);
       return start();
@@ -193,6 +308,10 @@ function focusZone(): FocusZone {
   if (editing) return { zone: "queue-edit", id: editing.getAttribute("data-queue-edit")! };
   const queued = el?.closest("[data-queued]");
   if (queued) return { zone: "queued", id: queued.getAttribute("data-queued")! };
+  const chip = el?.closest("[data-chip]");
+  if (chip) return { zone: "chip", id: chip.getAttribute("data-chip")! };
+  // The steer row itself (its buttons are ordinary buttons: Enter presses the one that has focus).
+  if (el?.matches("[data-steer]")) return { zone: "steer", id: el.getAttribute("data-steer")!, canResend: el.getAttribute("data-can-resend") === "1" };
   return { zone: "page" };
 }
 
@@ -200,6 +319,8 @@ document.addEventListener("keydown", (event) => {
   const cmd = keys.command(event, focusZone(), state, status.state !== "open", {
     recent: status.state === "open" ? 0 : (status.recent?.length ?? 0),
     auth: keyAuth(auth),
+    dialog: dialogs > 0,
+    canAttach: status.state === "open" && state.ready,
   });
   if (!cmd) return;
   event.preventDefault();
@@ -223,7 +344,32 @@ coop.onEvent((event: HostEvent) => {
   const frame = event.frame;
   dispatch({ type: "frame", frame });
   if (frame.type === "snapshot") outbox.sync(frame.snapshot.busy);
-  if (frame.type === "delta" && frame.op.kind === "turn_ended") outbox.turnEnded();
+  if (frame.type === "delta" && frame.op.kind === "turn_ended") {
+    steers.turnEnded();
+    outbox.turnEnded();
+  }
+});
+
+// Files dropped anywhere on the window: only while a session is open. The page never learns their paths.
+document.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = status.state === "open" ? "copy" : "none";
+});
+document.addEventListener("drop", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  const files = Array.from(event.dataTransfer.files);
+  void attach(() => coop.attachDropped(files, draft.ids()), false);
+});
+// A pasted screenshot (an image with no text) is attached; pasted text stays text.
+composer.addEventListener("paste", (event) => {
+  const data = event.clipboardData;
+  if (!data) return;
+  const image = Array.from(data.items).some((item) => item.kind === "file" && item.type.startsWith("image/"));
+  if (!image || data.types.includes("text/plain")) return;
+  event.preventDefault();
+  void attach(() => coop.attachClipboard(draft.ids()), false);
 });
 
 // Pushes and replies may cross: the newest revision wins (auth-sync.ts).
@@ -235,6 +381,10 @@ const authSync = connectAuth(coop, (update) => {
 
 async function start(): Promise<void> {
   state = initialViewState();
+  // The host forgets unsent attachments when the window starts over; so does the page.
+  draft.chips = [];
+  steers.items = [];
+  draftDirty = true;
   status = await coop.start();
   await authSync.refresh();
   schedule();
