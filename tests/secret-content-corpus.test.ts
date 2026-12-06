@@ -26,6 +26,10 @@ const ACCEPTED: Array<[string, string]> = [
   ["markdown: password pointer on its own line", "# Warehouse\n\nPassword = see Key Vault\n\nNever paste it here."],
   ["markdown: bearer prose (snake case)", "Configure the Bearer authentication_handler_class in settings.py."],
   ["markdown: bearer prose (rotation)", "Bearer tokens_must_be_rotated every day; see the runbook."],
+  // Fix round 2: PascalCase or camelCase words after "Bearer", and a word on the next line, are prose.
+  ["markdown: bearer prose (PascalCase)", "Configure the Bearer AuthenticationHandler in settings.py."],
+  ["markdown: bearer prose (camelCase)", "Pass a Bearer accessTokenFromKeyVault."],
+  ["markdown: bearer prose (next line)", "Supported schemes: Basic, Bearer\nMicrosoft.Identity.Web handles auth."],
   ["markdown: bearer placeholder", "Send `Authorization: Bearer <access-token>` with every request."],
   ["markdown: AccountKey placeholder", "The storage connection string has the form `AccountKey=<your key>`; keep it in Key Vault."],
   ["markdown: Entra secret shape described", "Entra client secrets look like abc8Q~... and expire after 6 months."],
@@ -157,6 +161,9 @@ test("secret content: every rule scans a 200 KB single-line document in bounded 
     rep("a", 200_000),
     rep("aws_secret_access_key: ", 8_000),
     rep("abc8Q~", 33_000),
+    // Fix round 2: a token run with no digit after "Bearer" (quadratic before).
+    "Bearer " + rep("a", 199_990),
+    "Bearer " + rep("A", 199_990),
   ]) {
     const started = performance.now();
     for (const rule of SECRET_CONTENT_RULES) rule.pattern.test(line);

@@ -43,7 +43,7 @@ import type {
   SubmitTurnResponse,
   TranscriptMessage,
 } from "./protocol.ts";
-import { prepareAttachments } from "./attachments.ts";
+import { prepareAttachments, prepareAttachmentsAsync } from "./attachments.ts";
 import { DaemonHttpError } from "./errors.ts";
 
 export { DaemonHttpError };
@@ -663,8 +663,10 @@ export class SessionHub {
     if (mode !== "turn" && mode !== "steer") {
       throw new DaemonHttpError(400, 'mode must be "turn" or "steer" (default "turn").', "mode_invalid");
     }
-    // Checked (and secrets refused) before anything is stored or locked.
-    const attached = prepareAttachments(req.attachments);
+    // Checked (and secrets refused) before anything is stored or locked. The secret scan yields to the
+    // event loop between rules, so other sessions keep running; a request without attachments does not wait.
+    const attached = req.attachments === undefined ? prepareAttachments(undefined) : await prepareAttachmentsAsync(req.attachments);
+    if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
     const input: SessionInput = {
       requestId: req.requestId,
       text: req.text,
