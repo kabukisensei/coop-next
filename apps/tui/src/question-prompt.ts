@@ -83,6 +83,12 @@ export async function promptCharterQuestion(
   }
 }
 
+/**
+ * Answer refusals after which the daemon keeps the question open (fix round 2): invalid (400), too
+ * large (413), holding a secret (422). The client says why and asks again.
+ */
+const ASKED_AGAIN = new Set([400, 413, 422]);
+
 export interface QuestionClientOptions {
   daemonUrl: string;
   bearerToken: string;
@@ -158,7 +164,9 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
     } catch {
       // closed
     }
+    // The stream ended (closed, or cut without a withdrawn frame): a prompt still waiting is aborted.
     stopped = true;
+    current?.controller.abort();
     wake?.();
   })();
   const done = (async () => {
@@ -175,10 +183,15 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
       try {
         // The card, every retry and the post in one turn: no other prompt prints or reads in between.
         await turn(async (ask) => {
-          const body = await promptCharterQuestion(q, ask, print, prompt.signal);
-          if (closed.has(q.questionId) || stopped) return;
-          const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body) });
-          if (!answer.ok) print(`The answer was not taken (${answer.status}): ${escapeShown(((await answer.json().catch(() => ({}))) as { error?: string }).error ?? "")}`);
+          for (;;) {
+            const body = await promptCharterQuestion(q, ask, print, prompt.signal);
+            if (closed.has(q.questionId) || stopped) return;
+            const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body) });
+            if (answer.ok) return;
+            print(`The answer was not taken (${answer.status}): ${escapeShown(((await answer.json().catch(() => ({}))) as { error?: string }).error ?? "")}`);
+            // Refused but still open (fix round 2): ask again rather than drop a question that blocks the turn.
+            if (!ASKED_AGAIN.has(answer.status) || closed.has(q.questionId) || stopped) return;
+          }
         }, prompt.signal);
       } catch (error) {
         // A withdrawn question or a closed client aborts its prompt: move on. Anything else is said once.
