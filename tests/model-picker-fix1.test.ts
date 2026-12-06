@@ -99,6 +99,26 @@ test("fix1 major 1: the daemon never offers, falls back to, or echoes a malforme
   }
 });
 
+test("fix2: an entirely malformed live catalog reports each dropped entry once", async () => {
+  const fx = await makeFixture("coop-fix2-catalog-");
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx);
+    await createSession(d, fx, "s_malformed");
+    const malformed = fauxProvider({ provider: fx.model.provider, models: ["faux a", "faux/b", "faux\nb"].map((id) => ({ id })) });
+    fx.models.setProvider(malformed.provider);
+    const res = await call(d, "GET", "/v1/sessions/s_malformed/models");
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.options, []);
+    assert.deepEqual(
+      res.json.notes.filter((note: string) => note.includes("catalog entries were left out")),
+      ["3 catalog entries were left out: their ids are not well-formed model ids."],
+    );
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
 const SOL = { provider: "openai-codex", modelId: "gpt-6.2-sol", reasoning: "medium" };
 function snapshotFrame(extra: Partial<SessionSnapshot> = {}): StreamFrame {
   return {

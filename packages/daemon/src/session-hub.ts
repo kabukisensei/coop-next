@@ -1510,11 +1510,13 @@ export class SessionHub {
       notes.push(`${(error as Error).message} Your own settings are not used, and a pick is refused, until it is fixed.`);
     }
     // Catalog entries whose id is not a model id are left out (fail closed); the note gives their count only.
-    const malformed = { dropped: 0 };
-    const live = await accountCatalog(src.models, src.provider, malformed);
-    const catalog = live.length > 0 ? live : lastKnownCatalog(src.models, src.provider, malformed);
-    if (malformed.dropped > 0) {
-      notes.push(`${malformed.dropped} catalog ${malformed.dropped === 1 ? "entry was" : "entries were"} left out: ${malformed.dropped === 1 ? "its id is" : "their ids are"} not well-formed model ids.`);
+    const liveMalformed = { dropped: 0 };
+    const fallbackMalformed = { dropped: 0 };
+    const live = await accountCatalog(src.models, src.provider, liveMalformed);
+    const catalog = live.length > 0 ? live : lastKnownCatalog(src.models, src.provider, fallbackMalformed);
+    const dropped = liveMalformed.dropped || fallbackMalformed.dropped;
+    if (dropped > 0) {
+      notes.push(`${dropped} catalog ${dropped === 1 ? "entry was" : "entries were"} left out: ${dropped === 1 ? "its id is" : "their ids are"} not well-formed model ids.`);
     }
     const settings = resolveModelSettings({ catalog, builtIn: src.builtIn, pack: src.pack, user });
     const options = offeredModels(live, settings);
