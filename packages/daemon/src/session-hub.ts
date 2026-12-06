@@ -1301,7 +1301,10 @@ export class SessionHub {
       busy: s.turn !== undefined,
       pendingApprovals: Array.from(s.pendingApprovals.values()),
       pendingQuestions: Array.from(s.pendingQuestions.values()).map((q) => q.req),
-      pendingSteers: Array.from(s.pendingSteers.values()).map(publicSteer),
+      // Accepted steers only: one still being submitted may yet be refused (steer_turn_ended).
+      pendingSteers: Array.from(s.pendingSteers.values())
+        .filter((steer) => steer.announced)
+        .map(publicSteer),
     };
   }
 

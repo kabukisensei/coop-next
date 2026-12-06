@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 
+import type { SessionSnapshot } from "../packages/daemon/src/index.ts";
 import {
   call,
   cleanup,
@@ -20,6 +21,7 @@ import {
   snapshotOf,
   startDaemon,
   waitFor,
+  type Daemon,
 } from "./daemon-helpers.ts";
 
 const turnRoute = (sessionId: string) => `/v1/sessions/${sessionId}/turns`;
@@ -69,6 +71,39 @@ test("steer and approvals: a steer held behind an approval is withdrawn (run_fai
     const snap = await snapshotOf(d, sessionId);
     assert.deepEqual([snap.busy, snap.pendingSteers], [false, []]);
     assert.equal(snap.messages.some((m) => m.steer), false);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("steer snapshot: a steer still being submitted (not accepted yet) is not in the snapshot, so a refused one never shows as pending", async () => {
+  const fx = await makeFixture("coop-fix1-snapshot-");
+  let d: Daemon | undefined;
+  let stream: Awaited<ReturnType<typeof openStream>> | undefined;
+  const during: SessionSnapshot[] = [];
+  d = await startDaemon(fx, {
+    hub: {
+      beforeSubmit: async (id, kind) => {
+        if (kind !== "steer") return;
+        during.push(d!.hub.getSnapshot(id)!); // what a client that fetches the snapshot now is shown
+        await waitFor("turn_ended while the steer is held", () => stream && opsOf(stream, "turn_ended")[0]);
+      },
+    },
+  });
+  try {
+    const sessionId = "s_fix1_snapshot";
+    await createSession(d, fx, sessionId);
+    stream = await openStream(d, sessionId);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("A short answer. ".repeat(10)))]);
+    await call(d, "POST", turnRoute(sessionId), { requestId: "t1", text: "Describe orders" });
+    const late = await call(d, "POST", turnRoute(sessionId), { requestId: "s1", text: "Too late", mode: "steer" });
+    assert.deepEqual([late.status, late.json.code], [409, "steer_turn_ended"]);
+    assert.equal(during.length, 1);
+    assert.deepEqual(during[0]!.pendingSteers, [], "not listed while it is only being submitted");
+    assert.deepEqual(opsOf(stream, "steer_refused").map((op) => op.requestId), ["s1"]);
+    assert.equal(opsOf(stream, "steer_accepted").length, 0);
+    assert.deepEqual((await snapshotOf(d, sessionId)).pendingSteers, []);
     stream.close();
   } finally {
     await cleanup(d, fx);
