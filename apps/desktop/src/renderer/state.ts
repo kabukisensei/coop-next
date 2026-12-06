@@ -179,3 +179,13 @@ export function activeCard(state: ViewState): { kind: "approval" | "prod"; appro
   }
   return null;
 }
+
+/**
+ * Whether an approval may be answered from the window: it is a pending card in the state last drawn
+ * (so the id is one a person saw) and still pending in the live state (so it is not already answered).
+ */
+export function answerable(drawn: ViewState | null, live: ViewState, approvalId: string): boolean {
+  const pending = (state: ViewState) =>
+    state.items.some((item) => item.kind === "approval" && item.outcome === "pending" && item.approval.approvalId === approvalId);
+  return drawn !== null && pending(drawn) && pending(live);
+}

@@ -90,6 +90,9 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
     wc.sendInputEvent({ type: "mouseDown", x: at!.x, y: at!.y, button: "left", clickCount: 1 });
     wc.sendInputEvent({ type: "mouseUp", x: at!.x, y: at!.y, button: "left", clickCount: 1 });
   };
+  /** Waits until the keys may act on the active card of `selector` (it has been on screen a full frame). */
+  const armed = (what: string, selector: string) =>
+    until(`${what} to take keys`, `document.body.dataset.keysFor !== "" && document.body.dataset.keysFor === document.querySelector(${JSON.stringify(selector)})?.dataset.id`);
   const idle = () => until("the turn to end", `document.body.dataset.busy === "0" && !document.querySelector("[data-streaming='1']")`);
 
   win.focus();
@@ -165,8 +168,14 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   await until("the approval resolved", `document.querySelector("[data-kind=approval][data-state=approved]")`);
   await until("the approved run", `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes("once, as approved"))`);
 
-  step("decline the production card with n");
+  step("an auto-repeated key does nothing; decline the production card with n");
   await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
+  await armed("the production card", "[data-kind=prod][data-state=pending]");
+  wc.sendInputEvent({ type: "keyDown", keyCode: "n", modifiers: ["isautorepeat"] });
+  wc.sendInputEvent({ type: "char", keyCode: "n", modifiers: ["isautorepeat"] });
+  wc.sendInputEvent({ type: "keyUp", keyCode: "n" });
+  await new Promise((r) => setTimeout(r, 300));
+  check((await count("[data-kind=prod][data-state=pending]")) === 1, "an auto-repeated n declined the production card");
   key("n");
   await until("the production card declined", `document.querySelector("[data-kind=prod][data-state=declined]")`);
 
@@ -178,10 +187,12 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   step("dismiss with esc, then stop with esc");
   await typeAndSend(DEMO_PROMPT);
   await until("a new production card", `document.querySelectorAll("[data-kind=prod][data-state=pending]").length === 1`);
+  await armed("the new production card", "[data-kind=prod][data-state=pending]");
   key("Escape"); // leaves the composer
   key("Escape"); // dismisses the active production card
   await until("the card dismissed", `document.querySelector("[data-kind=prod][data-dismissed='1']")`);
   await until("the next approval", `document.querySelector("[data-kind=approval][data-state=pending]")`);
+  await armed("the next approval", "[data-kind=approval][data-state=pending]");
   check(await js<boolean>(`!document.getElementById("working").hidden`), "the working strip is hidden while busy");
   key("Escape"); // stops the turn
   await idle();

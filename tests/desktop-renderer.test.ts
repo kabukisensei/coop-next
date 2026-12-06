@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 
 import type { PendingApproval, StreamFrame } from "../packages/daemon/src/index.ts";
 import { ALLOWED_TAGS, h, mount, type VNode } from "../apps/desktop/src/renderer/dom.ts";
-import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
+import { commandForKey, ShownCard, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
 import { parseMarkdownLite } from "../apps/desktop/src/renderer/markup.ts";
 import { Outbox } from "../apps/desktop/src/renderer/queue.ts";
-import { activeCard, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
+import { activeCard, answerable, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
 import { renderQueue, renderStream, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
 
 // ---------------------------------------------------------------- helpers
@@ -493,4 +493,117 @@ test("desktop escaping: queued text is shown as text", () => {
   const root = mountAll(renderQueue([{ id: "q1", requestId: "r", text: "<img src=x onerror=alert(1)>", sending: false, error: "<script>x</script>" }], null));
   assertInert(root);
   assert.ok(textOf(root).includes("<img src=x onerror=alert(1)>"));
+});
+
+// ---------------------------------------------------------------- fix round 1: keys act on what was painted
+
+test("desktop keys: an auto-repeated key does nothing anywhere; composing and modified keys neither", () => {
+  const card = ordinary;
+  assert.equal(commandForKey(key("y", { repeat: true }), ctx({ card })), null, "held y");
+  assert.equal(commandForKey(key("n", { repeat: true }), ctx({ card: prod })), null, "held n on the production card");
+  assert.equal(commandForKey(key("Escape", { repeat: true }), ctx({ busy: true })), null, "held Esc");
+  assert.equal(commandForKey(key("Enter", { repeat: true }), ctx({ focus: { zone: "composer" } })), null, "held Enter in the composer");
+  assert.equal(commandForKey(key("y", { isComposing: true }), ctx({ card })), null, "composing on the page");
+  assert.equal(commandForKey(key("y", { shiftKey: false, altKey: true }), ctx({ card })), null);
+  assert.deepEqual(commandForKey(key("y", { repeat: false }), ctx({ card })), { type: "approve", approvalId: "apr_o" }, "a fresh press still acts");
+});
+
+/** The page's loop, by hand: a frame draws the state; the frame after it marks that draw painted. */
+function page(initial: ViewState) {
+  const shownCard = new ShownCard();
+  let live = initial;
+  let drawn: ViewState | null = null;
+  let generation = 0;
+  return {
+    set(next: ViewState) {
+      live = next;
+    },
+    get live() {
+      return live;
+    },
+    get drawn() {
+      return drawn;
+    },
+    draw() {
+      drawn = live;
+      generation = shownCard.drawn(activeCard(drawn));
+      return generation;
+    },
+    paint(gen = generation) {
+      shownCard.painted(gen);
+    },
+    press(k: string, mods: Partial<KeyInput> = {}) {
+      const cmd = commandForKey(key(k, mods), ctx({ card: shownCard.current(), settling: shownCard.settling, busy: live.busy }));
+      // What the page then sends: only an approval that is drawn and still waiting.
+      if (cmd && "approvalId" in cmd && ["approve", "deny", "decline"].includes(cmd.type)) return answerable(drawn, live, cmd.approvalId) ? cmd : { blocked: cmd };
+      return cmd;
+    },
+  };
+}
+
+test("desktop keys: two cards waiting: a key reaches a card only once it has been painted as the active one", () => {
+  const a = approval("apr_a", "c1", "require_approval", "node --version");
+  const b = approval("apr_b", "c2", "require_approval", "rm -rf ./build");
+  const p = page(run([{ kind: "approval_requested", approval: a }]));
+
+  assert.equal(p.press("y"), null, "the card exists in the state, nothing is drawn yet");
+  p.draw();
+  assert.equal(p.press("y"), null, "drawn, but that frame is not painted yet");
+  assert.equal(p.press("Escape"), null, "no page key while a card settles");
+  p.paint();
+  assert.deepEqual(p.press("y"), { type: "approve", approvalId: "apr_a" });
+
+  // B arrives behind A: A stays the active card, and stays answerable.
+  p.set(run([{ kind: "approval_requested", approval: b }], p.live));
+  p.draw();
+  assert.deepEqual(p.press("y"), { type: "approve", approvalId: "apr_a" }, "the active card did not change, so it stays armed");
+
+  // A is answered; the live state promotes B, but the window still shows A as active.
+  p.set(run([{ kind: "approval_resolved", approvalId: "apr_a", approved: true }], p.live));
+  assert.equal(activeCard(p.live)?.approvalId, "apr_b", "live state has moved on");
+  assert.equal(p.press("y", { repeat: true }), null, "the auto-repeat of the y that answered A");
+  assert.deepEqual(p.press("y"), { blocked: { type: "approve", approvalId: "apr_a" } }, "a key between the change and the paint never reaches B, and A is not sent twice");
+  const promoted = p.draw();
+  assert.equal(p.press("y"), null, "B is drawn as active, but not painted for a frame yet");
+  p.paint(promoted - 1);
+  assert.equal(p.press("y"), null, "a stale frame does not arm B");
+  p.paint(promoted);
+  assert.equal(p.press("y", { repeat: true }), null, "a held key still does nothing");
+  assert.equal(p.press("y", { isComposing: true }), null, "composing input does nothing");
+  assert.deepEqual(p.press("n"), { type: "deny", approvalId: "apr_b" }, "B is answered by a fresh press, after it was on screen");
+});
+
+test("desktop clicks: an approval is sent only for a card that is drawn and still waiting", () => {
+  const a = approval("apr_a", "c1", "require_approval", "node --version");
+  const c = approval("apr_c", "c3", "require_approval", "node -v");
+  const drawn = run([{ kind: "approval_requested", approval: a }]);
+  assert.equal(answerable(drawn, drawn, "apr_a"), true);
+  assert.equal(answerable(null, drawn, "apr_a"), false, "nothing drawn");
+  const live = run([{ kind: "approval_requested", approval: c }], drawn);
+  assert.equal(answerable(drawn, live, "apr_c"), false, "a card not drawn yet");
+  assert.equal(answerable(drawn, live, "apr_x"), false, "an id no card has");
+  const resolved = run([{ kind: "approval_resolved", approvalId: "apr_a", approved: false }], live);
+  assert.equal(answerable(drawn, resolved, "apr_a"), false, "already answered");
+});
+
+test("desktop keys: ShownCard offers a card only after the frame that drew it was painted", () => {
+  const shownCard = new ShownCard();
+  assert.equal(shownCard.current(), null);
+  assert.equal(shownCard.settling, false);
+  const first = shownCard.drawn({ kind: "approval", approvalId: "apr_a" });
+  assert.equal(shownCard.current(), null, "drawn, not painted");
+  assert.equal(shownCard.settling, true);
+  shownCard.painted(first);
+  assert.deepEqual(shownCard.current(), { kind: "approval", approvalId: "apr_a" });
+  assert.equal(shownCard.drawn({ kind: "approval", approvalId: "apr_a" }), first, "the same card drawn again keeps its generation and its arming");
+  assert.deepEqual(shownCard.current(), { kind: "approval", approvalId: "apr_a" });
+  const second = shownCard.drawn({ kind: "prod", approvalId: "apr_b" });
+  assert.equal(shownCard.current(), null, "a new card starts over");
+  shownCard.painted(first);
+  assert.equal(shownCard.current(), null, "the old card's frame does not arm it");
+  shownCard.painted(second);
+  assert.deepEqual(shownCard.current(), { kind: "prod", approvalId: "apr_b" });
+  shownCard.drawn(null);
+  assert.equal(shownCard.current(), null);
+  assert.equal(shownCard.settling, false, "no card, nothing settles");
 });

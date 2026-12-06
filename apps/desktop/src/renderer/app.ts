@@ -1,8 +1,8 @@
 import type { CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { draw } from "./dom.ts";
-import { commandForKey, type Command, type FocusZone } from "./keys.ts";
+import { commandForKey, ShownCard, type Command, type FocusZone } from "./keys.ts";
 import { Outbox } from "./queue.ts";
-import { activeCard, initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
+import { activeCard, answerable, initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
 import { elapsedText, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
@@ -40,6 +40,8 @@ function dispatch(action: ViewAction): void {
 let drawnState: ViewState | null = null;
 let drawnStatus: HostStatus | null = null;
 let queueDirty = true;
+// The card the keys may answer: taken from what was drawn, and only once it has been on screen a frame.
+const shown = new ShownCard();
 
 function redrawQueue(): void {
   queueDirty = true;
@@ -70,6 +72,15 @@ function render(): void {
     const working = $("working");
     working.hidden = !(status.state === "open" && state.busy);
     draw(document, working, working.hidden ? [] : renderWorking(state, Date.now() - busySince));
+  }
+  const generation = shown.drawn(drawnStatus?.state === "open" && drawnState ? activeCard(drawnState) : null);
+  document.body.dataset.keysFor = shown.current()?.approvalId ?? "";
+  if (shown.settling) {
+    // The next frame's callback runs after this frame was painted.
+    requestAnimationFrame(() => {
+      shown.painted(generation);
+      document.body.dataset.keysFor = shown.current()?.approvalId ?? "";
+    });
   }
   if (queueDirty) {
     queueDirty = false;
@@ -107,6 +118,8 @@ async function run(cmd: Command): Promise<void> {
     case "approve":
     case "deny":
     case "decline":
+      // Keys and clicks alike: only a card that is drawn, and still waiting, is answered.
+      if (!answerable(drawnState, state, cmd.approvalId)) return;
       return post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { approved: cmd.type === "approve" });
     case "copy": {
       const a = approvalById(cmd.approvalId);
@@ -164,7 +177,8 @@ function focusZone(): FocusZone {
 document.addEventListener("keydown", (event) => {
   const cmd = commandForKey(event, {
     focus: focusZone(),
-    card: status.state === "open" ? activeCard(state) : null,
+    card: shown.current(),
+    settling: shown.settling,
     busy: state.busy,
     canOpenClient: status.state !== "open",
   });
