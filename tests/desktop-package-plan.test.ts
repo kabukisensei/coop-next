@@ -258,3 +258,15 @@ test("desktop package: pnpm is started without a shell; on Windows a .cmd shim i
   assert.equal(version.status, 0, `${version.error?.message ?? ""}${version.stderr}`);
   assert.match(version.stdout.trim(), /^\d+\.\d+\.\d+/);
 });
+
+test("CI workflow: the token is read-only for every job (least privilege)", () => {
+  const ci = parseYaml(fs.readFileSync(path.join(repo, ".github", "workflows", "ci.yml"), "utf8")) as {
+    permissions?: unknown;
+    jobs: Record<string, { permissions?: unknown; steps: Array<{ uses?: string }> }>;
+  };
+  assert.deepEqual(ci.permissions, { contents: "read" }, "workflow-level permissions");
+  for (const [name, job] of Object.entries(ci.jobs)) {
+    assert.ok(job.permissions === undefined || JSON.stringify(job.permissions) === JSON.stringify({ contents: "read" }), `${name} widens nothing`);
+  }
+  assert.ok(Object.values(ci.jobs).some((j) => j.steps.some((s) => s.uses?.startsWith("actions/upload-artifact@"))), "the artifact upload is still there (it needs no token permission)");
+});
