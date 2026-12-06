@@ -1,6 +1,6 @@
 import type { AttachmentView, AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { connectAuth } from "./auth-sync.ts";
-import { Draft, pastedImageOnly, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
+import { Dialogs, Draft, pastedImageOnly, pickFiles, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
 import { draw } from "./dom.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
@@ -19,8 +19,9 @@ steerButton.querySelector("kbd")!.textContent = steerKeyLabel(navigator.platform
 // The message being written: its attachments (ids; the host holds the bytes), and the steers sent.
 const draft = new Draft();
 const steers = new SteerBook();
-// A picker (file or folder) is on top of the window: no key acts on the page behind it.
-let dialogs = 0;
+// A picker (file or folder) is on top of the window: no key acts on the page behind it. Only while
+// the dialog is open, not while the files picked in it are read afterwards.
+const dialogs = new Dialogs();
 
 let status: HostStatus = { state: "none" };
 let auth: AuthState = { state: "signedOut" };
@@ -128,11 +129,11 @@ function render(): void {
   steerButton.hidden = !(status.state === "open" && state.ready && state.busy);
   steerButton.disabled = !steerable;
   sendButton.classList.toggle("p", steerButton.hidden);
-  attachButton.disabled = status.state !== "open" || dialogs > 0;
-  document.body.dataset.dialog = dialogs > 0 ? "1" : "0";
+  attachButton.disabled = status.state !== "open" || dialogs.open;
+  document.body.dataset.dialog = dialogs.open ? "1" : "0";
   composer.disabled = status.state !== "open";
   // Nothing on the page acts while a picker is on top of it: Send included (the keys: keys.ts).
-  (sendButton as HTMLButtonElement).disabled = status.state !== "open" || dialogs > 0;
+  (sendButton as HTMLButtonElement).disabled = status.state !== "open" || dialogs.open;
   $("status").textContent = `${status.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
   document.body.dataset.ready = status.state === "open" && state.ready ? "1" : "0";
   document.body.dataset.busy = state.busy ? "1" : "0";
@@ -145,20 +146,18 @@ function keepFocus(attr: string, redraw: () => void): void {
 }
 
 function pathState() {
-  return { open: status.state === "open", ready: state.ready, busy: state.busy, queueing: outbox.isBusy || outbox.items.length > 0, dialog: dialogs > 0 };
+  return { open: status.state === "open", ready: state.ready, busy: state.busy, queueing: outbox.isBusy || outbox.items.length > 0, dialog: dialogs.open };
 }
 
 /** Takes in files the host chose and read (the picker, a drop, a pasted screenshot) as chips. */
-async function attach(call: () => Promise<AttachmentView[]>, dialog: boolean): Promise<void> {
-  if (status.state !== "open" || dialogs > 0) return;
-  if (dialog) dialogs++;
+async function attach(call: () => Promise<AttachmentView[]>): Promise<void> {
+  if (status.state !== "open" || dialogs.open) return;
   schedule();
   try {
     draft.add(await call());
   } catch (error) {
     dispatch({ type: "notice", tone: "error", text: `Nothing was attached: ${error instanceof Error ? error.message : String(error)}` });
   } finally {
-    if (dialog) dialogs--;
     draftDirty = true;
     schedule();
   }
@@ -256,17 +255,11 @@ async function run(cmd: Command): Promise<void> {
     case "remove-queued":
       return outbox.remove(cmd.id);
     case "open-client":
-      dialogs++;
-      schedule();
-      try {
-        status = await coop.openClient();
-      } finally {
-        dialogs--;
-        schedule();
-      }
+      status = await dialogs.around(() => coop.openClient(), schedule);
       return start();
     case "attach":
-      return attach(() => coop.attachPick(draft.ids()), true);
+      // The window is under the picker until it closes, not while the picked files are read after.
+      return attach(() => pickFiles(coop, dialogs, schedule, () => draft.ids()));
     case "steer":
       return steer();
     case "remove-chip": {
@@ -323,7 +316,7 @@ document.addEventListener("keydown", (event) => {
   const cmd = keys.command(event, focusZone(), state, status.state !== "open", {
     recent: status.state === "open" ? 0 : (status.recent?.length ?? 0),
     auth: keyAuth(auth),
-    dialog: dialogs > 0,
+    dialog: dialogs.open,
     canAttach: status.state === "open" && state.ready,
   });
   if (!cmd) return;
@@ -333,7 +326,7 @@ document.addEventListener("keydown", (event) => {
 
 document.addEventListener("click", (event) => {
   // A picker is on top: no button on the page acts (a chip's ✕, a card's Approve, Send, ...).
-  if (dialogs > 0) return;
+  if (dialogs.open) return;
   const btn = (event.target as Element | null)?.closest("button[data-action]");
   if (!btn) return;
   const action = btn.getAttribute("data-action")!;
@@ -369,13 +362,13 @@ document.addEventListener("drop", (event) => {
   if (!event.dataTransfer?.types.includes("Files")) return;
   event.preventDefault();
   const files = Array.from(event.dataTransfer.files);
-  void attach(() => coop.attachDropped(files, draft.ids()), false);
+  void attach(() => coop.attachDropped(files, draft.ids()));
 });
 // A pasted screenshot (an image with no text) is attached; pasted text stays text.
 composer.addEventListener("paste", (event) => {
   if (!pastedImageOnly(event)) return;
   event.preventDefault();
-  void attach(() => coop.attachClipboard(draft.ids()), false);
+  void attach(() => coop.attachClipboard(draft.ids()));
 });
 
 // Pushes and replies may cross: the newest revision wins (auth-sync.ts).

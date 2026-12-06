@@ -429,3 +429,60 @@ test("desktop attach: clear() lets go of intakes waiting behind a stalled call: 
   assert.equal(store.count, 1);
   assert.equal(store.pendingCount, 0);
 });
+
+// ---------------------------------------------------------------- Minor 4: the picker's close, told apart from the read after it
+
+test("desktop composer: the file picker covers the window only until it closes: Stop, Send and an approval work while the picked files are still read, and no path crosses", async () => {
+  const { Dialogs, pickFiles, sendPath } = await import("../apps/desktop/src/renderer/composer.ts");
+  const { commandForKey } = await import("../apps/desktop/src/renderer/keys.ts");
+  const key = (k: string) => ({ key: k, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, isComposing: false, repeat: false });
+  const dialogs = new Dialogs();
+  const page = () => ({ focus: { zone: "page" as const }, card: { kind: "approval" as const, approvalId: "ap1" }, busy: true, canOpenClient: false, dialog: dialogs.open });
+
+  // The host's side, through the real preload: the dialog's answer is an id, the read is a second call.
+  const store = new AttachmentStore({ platform: "linux", fs: oneFileFs() });
+  const { createFilePicker } = await import("../apps/desktop/src/main/attach.ts");
+  let closeDialog: (() => void) | undefined;
+  let finishRead: (() => void) | undefined;
+  let reading = false;
+  const picker = createFilePicker(
+    async () => {
+      await new Promise<void>((r) => (closeDialog = r));
+      return ["/home/p/Downloads/notes.md"];
+    },
+    async (paths, draft, gen) => {
+      reading = true;
+      await new Promise<void>((r) => (finishRead = r)); // a slow OneDrive file
+      return store.addPaths(paths, draft, gen);
+    },
+    () => store.epoch,
+  );
+  const crossed: unknown[] = [];
+  const bridge = loadPreload({
+    "attach:pick": (...args) => (crossed.push(args), picker.open()),
+    "attach:picked": (id, draft) => (crossed.push(id), picker.take(id, draft)),
+  });
+
+  let redraws = 0;
+  const chips = pickFiles(bridge, dialogs, () => redraws++, () => []);
+  await until("the dialog open", () => closeDialog !== undefined);
+  assert.equal(dialogs.open, true);
+  assert.equal(commandForKey(key("Escape"), page()), null, "a key acted behind the open dialog");
+  closeDialog!();
+  await until("the read to start", () => reading);
+  // The dialog is gone; the read goes on. The window is the person's again.
+  assert.equal(dialogs.open, false, "the window still acts as if the dialog were open");
+  assert.ok(redraws >= 2, "the window was not redrawn when the dialog opened and closed");
+  assert.deepEqual(commandForKey(key("Escape"), page()), { type: "stop" }, "Stop does not work while a picked file is read");
+  assert.deepEqual(commandForKey(key("y"), page()), { type: "approve", approvalId: "ap1" });
+  assert.equal(sendPath("send", { open: true, ready: true, busy: true, queueing: false, dialog: dialogs.open }), "queue");
+  assert.equal(sendPath("steer", { open: true, ready: true, busy: true, queueing: false, dialog: dialogs.open }), "steer");
+  finishRead!();
+  assert.deepEqual(codes(await chips), ["ok"]);
+  assert.ok(!JSON.stringify(crossed).includes("/home/p"), `a path crossed to the window: ${JSON.stringify(crossed)}`);
+
+  // An id the host did not give, or one used already, reads nothing.
+  assert.deepEqual(await picker.take("p_0000000000000000", []), []);
+  assert.deepEqual(await picker.take(crossed[1], []), []);
+  assert.equal(store.count, 1);
+});

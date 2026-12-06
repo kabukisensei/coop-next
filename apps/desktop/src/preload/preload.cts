@@ -27,7 +27,8 @@ const bridge: CoopBridge = {
     ipcRenderer.on("auth:state", (_event, update: AuthUpdate) => listener(update));
   },
   // Attachments: the host picks, reads and holds the files; the page gets chips (id, name, kind, size).
-  attachPick: (draft: string[]) => ipcRenderer.invoke("attach:pick", ids(draft)),
+  attachPick: () => ipcRenderer.invoke("attach:pick"),
+  attachPicked: (id: string, draft: string[]) => ipcRenderer.invoke("attach:picked", String(id), ids(draft)),
   // A drop crosses as bytes, never as a path: Chromium decides what this page may read (only files a
   // person really dropped), and the host opens nothing for it. The path is asked for here only to tell a
   // file on this computer from one the page made ("") or one on a network share, and never leaves here.

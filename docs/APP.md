@@ -183,7 +183,8 @@ nothing it can call returns the token, the port or a filesystem path.
 | `auth:signIn` | invoke | Starts the sign-in (no arguments) |
 | `auth:cancel` | invoke | Cancels a sign-in in progress (no arguments) |
 | `auth:signOut` | invoke | Deletes the stored sign-in (no arguments) |
-| `attach:pick` | invoke | The native file picker (A3); the host reads what is picked and answers one chip per file. Argument: the ids the message being written holds |
+| `attach:pick` | invoke | The native file picker (A3), no arguments. Answers when the dialog closes, with an id for what was picked (`""` for nothing); the paths stay in the host. The window is under the dialog only until then |
+| `attach:picked` | invoke | `(id, draft)`: the host reads the files picked under `id` (once; an unknown or used id reads nothing) and answers one chip per file. `draft`: the ids the message being written holds. Stop, Send and the approvals work while this read runs |
 | `attach:reserve` | invoke | Room for a drop, `(count, bytes)`, from the sizes Chromium knows: asked before the preload reads a byte. Answers `{ ticket }`, or `{ refused }` (a plain line) when four intakes are running or waiting, or when the bytes would not fit in the one 36 MB budget shared by what is held, what other drops carry and what they reserved. Unused room lapses after 60 s |
 | `attach:drop` | invoke | `(ticket, items, draft)`: files dropped on the window, as `{ name, bytes }` (or `{ name, problem }`): the preload reads each dropped `File` through Chromium, at most 5 MB + 1 bytes of each of the first 10, and sends no path. At most 64 entries; any other shape is refused, as are more files or bytes than the ticket reserved, a byte array that is a view of a larger buffer, and a draft that names anything but host-made ids, all before the batch is kept |
 | `attach:paste` | invoke | The image on the clipboard (a pasted screenshot), read by the host |

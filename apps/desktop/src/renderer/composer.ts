@@ -1,5 +1,5 @@
 import type { AttachmentChip } from "@coop/daemon";
-import type { AttachmentView, DaemonResponse } from "../shared/bridge.ts";
+import type { AttachmentView, CoopBridge, DaemonResponse } from "../shared/bridge.ts";
 import type { SteerState, ViewState } from "./state.ts";
 
 /**
@@ -32,6 +32,46 @@ export class Draft {
     this.chips = [];
     return sendable;
   }
+}
+
+/**
+ * Pickers (the file or folder dialog) on top of the window, counted from when one opens to when it
+ * closes: while one is open no key or click acts on the page. Not while the files picked in it are read
+ * after it closed: Stop, Send and the approvals are the person's again then.
+ */
+export class Dialogs {
+  private count = 0;
+
+  get open(): boolean {
+    return this.count > 0;
+  }
+
+  /** Runs `dialog` with the window under it; `changed` (a redraw) runs when it opens and when it closes. */
+  async around<T>(dialog: () => Promise<T>, changed: () => void): Promise<T> {
+    this.count++;
+    changed();
+    try {
+      return await dialog();
+    } finally {
+      this.count--;
+      changed();
+    }
+  }
+}
+
+/**
+ * The file picker (`+`, Ctrl+U): the dialog, under `dialogs`, answers an id for what was picked (never a
+ * path); the host then reads those files, with the window free again. `draftIds` is asked after the
+ * dialog, so the limits count what the message holds then.
+ */
+export async function pickFiles(
+  bridge: Pick<CoopBridge, "attachPick" | "attachPicked">,
+  dialogs: Dialogs,
+  changed: () => void,
+  draftIds: () => string[],
+): Promise<AttachmentView[]> {
+  const picked = await dialogs.around(() => bridge.attachPick(), changed);
+  return picked ? bridge.attachPicked(picked, draftIds()) : [];
 }
 
 /**

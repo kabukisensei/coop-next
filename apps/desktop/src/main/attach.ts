@@ -952,25 +952,59 @@ export class AttachmentStore {
   }
 }
 
+/** Most picks whose files the window has not asked to be read yet; an older one is forgotten. */
+const MAX_OPEN_PICKS = 4;
+/** How long a pick's paths wait for the window to ask for them (`take`). */
+const PICK_MS = 60_000;
+
+/** A file picker in two steps: the dialog (`open`), then the read (`take`). Called with a draft, both at once. */
+export interface FilePicker<D, R> {
+  (draft: D): Promise<R[]>;
+  /** The dialog, one at a time: resolves when it closes, with an id for what was picked ("" for nothing). The paths stay here. */
+  open(): Promise<string>;
+  /** The files picked under `id`, handed to `addPaths` (once; an unknown or used id reads nothing). */
+  take(id: unknown, draft: D): Promise<R[]>;
+}
+
 /**
  * Runs a file-picker dialog one at a time, then hands the chosen paths to `addPaths` after the dialog
  * lock is released so a slow read (e.g. a cloud placeholder) never locks out the picker. `epoch` (the
  * store's generation) is taken when the pick starts, before the dialog, and goes with the paths: a
- * window that started over while the dialog was open gets nothing from it.
+ * window that started over while the dialog was open gets nothing from it. `open` answers as soon as
+ * the dialog closes, so the window is not held under it while the files are read (`take`).
  */
 export function createFilePicker<D, R>(
   choose: () => Promise<string[] | undefined>,
   addPaths: (paths: string[], draft: D, gen: number | undefined) => Promise<R[]>,
   epoch?: () => number,
-): (draft: D) => Promise<R[]> {
-  const pick = oneAtATime(choose, () => undefined);
-  return async (draft: D) => {
-    const gen = epoch?.();
-    const paths = await pick();
-    if (!paths || paths.length === 0) return [];
-    if (gen !== undefined && gen !== epoch?.()) return [];
-    return addPaths(paths.slice(0, MAX_LIST_LENGTH), draft, gen);
+): FilePicker<D, R> {
+  const dialog = oneAtATime(choose, () => undefined);
+  const picks = new Map<string, { paths: string[]; gen: number | undefined; timer: NodeJS.Timeout }>();
+  const forget = (id: string) => {
+    const pick = picks.get(id);
+    if (pick) clearTimeout(pick.timer);
+    picks.delete(id);
+    return pick;
   };
+  const open = async (): Promise<string> => {
+    const gen = epoch?.();
+    const paths = await dialog();
+    if (!paths || paths.length === 0) return "";
+    if (gen !== undefined && gen !== epoch?.()) return "";
+    const id = `p_${crypto.randomBytes(8).toString("hex")}`;
+    const timer = setTimeout(() => forget(id), PICK_MS);
+    timer.unref?.();
+    picks.set(id, { paths: paths.slice(0, MAX_LIST_LENGTH), gen, timer });
+    while (picks.size > MAX_OPEN_PICKS) forget(picks.keys().next().value!);
+    return id;
+  };
+  const take = async (id: unknown, draft: D): Promise<R[]> => {
+    const pick = typeof id === "string" ? forget(id) : undefined;
+    if (!pick) return [];
+    if (pick.gen !== undefined && pick.gen !== epoch?.()) return [];
+    return addPaths(pick.paths, draft, pick.gen);
+  };
+  return Object.assign(async (draft: D) => take(await open(), draft), { open, take });
 }
 
 /**

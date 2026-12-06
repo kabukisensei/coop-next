@@ -234,7 +234,10 @@ function start(): void {
       // The generation when the pick started, before the dialog: a window that started over meanwhile gets nothing.
       () => store.epoch,
     );
-    handle(CHANNELS.attachPick, (draft) => pickFiles(draft));
+    // Two steps, so the window is under the dialog only while it is open: the dialog answers an id
+    // (the paths stay here), then the window asks for those files to be read.
+    handle(CHANNELS.attachPick, () => pickFiles.open());
+    handle(CHANNELS.attachPicked, (id, draft) => pickFiles.take(id, draft));
     // A drop is name and bytes the preload read through Chromium; the host opens no path for it. Room is
     // reserved first (count and sizes), so nothing is read or sent that the host could not take.
     handle(CHANNELS.attachReserve, (count, bytes) => (host ? store.reserve(count, bytes) : { refused: "No session is open." }));

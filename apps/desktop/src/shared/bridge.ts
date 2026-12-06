@@ -26,8 +26,10 @@ export const CHANNELS = {
   cancelSignIn: "auth:cancel",
   /** invoke: delete the stored sign-in (no arguments). */
   signOut: "auth:signOut",
-  /** invoke: the file picker for attachments (`+`, Ctrl+U); the host reads the files it returns. */
+  /** invoke: the file picker for attachments (`+`, Ctrl+U); answers when it closes, with an id for what was picked (never a path). */
   attachPick: "attach:pick",
+  /** invoke: `(id, draft)`: the host reads the files `attach:pick` answered `id` for, and answers one chip per file. */
+  attachPicked: "attach:picked",
   /** invoke: room for a drop, `(count, bytes)` from the sizes Chromium knows, asked before the preload reads any of it. */
   attachReserve: "attach:reserve",
   /** invoke: files dropped on the window, `(ticket, items, draft)`: `{ name, bytes }` the preload read through Chromium (never a path). */
@@ -120,10 +122,15 @@ export interface CoopBridge {
   signOut(): Promise<AuthUpdate>;
   onAuth(listener: (update: AuthUpdate) => void): void;
   /**
-   * Attach files. `draft` names the attachments the message being written already holds (the host
-   * counts them against the per-message limits); each call answers one chip per file.
+   * The file picker: resolves when the dialog closes, with an id for what was picked ("" for nothing).
+   * No path crosses. The window is under the dialog only until then.
    */
-  attachPick(draft: string[]): Promise<AttachmentView[]>;
+  attachPick(): Promise<string>;
+  /**
+   * The files picked under `id`, read by the host. `draft` names the attachments the message being
+   * written already holds (the host counts them against the per-message limits); one chip per file.
+   */
+  attachPicked(id: string, draft: string[]): Promise<AttachmentView[]>;
   /**
    * Files dropped on the window: the preload asks the host for room first (count and sizes), then reads
    * each one's bytes through Chromium (only what a person really dropped) and sends name and bytes to the
