@@ -183,6 +183,15 @@ export function appCopies(p: PlatformPath, repo: string, appRoot: string, app: W
   return copies;
 }
 
+/**
+ * The app directory inside the package folder, as path segments: where the package puts the app and
+ * where Electron loads it from (`app.getAppPath()`), so where the build stamp is. macOS:
+ * `coop-next.app/Contents/Resources/app`; Windows and Linux: `resources/app`.
+ */
+export function packagedAppDir(platform: string): string[] {
+  return platform === "darwin" ? ["coop-next.app", "Contents", "Resources", "app"] : ["resources", "app"];
+}
+
 /** The pnpm command that installs the pruned lockfile into a standalone directory. */
 export function installArgs(opts: { storeDir?: string | undefined; offline: boolean }): string[] {
   return [

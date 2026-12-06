@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isColdStoreFailure } from "../apps/desktop/scripts/package-plan.ts";
 import { fuseWireFixture } from "./fixtures/fuse-wire.ts";
+import { BUILD_STAMP_FILE, isPackagedBuild, parseBuildStamp, stampReader } from "../apps/desktop/src/main/packaged.ts";
 
 // Runs the real package script for this OS, with a stand-in for Electron's prebuilt runtime (the
 // unit suite runs before the binary is fetched), and checks the folder, the archive and the checksum.
@@ -133,6 +134,20 @@ test("desktop package: the script builds a self-contained folder, an archive and
       type: "module",
       main: "./dist/main/main.js",
     });
+    // The build stamp: in the app directory Electron loads, well-formed, this version, written before
+    // the fuse flip (so on macOS inside what the ad-hoc signature seals), naming no path.
+    const stampText = fs.readFileSync(path.join(app, BUILD_STAMP_FILE), "utf8");
+    const stamp = parseBuildStamp(stampText);
+    assert.ok(stamp, `a well-formed stamp: ${stampText}`);
+    assert.equal(stamp.version, version);
+    assert.match(stamp.commit, /^([0-9a-f]{40}|unknown)$/);
+    assert.deepEqual(Object.keys(JSON.parse(stampText)).sort(), ["commit", "packaged", "version"]);
+    assert.ok(!stampText.includes(repo) && !stampText.includes(os.hostname()) && !stampText.includes(tmp), "the stamp names no path or machine");
+    assert.match(result.stdout, /package: build stamp written: (resources|coop-next\.app\/Contents\/Resources)\/app\/coop-build\.json/);
+    assert.ok(result.stdout.indexOf("build stamp written") < result.stdout.indexOf("fuses read back"), "the stamp before the fuse flip");
+    // And the app, as packaged, reads it: with Electron's flag false (a renamed executable), still packaged.
+    assert.equal(isPackagedBuild(false, stampReader(app)), true);
+    assert.ok(!fs.existsSync(path.join(desktop, BUILD_STAMP_FILE)), "no stamp in the development app directory");
     assert.ok(!fs.existsSync(path.join(app, "node_modules", "electron")), "no dev dependency");
     assert.ok(!fs.existsSync(path.join(app, "src")), "no sources");
     assert.ok(!fs.existsSync(path.join(app, "node_modules", ".pnpm")), "no pnpm store");
@@ -163,6 +178,8 @@ test("desktop package: the script builds a self-contained folder, an archive and
     assert.equal(x.status, 0);
     assert.deepEqual(fs.readdirSync(unpacked), [name]);
     assert.ok(fs.existsSync(path.join(unpacked, name, "PACKAGE.json")));
+    const unpackedApp = process.platform === "darwin" ? path.join(unpacked, name, "coop-next.app", "Contents", "Resources", "app") : path.join(unpacked, name, "resources", "app");
+    assert.equal(fs.readFileSync(path.join(unpackedApp, BUILD_STAMP_FILE), "utf8"), stampText, "the archive carries the stamp");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }

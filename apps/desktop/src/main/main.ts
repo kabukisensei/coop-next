@@ -12,6 +12,7 @@ import { fakeFlagsRefusal, parseArgs } from "./flags.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
 import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
 import { oneAtATime } from "./one-at-a-time.ts";
+import { packagedBuild } from "./packaged.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { claimSingleInstance } from "./single-instance.ts";
 import { makeSmokeFixture, runSmoke, smokeSecureStorage } from "./smoke.ts";
@@ -24,11 +25,14 @@ const indexFile = path.join(appDir, "static", "index.html");
 // launch) can set or change them.
 const args = parseArgs(process.argv.slice(1));
 const fakeAuth = args.fakeAuth || args.smoke;
+// Packaged: Electron's flag OR the build stamp the package script wrote (packaged.ts). Asked once;
+// every packaged-only rule below (the fakes' refusal, its dialog, DevTools) uses this answer.
+const packaged = packagedBuild(app);
 
-const refusal = fakeFlagsRefusal(args, { isPackaged: app.isPackaged, env: process.env });
+const refusal = fakeFlagsRefusal(args, { isPackaged: packaged, env: process.env });
 if (refusal) {
   console.error(`coop-desktop: ${refusal}`);
-  if (app.isPackaged && !args.smoke) dialog.showErrorBox("coop·next", refusal);
+  if (packaged && !args.smoke) dialog.showErrorBox("coop·next", refusal);
   app.exit(2);
 } else {
   start();
@@ -192,7 +196,7 @@ function start(): void {
     // No default menu (Reload, Toggle Developer Tools, Learn More): on macOS only the app and Edit menus.
     const menu = appMenuTemplate(process.platform);
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
-    win = createMainWindow({ BrowserWindow }, preload, true, !app.isPackaged);
+    win = createMainWindow({ BrowserWindow }, preload, true, !packaged);
     win.removeMenu();
     await win.loadFile(indexFile);
     if (!fixture) return;
@@ -205,7 +209,7 @@ function start(): void {
         ...(args.captures ? { captures: args.captures } : {}),
         releaseSignIn: () => releaseSignIn?.(),
         authUpdate: () => auth.update,
-        packaged: app.isPackaged,
+        packaged,
       });
     } catch (error) {
       code = 1;

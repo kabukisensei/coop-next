@@ -5,6 +5,11 @@
 // NODE_OPTIONS=--require=<probe> or ELECTRON_RUN_AS_NODE=1 in its environment, the packaged executable
 // runs as the app (here: refuses --smoke without COOP_APP_ALLOW_FAKES=1) and the probe never runs. Each
 // probe is first run with plain Node, so a probe that cannot write its marker fails instead of passing.
+// It checks the build stamp (resources/app/coop-build.json) is there and well-formed, and that the build
+// counts as packaged even where Electron's name test says it is not: on Windows and Linux a copy of the
+// executable named `electron` (`electron.exe`) must still refuse the fakes, and with
+// COOP_APP_ALLOW_FAKES=1 must pass the self-test with DevTools kept closed. (On macOS the executable as
+// shipped is named `Electron`, so the as-shipped checks are that case.)
 //
 //   node --experimental-strip-types scripts/smoke-package.ts <archive> [--captures <dir>]
 import { spawn, spawnSync } from "node:child_process";
@@ -12,6 +17,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { nodeOptionsRequire, packageFuseProblems, probeSource } from "./fuses.ts";
+import { packagedAppDir } from "./package-plan.ts";
+import { BUILD_STAMP_FILE, parseBuildStamp } from "../src/main/packaged.ts";
 
 const archive = path.resolve(process.argv[2] ?? "");
 if (!process.argv[2] || !fs.existsSync(archive)) {
@@ -38,22 +45,27 @@ if (top.length !== 1) {
   process.exit(1);
 }
 const root = path.join(where, top[0]!);
-const meta = JSON.parse(fs.readFileSync(path.join(root, "PACKAGE.json"), "utf8")) as { executable: string };
+const meta = JSON.parse(fs.readFileSync(path.join(root, "PACKAGE.json"), "utf8")) as { executable: string; version: string };
 const exe = path.join(root, ...meta.executable.split("/"));
 
-function run(args: string[], env: NodeJS.ProcessEnv, hostile: Record<string, string> = {}, program = exe): Promise<{ code: number; stderr: string }> {
+function run(args: string[], env: NodeJS.ProcessEnv, hostile: Record<string, string> = {}, program = exe): Promise<{ code: number; stdout: string; stderr: string }> {
   const clean = { ...env };
   // Nothing from a development shell reaches the packaged app.
   for (const k of ["ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_PATH"]) delete clean[k];
   // Except what a probe puts there on purpose.
   Object.assign(clean, hostile);
-  const child = spawn(program, args, { cwd: where, env: clean, stdio: ["ignore", "inherit", "pipe"] });
+  const child = spawn(program, args, { cwd: where, env: clean, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
   let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+    process.stdout.write(chunk);
+  });
   child.stderr.on("data", (chunk: Buffer) => {
     stderr += chunk.toString("utf8");
     process.stderr.write(chunk);
   });
-  return new Promise((resolve) => child.on("close", (code, signal) => resolve({ code: code ?? (signal ? 1 : 0), stderr })));
+  return new Promise((resolve) => child.on("close", (code, signal) => resolve({ code: code ?? (signal ? 1 : 0), stdout, stderr })));
 }
 
 async function withSandboxFallback(args: string[], env: NodeJS.ProcessEnv, hostile: Record<string, string> = {}, program = exe) {
@@ -79,20 +91,44 @@ try {
   if (fuses.problems.length > 0) code = 1;
   else console.log("smoke-package: every required fuse reads back as required");
 
-  const env = { ...process.env };
-  delete env.COOP_APP_ALLOW_FAKES;
-  const refused = await withSandboxFallback(["--smoke"], env);
-  if (refused.code !== 2 || !/refuses them unless COOP_APP_ALLOW_FAKES=1/.test(refused.stderr)) {
-    console.error(`smoke-package: FAILED: the packaged build ran --smoke without COOP_APP_ALLOW_FAKES=1 (exit ${refused.code})`);
+  // The build stamp, where Electron loads the app from: present and well-formed, for this version.
+  const stampFile = path.join(root, ...packagedAppDir(process.platform), BUILD_STAMP_FILE);
+  const stampText = fs.existsSync(stampFile) ? fs.readFileSync(stampFile, "utf8") : undefined;
+  const stamp = stampText === undefined ? undefined : parseBuildStamp(stampText);
+  if (stampText === undefined) {
+    console.error(`smoke-package: FAILED: no build stamp at ${path.relative(root, stampFile)}`);
+    code = 1;
+  } else if (!stamp || stamp.version !== meta.version) {
+    console.error(`smoke-package: FAILED: the build stamp is malformed or names another version: ${stampText.trim()}`);
     code = 1;
   } else {
-    console.log("smoke-package: the packaged build refuses its fakes without COOP_APP_ALLOW_FAKES=1");
+    console.log(`smoke-package: build stamp present: packaged, version ${stamp.version}, commit ${stamp.commit}`);
   }
-  const smoke = await withSandboxFallback(["--smoke", ...(captures ? ["--captures", captures] : [])], { ...env, COOP_APP_ALLOW_FAKES: "1" });
-  if (smoke.code !== 0) {
-    console.error(`smoke-package: FAILED: the packaged smoke exited ${smoke.code}`);
-    code = 1;
+
+  const env = { ...process.env };
+  delete env.COOP_APP_ALLOW_FAKES;
+  const devToolsClosed = /smoke: DevTools stay closed \(packaged build\)/;
+  /** The packaged-build rules, on `program`: it refuses --smoke without the variable, and with it passes the self-test with DevTools closed. */
+  async function packagedRules(what: string, program: string, smokeArgs: string[] = []): Promise<void> {
+    const refused = await withSandboxFallback(["--smoke"], env, {}, program);
+    if (!refusedFakes(refused)) {
+      console.error(`smoke-package: FAILED: ${what}: the packaged build ran --smoke without COOP_APP_ALLOW_FAKES=1 (exit ${refused.code})`);
+      code = 1;
+    } else {
+      console.log(`smoke-package: ${what}: refuses its fakes without COOP_APP_ALLOW_FAKES=1`);
+    }
+    const smoke = await withSandboxFallback(["--smoke", ...smokeArgs], { ...env, COOP_APP_ALLOW_FAKES: "1" }, {}, program);
+    if (smoke.code !== 0) {
+      console.error(`smoke-package: FAILED: ${what}: the packaged smoke exited ${smoke.code}`);
+      code = 1;
+    } else if (!devToolsClosed.test(smoke.stdout)) {
+      console.error(`smoke-package: FAILED: ${what}: the self-test did not report DevTools kept closed, so the run was not treated as packaged`);
+      code = 1;
+    } else {
+      console.log(`smoke-package: ${what}: self-test ok, DevTools kept closed`);
+    }
   }
+  await packagedRules("as shipped", exe, captures ? ["--captures", captures] : []);
 
   // The probes. Each first runs under plain Node, so a probe that cannot write its marker fails here
   // instead of passing below. Then the packaged executable runs with the probe in its environment: it
@@ -119,13 +155,11 @@ try {
     }
   }
   /**
-   * Ran as the app: one of its own refusals (exit 2), or a clean exit. Under its own name the build
-   * is packaged and refuses --smoke without COOP_APP_ALLOW_FAKES=1. Electron decides "packaged" by
-   * the executable's name: anything but `electron` (`electron.exe`). The renamed copy below is
-   * therefore unpackaged and gets `--fake-auth` alone, which the app refuses in any build (without
-   * the error dialog a packaged build would show). The macOS bundle's executable is `Electron`.
+   * Ran as the app: one of its own refusals (exit 2), or a clean exit. The build is packaged under
+   * any name (the stamp), so it refuses --smoke without COOP_APP_ALLOW_FAKES=1 (with no dialog: the
+   * dialog is only for a person's launch, not --smoke).
    */
-  const ranAsApp = (r: { code: number; stderr: string }) => r.code === 0 || refusedFakes(r) || (r.code === 2 && /--fake-auth works only together with --fake-model/.test(r.stderr));
+  const ranAsApp = (r: { code: number; stderr: string }) => r.code === 0 || refusedFakes(r);
 
   // NODE_OPTIONS=--require=<probe>: Node preloads the probe before anything else.
   const preloadMarker = path.join(probes, "node-options-ran.txt");
@@ -134,15 +168,19 @@ try {
   const nodeOptions = { NODE_OPTIONS: nodeOptionsRequire(preload) };
   const nodeEnv = { ...process.env, ...nodeOptions };
   await probe("NODE_OPTIONS=--require=<probe>, as shipped", preloadMarker, ["-e", "0"], nodeEnv, ["--smoke"], nodeOptions);
-  // Electron itself drops --require from NODE_OPTIONS in a packaged app, so the run above passes even
-  // with that fuse on (tried: it does). A copy named `electron` is not "packaged" and keeps --require:
-  // there the fuse is the only thing that stops it. Anyone can make that copy, so it is checked too.
+  // A copy named `electron` (`electron.exe`): Electron's name test calls it unpackaged, as it does the
+  // macOS bundle's `Electron` as shipped. Anyone can make that copy, so it is checked here:
+  //   - the packaged rules must still hold (the stamp): fakes refused, DevTools closed;
+  //   - NODE_OPTIONS: Electron itself drops --require from NODE_OPTIONS in an app it calls packaged,
+  //     so the as-shipped run above passes even with that fuse on (tried: it does). This copy keeps
+  //     --require, so there the fuse is the only thing that stops it.
   if (process.platform !== "darwin") {
     const renamed = path.join(path.dirname(exe), process.platform === "win32" ? "electron.exe" : "electron");
     fs.copyFileSync(exe, renamed);
     fs.chmodSync(renamed, 0o755);
     try {
-      await probe("NODE_OPTIONS=--require=<probe>, a copy named electron", preloadMarker, ["-e", "0"], nodeEnv, ["--fake-auth"], nodeOptions, renamed);
+      await packagedRules("a copy named electron", renamed);
+      await probe("NODE_OPTIONS=--require=<probe>, a copy named electron", preloadMarker, ["-e", "0"], nodeEnv, ["--smoke"], nodeOptions, renamed);
     } finally {
       fs.rmSync(renamed, { force: true, maxRetries: 10, retryDelay: 200 });
     }

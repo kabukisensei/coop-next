@@ -1,8 +1,9 @@
 // Builds a portable, unsigned package of the desktop app for the CURRENT OS: Electron's prebuilt
 // runtime, the app's compiled output and its production dependencies only, a README.txt, an archive
 // (Windows/macOS .zip, Linux .tar.gz) and its SHA-256 file. No installer, no code signing (on macOS
-// only the ad-hoc re-sign the fuse flip needs). Electron fuses are flipped and read back before the
-// archive is made (fuses.ts). The production
+// only the ad-hoc re-sign the fuse flip needs). A build stamp (resources/app/coop-build.json, see
+// src/main/packaged.ts) marks the app as packaged whatever the executable is called. Electron fuses are
+// flipped and read back before the archive is made (fuses.ts). The production
 // dependencies install from the repository's lockfile, pruned (package-plan.ts), using the store the
 // repository's install used; what that store lacks is fetched (a cold machine works), unless --offline.
 //
@@ -25,6 +26,7 @@ import {
   checksumLine,
   installArgs,
   libraryManifest,
+  packagedAppDir,
   prunedLockfile,
   under,
   workspaceClosure,
@@ -33,6 +35,7 @@ import {
   type WorkspacePackage,
 } from "./package-plan.ts";
 import { checkFuses, describeWire, macAdHocSign, setPackageFuses } from "./fuses.ts";
+import { BUILD_STAMP_FILE, buildStampText } from "../src/main/packaged.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8")) as { version: string; productName?: string };
@@ -268,10 +271,27 @@ Each bundled library keeps its licence in ${process.platform === "darwin" ? "coo
 fs.writeFileSync(path.join(stage, "README.txt"), process.platform === "win32" ? readme.replace(/\n/g, "\r\n") : readme, "utf8");
 fs.writeFileSync(path.join(stage, "PACKAGE.json"), `${JSON.stringify({ name: "coop-next-desktop", version: pkg.version, platform, arch, executable: executable.split(path.sep).join("/") }, null, 2)}\n`);
 
+// ---------------------------------------------------------------- the build stamp
+//
+// Electron decides `app.isPackaged` by the executable's name, and the macOS bundle's executable is
+// `Electron`, so the app cannot rely on it. This file, in the app directory Electron loads, tells the
+// app it is packaged (packaged.ts). It is written here, with the rest of the app, so it is in place
+// before the fuse flip and inside what the macOS ad-hoc signature seals. Version and commit only: no
+// paths, no machine names.
+function commit(): string {
+  const r = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" });
+  const sha = r.status === 0 ? r.stdout.trim() : "";
+  return /^[0-9a-f]{40}$/.test(sha) ? sha : "unknown";
+}
+const stampFile = path.join(stage, ...packagedAppDir(process.platform), BUILD_STAMP_FILE);
+if (path.join(stage, ...packagedAppDir(process.platform)) !== app) fail("the app directory and the stamp's directory differ");
+fs.writeFileSync(stampFile, buildStampText(pkg.version, commit()));
+console.log(`package: build stamp written: ${path.relative(stage, stampFile).split(path.sep).join("/")}`);
+
 // ---------------------------------------------------------------- fuses, then (macOS) the re-sign
 //
 // The order, fixed here; nothing below this point writes into the staged app:
-//   1. everything inside the package is in place (above);
+//   1. everything inside the package is in place (above), the build stamp included;
 //   2. flip the fuses in the staged executable (Windows, Linux: the binary itself; macOS:
 //      coop-next.app/Contents/Frameworks/Electron Framework.framework/Electron Framework);
 //   3. macOS only: the flip changed bytes in a signed Mach-O and voided its signature (arm64 will not
@@ -310,7 +330,7 @@ if (process.platform === "darwin") {
 }
 // Nothing in the package may name the machine it was built on.
 const buildRoot = repo;
-for (const f of [path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
+for (const f of [stampFile, path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
   if (fs.readFileSync(f, "utf8").includes(buildRoot)) fail(`${path.relative(stage, f)} names the build directory`);
 }
 const hash = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
