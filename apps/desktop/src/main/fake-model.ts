@@ -1,0 +1,87 @@
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxToolCall,
+  type AssistantMessage,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import type { SessionModelChoice } from "@coop/daemon";
+
+/** Typing this runs the scripted approval demo. */
+export const DEMO_PROMPT = "demo";
+/** Not on the read allowlist, so it needs an ordinary approval; harmless wherever it runs. */
+export const DEMO_COMMAND = "node --version";
+/** Names production, so the kernel asks for a production go-ahead the daemon never gives. */
+export const DEMO_PROD_COMMAND = "sqlsc deploy --target prod --project sql/Acme.sqlproj";
+
+type Message = TranscriptContext["messages"][number];
+
+function textOf(message: Message): string {
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block: { type?: string; text?: string }) => (block.type === "text" ? (block.text ?? "") : "")).join("");
+}
+
+const isNote = (message: Message) => message.role === "user" && textOf(message).startsWith("[coop]");
+
+/** The bash command of the call a tool result answers. */
+function commandOf(messages: Message[], result: Message): string | undefined {
+  const callId = (result as { toolCallId?: string }).toolCallId;
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    for (const block of m.content) {
+      if (block.type === "toolCall" && block.id === callId) return String((block.arguments as { command?: unknown }).command);
+    }
+  }
+  return undefined;
+}
+
+const call = (lead: string, command: string) =>
+  fauxAssistantMessage([fauxText(lead), fauxToolCall("bash", { command })], { stopReason: "toolUse" });
+
+/** The scripted reply to a transcript: an echo, or one step of the approval demo. */
+export function fakeReply(context: TranscriptContext): AssistantMessage {
+  const messages = context.messages;
+  const last = messages[messages.length - 1];
+  const turnStart = messages.findLastIndex((m) => m.role === "user" && !isNote(m));
+  const said = turnStart >= 0 ? textOf(messages[turnStart]!) : "";
+  if (last && isNote(last)) {
+    return textOf(last).includes("approved")
+      ? call("Running the approved command once.", DEMO_COMMAND)
+      : fauxAssistantMessage(fauxText("Understood. Nothing was run for that request."));
+  }
+  if (last?.role === "toolResult") {
+    const command = commandOf(messages, last);
+    if (command === DEMO_PROD_COMMAND) return call("That one needs a production go-ahead. Next, a local check:", DEMO_COMMAND);
+    const approvedEarlier = messages.slice(turnStart).some((m) => isNote(m) && textOf(m).includes("approved"));
+    return fauxAssistantMessage(
+      fauxText(
+        approvedEarlier
+          ? "Ran `node --version` once, as approved."
+          : "Two calls wait for you: an ordinary approval, and a production deploy I cannot get a go-ahead for here.",
+      ),
+    );
+  }
+  if (said.trim().toLowerCase() === DEMO_PROMPT) return call("Checking the deploy path first.", DEMO_PROD_COMMAND);
+  return fauxAssistantMessage(
+    fauxText(`Fake model: nothing left this machine.\nYou said: ${said}\n\nType \`${DEMO_PROMPT}\` to see an ordinary approval and a production block.`),
+  );
+}
+
+/** `--fake-model`: a scripted faux provider in place of a real one (tests and the demo). */
+export function createFakeModel(): SessionModelChoice {
+  const faux = fauxProvider({ provider: "coop-fake", tokensPerSecond: 250, tokenSize: { min: 4, max: 8 } });
+  // Each reply queues the next, so the script never runs dry.
+  const step = (context: TranscriptContext) => {
+    faux.appendResponses([step]);
+    return fakeReply(context);
+  };
+  faux.setResponses([step]);
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const model = faux.getModel();
+  return { models, model: { provider: model.provider, modelId: model.id } };
+}

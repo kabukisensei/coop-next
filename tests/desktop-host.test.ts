@@ -1,0 +1,368 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import type { StreamFrame } from "../packages/daemon/src/index.ts";
+import type { ProjectConfig, ResolvedScope } from "../packages/config/src/index.ts";
+import { SIGN_IN_MESSAGE } from "../packages/runtime/src/index.ts";
+import { DEMO_COMMAND, DEMO_PROD_COMMAND, DEMO_PROMPT } from "../apps/desktop/src/main/fake-model.ts";
+import { openHost, type OpenHost } from "../apps/desktop/src/main/host.ts";
+import { IpcRefusal, MAX_IPC_BODY_BYTES, validateDaemonRequest } from "../apps/desktop/src/main/ipc.ts";
+import { assertNoProductionScope, judgePack, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
+import { parseSse } from "../apps/desktop/src/main/events.ts";
+import { createMainWindow } from "../apps/desktop/src/main/window.ts";
+
+const SID = "s_0000aaaa-bbbb-cccc-dddd-eeeeffff0000";
+
+/** Polls `check` until it returns a value, or fails after `ms`. */
+async function waitFor<T>(label: string, check: () => T | undefined | false, ms = 20_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = check();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+// ---------------------------------------------------------------- IPC allowlist
+
+test("desktop IPC: the window's own session routes pass, with exactly the body the daemon needs", () => {
+  assert.deepEqual(validateDaemonRequest({ method: "GET", path: `/v1/sessions/${SID}/snapshot` }, SID), {
+    method: "GET",
+    path: `/v1/sessions/${SID}/snapshot`,
+  });
+  assert.deepEqual(validateDaemonRequest({ method: "POST", path: `/v1/sessions/${SID}/turns`, body: { requestId: "r-1", text: "hi" } }, SID), {
+    method: "POST",
+    path: `/v1/sessions/${SID}/turns`,
+    body: { requestId: "r-1", text: "hi" },
+  });
+  assert.deepEqual(validateDaemonRequest({ method: "POST", path: `/v1/sessions/${SID}/abort`, body: {} }, SID).body, {});
+  assert.deepEqual(
+    validateDaemonRequest({ method: "POST", path: `/v1/sessions/${SID}/approvals/apr_1a2b3c4d`, body: { approved: false } }, SID).body,
+    { approved: false },
+  );
+});
+
+test("desktop IPC: other routes, other sessions, other hosts and odd spellings are refused", () => {
+  const refused = (req: unknown, why: RegExp) => assert.throws(() => validateDaemonRequest(req, SID), (e: unknown) => e instanceof IpcRefusal && why.test(e.message), JSON.stringify(req)?.slice(0, 120));
+  const notAvailable = /not available to the window/;
+  for (const p of [
+    "/v1/health",
+    "/v1/sessions",
+    `/v1/sessions/${SID}/questions/q1`,
+    `/v1/sessions/s_other/snapshot`,
+    `/v1/sessions/${SID.toUpperCase()}/snapshot`,
+    `http://127.0.0.1:9/v1/sessions/${SID}/snapshot`,
+    `http://evil.example/v1/sessions/${SID}/snapshot`,
+    `//evil.example/v1/sessions/${SID}/snapshot`,
+    `\\\\evil\\v1\\sessions\\${SID}\\snapshot`,
+    `/v1/sessions/${SID}/snapshot?token=1`,
+    `/v1/sessions/${SID}/snapshot#x`,
+    `/v1/sessions/${SID}/../${SID}/snapshot`,
+    `/v1/sessions/${SID}%2fsnapshot`,
+    `/v1/sessions/${SID}/snapshot/`,
+    ` /v1/sessions/${SID}/snapshot`,
+    `/v1/sessions/${SID}/snapshot\n`,
+    `/v1/sessions/${SID}/approvals/../abort`,
+  ]) {
+    refused({ method: "GET", path: p }, notAvailable);
+  }
+  refused({ method: "POST", path: `/v1/sessions/${SID}/snapshot` }, notAvailable);
+  refused({ method: "GET", path: `/v1/sessions/${SID}/turns` }, notAvailable);
+  refused({ method: "DELETE", path: `/v1/sessions/${SID}/turns` }, /Only GET and POST/);
+  refused({ method: "GET", path: 42 }, /short string/);
+  refused({ method: "GET", path: `/${"a".repeat(300)}` }, /short string/);
+  refused(null, /must be an object/);
+  assert.throws(() => validateDaemonRequest({ method: "GET", path: "/v1/sessions//snapshot" }, ""), /No session is open/);
+});
+
+test("desktop IPC: bodies are checked: no typed permit, no extra fields, no oversize text", () => {
+  const turn = `/v1/sessions/${SID}/turns`;
+  const approval = `/v1/sessions/${SID}/approvals/apr_1`;
+  assert.throws(() => validateDaemonRequest({ method: "POST", path: approval, body: { approved: true, typedPermit: "PERMIT PROD x" } }, SID), /may not carry "typedPermit"/);
+  assert.throws(() => validateDaemonRequest({ method: "POST", path: approval, body: { approved: "yes" } }, SID), /approved must be true or false/);
+  assert.throws(() => validateDaemonRequest({ method: "POST", path: turn, body: { requestId: "r", text: "x", sessionId: "s_other" } }, SID), /may not carry "sessionId"/);
+  assert.throws(() => validateDaemonRequest({ method: "POST", path: turn, body: { requestId: "../x", text: "x" } }, SID), /requestId/);
+  assert.throws(() => validateDaemonRequest({ method: "POST", path: turn, body: { requestId: "r", text: "  " } }, SID), /non-empty/);
+  assert.throws(() => validateDaemonRequest({ method: "POST", path: turn, body: ["requestId", "text"] }, SID), /plain object/);
+  assert.throws(() => validateDaemonRequest({ method: "GET", path: `/v1/sessions/${SID}/snapshot`, body: { x: 1 } }, SID), /may not carry "x"/);
+  const big = "x".repeat(MAX_IPC_BODY_BYTES);
+  assert.throws(() => validateDaemonRequest({ method: "POST", path: turn, body: { requestId: "r", text: big } }, SID), /larger than/);
+  // Just under the cap is fine.
+  const fits = "x".repeat(MAX_IPC_BODY_BYTES - 64);
+  assert.equal(validateDaemonRequest({ method: "POST", path: turn, body: { requestId: "r", text: fits } }, SID).body?.text, fits);
+});
+
+// ---------------------------------------------------------------- window
+
+/** A BrowserWindow stand-in that records its options and the handlers installed on its contents. */
+function fakeElectron() {
+  const handlers = new Map<string, (event: { preventDefault(): void }, ...rest: unknown[]) => void>();
+  const record: {
+    options?: Record<string, any>;
+    openHandler?: (details: { url: string }) => { action: string };
+    permissionRequest?: (contents: unknown, permission: string, cb: (granted: boolean) => void) => void;
+    permissionCheck?: (...args: unknown[]) => boolean;
+  } = {};
+  class FakeBrowserWindow {
+    webContents = {
+      on: (name: string, fn: (event: { preventDefault(): void }) => void) => handlers.set(name, fn),
+      setWindowOpenHandler: (fn: typeof record.openHandler) => (record.openHandler = fn),
+      session: {
+        setPermissionRequestHandler: (fn: typeof record.permissionRequest) => (record.permissionRequest = fn),
+        setPermissionCheckHandler: (fn: typeof record.permissionCheck) => (record.permissionCheck = fn),
+      },
+    };
+    constructor(options: Record<string, any>) {
+      record.options = options;
+    }
+  }
+  return { BrowserWindow: FakeBrowserWindow, handlers, record };
+}
+
+test("desktop window: the options handed to BrowserWindow isolate and sandbox the page", () => {
+  const fake = fakeElectron();
+  createMainWindow({ BrowserWindow: fake.BrowserWindow as never }, "/app/dist/preload/preload.cjs", true);
+  const prefs = fake.record.options!.webPreferences;
+  assert.equal(prefs.contextIsolation, true);
+  assert.equal(prefs.nodeIntegration, false);
+  assert.equal(prefs.nodeIntegrationInWorker, false);
+  assert.equal(prefs.nodeIntegrationInSubFrames, false);
+  assert.equal(prefs.sandbox, true);
+  assert.equal(prefs.webviewTag, false);
+  assert.equal(prefs.preload, "/app/dist/preload/preload.cjs");
+  // Left at their safe defaults, not merely set to something.
+  for (const name of ["webSecurity", "allowRunningInsecureContent", "experimentalFeatures", "enableBlinkFeatures", "enableRemoteModule", "javascript"]) {
+    assert.ok(!(name in prefs), `${name} must stay at Electron's default`);
+  }
+});
+
+test("desktop window: navigation, redirects, new windows, webviews and every permission are denied", () => {
+  const fake = fakeElectron();
+  createMainWindow({ BrowserWindow: fake.BrowserWindow as never }, "/p.cjs", false);
+  for (const name of ["will-navigate", "will-redirect", "will-attach-webview"]) {
+    let prevented = false;
+    const handler = fake.handlers.get(name);
+    assert.ok(handler, `${name} handler`);
+    handler({ preventDefault: () => (prevented = true) }, "file:///elsewhere.html");
+    assert.equal(prevented, true, name);
+  }
+  for (const url of ["https://example.invalid/", "file:///etc/passwd", "javascript:alert(1)"]) {
+    assert.deepEqual(fake.record.openHandler!({ url }), { action: "deny" });
+  }
+  for (const permission of ["media", "notifications", "clipboard-read", "openExternal", "fullscreen"]) {
+    let granted: boolean | undefined;
+    fake.record.permissionRequest!({}, permission, (g) => (granted = g));
+    assert.equal(granted, false, permission);
+  }
+  assert.equal(fake.record.permissionCheck!({}, "clipboard-sanitized-write", "file://", {}), false);
+});
+
+// ---------------------------------------------------------------- production gate
+
+function pack(environments: Record<string, { workspace: string; tier: "nonprod" | "production" }>, productionTargets?: string[]): ProjectConfig {
+  return {
+    schema_version: 1,
+    client_id: "acme",
+    repositories: [],
+    fabric: { environments },
+    ...(productionTargets ? { guardrails: { production_targets: productionTargets } } : {}),
+  };
+}
+
+test("desktop production gate: a pack that declares any production environment or target is refused", () => {
+  assert.equal(judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" }, test: { workspace: "Acme-Test", tier: "nonprod" } })).refusal, undefined);
+  assert.equal(judgePack(pack({})).refusal, undefined, "no environments declared: nothing declares production");
+  const mixed = judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" }, prod: { workspace: "Acme-Prod", tier: "production" } }));
+  assert.equal(mixed.refusal, PRODUCTION_REFUSAL);
+  assert.deepEqual(mixed.environments, [
+    { name: "dev", tier: "nonprod" },
+    { name: "prod", tier: "production" },
+  ]);
+  assert.equal(judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" } }, ["Acme-Live"])).refusal, PRODUCTION_REFUSAL);
+  // Only the client id and environment names are kept: never a workspace or target.
+  const shown = JSON.stringify(mixed);
+  assert.ok(!shown.includes("Acme-Prod") && !shown.includes("Acme-Dev"), shown);
+});
+
+test("desktop production gate: names the window shows lose control and direction characters and are cut", () => {
+  const verdict = judgePack({ ...pack({ ["d‮ev\u0007" + "x".repeat(60)]: { workspace: "w", tier: "nonprod" } }), client_id: "ac\u0000me⁦" });
+  assert.equal(verdict.clientId, "acme");
+  assert.equal(verdict.environments[0]!.name.length, 24);
+  assert.ok(verdict.environments[0]!.name.startsWith("devxxx"));
+});
+
+test("desktop production gate: the session's own scope is checked again when the daemon opens it", () => {
+  const scope = (productionTargets: string[]) => ({ guardrails: { productionTargets } }) as unknown as ResolvedScope;
+  assert.doesNotThrow(() => assertNoProductionScope(scope([])));
+  assert.throws(() => assertNoProductionScope(scope(["Acme-Prod"])), (e: unknown) => e instanceof Error && e.message === PRODUCTION_REFUSAL);
+});
+
+// ---------------------------------------------------------------- host, end to end
+
+interface Fixture {
+  tmp: string;
+  repoRoot: string;
+  clientBaseDir: string;
+  machineDir: string;
+}
+
+async function fixture(prefix: string, environments: string): Promise<Fixture> {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const repoRoot = path.join(tmp, "acme-repo");
+  await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
+  await fs.writeFile(
+    path.join(repoRoot, ".coop", "project.yml"),
+    ["schema_version: 1", "client_id: acme", "repositories: []", "fabric:", "  environments:", environments, ""].join("\n"),
+    "utf8",
+  );
+  return { tmp, repoRoot, clientBaseDir: path.join(tmp, "clients"), machineDir: path.join(tmp, "machine") };
+}
+
+async function cleanup(fx: Fixture, host?: OpenHost): Promise<void> {
+  await host?.close();
+  await fs.rm(fx.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+test("desktop host: a pack declaring production is refused before any session or daemon exists", async () => {
+  const fx = await fixture("coop-desk-prod-", "    dev: { workspace: Acme-Dev, tier: nonprod }\n    prod: { workspace: Acme-Prod, tier: production }");
+  try {
+    const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+    assert.equal(result.kind, "closed");
+    assert.deepEqual(result.kind === "closed" && result.status, {
+      state: "refused",
+      clientId: "acme",
+      environments: [
+        { name: "dev", tier: "nonprod" },
+        { name: "prod", tier: "production" },
+      ],
+      message: PRODUCTION_REFUSAL,
+    });
+    await assert.rejects(fs.access(fx.clientBaseDir), "no client directory, so no session storage was created");
+  } finally {
+    await cleanup(fx);
+  }
+});
+
+test("desktop host: a folder without a pack is reported in one line, without its path", async () => {
+  const fx = await fixture("coop-desk-none-", "    dev: { workspace: Acme-Dev, tier: nonprod }");
+  try {
+    const result = await openHost({ repoRoot: path.join(fx.tmp, "nowhere"), fakeModel: true, clientBaseDir: fx.clientBaseDir });
+    assert.ok(result.kind === "closed" && result.status.state === "none");
+    assert.match(result.status.message ?? "", /No client pack/);
+    assert.ok(!(result.status.message ?? "").includes(fx.tmp));
+  } finally {
+    await cleanup(fx);
+  }
+});
+
+/** Follows the host's stream into an array. */
+function follow(host: OpenHost): { frames: StreamFrame[]; stop(): void } {
+  const frames: StreamFrame[] = [];
+  const stop = host.subscribe(
+    (f) => frames.push(f),
+    () => undefined,
+  );
+  return { frames, stop };
+}
+
+const deltas = (frames: StreamFrame[]) => frames.flatMap((f) => (f.type === "delta" ? [f.op] : []));
+
+test("desktop host: a nonprod pack opens on the in-process daemon; the fake model answers through the window's routes", async () => {
+  const fx = await fixture("coop-desk-open-", "    dev: { workspace: Acme-Dev, tier: nonprod }");
+  let host: OpenHost | undefined;
+  try {
+    const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+    assert.equal(result.kind, "open");
+    host = result.kind === "open" ? result.host : undefined;
+    const status = host!.status;
+    assert.equal(status.clientId, "acme");
+    assert.deepEqual(status.environments, [{ name: "dev", tier: "nonprod" }]);
+    assert.match(status.sessionId, /^s_/);
+    const shown = JSON.stringify(status);
+    assert.ok(!shown.includes(fx.tmp) && !/127\.0\.0\.1|Bearer|token/i.test(shown), `status carries no path, address or token: ${shown}`);
+
+    const stream = follow(host!);
+    await waitFor("snapshot", () => stream.frames.some((f) => f.type === "snapshot"));
+    const turns = `/v1/sessions/${status.sessionId}/turns`;
+    const sent = await host!.request(validateDaemonRequest({ method: "POST", path: turns, body: { requestId: "r1", text: "<b>hi</b>" } }, status.sessionId));
+    assert.equal(sent.status, 200);
+    await waitFor("turn_ended", () => deltas(stream.frames).some((op) => op.kind === "turn_ended"));
+    const answer = deltas(stream.frames).find((op) => op.kind === "message_added" && op.message.role === "assistant");
+    assert.ok(answer?.kind === "message_added" && answer.message.text.includes("You said: <b>hi</b>"));
+    stream.stop();
+  } finally {
+    await cleanup(fx, host);
+  }
+  // Closed: the daemon no longer answers.
+  await assert.rejects(host!.request({ method: "GET", path: "/v1/health" }));
+});
+
+test("desktop host: the demo raises an ordinary approval and a production card; approving production is still 403", async () => {
+  const fx = await fixture("coop-desk-demo-", "    dev: { workspace: Acme-Dev, tier: nonprod }");
+  let host: OpenHost | undefined;
+  try {
+    const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+    host = result.kind === "open" ? result.host : undefined;
+    const sid = host!.status.sessionId;
+    const stream = follow(host!);
+    await waitFor("snapshot", () => stream.frames.some((f) => f.type === "snapshot"));
+    const send = (method: "GET" | "POST", p: string, body?: Record<string, unknown>) =>
+      host!.request(validateDaemonRequest({ method, path: p, ...(body ? { body } : {}) }, sid));
+    assert.equal((await send("POST", `/v1/sessions/${sid}/turns`, { requestId: "demo", text: DEMO_PROMPT })).status, 200);
+    const approvals = await waitFor("two approvals", () => {
+      const asks = deltas(stream.frames).flatMap((op) => (op.kind === "approval_requested" ? [op.approval] : []));
+      return asks.length === 2 ? asks : undefined;
+    });
+    const [prod, ordinary] = approvals;
+    assert.equal(prod!.decision.action, "require_prod_permit");
+    assert.equal(prod!.args.command, DEMO_PROD_COMMAND);
+    assert.equal(ordinary!.decision.action, "require_approval");
+    assert.equal(ordinary!.args.command, DEMO_COMMAND);
+
+    // While the turn waits, a second message is answered 409 (the window queues it).
+    assert.equal((await send("POST", `/v1/sessions/${sid}/turns`, { requestId: "later", text: "later" })).status, 409);
+    // The window's route can say yes to production; the daemon still refuses (and no permit can cross IPC).
+    assert.equal((await send("POST", `/v1/sessions/${sid}/approvals/${prod!.approvalId}`, { approved: true })).status, 403);
+    assert.equal((await send("POST", `/v1/sessions/${sid}/approvals/${ordinary!.approvalId}`, { approved: true })).status, 200);
+    await waitFor("the approved run", () =>
+      deltas(stream.frames).some((op) => op.kind === "message_added" && op.message.text.includes("once, as approved")),
+    );
+    assert.equal((await send("POST", `/v1/sessions/${sid}/approvals/${prod!.approvalId}`, { approved: false })).status, 200);
+    const ended = await waitFor("turn_ended", () => deltas(stream.frames).find((op) => op.kind === "turn_ended"));
+    assert.deepEqual(ended, { kind: "turn_ended", reason: "answered" });
+    assert.equal((await send("POST", `/v1/sessions/${sid}/turns`, { requestId: "later", text: "later" })).status, 200);
+    stream.stop();
+  } finally {
+    await cleanup(fx, host);
+  }
+});
+
+test("desktop host: without --fake-model and with no stored sign-in, the turn ends model_error with the sign-in line", async () => {
+  const fx = await fixture("coop-desk-real-", "    dev: { workspace: Acme-Dev, tier: nonprod }");
+  let host: OpenHost | undefined;
+  try {
+    const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: false, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+    host = result.kind === "open" ? result.host : undefined;
+    assert.equal(host!.status.model, "openai-codex");
+    const sid = host!.status.sessionId;
+    const stream = follow(host!);
+    await waitFor("snapshot", () => stream.frames.some((f) => f.type === "snapshot"));
+    await host!.request(validateDaemonRequest({ method: "POST", path: `/v1/sessions/${sid}/turns`, body: { requestId: "r", text: "hello" } }, sid));
+    const ended = await waitFor("turn_ended", () => deltas(stream.frames).find((op) => op.kind === "turn_ended"));
+    assert.deepEqual(ended, { kind: "turn_ended", reason: "model_error", message: SIGN_IN_MESSAGE });
+    stream.stop();
+  } finally {
+    await cleanup(fx, host);
+  }
+});
+
+test("desktop events: SSE text splits into frames; partial and malformed frames are held or skipped", () => {
+  const hello = { type: "hello", protocolVersion: 1, sessionId: "s", serverTime: "t" };
+  const { frames, rest } = parseSse(`data: ${JSON.stringify(hello)}\n\ndata: {broken\n\ndata: 42\n\ndata: {"type":"snap`);
+  assert.deepEqual(frames, [hello]);
+  assert.equal(rest, 'data: {"type":"snap');
+});
