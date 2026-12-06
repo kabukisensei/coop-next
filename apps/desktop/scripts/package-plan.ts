@@ -194,6 +194,12 @@ export function installArgs(opts: { storeDir?: string | undefined; offline: bool
     "--ignore-workspace",
     "--config.node-linker=hoisted",
     ...(opts.storeDir ? ["--store-dir", opts.storeDir] : []),
-    ...(opts.offline ? ["--offline"] : []),
+    // A cold store or cache (a fresh machine) fetches what is missing; --offline only when asked.
+    opts.offline ? "--offline" : "--prefer-offline",
   ];
+}
+
+/** A pnpm failure that means "not in the local store or cache, and offline": nothing is wrong with the package. */
+export function isColdStoreFailure(output: string): boolean {
+  return /ERR_PNPM_NO_OFFLINE_(META|TARBALL)|ERR_PNPM_META_FETCH_FAIL/.test(output);
 }

@@ -1,10 +1,10 @@
 // Builds a portable, unsigned package of the desktop app for the CURRENT OS: Electron's prebuilt
 // runtime, the app's compiled output and its production dependencies only, a README.txt, an archive
 // (Windows/macOS .zip, Linux .tar.gz) and its SHA-256 file. No installer, no signing. The production
-// dependencies install from the repository's lockfile, pruned (package-plan.ts), and its local store
-// (--offline).
+// dependencies install from the repository's lockfile, pruned (package-plan.ts), using the store the
+// repository's install used; what that store lacks is fetched (a cold machine works), unless --offline.
 //
-//   pnpm --filter @coop/desktop package [--out <dir>] [--electron-dist <dir>]
+//   pnpm --filter @coop/desktop package [--out <dir>] [--electron-dist <dir>] [--offline] [--store-dir <dir>]
 //
 // Run `pnpm build` and `pnpm --filter @coop/desktop fetch-electron` first.
 import { spawnSync, type SpawnSyncOptions } from "node:child_process";
@@ -137,14 +137,27 @@ for (const lib of libraries) {
 }
 const pruned = prunedLockfile(parseYaml(fs.readFileSync(path.join(repo, "pnpm-lock.yaml"), "utf8")) as Lockfile, [self.dir, ...libraries.map((l) => l.dir)]);
 
+/**
+ * The store the repository's install used (node_modules/.modules.yaml names it), so its packages are
+ * reused; else pnpm's configured store. A fresh PNPM_HOME or cache does not hide the repository's store.
+ */
+function storeDir(): string {
+  const given = option("--store-dir");
+  if (given) return path.resolve(given);
+  const modules = path.join(repo, "node_modules", ".modules.yaml");
+  if (fs.existsSync(modules)) {
+    const used = (parseYaml(fs.readFileSync(modules, "utf8")) as { storeDir?: unknown } | null)?.storeDir;
+    if (typeof used === "string" && path.isAbsolute(used) && fs.existsSync(used)) return used;
+  }
+  return pnpmOutput(["store", "path"], repo).trim();
+}
+
 const installDir = fs.mkdtempSync(path.join(os.tmpdir(), "coop-desktop-install-"));
 try {
   fs.writeFileSync(path.join(installDir, "package.json"), `${JSON.stringify({ name: "coop-desktop-install", version: "0.0.0", private: true, dependencies: pruned.dependencies }, null, 2)}\n`);
   // JSON is YAML: pnpm reads this as its lockfile.
   fs.writeFileSync(path.join(installDir, "pnpm-lock.yaml"), `${JSON.stringify(pruned.lockfile, null, 2)}\n`);
-  // The repository's own store, so what the repository install fetched is reused.
-  const storeDir = pnpmOutput(["store", "path"], repo).trim();
-  pnpm(installArgs({ storeDir, offline: true }), installDir);
+  pnpm(installArgs({ storeDir: storeDir(), offline: process.argv.includes("--offline") }), installDir);
   if (!fs.existsSync(path.join(installDir, "node_modules"))) fail("the install made no node_modules");
   fs.cpSync(path.join(installDir, "node_modules"), path.join(resources, "app", "node_modules"), { recursive: true, verbatimSymlinks: true });
 } finally {

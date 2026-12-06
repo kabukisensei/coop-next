@@ -11,6 +11,7 @@ import {
   artifactBase,
   checksumLine,
   installArgs,
+  isColdStoreFailure,
   libraryManifest,
   prunedLockfile,
   under,
@@ -189,6 +190,16 @@ test("desktop package plan: names, manifests, checksum line and the install comm
   for (const flag of ["install", "--frozen-lockfile", "--prod", "--ignore-scripts", "--ignore-workspace", "--config.node-linker=hoisted", "--offline"]) assert.ok(args.includes(flag), flag);
   assert.equal(args[args.indexOf("--store-dir") + 1], "D:\\.pnpm-store\\v10", "the store path is its own argument, never joined onto another");
   assert.ok(!installArgs({ offline: true }).includes("--store-dir"));
+  // By default a cold store or cache fetches what it lacks (a fresh CI machine); --offline only when asked.
+  assert.ok(installArgs({ offline: false }).includes("--prefer-offline") && !installArgs({ offline: false }).includes("--offline"));
+  assert.ok(!installArgs({ offline: true }).includes("--prefer-offline"));
+  // What the unit suite treats as "cold store, skip" (both lines as pnpm 10 and 12 print them), and what it does not.
+  assert.ok(isColdStoreFailure(" ERR_PNPM_NO_OFFLINE_META  Failed to resolve openai@6.0.0 in package mirror /x/metadata/openai.jsonl"));
+  assert.ok(isColdStoreFailure("ERR_PNPM_NO_OFFLINE_TARBALL  A package is missing from the store"));
+  assert.ok(isColdStoreFailure("Error: ERR_PNPM_META_FETCH_FAIL\n  ╰─▶ ERR_PNPM_NO_OFFLINE_META: Failed to resolve @smithy/signature-v4"));
+  for (const real of ["ERR_PNPM_LOCKFILE_CONFIG_MISMATCH", "ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with frozen-lockfile", "ENOENT: no such file or directory, scandir 'C:\\T\\D:\\a'", "package: dist/main/main.js is missing"]) {
+    assert.ok(!isColdStoreFailure(real), real);
+  }
 });
 
 test("desktop package plan: the packaged build (resources/app, renamed executable) refuses its fakes unless COOP_APP_ALLOW_FAKES=1", () => {

@@ -6,11 +6,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isColdStoreFailure } from "../apps/desktop/scripts/package-plan.ts";
 
 // Runs the real package script for this OS, with a stand-in for Electron's prebuilt runtime (the
 // unit suite runs before the binary is fetched), and checks the folder, the archive and the checksum.
-// pnpm deploys offline, from the lockfile and the local store. The CI job runs the real thing:
-// package with the real Electron, unpack elsewhere, and run the self-test from there.
+// In the unit suite the script runs --offline, from the store the repository's install used, so
+// `pnpm test` never needs the network; when that store cannot serve it (a cold store), the test skips
+// and says so. The package-desktop CI job runs this file with COOP_PACKAGE_TEST_NETWORK=1: network
+// allowed, never skipped. That job also runs the real thing: package with the real Electron, unpack
+// elsewhere, and run the self-test from there. The pure logic is tested in desktop-package-plan.test.ts.
+
+const network = process.env.COOP_PACKAGE_TEST_NETWORK === "1";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const desktop = path.join(repo, "apps", "desktop");
@@ -50,18 +56,22 @@ function filesUnder(dir: string): { files: string[]; links: string[] } {
   return { files, links };
 }
 
-test("desktop package: the script builds a self-contained folder, an archive and its SHA-256 for this OS", { timeout: 300_000 }, () => {
+test("desktop package: the script builds a self-contained folder, an archive and its SHA-256 for this OS", { timeout: 300_000 }, (t) => {
   if (!fs.existsSync(path.join(desktop, "dist", "main", "main.js"))) throw new Error("run pnpm build before the tests (AGENTS.md order)");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "coop-package-test-"));
   try {
     const electron = path.join(tmp, "electron-dist");
     fakeElectronDist(electron);
     const out = path.join(tmp, "out");
-    const result = spawnSync(process.execPath, ["--experimental-strip-types", path.join(desktop, "scripts", "package.ts"), "--out", out, "--electron-dist", electron], {
-      cwd: desktop,
-      encoding: "utf8",
-      ...(process.platform === "win32" ? { windowsHide: true } : {}),
-    });
+    const result = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", path.join(desktop, "scripts", "package.ts"), "--out", out, "--electron-dist", electron, ...(network ? [] : ["--offline"])],
+      { cwd: desktop, encoding: "utf8", ...(process.platform === "win32" ? { windowsHide: true } : {}) },
+    );
+    if (result.status !== 0 && !network && isColdStoreFailure(`${result.stdout}\n${result.stderr}`)) {
+      t.skip("the pnpm store the repository install used cannot serve the packages offline (a cold store); the package-desktop CI job runs this test with the network (COOP_PACKAGE_TEST_NETWORK=1)");
+      return;
+    }
     assert.equal(result.status, 0, `package script failed:\n${result.stdout}\n${result.stderr}`);
     assert.match(result.stdout, /MB unpacked/);
 

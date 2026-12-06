@@ -88,6 +88,12 @@ jobs:
       - name: Build packages
         run: pnpm build
 
+      # The unit suite skips this test when the store is cold; here it runs with the network, never skipped.
+      - name: Package test, network allowed
+        run: pnpm run test:package
+        env:
+          COOP_PACKAGE_TEST_NETWORK: "1"
+
       - name: Fetch the pinned Electron binary
         run: pnpm --filter @coop/desktop fetch-electron
 
