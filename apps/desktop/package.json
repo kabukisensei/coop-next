@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "main": "./dist/main/main.js",
+  "bin": {
+    "coop-desktop": "./dist/launch.js"
+  },
   "dependencies": {
     "@coop/config": "workspace:*",
     "@coop/daemon": "workspace:*",
@@ -15,6 +18,9 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "fetch-electron": "install-electron",
+    "start": "node dist/launch.js",
+    "smoke": "node dist/launch.js --smoke"
   }
 }

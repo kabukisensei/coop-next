@@ -38,3 +38,21 @@ jobs:
 
       - name: Run unit tests
         run: pnpm test
+
+      - name: Fetch the pinned Electron binary (desktop app)
+        run: pnpm --filter @coop/desktop fetch-electron
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces, which Chromium's sandbox needs. Lift the
+      # restriction so the smoke runs with the OS sandbox; if it cannot be lifted, the smoke says so
+      # and runs with --no-sandbox (the window's own sandbox settings are asserted either way).
+      - name: Allow Chromium's sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "sysctl not available; the smoke will report it"
+
+      - name: Desktop smoke (Linux, xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a pnpm --filter @coop/desktop smoke
+
+      - name: Desktop smoke
+        if: runner.os != 'Linux'
+        run: pnpm --filter @coop/desktop smoke
