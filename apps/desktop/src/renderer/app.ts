@@ -3,7 +3,7 @@ import { draw } from "./dom.ts";
 import { commandForKey, ShownCard, type Command, type FocusZone } from "./keys.ts";
 import { Outbox } from "./queue.ts";
 import { activeCard, answerable, initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
-import { elapsedText, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText } from "./view.ts";
+import { elapsedText, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
@@ -123,7 +123,7 @@ async function run(cmd: Command): Promise<void> {
       return post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { approved: cmd.type === "approve" });
     case "copy": {
       const a = approvalById(cmd.approvalId);
-      if (a) await coop.copy(`coop-next production request\nclient: ${status.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${requestText(a)}`);
+      if (a) await coop.copy(`coop-next production request\nclient: ${status.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${shownRequest(requestText(a)).text}`);
       return dispatch({ type: "notice", tone: "info", text: "Request copied. It still needs a person's go-ahead, given outside this session." });
     }
     case "dismiss":

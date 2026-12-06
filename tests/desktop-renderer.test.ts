@@ -7,7 +7,7 @@ import { commandForKey, ShownCard, type KeyContext, type KeyInput } from "../app
 import { parseMarkdownLite } from "../apps/desktop/src/renderer/markup.ts";
 import { Outbox } from "../apps/desktop/src/renderer/queue.ts";
 import { activeCard, answerable, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
-import { renderQueue, renderStream, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
+import { renderQueue, renderStream, requestText, shownRequest, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
 
 // ---------------------------------------------------------------- helpers
 
@@ -606,4 +606,44 @@ test("desktop keys: ShownCard offers a card only after the frame that drew it wa
   shownCard.drawn(null);
   assert.equal(shownCard.current(), null);
   assert.equal(shownCard.settling, false, "no card, nothing settles");
+});
+
+// ---------------------------------------------------------------- fix round 1: minor #8, what is shown is what runs
+
+test("desktop approvals: a request shows all its arguments, not only a string command", () => {
+  const base = approval("apr_a", "c1", "require_approval", "node --version");
+  assert.equal(requestText(base), "node --version", "a lone command is shown as the command");
+  const withTarget = { ...base, args: { command: "sqlsc deploy", target: "Acme-Live", env: { A: "1" } } };
+  const text = requestText(withTarget);
+  assert.match(text, /"command": "sqlsc deploy"/);
+  assert.match(text, /"target": "Acme-Live"/, "the sibling argument is shown");
+  assert.match(text, /"A": "1"/);
+  assert.equal(requestText({ ...base, args: { command: 5 } }), JSON.stringify({ command: 5 }, null, 2));
+  const card = mountAll(renderStream(run([{ kind: "approval_requested", approval: withTarget }])));
+  const pre = elements(card).find((e) => e.attrs.get("class") === "command")!;
+  assert.match(textOf(pre), /Acme-Live/, "the card shows it");
+});
+
+test("desktop approvals: hidden and direction-changing characters are written out on the card, and flagged", () => {
+  const ch = (cp: number) => String.fromCodePoint(cp);
+  const command = `rm -rf ./build${ch(0x202e)}gnp.x ${ch(0x200b)}&& echo ok${ch(0x2066)}${ch(0xe0041)}${ch(0x1b)}[2K${ch(0xfeff)}`;
+  const shown = shownRequest(command);
+  assert.equal(shown.hidden, 6);
+  assert.equal(shown.text, "rm -rf ./build<U+202E>gnp.x <U+200B>&& echo ok<U+2066><U+E0041><U+001B>[2K<U+FEFF>");
+  assert.deepEqual(shownRequest("a\tb\nc"), { text: "a\tb\nc", hidden: 0 }, "tab and line feed stay as they are");
+
+  for (const action of ["require_approval", "require_prod_permit"] as const) {
+    const state = run([{ kind: "approval_requested", approval: approval("apr_h", "c1", action, command) }]);
+    const root = mountAll(renderStream(state));
+    const all = texts(root).join("");
+    for (const cp of [0x202e, 0x200b, 0x2066, 0xe0041, 0x1b, 0xfeff]) assert.ok(!all.includes(ch(cp)), `U+${cp.toString(16)} is not rendered raw (${action})`);
+    const pre = elements(root).find((e) => e.attrs.get("class") === "command")!;
+    assert.equal(textOf(pre), shown.text, action);
+    const badge = elements(root).find((e) => e.attrs.has("data-hidden-chars"));
+    assert.ok(badge, `the card flags it (${action})`);
+    assert.equal(badge.attrs.get("data-hidden-chars"), "6");
+    assert.match(textOf(badge), /6 hidden or direction-changing characters/);
+  }
+  const clean = mountAll(renderStream(run([{ kind: "approval_requested", approval: approval("apr_c", "c1", "require_approval", "node --version") }])));
+  assert.equal(elements(clean).filter((e) => e.attrs.has("data-hidden-chars")).length, 0, "no flag on a clean request");
 });

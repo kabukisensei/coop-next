@@ -17,10 +17,33 @@ function button(action: string, label: string, key: string, cls: string, id?: st
   return h("button", { type: "button", class: `btn ${cls}`.trim(), "data-action": action, ...(id ? { "data-id": id } : {}) }, `${label} `, h("kbd", {}, key));
 }
 
-/** The request as it will run: a shell command verbatim, any other call as its exact arguments. */
+/**
+ * The request as it will run: a call whose only argument is a string `command` shows that command
+ * verbatim; any other call shows all its arguments, exactly (so a `command` never hides a sibling such
+ * as a target or an environment).
+ */
 export function requestText(approval: PendingApproval): string {
+  const keys = Object.keys(approval.args);
   const command = approval.args.command;
-  return typeof command === "string" ? command : JSON.stringify(approval.args, null, 2);
+  return keys.length === 1 && keys[0] === "command" && typeof command === "string" ? command : JSON.stringify(approval.args, null, 2);
+}
+
+/**
+ * Characters that change how a request looks without being seen: controls (other than tab and line
+ * feed), direction marks, embeddings, overrides and isolates, zero-width and invisible characters,
+ * line and paragraph separators, variation selectors and tag characters.
+ */
+const HIDDEN_CHARS =
+  /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]|[\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+
+/** A request as the card shows it: every hidden character written out as `<U+XXXX>`, and how many there were. */
+export function shownRequest(text: string): { text: string; hidden: number } {
+  let hidden = 0;
+  const shown = text.replace(HIDDEN_CHARS, (c) => {
+    hidden++;
+    return `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`;
+  });
+  return { text: shown, hidden };
 }
 
 function assistantBody(text: string): VNode[] {
@@ -48,7 +71,7 @@ function toolLine(item: Extract<ChatItem, { kind: "tool" }>, waiting: PendingApp
     "● ",
     h("span", { class: "nm" }, oneLine(item.tool, 64)),
     " ",
-    waiting ? h("span", { class: "ar" }, oneLine(requestText(waiting))) : h("span", { class: "ar" }, oneLine(item.summary)),
+    waiting ? h("span", { class: "ar" }, oneLine(shownRequest(requestText(waiting)).text)) : h("span", { class: "ar" }, oneLine(item.summary)),
     " ",
     mark,
   );
@@ -65,7 +88,15 @@ function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boo
     "data-state": item.outcome,
     "data-id": id,
   };
-  const request = h("pre", { class: "command" }, requestText(a));
+  const shown = shownRequest(requestText(a));
+  // What is shown is what runs: hidden characters are written out, and the card says they are there.
+  const request = h(
+    "div",
+    {},
+    h("pre", { class: "command" }, shown.text),
+    shown.hidden > 0 &&
+      h("div", { class: "r", "data-hidden-chars": String(shown.hidden) }, `⚠ ${shown.hidden} hidden or direction-changing character${shown.hidden === 1 ? "" : "s"} in this request, written out as <U+…>.`),
+  );
   const resolved = item.outcome === "approved" ? "approved once" : "declined";
   if (prod && item.dismissed && item.outcome === "pending") {
     return h(
