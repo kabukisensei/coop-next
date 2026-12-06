@@ -24,9 +24,11 @@ import {
   AUTH_MESSAGES,
   AUTH_PROVIDER_ID,
   AuthController,
+  CALLBACK_HOST,
   codexLogin,
   fakeLogin,
   loopbackPortFree,
+  probeListen,
   MAX_AUTH_URL,
   validateAuthUrl,
   type LoginRunner,
@@ -706,3 +708,65 @@ test("desktop sign-in: the real openai-codex provider's OAuth is what the host d
 
 // Silence "unused" for a type-only import that documents the store's value type.
 export type { Credential };
+
+test("desktop sign-in: port 1455 is busy when either loopback holds it (::1 too); a machine without IPv6 loopback is not", async (t) => {
+  // The real probe: a listener on [::1] alone makes the port busy, though 127.0.0.1 still binds.
+  const holder = net.createServer();
+  const held = await new Promise<number | string>((resolve) => {
+    holder.once("error", (e: NodeJS.ErrnoException) => resolve(e.code ?? "ERROR"));
+    holder.listen(0, "::1", () => resolve((holder.address() as net.AddressInfo).port));
+  });
+  if (typeof held === "number") {
+    try {
+      assert.equal(await probeListen(held, "127.0.0.1"), null, "IPv4 alone would call it free");
+      assert.equal(await loopbackPortFree(held), false, "busy on ::1 means device code");
+    } finally {
+      await new Promise((r) => holder.close(r));
+    }
+    assert.equal(await loopbackPortFree(held), true);
+  } else {
+    t.diagnostic(`no IPv6 loopback here (${held}): the real [::1] holder case is not run`);
+    assert.ok(held === "EADDRNOTAVAIL" || held === "EAFNOSUPPORT", held);
+  }
+
+  // Every answer of the two probes, played through an injected probe.
+  const answers = (v4: string | null, v6: string | null) => async (_port: number, host: string) => (host === "::1" ? v6 : v4);
+  assert.equal(await loopbackPortFree(1455, answers(null, null)), true);
+  assert.equal(await loopbackPortFree(1455, answers("EADDRINUSE", null)), false, "taken on 127.0.0.1");
+  assert.equal(await loopbackPortFree(1455, answers(null, "EADDRINUSE")), false, "taken on ::1");
+  assert.equal(await loopbackPortFree(1455, answers(null, "EADDRNOTAVAIL")), true, "no ::1 on this machine");
+  assert.equal(await loopbackPortFree(1455, answers(null, "EAFNOSUPPORT")), true, "no IPv6 at all");
+  assert.equal(await loopbackPortFree(1455, answers(null, "EACCES")), false, "any other refusal on ::1 is busy");
+  assert.equal(await loopbackPortFree(1455, answers("EADDRNOTAVAIL", null)), false, "pi-ai needs 127.0.0.1");
+  const probed: string[] = [];
+  await loopbackPortFree(1455, async (port, host) => (probed.push(`${host}:${port}`), null));
+  assert.deepEqual(probed, ["127.0.0.1:1455", "::1:1455"]);
+});
+
+test("desktop sign-in: pi-ai's callback host is pinned to 127.0.0.1 for the login, whatever PI_OAUTH_CALLBACK_HOST was", async () => {
+  const before = process.env.PI_OAUTH_CALLBACK_HOST;
+  try {
+    for (const inherited of ["0.0.0.0", "::", "192.0.2.10", undefined]) {
+      if (inherited === undefined) delete process.env.PI_OAUTH_CALLBACK_HOST;
+      else process.env.PI_OAUTH_CALLBACK_HOST = inherited;
+      let seen: string | undefined = "not read";
+      const fakeCodex: OAuthAuth = {
+        name: "fake codex",
+        async login(interaction: ProviderAuthInteraction) {
+          // Where pi-ai's getProviderEnvValue reads it, when its callback server starts.
+          seen = process.env.PI_OAUTH_CALLBACK_HOST;
+          await interaction.prompt({ type: "select", message: "method", options: [{ id: "browser", label: "Browser" }] });
+          return oauth();
+        },
+        refresh: async (c) => c,
+        toAuth: async (c) => ({ apiKey: c.access }),
+      };
+      await codexLogin({ loadOAuth: () => fakeCodex, portFree: async () => true })(new AbortController().signal, { openUrl: async () => undefined, showCode: () => undefined });
+      assert.equal(seen, CALLBACK_HOST, String(inherited));
+      assert.equal(CALLBACK_HOST, "127.0.0.1");
+    }
+  } finally {
+    if (before === undefined) delete process.env.PI_OAUTH_CALLBACK_HOST;
+    else process.env.PI_OAUTH_CALLBACK_HOST = before;
+  }
+});
