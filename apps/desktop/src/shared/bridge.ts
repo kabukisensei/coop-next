@@ -26,7 +26,7 @@ export interface EnvironmentLabel {
 /** What the window shows about the host. Never a path, a port or the token. */
 export type HostStatus =
   | { state: "none"; message?: string }
-  | { state: "refused"; clientId: string; environments: EnvironmentLabel[]; message: string }
+  | { state: "refused"; clientId: string; environments: EnvironmentLabel[]; message: string; reason?: "no-nonprod" }
   | { state: "open"; clientId: string; environments: EnvironmentLabel[]; sessionId: string; model: string };
 
 export interface DaemonRequest {

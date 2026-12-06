@@ -33,10 +33,27 @@ export function judgePack(project: ProjectConfig): PackVerdict {
   return declaresProduction ? { clientId, environments, refusal: PRODUCTION_REFUSAL } : { clientId, environments };
 }
 
+export const NO_NONPROD_REFUSAL =
+  "This pack declares no nonprod environment, so no session was opened. Declare at least one environment with tier: nonprod under fabric.environments.";
+
+/**
+ * Fail closed on a pack that declares no nonprod environment: with nothing declared, the host cannot
+ * tell a nonprod destination from an undeclared production one. Applied after `judgePack` (which
+ * judges production only); returns the refusal, or undefined when at least one nonprod is declared.
+ */
+export function nonprodRefusal(verdict: PackVerdict): string | undefined {
+  return verdict.environments.some((e) => e.tier === "nonprod") ? undefined : NO_NONPROD_REFUSAL;
+}
+
 /**
  * The same gate on the scope a session is actually opened with (the daemon resolves the pack again):
  * a pack edited to add production between the host's check and the open is refused there too.
  */
 export function assertNoProductionScope(scope: ResolvedScope): void {
   if (scope.guardrails.productionTargets.length > 0) throw new Error(PRODUCTION_REFUSAL);
+}
+
+/** The nonprod requirement on the scope the daemon resolved: a pack edited to drop its nonprod is refused too. */
+export function assertNonprodScope(scope: ResolvedScope): void {
+  if ((scope.guardrails.nonproductionTargets ?? []).length === 0) throw new Error(NO_NONPROD_REFUSAL);
 }

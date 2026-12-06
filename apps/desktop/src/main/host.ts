@@ -5,7 +5,7 @@ import { CoopDaemonServer, DaemonHttpError, SessionHub, type SessionModelChoice,
 import { createConfiguredModels } from "@coop/runtime";
 import type { DaemonRequest, DaemonResponse, EnvironmentLabel, HostStatus } from "../shared/bridge.ts";
 import { createFakeModel } from "./fake-model.ts";
-import { assertNoProductionScope, judgePack, PRODUCTION_REFUSAL } from "./pack-gate.ts";
+import { assertNonprodScope, assertNoProductionScope, judgePack, NO_NONPROD_REFUSAL, nonprodRefusal, PRODUCTION_REFUSAL } from "./pack-gate.ts";
 import { openEventStream } from "./events.ts";
 
 export interface HostOptions {
@@ -54,9 +54,14 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
   if (verdict.refusal !== undefined) {
     return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: verdict.refusal } };
   }
+  const noNonprod = nonprodRefusal(verdict);
+  if (noNonprod !== undefined) {
+    return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: noNonprod, reason: "no-nonprod" } };
+  }
 
   const modelFactory = ({ scope }: { scope: Parameters<typeof assertNoProductionScope>[0] }): SessionModelChoice => {
     assertNoProductionScope(scope);
+    assertNonprodScope(scope);
     return opts.fakeModel ? createFakeModel() : createConfiguredModels();
   };
   const hub = new SessionHub({
@@ -78,6 +83,9 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
     await close();
     if (error instanceof Error && error.message === PRODUCTION_REFUSAL) {
       return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: PRODUCTION_REFUSAL } };
+    }
+    if (error instanceof Error && error.message === NO_NONPROD_REFUSAL) {
+      return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: NO_NONPROD_REFUSAL, reason: "no-nonprod" } };
     }
     return { kind: "closed", status: { state: "none", message: packProblem(error) } };
   }
