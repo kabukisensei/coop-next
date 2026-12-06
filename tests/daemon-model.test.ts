@@ -89,8 +89,8 @@ test("model reasoning: the daemon passes its model choice's reasoning level to t
   }
 });
 
-/** The snapshot's fields before the `model` field was added. */
-const PRE_MODEL_KEYS = ["busy", "clientId", "messages", "pendingApprovals", "pendingQuestions", "pendingSteers", "seq", "sessionId", "workflow"];
+/** The snapshot's fields before the `model` field was added (`questions` came with the charter slice, merged after this test was written). */
+const PRE_MODEL_KEYS = ["busy", "clientId", "messages", "pendingApprovals", "pendingQuestions", "pendingSteers", "questions", "seq", "sessionId", "workflow"];
 
 test("model snapshot: the snapshot and the stream's snapshot frame carry the session's model and reasoning level, additively", async () => {
   const fx = await makeFixture("coop-model-snap-");
