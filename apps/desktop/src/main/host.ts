@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { loadProjectConfig, ProjectConfigError, ConfigSecurityError, verifyRepositoryRoot } from "@coop/config";
 import { CoopDaemonServer, DaemonHttpError, SessionHub, type SessionModelChoice, type StreamFrame } from "@coop/daemon";
-import { createConfiguredModels } from "@coop/runtime";
+import { createConfiguredModels, type CoopCredentialStore } from "@coop/runtime";
 import type { DaemonRequest, DaemonResponse, EnvironmentLabel, HostStatus } from "../shared/bridge.ts";
 import { createFakeModel } from "./fake-model.ts";
 import { assertNonprodScope, assertNoProductionScope, judgePack, NO_NONPROD_REFUSAL, nonprodRefusal, PRODUCTION_REFUSAL } from "./pack-gate.ts";
@@ -11,6 +11,11 @@ import { openEventStream } from "./events.ts";
 export interface HostOptions {
   repoRoot: string;
   fakeModel: boolean;
+  /**
+   * The sign-in store model requests are authenticated from (and a token refresh writes back to). With
+   * `fakeModel`, the fake model requires a stored credential in it, as the real provider would.
+   */
+  credentials?: CoopCredentialStore;
   /** Where client directories live. Default the daemon's (`~/.coop/clients`); the smoke run uses a temp dir. */
   clientBaseDir?: string;
   machineDir?: string;
@@ -62,7 +67,9 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
   const modelFactory = ({ scope }: { scope: Parameters<typeof assertNoProductionScope>[0] }): SessionModelChoice => {
     assertNoProductionScope(scope);
     assertNonprodScope(scope);
-    return opts.fakeModel ? createFakeModel() : createConfiguredModels();
+    const credentials = opts.credentials;
+    if (opts.fakeModel) return createFakeModel(credentials ? { credentials } : {});
+    return createConfiguredModels({}, credentials ? { credentials } : {});
   };
   const hub = new SessionHub({
     modelFactory,

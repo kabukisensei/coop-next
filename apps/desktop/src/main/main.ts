@@ -1,175 +1,236 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
-import { CHANNELS, type HostEvent, type HostStatus } from "../shared/bridge.ts";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
+import { CHANNELS, type AuthState, type HostEvent, type HostStatus } from "../shared/bridge.ts";
+import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
+import { authIpcHandlers } from "./auth-ipc.ts";
+import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
+import { fakeFlagsRefusal, parseArgs } from "./flags.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
 import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
-import { makeSmokeFixture, runSmoke } from "./smoke.ts";
+import { MAX_RECENT, RecentClients } from "./recent.ts";
+import { claimSingleInstance } from "./single-instance.ts";
+import { makeSmokeFixture, runSmoke, smokeSecureStorage } from "./smoke.ts";
 import { createMainWindow } from "./window.ts";
-
-interface Args {
-  client?: string | undefined;
-  fakeModel: boolean;
-  smoke: boolean;
-  screenshot?: string | undefined;
-}
-
-/** Our flags, wherever they are among Electron's and Chromium's own. */
-function parseArgs(argv: string[]): Args {
-  const args: Args = { fakeModel: false, smoke: false };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    const [flag, inline] = arg.split(/=(.*)/s, 2) as [string, string | undefined];
-    const value = () => inline ?? argv[++i];
-    if (flag === "--client") args.client = value();
-    else if (flag === "--screenshot") args.screenshot = value();
-    else if (arg === "--fake-model") args.fakeModel = true;
-    else if (arg === "--smoke") args.smoke = true;
-  }
-  return args;
-}
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const preload = path.join(appDir, "dist", "preload", "preload.cjs");
 const indexFile = path.join(appDir, "static", "index.html");
+// Read once, from this process's own command line. Nothing else (the window, a pack, a URL, a second
+// launch) can set or change them.
 const args = parseArgs(process.argv.slice(1));
+const fakeAuth = args.fakeAuth || args.smoke;
 
-let win: BrowserWindow | undefined;
-let host: OpenHost | undefined;
-let status: HostStatus = { state: "none" };
-let stopStream: (() => void) | undefined;
-let hostOptions: Omit<HostOptions, "repoRoot"> = { fakeModel: args.fakeModel || args.smoke };
-const failures: string[] = [];
-
-// The self-test fails on any unhandled rejection in the host (outside it, Electron reports them as usual).
-if (args.smoke) {
-  process.on("unhandledRejection", (reason) => {
-    failures.push(`unhandled rejection: ${reason instanceof Error ? reason.message : String(reason)}`);
-  });
+const refusal = fakeFlagsRefusal(args, { isPackaged: app.isPackaged, env: process.env });
+if (refusal) {
+  console.error(`coop-desktop: ${refusal}`);
+  if (app.isPackaged && !args.smoke) dialog.showErrorBox("coop·next", refusal);
+  app.exit(2);
+} else {
+  start();
 }
 
-async function openClient(repoRoot: string): Promise<void> {
-  const result = await openHost({ ...hostOptions, repoRoot });
-  if (result.kind === "open") {
-    host = result.host;
-    status = host.status;
-  } else {
-    status = result.status;
+function start(): void {
+  // The self-test gets its own profile, so it never touches (or waits on) a real one.
+  let smokeProfile: string | undefined;
+  if (args.smoke && !process.argv.some((a) => a.startsWith("--user-data-dir"))) {
+    smokeProfile = fs.mkdtempSync(path.join(os.tmpdir(), "coop-desktop-smoke-profile-"));
+    app.setPath("userData", smokeProfile);
   }
-}
 
-function send(event: HostEvent): void {
-  if (win && !win.isDestroyed()) win.webContents.send(CHANNELS.event, event);
-}
+  let win: BrowserWindow | undefined;
+  if (!claimSingleInstance(app, () => focusWindow())) return;
 
-/** Whether a frame URL is our index.html, compared as a path (Windows spells drive and case freely). */
-function isOurPage(url: string | undefined): boolean {
-  if (!url?.startsWith("file:")) return false;
-  try {
-    const file = fileURLToPath(url);
-    return process.platform === "win32" ? file.toLowerCase() === indexFile.toLowerCase() : file === indexFile;
-  } catch {
-    return false;
+  function focusWindow(): void {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
   }
-}
 
-/** Only this window's own page, in its main frame, may call the host. */
-function fromOurPage(event: IpcMainInvokeEvent): boolean {
-  return win !== undefined && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame && isOurPage(event.senderFrame?.url);
-}
+  let host: OpenHost | undefined;
+  let opening = false;
+  let status: HostStatus = { state: "none" };
+  let stopStream: (() => void) | undefined;
+  const failures: string[] = [];
 
-function handle(channel: string, fn: (...args: unknown[]) => unknown): void {
-  ipcMain.handle(channel, (event, ...args) => {
-    if (!fromOurPage(event)) throw new Error("Refused: not the coop window.");
-    return fn(...args);
-  });
-}
-
-function registerIpc(): void {
-  handle(CHANNELS.start, () => {
-    stopStream?.();
-    stopStream = host?.subscribe(
-      (frame) => send({ kind: "frame", frame }),
-      (state) => send({ kind: "connection", state }),
-    );
-    return status;
-  });
-  handle(CHANNELS.openClient, async () => {
-    if (host || !win) return status; // one client per run in A1
-    const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
-    const dir = picked.filePaths[0];
-    if (!picked.canceled && dir) await openClient(dir);
-    return status;
-  });
-  handle(CHANNELS.copy, (text) => {
-    if (typeof text === "string" && text.length <= 64 * 1024) clipboard.writeText(text);
-  });
-  handle(CHANNELS.request, async (req) => {
-    if (!host) return { status: 0, body: { error: "No session is open." } };
-    try {
-      return await host.request(validateDaemonRequest(req, host.status.sessionId));
-    } catch (error) {
-      if (error instanceof IpcRefusal) return { status: 0, body: { error: error.message } };
-      return { status: 0, body: { error: "The daemon could not be reached." } };
-    }
-  });
-}
-
-async function shutdown(): Promise<void> {
-  stopStream?.();
-  stopStream = undefined;
-  const h = host;
-  host = undefined;
-  await h?.close();
-}
-
-async function main(): Promise<void> {
-  await app.whenReady();
-  registerIpc();
-  let fixture: Awaited<ReturnType<typeof makeSmokeFixture>> | undefined;
+  // The self-test fails on any unhandled rejection in the host (outside it, Electron reports them as usual).
   if (args.smoke) {
-    fixture = await makeSmokeFixture();
-    hostOptions = { ...hostOptions, clientBaseDir: fixture.clientBaseDir, machineDir: fixture.machineDir };
-    await openClient(fixture.repoRoot);
-  } else if (args.client) {
-    await openClient(args.client);
+    process.on("unhandledRejection", (reason) => {
+      failures.push(`unhandled rejection: ${reason instanceof Error ? reason.message : String(reason)}`);
+    });
   }
-  win = createMainWindow({ BrowserWindow }, preload, true);
-  win.removeMenu();
-  if (!args.smoke && !args.client) {
-    const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
-    const dir = picked.filePaths[0];
-    if (!picked.canceled && dir) await openClient(dir);
-  }
-  await win.loadFile(indexFile);
-  if (!fixture) return;
 
-  let code = 0;
-  try {
-    await runSmoke(win, { ...(args.screenshot ? { screenshot: args.screenshot } : {}) });
-  } catch (error) {
-    code = 1;
-    console.error(`smoke: FAILED: ${error instanceof Error ? error.message : String(error)}`);
+  function send(channel: string, payload: HostEvent | AuthState): void {
+    if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
   }
-  const closing = host;
-  await shutdown();
-  // The daemon must be gone: a request to it now fails to connect.
-  if (closing && (await closing.request({ method: "GET", path: "/v1/health" }).then(() => true, () => false))) {
-    failures.push("the daemon still answers after shutdown");
+
+  /** Whether a frame URL is our index.html, compared as a path (Windows spells drive and case freely). */
+  function isOurPage(url: string | undefined): boolean {
+    if (!url?.startsWith("file:")) return false;
+    try {
+      const file = fileURLToPath(url);
+      return process.platform === "win32" ? file.toLowerCase() === indexFile.toLowerCase() : file === indexFile;
+    } catch {
+      return false;
+    }
   }
-  win.destroy();
-  await fixture.cleanup();
-  for (const failure of failures) console.error(`smoke: FAILED: ${failure}`);
-  if (failures.length > 0) code = 1;
-  if (code === 0) console.log("smoke: ok");
-  app.exit(code);
+
+  /** Only this window's own page, in its main frame, may call the host. */
+  function fromOurPage(event: IpcMainInvokeEvent): boolean {
+    return win !== undefined && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame && isOurPage(event.senderFrame?.url);
+  }
+
+  function handle(channel: string, fn: (...args: unknown[]) => unknown): void {
+    ipcMain.handle(channel, (event, ...args) => {
+      if (!fromOurPage(event)) throw new Error("Refused: not the coop window.");
+      return fn(...args);
+    });
+  }
+
+  async function main(): Promise<void> {
+    await app.whenReady();
+    const userData = app.getPath("userData");
+
+    // Sign-in: one encrypted file under userData (fake credentials stay in memory).
+    const credentials = fakeAuth ? memoryCredentialStore() : new SafeStorageCredentialStore({ file: path.join(userData, "sign-in.bin"), safeStorage });
+    let releaseSignIn: (() => void) | undefined;
+    const auth = new AuthController({
+      store: credentials,
+      login: fakeAuth
+        ? fakeLogin(args.smoke ? { release: () => new Promise<void>((r) => (releaseSignIn = r)) } : { delayMs: 1500 })
+        : codexLogin({ loadOAuth: () => openaiCodexProvider().auth.oauth! }),
+      // The fake flow's URL is validated like a real one, then not opened.
+      openExternal: fakeAuth ? async () => undefined : (url) => shell.openExternal(url),
+      onChange: (state) => send(CHANNELS.authState, state),
+    });
+    await auth.init();
+
+    const recent = new RecentClients(path.join(userData, "recent-clients.json"));
+    await recent.load();
+    const hostOptions: Omit<HostOptions, "repoRoot"> = { fakeModel: args.fakeModel || args.smoke, credentials };
+
+    let smokeDirs: Pick<HostOptions, "clientBaseDir" | "machineDir"> = {};
+    const withRecent = (s: HostStatus): HostStatus => (s.state === "open" ? s : { ...s, recent: recent.labels() });
+
+    async function openClient(repoRoot: string): Promise<void> {
+      if (host || opening) return;
+      opening = true;
+      try {
+        const result = await openHost({ ...hostOptions, ...smokeDirs, repoRoot });
+        if (result.kind === "open") {
+          host = result.host;
+          status = host.status;
+          await recent.add(repoRoot);
+        } else {
+          status = result.status;
+        }
+      } finally {
+        opening = false;
+      }
+    }
+
+    handle(CHANNELS.start, () => {
+      stopStream?.();
+      stopStream = host?.subscribe(
+        (frame) => send(CHANNELS.event, { kind: "frame", frame }),
+        (state) => send(CHANNELS.event, { kind: "connection", state }),
+      );
+      return withRecent(status);
+    });
+    handle(CHANNELS.openClient, async () => {
+      if (host || opening || !win) return withRecent(status); // one client per run
+      const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
+      const dir = picked.filePaths[0];
+      if (!picked.canceled && dir) await openClient(dir);
+      return withRecent(status);
+    });
+    handle(CHANNELS.openRecent, async (index) => {
+      if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= MAX_RECENT) throw new IpcRefusal("No such recent client.");
+      const dir = recent.get(index);
+      if (dir && !host) await openClient(dir);
+      return withRecent(status);
+    });
+    handle(CHANNELS.copy, (text) => {
+      if (typeof text === "string" && text.length <= 64 * 1024) clipboard.writeText(text);
+    });
+    handle(CHANNELS.request, async (req) => {
+      if (!host) return { status: 0, body: { error: "No session is open." } };
+      try {
+        return await host.request(validateDaemonRequest(req, host.status.sessionId));
+      } catch (error) {
+        if (error instanceof IpcRefusal) return { status: 0, body: { error: error.message } };
+        return { status: 0, body: { error: "The daemon could not be reached." } };
+      }
+    });
+    for (const [channel, fn] of authIpcHandlers(auth)) handle(channel, fn);
+
+    let fixture: Awaited<ReturnType<typeof makeSmokeFixture>> | undefined;
+    if (args.smoke) {
+      fixture = await makeSmokeFixture();
+      smokeDirs = { clientBaseDir: fixture.clientBaseDir, machineDir: fixture.machineDir };
+      // First run, as a person would meet it: two remembered folders, nothing open.
+      await recent.add(fixture.bareRoot);
+      await recent.add(fixture.repoRoot);
+    } else if (args.client) {
+      await openClient(args.client);
+    }
+    win = createMainWindow({ BrowserWindow }, preload, true);
+    win.removeMenu();
+    await win.loadFile(indexFile);
+    if (!fixture) return;
+
+    let code = 0;
+    try {
+      await smokeSecureStorage(path.join(fixture.tmp, "secure-storage-check.bin"));
+      await runSmoke(win, {
+        ...(args.screenshot ? { screenshot: args.screenshot } : {}),
+        ...(args.captures ? { captures: args.captures } : {}),
+        releaseSignIn: () => releaseSignIn?.(),
+        authState: () => auth.state,
+      });
+    } catch (error) {
+      code = 1;
+      console.error(`smoke: FAILED: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const closing = host;
+    await shutdown();
+    // The daemon must be gone: a request to it now fails to connect.
+    if (closing && (await closing.request({ method: "GET", path: "/v1/health" }).then(() => true, () => false))) {
+      failures.push("the daemon still answers after shutdown");
+    }
+    win.destroy();
+    await fixture.cleanup();
+    if (smokeProfile) {
+      try {
+        fs.rmSync(smokeProfile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {
+        // Windows: Chromium may still hold a file in the profile for a moment; it is a temp directory.
+      }
+    }
+    for (const failure of failures) console.error(`smoke: FAILED: ${failure}`);
+    if (failures.length > 0) code = 1;
+    if (code === 0) console.log("smoke: ok");
+    app.exit(code);
+  }
+
+  async function shutdown(): Promise<void> {
+    stopStream?.();
+    stopStream = undefined;
+    const h = host;
+    host = undefined;
+    await h?.close();
+  }
+
+  app.on("window-all-closed", () => {
+    if (!args.smoke) void shutdown().finally(() => app.quit());
+  });
+
+  main().catch((error: unknown) => {
+    console.error(`coop-desktop: ${error instanceof Error ? error.message : String(error)}`);
+    app.exit(1);
+  });
 }
-
-app.on("window-all-closed", () => {
-  if (!args.smoke) void shutdown().finally(() => app.quit());
-});
-
-main().catch((error: unknown) => {
-  console.error(`coop-desktop: ${error instanceof Error ? error.message : String(error)}`);
-  app.exit(1);
-});

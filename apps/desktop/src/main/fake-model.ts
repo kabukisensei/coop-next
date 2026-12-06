@@ -5,9 +5,11 @@ import {
   fauxText,
   fauxToolCall,
   type AssistantMessage,
+  type CredentialStore,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { SessionModelChoice } from "@coop/daemon";
+import { CONFIGURED_PROVIDER_ID, SIGN_IN_MESSAGE } from "@coop/runtime";
 
 /** Typing this runs the scripted approval demo. */
 export const DEMO_PROMPT = "demo";
@@ -74,17 +76,28 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
   );
 }
 
-/** `--fake-model`: a scripted faux provider in place of a real one (tests and the demo). */
-export function createFakeModel(): SessionModelChoice {
+/**
+ * `--fake-model`: a scripted faux provider in place of a real one (tests and the demo). With
+ * `credentials` (`--fake-auth`), it behaves like the configured provider when nobody is signed in: the
+ * request fails, and the turn ends `model_error` with the runtime's sign-in line.
+ */
+export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "read"> } = {}): SessionModelChoice {
   const faux = fauxProvider({ provider: "coop-fake", tokensPerSecond: 250, tokenSize: { min: 4, max: 8 } });
+  const credentials = opts.credentials;
+  const signedIn = async () => (credentials ? (await credentials.read(CONFIGURED_PROVIDER_ID).catch(() => undefined)) !== undefined : true);
   // Each reply queues the next, so the script never runs dry.
-  const step = (context: TranscriptContext) => {
+  const step = async (context: TranscriptContext) => {
     faux.appendResponses([step]);
+    if (!(await signedIn())) return fauxAssistantMessage([], { stopReason: "error", errorMessage: "fake model: not signed in" });
     return fakeReply(context);
   };
   faux.setResponses([step]);
   const models = createModels();
   models.setProvider(faux.provider);
   const model = faux.getModel();
-  return { models, model: { provider: model.provider, modelId: model.id } };
+  return {
+    models,
+    model: { provider: model.provider, modelId: model.id },
+    ...(credentials ? { signInProblem: async () => ((await signedIn()) ? undefined : SIGN_IN_MESSAGE) } : {}),
+  };
 }
