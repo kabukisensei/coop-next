@@ -33,6 +33,8 @@ import { clientPathProblem } from "./recent.ts";
 
 /** Most files one pick, drop or paste takes; more are refused one by one. */
 export const MAX_FILES_PER_CALL = MAX_IMAGES + MAX_TEXT_DOCUMENTS;
+/** Most attachment intakes (running or waiting) the host queues at once; more are refused as busy. */
+export const MAX_PENDING_INTAKES = 4;
 /** Longest list one call may name at all (paths, or dropped files); a longer one is refused as a whole. */
 export const MAX_LIST_LENGTH = 64;
 /** Longest name a dropped file may cross with. */
@@ -129,13 +131,16 @@ interface DroppedItem {
 }
 
 /** One dropped file as the preload sends it; anything else is refused (a real preload never sends it). */
-function droppedItem(raw: unknown): DroppedItem {
+function droppedItem(raw: unknown, index: number): DroppedItem {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype) {
     throw new IpcRefusal("A dropped file must be a plain object.");
   }
   const r = raw as Record<string, unknown>;
   if (Object.keys(r).some((k) => k !== "name" && k !== "bytes" && k !== "problem")) throw new IpcRefusal("A dropped file is a name and its bytes only.");
   if (typeof r.name !== "string" || r.name.length > MAX_DROPPED_NAME) throw new IpcRefusal("A dropped file's name must be a short string.");
+  if (index >= MAX_FILES_PER_CALL && r.bytes !== undefined) {
+    throw new IpcRefusal(`Only the first ${MAX_FILES_PER_CALL} dropped files may carry bytes.`);
+  }
   if (r.bytes !== undefined && (!(r.bytes instanceof Uint8Array) || r.bytes.byteLength > MAX_IMAGE_BYTES + 1)) {
     throw new IpcRefusal("A dropped file's bytes must be bytes, at most the image limit plus one.");
   }
@@ -355,6 +360,10 @@ export class AttachmentStore {
   private readonly maxHeldBytes: number;
   /** The intake in progress: one at a time, so the caps are checked against what is really held. */
   private queue: Promise<void> = Promise.resolve();
+  /** Intakes currently running or queued behind `this.queue`. */
+  private pending = 0;
+  /** Dropped-item arrays currently retained by pending or running `addDropped` calls. */
+  private readonly pendingBatches = new Set<DroppedItem[]>();
   private readonly readTimeoutMs: number;
   /** A read given up on that has not ended yet: it holds one of the process's few file threads. */
   private stuck = false;
@@ -380,6 +389,18 @@ export class AttachmentStore {
     for (const h of this.held.values()) total += h.size;
     return total;
   }
+  /** How many intakes are currently running or queued. */
+  get pendingCount(): number {
+    return this.pending;
+  }
+  /** Total dropped bytes currently referenced by queued or in-flight `addDropped` calls. */
+  get pendingBytes(): number {
+    let total = 0;
+    for (const batch of this.pendingBatches) {
+      for (const item of batch) total += item.bytes?.byteLength ?? 0;
+    }
+    return total;
+  }
 
   /**
    * Takes files by path (picked in the dialog, or dropped). `draft`: the ids the message being written
@@ -387,19 +408,26 @@ export class AttachmentStore {
    */
   async addPaths(rawPaths: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
     if (!Array.isArray(rawPaths) || rawPaths.length > MAX_LIST_LENGTH) throw new IpcRefusal(`paths must be a list of at most ${MAX_LIST_LENGTH}.`);
-    return this.oneAtATime(async () => {
-      const draft = this.draftOf(rawDraft);
-      const chips: AttachmentView[] = [];
-      for (const [index, p] of rawPaths.entries()) {
-        const name = typeof p === "string" && p !== "" ? (this.platform === "win32" ? path.win32.basename(p) : path.posix.basename(p)) : "";
-        if (index >= MAX_FILES_PER_CALL) {
-          chips.push(this.refused(name || "file", undefined, new Refusal("attachment_too_many", `At most ${MAX_FILES_PER_CALL} files at once.`)));
-          continue;
+    return this.oneAtATime(
+      async () => {
+        const draft = this.draftOf(rawDraft);
+        const chips: AttachmentView[] = [];
+        for (const [index, p] of rawPaths.entries()) {
+          const name = typeof p === "string" && p !== "" ? (this.platform === "win32" ? path.win32.basename(p) : path.posix.basename(p)) : "";
+          if (index >= MAX_FILES_PER_CALL) {
+            chips.push(this.refused(name || "file", undefined, new Refusal("attachment_too_many", `At most ${MAX_FILES_PER_CALL} files at once.`)));
+            continue;
+          }
+          chips.push(await this.addPath(p, name, draft));
         }
-        chips.push(await this.addPath(p, name, draft));
-      }
-      return chips;
-    });
+        return chips;
+      },
+      () =>
+        rawPaths.map((p) => {
+          const name = typeof p === "string" && p !== "" ? (this.platform === "win32" ? path.win32.basename(p) : path.posix.basename(p)) : "";
+          return this.refused(name || "file", undefined, new Refusal("attachment_too_many", "Too many attachment intakes are already in progress. Try again in a moment."));
+        }),
+    );
   }
 
   /**
@@ -410,13 +438,35 @@ export class AttachmentStore {
    */
   async addDropped(rawItems: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
     if (!Array.isArray(rawItems) || rawItems.length > MAX_LIST_LENGTH) throw new IpcRefusal(`dropped files must be a list of at most ${MAX_LIST_LENGTH}.`);
-    const items = rawItems.map(droppedItem);
-    return this.oneAtATime(async () => {
-      const draft = this.draftOf(rawDraft);
-      const chips: AttachmentView[] = [];
-      for (const [index, item] of items.entries()) chips.push(await this.addDroppedOne(item, index, draft));
-      return chips;
-    });
+    const items = rawItems.map((raw, index) => droppedItem(raw, index));
+    if (this.pending >= MAX_PENDING_INTAKES) {
+      items.length = 0;
+      throw new IpcRefusal("Too many attachment intakes are already in progress. Try again in a moment.");
+    }
+    this.pendingBatches.add(items);
+    return this.oneAtATime(
+      async () => {
+        try {
+          const draft = this.draftOf(rawDraft);
+          const chips: AttachmentView[] = [];
+          for (let index = 0; index < items.length; index++) {
+            const item = items[index]!;
+            // Drop the batch array's reference to this item's bytes as the loop advances.
+            items[index] = { name: item.name };
+            chips.push(await this.addDroppedOne(item, index, draft));
+          }
+          return chips;
+        } finally {
+          items.length = 0;
+          this.pendingBatches.delete(items);
+        }
+      },
+      () => {
+        items.length = 0;
+        this.pendingBatches.delete(items);
+        throw new IpcRefusal("Too many attachment intakes are already in progress. Try again in a moment.");
+      },
+    );
   }
 
   private async addDroppedOne(item: DroppedItem, index: number, draft: Held[]): Promise<AttachmentView> {
@@ -443,32 +493,47 @@ export class AttachmentStore {
    * one without `bytes` was too large to read, and is refused by its size.
    */
   async addImage(image: { name: string; size: number; bytes?: Buffer }, rawDraft: unknown): Promise<AttachmentView[]> {
-    return this.oneAtATime(async () => {
-      const draft = this.draftOf(rawDraft);
-      const { mediaType, kind } = declaredType(image.name);
-      try {
-        await this.probe(image.name, mediaType);
-        this.limits(kind, image.size, draft);
-        if (!image.bytes) throw new Refusal("attachment_too_large", "This image is too large to attach.");
-        return [await this.accept(image.name, mediaType, kind, image.bytes, draft)];
-      } catch (error) {
-        return [this.refused(image.name, image.size, fromDaemon(error), kind)];
-      }
-    });
+    return this.oneAtATime(
+      async () => {
+        const draft = this.draftOf(rawDraft);
+        const { mediaType, kind } = declaredType(image.name);
+        try {
+          await this.probe(image.name, mediaType);
+          this.limits(kind, image.size, draft);
+          if (!image.bytes) throw new Refusal("attachment_too_large", "This image is too large to attach.");
+          return [await this.accept(image.name, mediaType, kind, image.bytes, draft)];
+        } catch (error) {
+          return [this.refused(image.name, image.size, fromDaemon(error), kind)];
+        }
+      },
+      () => [
+        this.refused(
+          image.name,
+          image.size,
+          new Refusal("attachment_too_many", "Too many attachment intakes are already in progress. Try again in a moment."),
+          declaredType(image.name).kind,
+        ),
+      ],
+    );
   }
 
   /**
    * Runs one intake after the ones before it (a pick, a drop, a paste, from any number of calls at once):
    * the caps are checked against what is held, not against a count that calls still reading will raise,
-   * and only one file's bytes are being read at a time.
+   * only one file's bytes are being read at a time, and at most `MAX_PENDING_INTAKES` may wait.
    */
-  private oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+  private oneAtATime<T>(work: () => Promise<T>, onBusy: () => T | Promise<T>): Promise<T> {
+    if (this.pending >= MAX_PENDING_INTAKES) return Promise.resolve().then(onBusy);
+    this.pending++;
     const run = this.queue.then(work);
-    this.queue = run.then(
+    const done = run.finally(() => {
+      this.pending--;
+    });
+    this.queue = done.then(
       () => undefined,
       () => undefined,
     );
-    return run;
+    return done;
   }
 
   /**

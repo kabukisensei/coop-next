@@ -575,3 +575,71 @@ test("desktop attach: JPEG FF 00 bypass and disallowed markers return undefined;
   badIhdrLen.writeUInt32BE(12, 8);
   assert.equal(imageHeaderSize(badIhdrLen), undefined, "PNG IHDR length != 13 rejected");
 });
+
+// ---------------------------------------------------------------- Fix round 2, Major 2: bounded drop bytes & pending queue
+
+test("desktop attach: droppedItem rejects bytes at index >= 10, concurrent pending drops cap at 4 with busy IpcRefusal, and retained bytes drop as each item finishes", async () => {
+  const { IpcRefusal } = await import("../apps/desktop/src/main/ipc.ts");
+  const { MAX_FILES_PER_CALL, MAX_PENDING_INTAKES } = await import("../apps/desktop/src/main/attach.ts");
+  assert.equal(MAX_FILES_PER_CALL, 10);
+  assert.equal(MAX_PENDING_INTAKES, 4);
+
+  // Scenario 1 (neon2.md): 64 items with 5 MB each -> refused as a whole with IpcRefusal; no bytes retained.
+  const fiveMb = new Uint8Array(5 * 1024 * 1024 + 1);
+  const store1 = new AttachmentStore({ fs: untouchable });
+  const sixtyFour = Array.from({ length: 64 }, () => ({ name: "a.png", bytes: fiveMb }));
+  await assert.rejects(store1.addDropped(sixtyFour, []), (e: unknown) => e instanceof IpcRefusal);
+  assert.equal(store1.pendingBytes, 0);
+  assert.equal(store1.pendingCount, 0);
+
+  // Even a single byte on index 10 (the 11th item) is refused with IpcRefusal.
+  const eleven = [
+    ...Array.from({ length: 10 }, (_, i) => ({ name: `ok-${i}.md`, bytes: new Uint8Array(Buffer.from("# ok\n")) })),
+    { name: "extra.md", bytes: new Uint8Array([0x23]) },
+  ];
+  await assert.rejects(store1.addDropped(eleven, []), (e: unknown) => e instanceof IpcRefusal);
+  assert.equal(store1.pendingBytes, 0);
+
+  // Scenario 2 (neon2.md): 10 concurrent calls of 10 x 5 MB -> at most 4 queued, 6 refused with busy IpcRefusal, retained bytes bounded.
+  const store2 = new AttachmentStore({ fs: untouchable });
+  const tenOfFiveMb = () => Array.from({ length: 10 }, (_, i) => ({ name: `img-${i}.png`, bytes: fiveMb }));
+  let peakPending = 0;
+  let peakBytes = 0;
+  const calls = Array.from({ length: 10 }, () => {
+    const p = store2.addDropped(tenOfFiveMb(), []);
+    peakPending = Math.max(peakPending, store2.pendingCount);
+    peakBytes = Math.max(peakBytes, store2.pendingBytes);
+    return p;
+  });
+  const settled = await Promise.allSettled(calls);
+  const fulfilled = settled.filter((r) => r.status === "fulfilled");
+  const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.equal(fulfilled.length, MAX_PENDING_INTAKES, "at most 4 concurrent drops may enter the queue");
+  assert.equal(rejected.length, 6, "excess concurrent drops must be refused immediately");
+  assert.ok(rejected.every((r) => r.reason instanceof IpcRefusal), "busy refusal must be IpcRefusal");
+  assert.ok(peakPending <= MAX_PENDING_INTAKES, `peakPending ${peakPending} exceeded ${MAX_PENDING_INTAKES}`);
+  const maxAllowedBytes = MAX_PENDING_INTAKES * MAX_FILES_PER_CALL * fiveMb.byteLength;
+  assert.ok(peakBytes > 0 && peakBytes <= maxAllowedBytes, `peakBytes ${peakBytes} out of (0, ${maxAllowedBytes}]`);
+  assert.equal(store2.pendingCount, 0);
+  assert.equal(store2.pendingBytes, 0);
+
+  // Mid-batch release: as the loop advances across items, each item's buffer reference is dropped so retained bytes strictly decrease.
+  const img = Buffer.concat([pngHeader(8, 8), Buffer.alloc(4096)]);
+  const observed: number[] = [];
+  const store3 = new AttachmentStore({
+    fs: untouchable,
+    thumbnail: () => {
+      observed.push(store3.pendingBytes);
+      return "data:image/png;base64,AAAA";
+    },
+  });
+  const batch = Array.from({ length: 4 }, (_, i) => ({ name: `p${i}.png`, bytes: new Uint8Array(img) }));
+  const chips = await store3.addDropped(batch, []);
+  assert.equal(chips.filter((c) => !c.refused).length, 4);
+  assert.deepEqual(
+    observed,
+    [3 * img.length, 2 * img.length, 1 * img.length, 0],
+    "each item's buffer reference must be released from the batch as the loop advances",
+  );
+  assert.equal(store3.pendingBytes, 0);
+});
