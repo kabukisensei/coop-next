@@ -1,4 +1,5 @@
 import type { PendingApproval } from "@coop/daemon";
+import { writeOutHidden } from "../shared/hidden-chars.ts";
 
 /**
  * The request as it will run: a call whose only argument is a string `command` shows that command
@@ -12,24 +13,11 @@ export function requestText(approval: PendingApproval): string {
 }
 
 /**
- * Characters that change how a request looks without being seen, by Unicode property rather than a
- * hand-kept list: controls (Cc, other than tab and line feed), format characters (Cf: direction marks,
- * embeddings, overrides, isolates, zero-width characters, tags, shorthand format controls), line and
- * paragraph separators (Zl, Zp), lone surrogates (Cs), every space other than the ASCII space (Zs:
- * no-break, en, em, thin, ideographic ...), default-ignorable characters (variation selectors, the
- * combining grapheme joiner, Hangul fillers, Mongolian selectors, ...), and the Braille blank.
+ * A request as the card shows it: every hidden character written out as `<U+XXXX>`, and how many there
+ * were. The character classes are in `../shared/hidden-chars.ts` (attachment names use the same list).
  */
-const HIDDEN_CHARS =
-  /(?![\t\n ])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Zs}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/gu;
-
-/** A request as the card shows it: every hidden character written out as `<U+XXXX>`, and how many there were. */
 export function shownRequest(text: string): { text: string; hidden: number } {
-  let hidden = 0;
-  const shown = text.replace(HIDDEN_CHARS, (c) => {
-    hidden++;
-    return `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`;
-  });
-  return { text: shown, hidden };
+  return writeOutHidden(text);
 }
 
 /** Above either, the card says how long the request is, so a person knows there is more to read. */
