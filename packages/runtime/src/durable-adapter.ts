@@ -26,6 +26,7 @@ import {
   hook,
   MemoryStorage,
   ROOT_CONVERSATION_ID,
+  section,
   ToolTask,
   type Conversation,
   type EntryRecord,
@@ -60,6 +61,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { localPathProblem, type ResolvedScope } from "@coop/config";
+import { renderCharter } from "./charter.ts";
 import {
   allowedCallers,
   appendAuditEntry,
@@ -798,6 +800,11 @@ export interface OpenCoopHarnessOptions {
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
   requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
+  /**
+   * The operating charter's text, shown to the model as the system prompt section `coop_charter`.
+   * Default `renderCharter(scope.charterAdditions)`: the core rules plus the pack's additions.
+   */
+  charter?: string;
   /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
@@ -1012,6 +1019,8 @@ export interface CoopHarness {
 export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<CoopHarness> {
   const context = BACKGROUND_CONTEXT;
   const { scope } = opts;
+  // Rendered once, before anything opens: a refused pack addition fails the open (fail closed).
+  const charterText = opts.charter ?? renderCharter(scope.charterAdditions ?? []);
 
   // --- coop tool registry + kernel ---------------------------------------------------------
   const registry = new CoopToolRegistry();
@@ -1087,6 +1096,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   const coopExtension = defineExtension({
     name: "coop",
     tools: durableTools,
+    // Same text on every request, so the provider's prompt cache stays warm.
+    sections: [section("coop_charter", () => charterText)],
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api) => {

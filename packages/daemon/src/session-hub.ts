@@ -13,10 +13,12 @@ import {
 } from "@coop/config";
 import { namesIgnoreCase, type ExecutionEnv } from "@coop/policy";
 import {
+  CharterAdditionError,
   CoopConversationBusyError,
   CoopConversationIdleError,
   CoopSessionRuntime,
   createConfiguredModels,
+  renderCharter,
   type CoopCredentialStore,
   type CoopFollower,
   type CoopPolicyBlock,
@@ -434,8 +436,10 @@ export class SessionHub {
         clientBaseDir: this.clientBaseDir,
         ...(this.machineDir ? { machineDir: this.machineDir } : {}),
       });
+      // The pack may add charter rules, never remove one: a refused addition fails the open here.
+      renderCharter(scope.charterAdditions ?? []);
     } catch (error) {
-      if (error instanceof ProjectConfigError || error instanceof ConfigSecurityError) {
+      if (error instanceof ProjectConfigError || error instanceof ConfigSecurityError || error instanceof CharterAdditionError) {
         throw new DaemonHttpError(422, error.message);
       }
       throw error;
