@@ -726,3 +726,57 @@ test("desktop attach: createFilePicker scopes oneAtATime to the dialog so a slow
   releaseAdd!();
   assert.deepEqual(await first, ["/home/p/f1.md"]);
 });
+
+// ---------------------------------------------------------------- Fix round 2, Minor 5: unconditional same-folder containment
+
+test("desktop attach: realFile enforces same-folder containment even when lstat reports a regular file (TOCTOU swap / non-symlink reparse point), while 8.3 names, parent symlinks and same-folder symlinks pass", async () => {
+  // TOCTOU swap on POSIX: lstat saw a regular file (!isSymbolicLink), then realpath resolves outside the picked folder.
+  const swappedPosix = fakeFs({
+    files: { "/other/private.md": "# private\n" },
+    real: { "/picked/notes.md": "/other/private.md", "/picked": "/picked" },
+    symlinks: [], // lstat reports regular file, not symlink
+  });
+  const [posixRefused] = await new AttachmentStore({ platform: "linux", fs: swappedPosix.fs }).addPaths(["/picked/notes.md"], []);
+  assert.equal(posixRefused!.refused?.code, "attachment_link_outside");
+  assert.deepEqual(swappedPosix.opened, [], "swapped out-of-folder target must never be opened");
+
+  // Windows non-symlink reparse point resolving outside picked folder.
+  const swappedWin = fakeFs({
+    files: { "C:\\other\\notes.md": "# other\n" },
+    real: { "C:\\picked\\notes.md": "C:\\other\\notes.md", "C:\\picked": "C:\\picked" },
+    symlinks: [],
+  });
+  const [winRefused] = await new AttachmentStore({ platform: "win32", fs: swappedWin.fs }).addPaths(["C:\\picked\\notes.md"], []);
+  assert.equal(winRefused!.refused?.code, "attachment_link_outside");
+  assert.deepEqual(swappedWin.opened, []);
+
+  // Windows 8.3 short name (including 8.3 parent folder) still passes.
+  const shortName = fakeFs({
+    files: { "C:\\Program Files\\work\\region-report.md": "# report\n" },
+    real: {
+      "C:\\PROGRA~1\\work\\REGION~1.MD": "C:\\Program Files\\work\\region-report.md",
+      "C:\\PROGRA~1\\work": "C:\\Program Files\\work",
+    },
+    symlinks: [],
+  });
+  const [shortOk] = await new AttachmentStore({ platform: "win32", fs: shortName.fs }).addPaths(["C:\\PROGRA~1\\work\\REGION~1.MD"], []);
+  assert.equal(shortOk!.refused, undefined, "Windows 8.3 short name must still pass");
+
+  // Parent-symlink path and same-folder symlink still pass (injected fs, works on every OS).
+  const parentAndSame = fakeFs({
+    files: { "/real/work/notes.md": "# notes\n" },
+    real: {
+      "/link-dir/notes.md": "/real/work/notes.md",
+      "/link-dir": "/real/work",
+      "/real/work/alias.md": "/real/work/notes.md",
+      "/real/work": "/real/work",
+    },
+    symlinks: ["/real/work/alias.md"],
+  });
+  const [parentOk, sameOk] = await new AttachmentStore({ platform: "linux", fs: parentAndSame.fs }).addPaths(
+    ["/link-dir/notes.md", "/real/work/alias.md"],
+    [],
+  );
+  assert.equal(parentOk!.refused, undefined, "parent-symlink path must still pass");
+  assert.equal(sameOk!.refused, undefined, "same-folder symlink must still pass");
+});

@@ -684,7 +684,9 @@ export class AttachmentStore {
       if (insideDir(dir, real, this.platform) || insideDir(realDir, real, this.platform)) throw unavailable();
     }
     // The canonical path is kept as realpath gives it (on Windows the long name, not an 8.3 alias).
-    if (link.isSymbolicLink() && !samePath(lib.dirname(real), realParent, this.platform)) {
+    // Containment is enforced unconditionally (not gated on lstat.isSymbolicLink), covering TOCTOU swaps
+    // between lstat and realpath and Windows non-symlink reparse points.
+    if (!samePath(lib.dirname(real), realParent, this.platform)) {
       throw new Refusal("attachment_link_outside", "This file is a link to a file outside the folder it was picked from. Attach the file itself.");
     }
     const problem = clientPathProblem(real, this.platform);
