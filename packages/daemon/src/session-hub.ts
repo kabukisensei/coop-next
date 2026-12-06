@@ -51,6 +51,7 @@ import type {
 } from "./protocol.ts";
 import { prepareAttachments, prepareAttachmentsAsync } from "./attachments.ts";
 import { DaemonHttpError } from "./errors.ts";
+import { secretContentRule } from "./secret-scan.ts";
 
 export { DaemonHttpError };
 
@@ -128,6 +129,62 @@ export const ANSWER_LIMITS = { text: 2000, requestId: 128, remembered: 256 } as 
 
 /** Characters an answer's free text may not hold (it is shown to people and given to the model). */
 const ANSWER_HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}]/u;
+
+/**
+ * An answer whose free text looks like it holds a secret (fix round 1): refused with 422
+ * `answer_secret_content`, naming only the kind of secret, never the text. Thrown before the answer is
+ * taken, so it is never stored, cached by requestId, broadcast or given to the model.
+ */
+function refuseSecretAnswer(text: string): void {
+  const rule = secretContentRule(text);
+  if (rule) {
+    throw new DaemonHttpError(
+      422,
+      `The answer looks like it holds ${rule.label}; it was not taken. Never paste a secret into an answer: say where it is kept instead.`,
+      "answer_secret_content",
+    );
+  }
+}
+
+/** The model-authored text of a question, field by field, as a person would be shown it. */
+interface QuestionText {
+  question: string;
+  context?: string | undefined;
+  options: { id?: string; label: string; detail?: string | undefined; tradeoff?: string | undefined }[];
+}
+
+/**
+ * The first field of a question that looks like it holds a secret, and which kind (fix round 1). The
+ * linear-time content rules of the attachment scan; every field is already capped (at most 1000
+ * characters), so a question costs a few short scans.
+ */
+export function questionSecret(q: QuestionText): { field: string; label: string } | undefined {
+  const fields: [string, string | undefined][] = [
+    ["question", q.question],
+    ["context", q.context],
+    // Options by id: the model's own name for them (the order shown is not the order sent).
+    ...q.options.flatMap((o, i): [string, string | undefined][] => {
+      const name = o.id !== undefined ? `option "${o.id}"` : `options[${i}]`;
+      return [
+        [`the label of ${name}`, o.label],
+        [`the detail of ${name}`, o.detail],
+        [`the tradeoff of ${name}`, o.tradeoff],
+      ];
+    }),
+  ];
+  for (const [field, text] of fields) {
+    const rule = text === undefined ? undefined : secretContentRule(text);
+    if (rule) return { field, label: rule.label };
+  }
+  return undefined;
+}
+
+/** The refusal the model reads when its question would show a secret: the field and kind, never the text. */
+function secretQuestionError(found: { field: string; label: string }): Error {
+  return new Error(
+    `ask_user refused: ${found.field} looks like it holds ${found.label}. Never show a secret in a question; refer to where it is kept instead.`,
+  );
+}
 
 /** Why an answer's free text (already trimmed) is refused, or undefined when it is fine. */
 function answerTextProblem(text: string): string | undefined {
@@ -324,6 +381,7 @@ function validateAnswerShape(body: unknown): ValidAnswerShape {
   const text = b.text.trim();
   const problem = answerTextProblem(text);
   if (problem) throw bad(problem);
+  refuseSecretAnswer(text);
   return { questionId: b.questionId, requestId: b.requestId, text, decidedBy };
 }
 
@@ -1426,6 +1484,8 @@ export class SessionHub {
       // abort (which waits for running tools) would wait for it forever.
       if (s.turn?.aborted) return Promise.resolve(abortedAnswer(req.questionId));
       if (s.closing) return Promise.reject(new Error("The daemon stopped before a person answered this question; ask again if it still matters."));
+      const secret = questionSecret(req);
+      if (secret) return Promise.reject(secretQuestionError(secret));
       // The legacy form gets the charter form's controls (fix round 1), in the same order.
       const key = questionKey(req);
       const prior = s.answeredQuestions.get(key);
@@ -1509,6 +1569,7 @@ export class SessionHub {
       freeText = body.freeText.trim();
       const problem = answerTextProblem(freeText);
       if (problem) throw bad(problem.replace(/^text/, "freeText"));
+      refuseSecretAnswer(freeText);
     }
     if (selectedOptionId === undefined && freeText === undefined) throw bad("Send selectedOptionId or freeText.");
     const response: UserDecisionResponse = {
@@ -1549,6 +1610,9 @@ export class SessionHub {
       if (s.turn?.aborted) {
         return Promise.resolve({ withdrawn: true, reason: "aborted", message: withdrawnQuestionMessage("aborted", this.idleLimitMs) });
       }
+      // A question that would show a secret fails the call before anything else (fix round 1).
+      const secret = questionSecret(q);
+      if (secret) return Promise.reject(secretQuestionError(secret));
       const key = questionKey(q);
       const prior = s.answeredQuestions.get(key);
       if (prior) {
