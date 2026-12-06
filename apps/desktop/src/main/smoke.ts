@@ -83,6 +83,43 @@ export interface SmokeOptions {
   releaseSignIn(): void;
   /** The host's sign-in state and its revision. */
   authUpdate(): AuthUpdate;
+  /** Whether this run is a packaged build (`packagedBuild` in packaged.ts): DevTools must not open. */
+  packaged: boolean;
+}
+
+/** The DevTools calls of a web contents (structural, so the unit tests can hand in a fake). */
+export interface DevToolsLike {
+  openDevTools(options: { mode: "detach"; activate: boolean }): void;
+  isDevToolsOpened(): boolean;
+  closeDevTools(): void;
+}
+
+/**
+ * Asks the window to open DevTools. A packaged build must keep them closed for the whole wait. A
+ * development run must open them (and they are closed again): that is the proof the packaged check
+ * can see DevTools at all.
+ */
+export async function checkDevTools(wc: DevToolsLike, packaged: boolean, times: { closedForMs?: number; openWithinMs?: number } = {}): Promise<string> {
+  const { closedForMs = 3_000, openWithinMs = 15_000 } = times;
+  const settle = async (want: boolean, ms: number): Promise<boolean> => {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      if (wc.isDevToolsOpened() === want) return true;
+      if (Date.now() > deadline) return false;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  wc.openDevTools({ mode: "detach", activate: false });
+  if (packaged) {
+    const opened = await settle(true, closedForMs);
+    if (opened) wc.closeDevTools();
+    check(!opened, "DevTools opened in a packaged build");
+    return "DevTools stay closed (packaged build)";
+  }
+  check(await settle(true, openWithinMs), "DevTools did not open in a development run, so the packaged check would prove nothing");
+  wc.closeDevTools();
+  check(await settle(false, openWithinMs), "DevTools did not close again");
+  return "DevTools open in a development run, and close again";
 }
 
 /**
@@ -372,6 +409,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     (await js<string>("document.body.dataset.auth")) === "signedOut" && (await text("[data-auth-message]")).includes("cancelled"),
     `the window does not show the cancelled sign-in: ${await windowAuth()}`,
   );
+
+  step(await checkDevTools(wc, opts.packaged));
 
   if (rendererErrors.length > 0) throw new Error(`renderer errors: ${rendererErrors.join("; ")}`);
 }

@@ -205,6 +205,7 @@ function start(): void {
         ...(args.captures ? { captures: args.captures } : {}),
         releaseSignIn: () => releaseSignIn?.(),
         authUpdate: () => auth.update,
+        packaged: app.isPackaged,
       });
     } catch (error) {
       code = 1;
