@@ -1,4 +1,5 @@
 import type { PendingApproval } from "@coop/daemon";
+import { HIDDEN_CLASS } from "./display-text.ts";
 
 /**
  * The request as it will run: a call whose only argument is a string `command` shows that command
@@ -19,8 +20,7 @@ export function requestText(approval: PendingApproval): string {
  * no-break, en, em, thin, ideographic ...), default-ignorable characters (variation selectors, the
  * combining grapheme joiner, Hangul fillers, Mongolian selectors, ...), and the Braille blank.
  */
-const HIDDEN_CHARS =
-  /(?![\t\n ])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Zs}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/gu;
+const HIDDEN_CHARS = new RegExp(`(?![\\t\\n ])[${HIDDEN_CLASS}]`, "gu");
 
 /** A request as the card shows it: every hidden character written out as `<U+XXXX>`, and how many there were. */
 export function shownRequest(text: string): { text: string; hidden: number } {

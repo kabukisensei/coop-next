@@ -5,7 +5,7 @@ import { draw } from "./dom.ts";
 import { HostStatusCopy } from "./host-status.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
-import { menuBlocked, menuKey, modelChipText, openMenu, pickLevel, reconcileMenu, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
+import { menuBlocked, menuKey, modelChipText, modelNoteText, openMenu, pickLevel, reconcileMenu, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
 import { authWord, elapsedText, renderAuth, renderMain, renderQueue, renderSide, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
@@ -89,7 +89,7 @@ function render(): void {
   $("session").textContent = top.session;
   const open = status?.state === "open";
   drawChip();
-  $("model-note").textContent = open ? (modelsInfo?.fallback ?? "") : "";
+  $("model-note").textContent = open ? modelNoteText(modelsInfo) : "";
   draw(document, $("side"), status ? [...renderSide(status, connection), ...(open ? renderModelSettings(modelsInfo, state) : [])] : []);
   draw(document, $("auth"), renderAuth(auth));
   document.body.dataset.auth = auth.state;

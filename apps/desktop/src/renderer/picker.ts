@@ -1,4 +1,5 @@
 import type { ModelOptionInfo, ModelSettingSource, SessionModelsInfo } from "@coop/daemon";
+import { displayText, NOTE_TEXT_MAX } from "./display-text.ts";
 import { h, type VNode } from "./dom.ts";
 import { activeCard, type ViewState } from "./state.ts";
 
@@ -122,8 +123,25 @@ export function menuKey(menu: MenuState, info: SessionModelsInfo | undefined, ke
 
 /** The chip's text: "gpt-6.2-sol · medium", or the pick still waiting for the daemon, marked pending. */
 export function modelChipText(state: ViewState): string {
-  if (state.pendingModel) return `${state.pendingModel.modelId} · ${state.pendingModel.reasoning} · pending`;
-  return state.model ? `${state.model.modelId} · ${state.model.reasoning}` : "";
+  if (state.pendingModel) return `${modelText(state.pendingModel)} · pending`;
+  return state.model ? modelText(state.model) : "";
+}
+
+/**
+ * A model and level as the window draws them. The daemon's text is drawn as text (never markup), and on
+ * one line: hidden characters are written out and the length is bounded (`displayText`), so a malformed
+ * catalog id cannot draw extra rows, turn text around, or push "pending" out of the chip.
+ */
+function modelText(m: { modelId: string; reasoning: string }): string {
+  return `${idText(m.modelId)} · ${displayText(m.reasoning, LEVEL_TEXT_MAX)}`;
+}
+const ID_TEXT_MAX = 130;
+const LEVEL_TEXT_MAX = 24;
+const idText = (id: string) => displayText(id, ID_TEXT_MAX);
+
+/** The top bar's note next to the chip: the fallback in words, when the session runs on one. */
+export function modelNoteText(info: SessionModelsInfo | undefined): string {
+  return info?.fallback ? displayText(info.fallback) : "";
 }
 
 /** One plain line of what the catalog says about a model: its context window if given, and its levels. No prices. */
@@ -134,7 +152,7 @@ export function clarityLine(option: ModelOptionInfo): string {
     parts.push(`${Number.isInteger(k) ? k : k.toFixed(1)}k-token context`);
   }
   parts.push(option.levels.length === 1 && option.levels[0] === "off" ? "no reasoning" : `reasoning ${option.levels.join(", ")}`);
-  return parts.join(" · ");
+  return displayText(parts.join(" · "));
 }
 
 const sourceWord = (source: ModelSettingSource) => (source === "default" ? "built-in" : source === "pack" ? "pack" : "yours");
@@ -148,7 +166,7 @@ export function renderMenu(menu: MenuState, info: SessionModelsInfo | undefined,
   ];
   if (!info) return [...out, h("div", { class: "dim" }, "Reading the live catalog…")];
   if (info.busy) out.push(h("div", { class: "y small0", "data-menu-busy": "" }, "A turn is running: a pick is refused until it ends."));
-  if (info.unavailable) out.push(h("div", { class: "r small0", "data-menu-unavailable": "" }, info.unavailable));
+  if (info.unavailable) out.push(h("div", { class: "r small0", "data-menu-unavailable": "" }, displayText(info.unavailable)));
   out.push(
     h(
       "div",
@@ -165,7 +183,7 @@ export function renderMenu(menu: MenuState, info: SessionModelsInfo | undefined,
             "data-id": o.modelId,
             "data-model-row": o.modelId,
           },
-          h("span", { class: "mn" }, `${current?.modelId === o.modelId ? "● " : "  "}${o.modelId}`),
+          h("span", { class: "mn" }, `${current?.modelId === o.modelId ? "● " : "  "}${idText(o.modelId)}`),
           o.isDefault ? h("span", { class: "dim" }, " default") : null,
           h("span", { class: "dim mc", "data-clarity": "" }, clarityLine(o)),
         ),
@@ -175,7 +193,7 @@ export function renderMenu(menu: MenuState, info: SessionModelsInfo | undefined,
   const draft = info.options.find((o) => o.modelId === menu.draft);
   if (draft) {
     out.push(
-      h("div", { class: "dim small0 gap0" }, `reasoning for ${draft.modelId}`),
+      h("div", { class: "dim small0 gap0" }, `reasoning for ${idText(draft.modelId)}`),
       h(
         "div",
         { role: "listbox", "aria-label": "reasoning", class: "ml lv" },
@@ -191,7 +209,7 @@ export function renderMenu(menu: MenuState, info: SessionModelsInfo | undefined,
               "data-id": level,
               "data-level-row": level,
             },
-            `${current?.modelId === draft.modelId && current.reasoning === level ? "● " : "  "}${level}`,
+            `${current?.modelId === draft.modelId && current.reasoning === level ? "● " : "  "}${displayText(level, LEVEL_TEXT_MAX)}`,
           ),
         ),
       ),
@@ -204,16 +222,16 @@ export function renderMenu(menu: MenuState, info: SessionModelsInfo | undefined,
 /** The side panel's "model settings": read-only; each value with where it comes from, and how to change it. */
 export function renderModelSettings(info: SessionModelsInfo | undefined, state: ViewState): VNode[] {
   const row = (n: string, v: string, src?: ModelSettingSource, attrs: Record<string, string> = {}) =>
-    h("div", { class: "row", ...attrs }, h("span", { class: "n" }, n), h("span", { class: "v" }, v, src ? h("span", { class: "dim" }, ` · ${sourceWord(src)}`) : null));
+    h("div", { class: "row", ...attrs }, h("span", { class: "n" }, n), h("span", { class: "v" }, displayText(v), src ? h("span", { class: "dim" }, ` · ${sourceWord(src)}`) : null));
   const out: VNode[] = [h("div", { class: "h3 gap", "data-model-settings": "" }, "model settings ", h("span", {}, "read-only"))];
   out.push(row("in use", modelChipText(state) || "none", undefined, { "data-setting": "in-use" }));
   if (!info) return out;
-  if (info.fallback) out.push(h("div", { class: "y small0", "data-fallback": "" }, info.fallback));
+  if (info.fallback) out.push(h("div", { class: "y small0", "data-fallback": "" }, modelNoteText(info)));
   const names: Record<string, string> = { allow: "allowed", default: "default", reasoning_default: "reasoning", reasoning_max: "reasoning cap" };
   for (const s of info.settings) out.push(row(names[s.name] ?? s.name, s.value, s.source, { "data-setting": s.name }));
   out.push(h("div", { class: "h3 gap" }, "roles ", h("span", {}, "configuration only")));
   for (const r of info.roles) {
-    const value = `${r.model || "—"} · ${r.reasoning}${r.configurationOnly ? ` · ${r.enabled ? "on" : "off"}` : ""}`;
+    const value = `${r.model ? idText(r.model) : "—"} · ${displayText(r.reasoning, LEVEL_TEXT_MAX)}${r.configurationOnly ? ` · ${r.enabled ? "on" : "off"}` : ""}`;
     out.push(
       h(
         "div",
@@ -228,9 +246,9 @@ export function renderModelSettings(info: SessionModelsInfo | undefined, state: 
     );
   }
   out.push(h("div", { class: "dim small0" }, "Only main runs today. Explorer, reviewer and light are settings for later; nothing starts them."));
-  for (const note of info.notes) out.push(h("div", { class: "y small0", "data-model-note": "" }, note));
+  for (const note of info.notes) out.push(h("div", { class: "y small0", "data-model-note": "" }, displayText(note, NOTE_TEXT_MAX)));
   out.push(
-    h("div", { class: "dim small0 gap0" }, `Team limits: edit ${info.files.pack}. Your own: ${info.files.user}. This panel edits neither; a pick saves only your choice.`),
+    h("div", { class: "dim small0 gap0" }, `Team limits: edit ${displayText(info.files.pack)}. Your own: ${displayText(info.files.user)}. This panel edits neither; a pick saves only your choice.`),
     h("div", { class: "actions" }, h("button", { type: "button", class: "btn", "data-action": "model-menu" }, "Change model ", h("kbd", {}, "^M"))),
   );
   return out;

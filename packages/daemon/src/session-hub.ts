@@ -47,6 +47,7 @@ import {
   type ReasoningLevel,
 } from "@coop/runtime";
 import type { UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
+import { displayText, NOTE_TEXT_MAX } from "./display-text.ts";
 import type {
   ApprovalDecisionBody,
   CreateSessionRequest,
@@ -1464,8 +1465,13 @@ export class SessionHub {
     } catch (error) {
       notes.push(`${(error as Error).message} Your own settings are not used, and a pick is refused, until it is fixed.`);
     }
-    const live = await accountCatalog(src.models, src.provider);
-    const catalog = live.length > 0 ? live : lastKnownCatalog(src.models, src.provider);
+    // Catalog entries whose id is not a model id are left out (fail closed); the note gives their count only.
+    const malformed = { dropped: 0 };
+    const live = await accountCatalog(src.models, src.provider, malformed);
+    const catalog = live.length > 0 ? live : lastKnownCatalog(src.models, src.provider, malformed);
+    if (malformed.dropped > 0) {
+      notes.push(`${malformed.dropped} catalog ${malformed.dropped === 1 ? "entry was" : "entries were"} left out: ${malformed.dropped === 1 ? "its id is" : "their ids are"} not well-formed model ids.`);
+    }
     const settings = resolveModelSettings({ catalog, builtIn: src.builtIn, pack: src.pack, user });
     const options = offeredModels(live, settings);
     let unavailable: string | undefined;
@@ -1492,8 +1498,8 @@ export class SessionHub {
     return {
       ...base,
       options,
-      ...(unavailable ? { unavailable } : {}),
-      ...(def?.why && s.model?.modelId === def.value ? { fallback: def.why } : {}),
+      ...(unavailable ? { unavailable: displayText(unavailable) } : {}),
+      ...(def?.why && s.model?.modelId === def.value ? { fallback: displayText(def.why) } : {}),
       settings: [
         { name: "allow", value: settings.allow.value === null ? "every model in the live catalog" : settings.allow.value.join(", "), source: settings.allow.source },
         { name: "default", value: def?.value ?? "none", source: def?.source ?? "default" },
@@ -1501,7 +1507,7 @@ export class SessionHub {
         { name: "reasoning_max", value: settings.reasoningMax.source === "default" ? "no cap" : settings.reasoningMax.value, source: settings.reasoningMax.source },
       ],
       roles,
-      notes: [...notes, ...settings.notes],
+      notes: [...notes, ...settings.notes].map((note) => displayText(note, NOTE_TEXT_MAX)),
     };
   }
 

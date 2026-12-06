@@ -8,7 +8,7 @@
  * explorer, reviewer or light subagent is ever started from them.
  */
 import { getSupportedThinkingLevels, type Api, type Model, type Models } from "@earendil-works/pi-ai";
-import { levelAtMost, MODEL_ROLE_NAMES, REASONING_LEVEL_NAMES, type ModelRoleName, type ModelsSettings } from "@coop/config";
+import { levelAtMost, MODEL_ID_PATTERN, MODEL_ROLE_NAMES, REASONING_LEVEL_NAMES, type ModelRoleName, type ModelsSettings } from "@coop/config";
 import { orderByDefaultPolicy, type ReasoningLevel } from "./model-router.ts";
 
 /** One model of a catalog, as the picker and the checks need it. */
@@ -29,9 +29,24 @@ export function catalogEntry(model: Model<Api>): CatalogModel {
   };
 }
 
+/**
+ * A catalog's models as the picker may use them. Catalog text is untrusted: an entry whose id is not a
+ * model id (`MODEL_ID_PATTERN`: no line break, escape, invisible or direction character, at most 128) is
+ * left out, fail closed, so it is never offered, never a fallback, and never echoed. `seen.dropped`
+ * counts what was left out (the settings panel gives the count, never the text).
+ */
+function usableCatalog(list: readonly Model<Api>[], seen: { dropped: number } | undefined): CatalogModel[] {
+  const out: CatalogModel[] = [];
+  for (const model of list) {
+    if (typeof model.id === "string" && MODEL_ID_PATTERN.test(model.id)) out.push(catalogEntry(model));
+    else if (seen) seen.dropped++;
+  }
+  return out;
+}
+
 /** The provider's last-known catalog (sync; the full list, whoever is signed in). */
-export function lastKnownCatalog(models: Models, provider: string): CatalogModel[] {
-  return models.getModels(provider).map(catalogEntry);
+export function lastKnownCatalog(models: Models, provider: string, seen?: { dropped: number }): CatalogModel[] {
+  return usableCatalog(models.getModels(provider), seen);
 }
 
 /**
@@ -39,9 +54,9 @@ export function lastKnownCatalog(models: Models, provider: string): CatalogModel
  * sign-in is configured, filtered by the provider's own per-credential policy when it has one). Empty
  * when nobody is signed in or the sign-in cannot be read.
  */
-export async function accountCatalog(models: Models, provider: string): Promise<CatalogModel[]> {
+export async function accountCatalog(models: Models, provider: string, seen?: { dropped: number }): Promise<CatalogModel[]> {
   try {
-    return (await models.getAvailable(provider)).filter((m) => m.provider === provider).map(catalogEntry);
+    return usableCatalog((await models.getAvailable(provider)).filter((m) => m.provider === provider), seen);
   } catch {
     return [];
   }
