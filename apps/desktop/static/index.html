@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
+<title>coop·next</title>
+<link rel="stylesheet" href="./app.css">
+<script type="module" src="../dist/renderer/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <span class="brand">▌coop<i>·</i>next</span>
+    <span id="client" class="chips"></span>
+    <nav class="tabs" aria-label="views">
+      <span class="tab on" aria-current="page">chat</span>
+      <span class="tab off" title="soon" aria-disabled="true">lineage</span>
+      <span class="tab off" title="soon" aria-disabled="true">changes</span>
+      <span class="tab off" title="soon" aria-disabled="true">runs</span>
+    </nav>
+    <span class="sp"></span>
+    <span id="session" class="dim"></span>
+  </header>
+  <div class="main">
+    <main id="stream" class="pane" tabindex="-1" aria-live="polite"></main>
+    <aside id="side" class="side"></aside>
+  </div>
+  <section class="comp">
+    <div id="working" class="run" hidden></div>
+    <div id="queue"></div>
+    <div class="field">
+      <textarea id="composer" rows="1" placeholder="Ask coop. Enter sends; while a turn runs, Enter queues." spellcheck="false" aria-label="Message"></textarea>
+      <button id="send" type="button" class="btn p" data-action="send">Send <kbd>↵</kbd></button>
+    </div>
+    <div class="hint">Shift+Enter adds a line. Esc leaves the box; card keys (y, n, c, esc) work outside it, on the card that is waiting.</div>
+  </section>
+  <footer id="status" class="status"></footer>
+</div>
+</body>
+</html>

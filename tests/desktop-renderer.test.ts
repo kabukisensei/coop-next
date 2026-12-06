@@ -1,0 +1,496 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import type { PendingApproval, StreamFrame } from "../packages/daemon/src/index.ts";
+import { ALLOWED_TAGS, h, mount, type VNode } from "../apps/desktop/src/renderer/dom.ts";
+import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
+import { parseMarkdownLite } from "../apps/desktop/src/renderer/markup.ts";
+import { Outbox } from "../apps/desktop/src/renderer/queue.ts";
+import { activeCard, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
+import { renderQueue, renderStream, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
+
+// ---------------------------------------------------------------- helpers
+
+type Op = Extract<StreamFrame, { type: "delta" }>["op"];
+
+function snapshot(extra: Partial<Extract<StreamFrame, { type: "snapshot" }>["snapshot"]> = {}): StreamFrame {
+  return {
+    type: "snapshot",
+    snapshot: {
+      sessionId: "s_1",
+      clientId: "acme",
+      seq: 0,
+      workflow: {} as never,
+      messages: [],
+      busy: false,
+      pendingApprovals: [],
+      pendingQuestions: [],
+      ...extra,
+    },
+  };
+}
+
+function approval(id: string, callId: string, action: "require_approval" | "require_prod_permit", command: string): PendingApproval {
+  return {
+    approvalId: id,
+    sessionId: "s_1",
+    turnId: callId,
+    toolName: "bash",
+    args: { command },
+    decision: { action, effectiveCapability: action === "require_prod_permit" ? "prod_mutation" : "destructive", replay: "unsafe", reason: "test" } as never,
+    createdAt: "2026-12-06T00:00:00Z",
+  };
+}
+
+/** Feeds a snapshot, then each op as the next delta. */
+function run(ops: Op[], start: ViewState = reduce(initialViewState(), { type: "frame", frame: snapshot() })): ViewState {
+  let state = start;
+  for (const op of ops) state = reduce(state, { type: "frame", frame: { type: "delta", seq: state.seq + 1, op } });
+  return state;
+}
+
+/** A recording stand-in for `document`: elements keep their tag, attributes and children. */
+interface FakeEl {
+  tag: string;
+  attrs: Map<string, string>;
+  children: (FakeEl | { text: string })[];
+}
+const fakeDoc = {
+  createElement(tag: string) {
+    const el: FakeEl & { setAttribute(n: string, v: string): void; appendChild(c: FakeEl): FakeEl } = {
+      tag,
+      attrs: new Map(),
+      children: [],
+      setAttribute(n, v) {
+        this.attrs.set(n, v);
+      },
+      appendChild(c) {
+        this.children.push(c);
+        return c;
+      },
+    };
+    return el;
+  },
+  createTextNode(text: string) {
+    return { text };
+  },
+};
+function mountAll(nodes: VNode[]): FakeEl {
+  const root: FakeEl = { tag: "root", attrs: new Map(), children: [] };
+  for (const n of nodes) root.children.push(mount(fakeDoc as never, n) as never);
+  return root;
+}
+function elements(node: FakeEl | { text: string }, out: FakeEl[] = []): FakeEl[] {
+  if ("tag" in node) {
+    out.push(node);
+    for (const c of node.children) elements(c, out);
+  }
+  return out;
+}
+function textOf(node: FakeEl | { text: string }): string {
+  return "text" in node ? node.text : node.children.map(textOf).join("");
+}
+function texts(node: FakeEl | { text: string }, out: string[] = []): string[] {
+  if ("text" in node) out.push(node.text);
+  else for (const c of node.children) texts(c, out);
+  return out;
+}
+
+// ---------------------------------------------------------------- reducer
+
+test("desktop reducer: a snapshot replaces the view; deltas build the chat in order", () => {
+  const pending = approval("apr_1", "call_1", "require_approval", "node --version");
+  let state = reduce(initialViewState(), {
+    type: "frame",
+    frame: snapshot({
+      seq: 4,
+      busy: true,
+      messages: [{ id: "m1", ts: "t", role: "user", text: "hi" }],
+      pendingApprovals: [pending],
+    }),
+  });
+  assert.equal(state.ready, true);
+  assert.equal(state.busy, true);
+  assert.deepEqual(
+    state.items.map((i) => i.kind),
+    ["message", "approval"],
+  );
+  assert.deepEqual(activeCard(state), { kind: "approval", approvalId: "apr_1" });
+
+  // A repeated or older delta changes nothing; a newer one applies.
+  const stale = reduce(state, { type: "frame", frame: { type: "delta", seq: 4, op: { kind: "turn_ended", reason: "answered" } } });
+  assert.equal(stale, state);
+  state = reduce(state, { type: "frame", frame: { type: "delta", seq: 5, op: { kind: "approval_resolved", approvalId: "apr_1", approved: true } } });
+  assert.equal(state.items[1]!.kind === "approval" && state.items[1]!.outcome, "approved");
+  assert.equal(activeCard(state), null);
+
+  // A later snapshot (reconnect) starts again from what it says.
+  state = reduce(state, { type: "frame", frame: snapshot({ seq: 9 }) });
+  assert.deepEqual(state.items, []);
+  assert.equal(state.busy, false);
+});
+
+test("desktop reducer: deltas before the first snapshot are ignored", () => {
+  const state = reduce(initialViewState(), {
+    type: "frame",
+    frame: { type: "delta", seq: 1, op: { kind: "message_added", message: { id: "m", ts: "t", role: "user", text: "x" } } },
+  });
+  assert.deepEqual(state.items, []);
+});
+
+test("desktop reducer: streamed text replaces (never appends), and the final message completes the same item", () => {
+  const state = run([
+    { kind: "message_added", message: { id: "u1", ts: "t", role: "user", text: "q" } },
+    { kind: "assistant_text", messageId: "a1", text: "Hel", final: false },
+    { kind: "assistant_text", messageId: "a1", text: "Hello wor", final: false },
+  ]);
+  assert.equal(state.busy, true);
+  const streaming = state.items[1]!;
+  assert.ok(streaming.kind === "message" && streaming.text === "Hello wor" && streaming.streaming);
+  const done = run(
+    [
+      { kind: "assistant_text", messageId: "a1", text: "Hello world", final: true },
+      { kind: "message_added", message: { id: "a1", ts: "t", role: "assistant", text: "Hello world" } },
+      { kind: "turn_ended", reason: "answered" },
+    ],
+    state,
+  );
+  assert.equal(done.items.length, 2, "the final message_added does not add a second copy");
+  const answer = done.items[1]!;
+  assert.ok(answer.kind === "message" && answer.text === "Hello world" && !answer.streaming);
+  assert.equal(done.busy, false);
+  assert.ok(!done.items.some((i) => i.kind === "notice"), "an answered turn needs no notice");
+});
+
+test("desktop reducer: a blocked call's tool line stays above its card, and its status updates in place", () => {
+  const state = run([
+    { kind: "approval_requested", approval: approval("apr_p", "call_p", "require_prod_permit", "sqlsc deploy --target prod") },
+    { kind: "tool_status", callId: "call_p", tool: "bash", status: "error", summary: "require_prod_permit: blocked" },
+    { kind: "tool_status", callId: "call_2", tool: "bash", status: "running", summary: "node --version" },
+    { kind: "approval_requested", approval: approval("apr_o", "call_2", "require_approval", "node --version") },
+  ]);
+  assert.deepEqual(
+    state.items.map((i) => (i.kind === "tool" ? `tool:${i.callId}:${i.status}` : i.kind === "approval" ? `card:${i.approval.approvalId}` : i.kind)),
+    ["tool:call_p:error", "card:apr_p", "tool:call_2:running", "card:apr_o"],
+  );
+  assert.deepEqual(activeCard(state), { kind: "prod", approvalId: "apr_p" }, "the oldest pending card is active");
+  const dismissed = reduce(state, { type: "dismiss", approvalId: "apr_p" });
+  assert.deepEqual(activeCard(dismissed), { kind: "approval", approvalId: "apr_o" }, "dismissing passes the keys to the next card");
+});
+
+test("desktop reducer: a turn that ends badly says why, with the daemon's sign-in line", () => {
+  const signIn = 'No ChatGPT Business ("openai-codex") sign-in is stored for the daemon: sign in, then submit again.';
+  const failed = run([{ kind: "turn_ended", reason: "model_error", message: signIn }], reduce(run([]), { type: "turn_started" }));
+  assert.equal(failed.busy, false);
+  const line = failed.items.at(-1)!;
+  assert.ok(line.kind === "notice" && line.tone === "error");
+  assert.equal(line.text, `The turn ended: model_error. ${signIn}`);
+
+  const stopped = run([{ kind: "turn_ended", reason: "aborted" }]).items.at(-1)!;
+  assert.ok(stopped.kind === "notice" && stopped.tone === "info" && stopped.text.startsWith("Stopped"));
+});
+
+test("desktop reducer: ops it does not know are skipped, and the stream goes on", () => {
+  const state = run([
+    { kind: "some_future_op", detail: 1 } as unknown as Op,
+    { kind: "message_added", message: { id: "m", ts: "t", role: "user", text: "after" } },
+  ]);
+  assert.equal(state.seq, 2);
+  assert.equal(state.items.length, 1);
+});
+
+// ---------------------------------------------------------------- queue
+
+interface Sent {
+  requestId: string;
+  text: string;
+  answer(status: number, body?: unknown): void;
+  fail(error: Error): void;
+}
+
+function harness() {
+  const sent: Sent[] = [];
+  let n = 0;
+  let started = 0;
+  const outbox = new Outbox({
+    send: (requestId, text) =>
+      new Promise((resolve, reject) => {
+        sent.push({ requestId, text, answer: (status, body = {}) => resolve({ status, body }), fail: reject });
+      }),
+    newId: () => `id${++n}`,
+    onChange: () => undefined,
+    onStarted: () => started++,
+  });
+  return { outbox, sent, started: () => started };
+}
+
+/** Lets the outbox's awaited send settle. */
+const settle = () => new Promise((r) => setImmediate(r));
+
+test("desktop queue: while a turn runs, Enter queues; turn_ended sends the next, one at a time, oldest first", async () => {
+  const { outbox, sent, started } = harness();
+  outbox.submit("first");
+  assert.equal(sent.length, 1, "idle: sent at once");
+  sent[0]!.answer(200);
+  await settle();
+  assert.equal(started(), 1);
+  assert.deepEqual(outbox.items, []);
+
+  outbox.submit("second");
+  outbox.submit("third");
+  assert.equal(sent.length, 1, "busy: nothing more is sent");
+  assert.deepEqual(outbox.items.map((m) => m.text), ["second", "third"]);
+
+  outbox.turnEnded();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.text, "second");
+  sent[1]!.answer(200);
+  await settle();
+  assert.equal(sent.length, 2, "the third waits for the second's turn to end");
+  outbox.turnEnded();
+  assert.equal(sent[2]!.text, "third");
+  sent[2]!.answer(200);
+  await settle();
+  assert.deepEqual(outbox.items, []);
+});
+
+test("desktop queue: a 409 keeps the message queued, unmarked, and the same requestId goes out after turn_ended", async () => {
+  const { outbox, sent } = harness();
+  outbox.submit("hello");
+  sent[0]!.answer(409, { error: "Session is busy" });
+  await settle();
+  assert.equal(outbox.items.length, 1);
+  assert.equal(outbox.items[0]!.error, undefined, "busy is not an error");
+  await settle();
+  assert.equal(sent.length, 1, "no retry until the turn ends");
+  outbox.turnEnded();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.requestId, sent[0]!.requestId, "the retry is idempotent");
+  sent[1]!.answer(200);
+  await settle();
+  assert.deepEqual(outbox.items, []);
+});
+
+test("desktop queue: a turn that ends while the request is out leaves the session free for the next message", async () => {
+  const { outbox, sent, started } = harness();
+  outbox.submit("quick");
+  outbox.submit("next");
+  outbox.turnEnded(); // the fast turn's turn_ended overtakes the 200
+  sent[0]!.answer(200);
+  await settle();
+  assert.equal(started(), 0, "the turn already ended");
+  assert.equal(sent.length, 2, "the next message went out at once");
+  assert.equal(sent[1]!.text, "next");
+});
+
+test("desktop queue: nothing is lost on error; it stays, marked, until a retry or the next turn_ended", async () => {
+  const { outbox, sent } = harness();
+  outbox.submit("keep me");
+  sent[0]!.answer(503, { error: "The daemon is shutting down" });
+  await settle();
+  assert.equal(outbox.items.length, 1);
+  assert.match(outbox.items[0]!.error!, /503.*shutting down/);
+  outbox.submit("and me");
+  assert.equal(sent.length, 1, "paused after a failure");
+  outbox.retry();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.text, "keep me");
+  sent[1]!.fail(new Error("IPC closed"));
+  await settle();
+  assert.deepEqual(outbox.items.map((m) => m.text), ["keep me", "and me"]);
+  assert.match(outbox.items[0]!.error!, /no answer.*IPC closed/);
+  outbox.turnEnded();
+  assert.equal(sent.length, 3, "turn_ended retries too");
+});
+
+test("desktop queue: queued messages can be edited (new requestId) and removed, but not while sending", async () => {
+  const { outbox, sent } = harness();
+  outbox.sync(true); // a snapshot said busy
+  outbox.submit("one");
+  outbox.submit("two");
+  outbox.submit("three");
+  assert.equal(sent.length, 0);
+  const [one, two, three] = outbox.items;
+  const oldRequest = two!.requestId;
+  outbox.edit(two!.id, "two, edited");
+  assert.equal(outbox.items[1]!.text, "two, edited");
+  assert.notEqual(outbox.items[1]!.requestId, oldRequest);
+  outbox.edit(two!.id, "   ");
+  assert.equal(outbox.items[1]!.text, "two, edited", "an empty edit is ignored");
+  outbox.remove(three!.id);
+  assert.deepEqual(outbox.items.map((m) => m.text), ["one", "two, edited"]);
+
+  outbox.sync(false);
+  assert.equal(sent.length, 1);
+  outbox.edit(one!.id, "changed while sending");
+  outbox.remove(one!.id);
+  assert.equal(outbox.items[0]!.text, "one", "a message being sent is left alone");
+  sent[0]!.answer(200);
+  await settle();
+  assert.deepEqual(outbox.items.map((m) => m.text), ["two, edited"]);
+});
+
+// ---------------------------------------------------------------- keys
+
+const key = (k: string, mods: Partial<KeyInput> = {}): KeyInput => ({
+  key: k,
+  ctrlKey: false,
+  altKey: false,
+  metaKey: false,
+  shiftKey: false,
+  isComposing: false,
+  ...mods,
+});
+const ctx = (extra: Partial<KeyContext> = {}): KeyContext => ({ focus: { zone: "page" }, card: null, busy: false, canOpenClient: false, ...extra });
+const ordinary = { kind: "approval" as const, approvalId: "apr_o" };
+const prod = { kind: "prod" as const, approvalId: "apr_p" };
+
+test("desktop keys: card keys never fire while typing in the composer", () => {
+  const c = ctx({ focus: { zone: "composer" }, card: ordinary, busy: true });
+  for (const k of ["y", "n", "c", "e", "o", "Delete"]) assert.equal(commandForKey(key(k), c), null, k);
+  assert.deepEqual(commandForKey(key("Enter"), c), { type: "send" });
+  assert.equal(commandForKey(key("Enter", { shiftKey: true }), c), null, "Shift+Enter is a new line");
+  assert.deepEqual(commandForKey(key("Escape"), c), { type: "leave-composer" });
+  assert.equal(commandForKey(key("Enter", { isComposing: true }), c), null, "an IME composition keeps its Enter");
+});
+
+test("desktop keys: y/n act only on an ordinary approval that is the active card; there is no edit key", () => {
+  assert.deepEqual(commandForKey(key("y"), ctx({ card: ordinary })), { type: "approve", approvalId: "apr_o" });
+  assert.deepEqual(commandForKey(key("n"), ctx({ card: ordinary })), { type: "deny", approvalId: "apr_o" });
+  assert.equal(commandForKey(key("e"), ctx({ card: ordinary })), null);
+  assert.equal(commandForKey(key("c"), ctx({ card: ordinary })), null);
+  assert.equal(commandForKey(key("y"), ctx()), null, "no card, no approval");
+  for (const mod of ["ctrlKey", "altKey", "metaKey"] as const) {
+    assert.equal(commandForKey(key("y", { [mod]: true }), ctx({ card: ordinary })), null, mod);
+  }
+});
+
+test("desktop keys: the production card takes c, n and Esc, and nothing approves it", () => {
+  const c = ctx({ card: prod, busy: true });
+  assert.equal(commandForKey(key("y"), c), null);
+  assert.deepEqual(commandForKey(key("c"), c), { type: "copy", approvalId: "apr_p" });
+  assert.deepEqual(commandForKey(key("n"), c), { type: "decline", approvalId: "apr_p" });
+  assert.deepEqual(commandForKey(key("Escape"), c), { type: "dismiss", approvalId: "apr_p" }, "Esc dismisses before it stops");
+});
+
+test("desktop keys: Esc stops a busy turn; queued rows take e and Delete; o opens a client only when none is open", () => {
+  assert.deepEqual(commandForKey(key("Escape"), ctx({ busy: true })), { type: "stop" });
+  assert.deepEqual(commandForKey(key("Escape"), ctx({ busy: true, card: ordinary })), { type: "stop" });
+  assert.equal(commandForKey(key("Escape"), ctx()), null);
+  const row = ctx({ focus: { zone: "queued", id: "q1" }, card: ordinary });
+  assert.deepEqual(commandForKey(key("e"), row), { type: "edit-queued", id: "q1" });
+  assert.deepEqual(commandForKey(key("Delete"), row), { type: "remove-queued", id: "q1" });
+  assert.equal(commandForKey(key("y"), row), null, "a focused queued row is not the approval's context");
+  const editing = ctx({ focus: { zone: "queue-edit", id: "q1" } });
+  assert.deepEqual(commandForKey(key("Enter"), editing), { type: "save-queued", id: "q1" });
+  assert.deepEqual(commandForKey(key("Escape"), editing), { type: "cancel-edit", id: "q1" });
+  assert.equal(commandForKey(key("e"), editing), null);
+  assert.deepEqual(commandForKey(key("o"), ctx({ canOpenClient: true })), { type: "open-client" });
+  assert.equal(commandForKey(key("o"), ctx()), null);
+});
+
+test("desktop keys: with two cards waiting, the keys reach only the oldest until it is answered", () => {
+  let state = run([
+    { kind: "approval_requested", approval: approval("apr_a", "c1", "require_approval", "node --version") },
+    { kind: "approval_requested", approval: approval("apr_b", "c2", "require_approval", "node -v") },
+  ]);
+  assert.deepEqual(commandForKey(key("y"), ctx({ card: activeCard(state) })), { type: "approve", approvalId: "apr_a" });
+  state = run([{ kind: "approval_resolved", approvalId: "apr_a", approved: true }], state);
+  assert.deepEqual(commandForKey(key("y"), ctx({ card: activeCard(state) })), { type: "approve", approvalId: "apr_b" });
+});
+
+// ---------------------------------------------------------------- escaping
+
+const HOSTILE = [
+  `<img src=x onerror="alert(1)">`,
+  `<script>alert(document.cookie)</script>`,
+  `[click](javascript:alert(1)) <a href="javascript:alert(2)">x</a>`,
+  "```html\n<iframe src=\"https://example.invalid\"></iframe>\n```",
+  "`<b onclick=alert(3)>`",
+  "&lt;already-escaped&gt; ‮ reversed",
+].join("\n");
+
+function assertInert(root: FakeEl): void {
+  for (const el of elements(root)) {
+    if (el.tag === "root") continue;
+    assert.ok(ALLOWED_TAGS.has(el.tag), `tag ${el.tag}`);
+    assert.ok(!["a", "img", "script", "iframe", "object", "embed", "svg", "math", "style", "link"].includes(el.tag), `tag ${el.tag}`);
+    for (const [name, value] of el.attrs) {
+      assert.ok(!/^on|^href$|^src$|^style$|^srcdoc$|^action$/i.test(name), `attribute ${name}`);
+      assert.ok(!/javascript:/i.test(value), `attribute ${name}=${value}`);
+    }
+  }
+}
+
+test("desktop escaping: hostile model text renders as text only: no tags, links, handlers or URLs", () => {
+  const state = run([
+    { kind: "message_added", message: { id: "u", ts: "t", role: "user", text: HOSTILE } },
+    { kind: "assistant_text", messageId: "a", text: HOSTILE, final: true },
+    { kind: "tool_status", callId: "c", tool: "<img src=x>", status: "done", summary: HOSTILE },
+    { kind: "approval_requested", approval: approval("apr_<x>", "c2", "require_approval", HOSTILE) },
+    { kind: "approval_requested", approval: approval("apr_p", "c3", "require_prod_permit", HOSTILE) },
+    { kind: "turn_ended", reason: "<b>model_error</b>", message: HOSTILE },
+  ]);
+  const root = mountAll(renderStream(state));
+  assertInert(root);
+  const [user, assistant] = root.children as FakeEl[];
+  assert.deepEqual(texts(user!), [HOSTILE], "the user's text is one text node, verbatim");
+  for (const fragment of [`<img src=x onerror="alert(1)">`, `[click](javascript:alert(1))`, `<a href="javascript:alert(2)">x</a>`, "<b onclick=alert(3)>", "&lt;already-escaped&gt;"]) {
+    assert.ok(textOf(assistant!).includes(fragment), fragment);
+  }
+  const all = textOf(root);
+  assert.ok(all.includes(`<script>alert(document.cookie)</script>`));
+  assert.ok(all.includes(`<iframe src="https://example.invalid"></iframe>`));
+});
+
+test("desktop escaping: markdown-lite knows code spans and fences only; everything else stays literal", () => {
+  assert.deepEqual(parseMarkdownLite("run `ls -la` then **bold** [x](javascript:y)"), [
+    {
+      kind: "text",
+      spans: [
+        { code: false, text: "run " },
+        { code: true, text: "ls -la" },
+        { code: false, text: " then **bold** [x](javascript:y)" },
+      ],
+    },
+  ]);
+  assert.deepEqual(parseMarkdownLite("a\n```sql\" onload=x\nselect 1\n```\nb"), [
+    { kind: "text", spans: [{ code: false, text: "a" }] },
+    { kind: "fence", lang: "sqlonloadx", code: "select 1" },
+    { kind: "text", spans: [{ code: false, text: "b" }] },
+  ]);
+  assert.deepEqual(parseMarkdownLite("```\nstill streaming <b>"), [{ kind: "fence", lang: "", code: "still streaming <b>" }]);
+});
+
+test("desktop escaping: a giant line is one text node, rendered in bounded time; tool lines are cut, requests never are", () => {
+  const giant = "x".repeat(1_000_000) + "<img src=x>";
+  const started = Date.now();
+  const state = run([
+    { kind: "assistant_text", messageId: "a", text: giant, final: true },
+    { kind: "tool_status", callId: "c", tool: "bash", status: "done", summary: giant },
+    { kind: "approval_requested", approval: approval("apr_1", "c9", "require_approval", giant) },
+  ]);
+  const root = mountAll(renderStream(state));
+  assert.ok(Date.now() - started < 5_000, "rendering a 1 MB line took too long");
+  const [answer, tool] = root.children as FakeEl[];
+  assert.deepEqual(texts(answer!), [giant]);
+  assert.ok(textOf(tool!).length < TOOL_LINE_MAX + 40, "the one-line tool summary is cut");
+  const command = elements(root).find((e) => e.attrs.get("class") === "command")!;
+  assert.equal(textOf(command), giant, "the approval shows the request whole");
+});
+
+test("desktop escaping: mount refuses tags and attributes outside its allowlist", () => {
+  assert.throws(() => mount(fakeDoc as never, h("img", { src: "x" })), /Tag not allowed: img/);
+  assert.throws(() => mount(fakeDoc as never, h("a", {}, "x")), /Tag not allowed: a/);
+  assert.throws(() => mount(fakeDoc as never, h("div", { onclick: "x" })), /Attribute not allowed: onclick/);
+  assert.throws(() => mount(fakeDoc as never, h("div", { style: "x" })), /Attribute not allowed: style/);
+  assert.throws(() => mount(fakeDoc as never, h("span", { href: "javascript:x" })), /Attribute not allowed: href/);
+  const ok = mount(fakeDoc as never, h("button", { type: "button", "data-action": "approve", "aria-label": "x" }, "<b>")) as unknown as FakeEl;
+  assert.deepEqual(texts(ok), ["<b>"]);
+});
+
+test("desktop escaping: queued text is shown as text", () => {
+  const root = mountAll(renderQueue([{ id: "q1", requestId: "r", text: "<img src=x onerror=alert(1)>", sending: false, error: "<script>x</script>" }], null));
+  assertInert(root);
+  assert.ok(textOf(root).includes("<img src=x onerror=alert(1)>"));
+});
