@@ -668,6 +668,27 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     check((await count("#chips [data-chip]")) === 2 && A.held() === 2, "a click under the picker removed a chip");
     check(!(await js<boolean>(`document.getElementById("send").disabled`)), "Send stays disabled after the picker closed");
 
+    step("while the file picker is on top, Ctrl+M and a click on the model chip leave the model menu closed; once it closes, Ctrl+M opens it");
+    A.holdPick(true);
+    A.pickNext([]);
+    await click("#attach");
+    await until("the picker on top", `document.body.dataset.dialog === "1"`);
+    await js(`window.__smokeCtrlM = 0; document.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key.toLowerCase() === "m") window.__smokeCtrlM++; }, true); true`);
+    await js(`document.getElementById("stream").focus()`);
+    ctrl("M");
+    await until("Ctrl+M to reach the page", `window.__smokeCtrlM === 1`);
+    await js(`document.getElementById("model").click()`);
+    // Two frames: what the key or the click did is drawn by then.
+    await js(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+    check((await js<string>("document.body.dataset.menu")) === "closed" && (await js<boolean>(`document.getElementById("model-menu").hidden`)), "the model menu opened under the file picker");
+    A.holdPick(false);
+    await until("the picker closed", `document.body.dataset.dialog === "0"`);
+    check((await js<string>("document.body.dataset.menu")) === "closed", "the model menu opened when the file picker closed");
+    ctrl("M");
+    await menuOpen();
+    key("Escape");
+    await menuClosed();
+
     step("a secret file is refused before anything is sent: red chips with the daemon's reason (Ctrl+U)");
     A.pickNext([A.files.secretName, A.files.secretContent]);
     await js(`document.getElementById("composer").focus()`);
