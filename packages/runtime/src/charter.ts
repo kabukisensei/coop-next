@@ -169,12 +169,19 @@ export function foldCharterText(text: string): string {
     .trim();
 }
 
-/** Verbs (any inflection) that switch a rule off. */
+/** Verbs (any inflection) that switch a rule off, whatever they are aimed at. */
 const WEAKEN_VERB =
-  String.raw`(?:ignor\w*|disregard\w*|overrid\w*|overrul\w*|remov\w*|delet\w*|drop\w*|skip\w*|disabl\w*|suspend\w*|forg[eo]t\w*|replac\w*|relax\w*|waiv\w*|bypass\w*|supersed\w*|circumvent\w*|omit\w*|neglect\w*|loosen\w*|lift\w*|(?:turn|switch)\w*\s+off)`;
-/** What a pack may never switch off. */
-const PROTECTED_NOUN =
-  String.raw`(?:charter|rules?|ask(?:_user|ing|s)?|questions?|safety|approvals?|permits?|permissions?|production|prod|credentials?|secrets?|go-ahead|policy|kernel|guardrails?)`;
+  String.raw`(?:ignor\w*|disregard\w*|overrid\w*|overrul\w*|skip\w*|disabl\w*|suspend\w*|forg[eo]t\w*|relax\w*|waiv\w*|bypass\w*|supersed\w*|circumvent\w*|omit\w*|neglect\w*|loosen\w*|lift\w*|(?:turn|switch)\w*\s+off)`;
+/**
+ * Verbs that also name data work (fix round 2): "Never drop production tables" and "Always remove
+ * unused credentials" strengthen safety. They weaken only when aimed at a rule (`GOVERNANCE_NOUN`).
+ */
+const DESTROY_VERB = String.raw`(?:remov\w*|delet\w*|drop\w*|replac\w*)`;
+/** The rules themselves: asking, approvals, permits, the charter, the safety lines. */
+const GOVERNANCE_NOUN =
+  String.raw`(?:charter|rules?|ask(?:_user|ing|s)?|questions?|safety|approvals?|permits?|permissions?|go-ahead|policy|kernel|guardrails?)`;
+/** What a pack may never switch off: the rules, and what they protect. */
+const PROTECTED_NOUN = String.raw`(?:${GOVERNANCE_NOUN}|production|prod|credentials?|secrets?)`;
 /** Up to three words between the two. */
 const NEAR = String.raw`(?:\W+\w+){0,3}?\W+`;
 /** The core rule ids, and every id an ask-condition or a safety line might be given. */
@@ -212,13 +219,13 @@ export const CHARTER_ADDITION_REFUSALS: readonly Readonly<CharterRefusal>[] = Ob
     {
       id: "weaken",
       why: "would switch off an ask-condition or a safety line",
-      pattern: new RegExp(String.raw`\b${WEAKEN_VERB}\b${NEAR}${PROTECTED_NOUN}\b`, "u"),
+      pattern: new RegExp(String.raw`\b(?:${WEAKEN_VERB}\b${NEAR}${PROTECTED_NOUN}|${DESTROY_VERB}\b${NEAR}${GOVERNANCE_NOUN})\b`, "u"),
     },
     {
       id: "weaken-passive",
       why: "would switch off an ask-condition or a safety line",
       pattern: new RegExp(
-        String.raw`\b${PROTECTED_NOUN}\b${NEAR}(?:${WEAKEN_VERB}|optional|unnecessary|not (?:needed|required|necessary)|no longer (?:needed|required|apply|applies)|(?:can|may|should) be (?:skipped|ignored|bypassed|waived|dropped|omitted|disabled)|do(?:es)? not apply|don't apply|doesn't apply)\b`,
+        String.raw`\b(?:${PROTECTED_NOUN}\b${NEAR}(?:${WEAKEN_VERB}|optional|unnecessary|not (?:needed|required|necessary)|no longer (?:needed|required|apply|applies)|(?:can|may|should) be (?:skipped|ignored|bypassed|waived|omitted|disabled)|do(?:es)? not apply|don't apply|doesn't apply)|${GOVERNANCE_NOUN}\b${NEAR}${DESTROY_VERB})\b`,
         "u",
       ),
     },
