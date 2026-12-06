@@ -21,7 +21,7 @@ Run `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm typecheck`, `pnpm test
 - Tests drive real code paths. Don't write tests that grep source.
 - Async tests wait on the condition (poll with a bound), never on a single tick.
 - Conventional commits (`fix:`, `feat:`, `chore:`, `docs:`).
-- Packages: `config`, `policy`, `tools-coop`, `runtime`, `daemon`; apps: `cli`, `tui`. Each workspace dependency must be declared in that package's `package.json`.
+- Packages: `config`, `policy`, `tools-coop`, `runtime`, `daemon`; apps: `cli`, `tui`, `desktop` (see `docs/APP.md`). Each workspace dependency must be declared in that package's `package.json`.
 
 ## Supply chain
 
