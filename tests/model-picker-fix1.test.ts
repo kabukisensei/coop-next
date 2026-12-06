@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -773,6 +774,43 @@ test("fix1 minor 8: a pick racing a turn that is starting is refused (409) and t
     assert.equal(d.hub.getSnapshot("s_race")?.model?.modelId, "faux-a");
   } finally {
     release?.();
+    await cleanup(d, fx);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Found by the smoke runs of this round: a client that reacts to model_changed reads the saved pick
+// ---------------------------------------------------------------------------------------------
+
+test("fix1 smoke: when model_changed is reported, the pick is already saved, so a models read it triggers shows it as yours", async () => {
+  const fx = await makeFixture("coop-fix1-saved-first-");
+  const faux = fauxProvider({ models: [{ id: "faux-a", reasoning: true }, { id: "faux-b", reasoning: true }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx, { hub: { modelFactory: () => ({ models, model: { provider: faux.provider.id, modelId: "faux-a" }, reasoning: "medium" as const }) } });
+    await createSession(d, fx, "s_saved");
+    const file = path.join(fx.clientBaseDir, "acme", "user-config.json");
+    const atReport: string[] = [];
+    // Read in the delta's own call, before any other work runs: what a client's next read can see at best.
+    const stop = d.hub.watch("s_saved", (f) => {
+      if (f.type === "delta" && f.op.kind === "model_changed") {
+        try {
+          atReport.push(readFileSync(file, "utf8"));
+        } catch (error) {
+          atReport.push(String((error as NodeJS.ErrnoException).code));
+        }
+      }
+    });
+    const res = await call(d, "POST", "/v1/sessions/s_saved/model", { modelId: "faux-b", reasoning: "high" });
+    stop();
+    assert.equal(res.status, 200);
+    assert.equal(atReport.length, 1);
+    assert.deepEqual(JSON.parse(atReport[0]!), { models: { default: "faux-b", reasoning_default: "high" } });
+    const info = (await call(d, "GET", "/v1/sessions/s_saved/models")).json as SessionModelsInfo;
+    assert.deepEqual(info.settings[1], { name: "default", value: "faux-b", source: "user" });
+  } finally {
     await cleanup(d, fx);
   }
 });

@@ -1568,8 +1568,8 @@ export class SessionHub {
    * Changes the model and reasoning level for the session's next turn: only between turns (409 while a
    * turn runs or waits for an approval; nothing is queued), only a model of the live catalog for the
    * account that the settings allow, at a level it supports within the cap. The change is stored with the
-   * conversation (a restart resumes with it), reported as `model_changed`, and saved as the person's
-   * choice for this client. It touches no approval, grant or permit.
+   * conversation (a restart resumes with it), saved as the person's choice for this client, and then
+   * reported as `model_changed` (so a client that reads the settings on it sees the pick as theirs). It touches no approval, grant or permit.
    */
   async changeModel(sessionId: string, body: unknown): Promise<ModelChangeResponse> {
     const s = this.requireSession(sessionId);
@@ -1591,17 +1591,22 @@ export class SessionHub {
       if (refusal) throw new DaemonHttpError(refusal.status, refusal.message, refusal.code);
       await coop.configureRoot({ provider: src.provider, modelId: choice.modelId }, choice.reasoning);
       const model = (await coop.rootModel())!;
+      // Saved before it is reported: a client that reads the settings on model_changed sees the pick as yours.
+      let rememberProblem: string | undefined;
+      try {
+        await saveUserModelChoice(src.clientDir, choice);
+      } catch (error) {
+        const why = error instanceof UserConfigError ? error.message : `${USER_CONFIG_FILE} could not be written (${(error as NodeJS.ErrnoException).code ?? "error"}).`;
+        rememberProblem = `${why} The session uses the pick; it is not remembered for the next one.`;
+      }
+      // The session's model and its model_changed change together, in seq order.
       s.model = model;
       s.noUsableModel = undefined; // a pick that passed every check is a model and level that may run
       this.emitDelta(s, { kind: "model_changed", model: { ...model } });
       const seq = s.seq; // the model_changed just emitted: a client settles its pick once its stream is there
-      try {
-        await saveUserModelChoice(src.clientDir, choice);
-        return { ok: true as const, model: { ...model }, remembered: true, seq };
-      } catch (error) {
-        const why = error instanceof UserConfigError ? error.message : `${USER_CONFIG_FILE} could not be written (${(error as NodeJS.ErrnoException).code ?? "error"}).`;
-        return { ok: true as const, model: { ...model }, remembered: false, rememberProblem: `${why} The session uses the pick; it is not remembered for the next one.`, seq };
-      }
+      return rememberProblem === undefined
+        ? { ok: true as const, model: { ...model }, remembered: true, seq }
+        : { ok: true as const, model: { ...model }, remembered: false, rememberProblem, seq };
     });
   }
 
