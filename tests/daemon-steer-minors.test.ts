@@ -11,6 +11,7 @@ import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi
 
 import type { SessionSnapshot } from "../packages/daemon/src/index.ts";
 import {
+  ASK,
   call,
   cleanup,
   createSession,
@@ -18,6 +19,7 @@ import {
   openStream,
   ops,
   opsOf,
+  requestLines,
   snapshotOf,
   startDaemon,
   waitFor,
@@ -101,9 +103,54 @@ test("steer snapshot: a steer still being submitted (not accepted yet) is not in
     assert.deepEqual([late.status, late.json.code], [409, "steer_turn_ended"]);
     assert.equal(during.length, 1);
     assert.deepEqual(during[0]!.pendingSteers, [], "not listed while it is only being submitted");
+    await waitFor("steer_refused", () => opsOf(stream!, "steer_refused")[0]); // the 409 may come before the stream's op
     assert.deepEqual(opsOf(stream, "steer_refused").map((op) => op.requestId), ["s1"]);
     assert.equal(opsOf(stream, "steer_accepted").length, 0);
     assert.deepEqual((await snapshotOf(d, sessionId)).pendingSteers, []);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("steer and approvals: with an approval pending but a run still working, a steer is queued for that run's boundary and reported as queued, not waiting for the person", async () => {
+  const fx = await makeFixture("coop-fix1-queued-appr-", 4000);
+  const d = await startDaemon(fx);
+  try {
+    const sessionId = "s_fix1_queued_appr";
+    await createSession(d, fx, sessionId);
+    const stream = await openStream(d, sessionId);
+    const seen: string[][] = [];
+    fx.faux.setResponses([
+      // One answer, two calls: the write is held for a person; ask_user keeps the run working.
+      fauxAssistantMessage([fauxToolCall("write", { path: ".env", content: "A=1" }), fauxToolCall("ask_user", ASK)], { stopReason: "toolUse" }),
+      (context) => {
+        seen.push(requestLines(context));
+        return fauxAssistantMessage(fauxText("Noted; the write still needs a person's approval."));
+      },
+    ]);
+    await call(d, "POST", turnRoute(sessionId), { requestId: "t1", text: "Set A=1 in .env, then ask me the grain" });
+    const approval = await waitFor("approval_requested", () => opsOf(stream, "approval_requested")[0]?.approval);
+    const question = await waitFor("ask_user is running", () => opsOf(stream, "question_requested")[0]?.question);
+
+    const steer = await call(d, "POST", turnRoute(sessionId), { requestId: "s1", text: "Use header grain.", mode: "steer" });
+    assert.equal(steer.status, 200, JSON.stringify(steer.json));
+    assert.equal(steer.json.steer, "queued", "queued in the working run, not held for the person");
+    const accepted = await waitFor("steer_accepted", () => opsOf(stream, "steer_accepted")[0]?.steer);
+    assert.equal(accepted.waiting, "boundary");
+    assert.equal(opsOf(stream, "steer_waiting").length, 0, "no 'waiting behind a pending approval' line");
+    assert.deepEqual((await snapshotOf(d, sessionId)).pendingSteers?.map((p) => [p.requestId, p.waiting]), [["s1", "boundary"]]);
+
+    // It goes in at the working run's boundary, before the person decides; the card stays open.
+    await call(d, "POST", `/v1/sessions/${sessionId}/questions/${question.questionId}`, { selectedOptionId: "header" });
+    await waitFor("steer_placed", () => opsOf(stream, "steer_placed")[0]);
+    await waitFor("the model's answer", () => seen[0]);
+    assert.equal(seen[0]!.at(-1), "user: Use header grain.");
+    const snap = await snapshotOf(d, sessionId);
+    assert.deepEqual(snap.pendingApprovals.map((a) => a.approvalId), [approval.approvalId]);
+    assert.equal(opsOf(stream, "approval_resolved").length, 0);
+    await call(d, "POST", `/v1/sessions/${sessionId}/abort`);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
     stream.close();
   } finally {
     await cleanup(d, fx);

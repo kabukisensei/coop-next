@@ -121,7 +121,7 @@ const STEER_TURN_ENDED_MESSAGE =
   "The turn ended before the steer could be placed; nothing was sent. Send it as a new turn instead.";
 
 const STEER_WAITING_MESSAGE =
-  "Steer waiting behind a pending approval. It does not answer the approval; it reaches the model at the running step's next safe point, or after the person decides if nothing is running.";
+  "Steer waiting behind a pending approval. It does not answer the approval; it reaches the model right after the person decides.";
 
 /** Steers one session accepts: at most `max` in any `windowMs`, and at most `pending` not yet placed. */
 export const STEER_LIMITS = { max: 5, windowMs: 10_000, pending: 5 } as const;
@@ -805,7 +805,7 @@ export class SessionHub {
       text: input.text,
       ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
       acceptedAt: new Date(now).toISOString(),
-      waiting: behindApproval ? "approval" : "boundary",
+      waiting: "boundary", // "approval" once it is known to be held for the person (below)
       announced: false,
       placedEarly: false,
     };
@@ -827,15 +827,19 @@ export class SessionHub {
       s.heldSteers.push({ requestId: input.requestId, content: input.content, display });
     }
     if (submitted) this.trackSteer(s, turn, steer, submitted);
+    // Held for the person only when no run could take it; a run still working queues it for its own
+    // boundary, which may come before the decision, so that steer is reported as queued.
+    const held = submitted === undefined;
+    if (held) steer.waiting = "approval";
     s.steerTimes.push(now);
     steer.announced = true;
     this.emitDelta(s, { kind: "steer_accepted", steer: publicSteer(steer) });
-    if (behindApproval) {
+    if (held) {
       this.emitDelta(s, { kind: "steer_waiting", requestId: steer.requestId, messageId, reason: "approval_pending", message: STEER_WAITING_MESSAGE });
     }
     if (steer.placedEarly) this.steerPlaced(s, steer.requestId, messageId);
     if (submitted) await this.abortIfAbandoned(s, coop, turn);
-    return { accepted: true, duplicate: false, messageId, steer: behindApproval ? "waiting_for_approval" : "queued" };
+    return { accepted: true, duplicate: false, messageId, steer: held ? "waiting_for_approval" : "queued" };
   }
 
   /** Counts a submitted steer as a run of its turn; one that settles without being placed is reported withdrawn. */

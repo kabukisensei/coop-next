@@ -33,9 +33,10 @@ export interface AttachmentInput {
 
 /**
  * A steer the daemon accepted that has not reached the model yet. `waiting`: `boundary` (queued for
- * the running run's next boundary) or `approval` (it was sent while an approval was pending: it goes
- * in at the next boundary of a run still working, or else after the person decides; it never answers
- * the approval). It leaves the list when placed (`steer_placed`) or withdrawn (`steer_withdrawn`).
+ * the running run's next boundary, also while an approval is pending if a run is still working) or
+ * `approval` (no run was working: the daemon holds it until the person decides and sends it right after
+ * the decision; it never answers the approval). It leaves the list when placed (`steer_placed`) or
+ * withdrawn (`steer_withdrawn`).
  */
 export interface PendingSteer {
   requestId: string;
@@ -158,7 +159,10 @@ export interface SubmitTurnResponse {
   accepted: boolean;
   duplicate: boolean;
   messageId?: string;
-  /** Steers only: `queued` for the next boundary, or `waiting_for_approval` behind a pending approval. */
+  /**
+   * Steers only: `queued` for a running run's next boundary, or `waiting_for_approval` when the daemon
+   * holds it until a pending approval is decided (no run was working to take it).
+   */
   steer?: "queued" | "waiting_for_approval";
   /**
    * Duplicates the session's store still knows (added in slice 1c, fix round 1): what became of the
