@@ -1,7 +1,7 @@
 import { matchesProductionTarget } from "@coop/policy";
 import { runCli, runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { cliArg, oneOf, optCliArg } from "./validate.ts";
+import { cliArg, localCliArg, oneOf, optCliArg, optLocalCliArg } from "./validate.ts";
 
 export const TE_MUTATE_MODES = ["script", "deploy"] as const;
 
@@ -47,9 +47,10 @@ export function createTabularEditorBpaTool(
     },
     async execute(args, ctx) {
       const bin = options.executablePath ?? "te";
-      const modelPath = cliArg(args.modelPath, "modelPath");
+      // A read runs without asking anyone: its file arguments must be local paths before the CLI starts.
+      const modelPath = localCliArg(args.modelPath, "modelPath");
       const cliArgs = [modelPath, "-A"];
-      const rulesPath = optCliArg(args.rulesPath, "rulesPath");
+      const rulesPath = optLocalCliArg(args.rulesPath, "rulesPath");
       if (rulesPath) cliArgs.push(rulesPath);
       cliArgs.push("--json");
 
