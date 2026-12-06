@@ -121,3 +121,14 @@ test("desktop launcher: the real launcher exits 2 on a forbidden switch, before 
     assert.equal(run.stderr.trim().split("\n").length, 1, "one line");
   }
 });
+
+test("desktop launcher: Electron starts without PI_OAUTH_CALLBACK_HOST, whatever its case; other variables stay", () => {
+  const env = childEnv({
+    PATH: "/usr/bin",
+    PI_OAUTH_CALLBACK_HOST: "0.0.0.0",
+    pi_oauth_callback_host: "::",
+    Pi_OAuth_Callback_Host: "192.0.2.10",
+    PI_CODING_AGENT_DIR: "/home/someone/.pi",
+  });
+  assert.deepEqual(env, { PATH: "/usr/bin", PI_CODING_AGENT_DIR: "/home/someone/.pi" });
+});

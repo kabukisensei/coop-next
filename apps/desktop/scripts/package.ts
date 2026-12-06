@@ -24,9 +24,11 @@ import {
   archiveName,
   artifactBase,
   checksumLine,
+  containsBuildRoot,
   installArgs,
   libraryManifest,
   packagedAppDir,
+  pnpmInvocation,
   prunedLockfile,
   under,
   workspaceClosure,
@@ -56,24 +58,19 @@ function run(cmd: string, args: string[], opts: SpawnSyncOptions = {}): void {
   if (result.status !== 0) fail(`${path.basename(cmd)} ${args[0] ?? ""} exited with ${result.status}`);
 }
 
-/** pnpm, as the one running this script, without a shell where possible: [command, leading args, options]. */
-function pnpmCommand(): [string, string[], SpawnSyncOptions] {
-  const exec = process.env.npm_execpath;
-  if (exec && /pnpm/i.test(path.basename(exec))) {
-    if (/\.(c|m)?js$/.test(exec)) return [process.execPath, [exec], {}];
-    return [exec, [], {}];
-  }
-  // Started outside pnpm: the pnpm on PATH (a .cmd shim on Windows needs cmd.exe; the arguments are ours).
-  if (process.platform === "win32") return ["pnpm.cmd", [], { shell: true }];
-  return ["pnpm", [], {}];
+/** pnpm, as the one running this script, or the one on PATH: never through a shell (package-plan.ts). */
+function pnpmCommand(): [string, string[]] {
+  const found = pnpmInvocation({ platform: process.platform, env: process.env, execPath: process.execPath, exists: (f) => fs.existsSync(f) });
+  if (!found) fail("pnpm was not found as a program this script can start without a shell: run it through pnpm (pnpm --filter @coop/desktop package).");
+  return [found.command, found.args];
 }
 function pnpm(args: string[], cwd: string): void {
-  const [cmd, lead, opts] = pnpmCommand();
-  run(cmd, [...lead, ...args], { ...opts, cwd });
+  const [cmd, lead] = pnpmCommand();
+  run(cmd, [...lead, ...args], { cwd });
 }
 function pnpmOutput(args: string[], cwd: string): string {
-  const [cmd, lead, opts] = pnpmCommand();
-  const result = spawnSync(cmd, [...lead, ...args], { ...opts, cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+  const [cmd, lead] = pnpmCommand();
+  const result = spawnSync(cmd, [...lead, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
   if (result.status !== 0) fail(`pnpm ${args.join(" ")} exited with ${result.status}`);
   return result.stdout;
 }
@@ -287,11 +284,19 @@ const stampFile = path.join(stage, ...packagedAppDir(process.platform), BUILD_ST
 if (path.join(stage, ...packagedAppDir(process.platform)) !== app) fail("the app directory and the stamp's directory differ");
 fs.writeFileSync(stampFile, buildStampText(pkg.version, commit()));
 console.log(`package: build stamp written: ${path.relative(stage, stampFile).split(path.sep).join("/")}`);
+// Nothing in the package may name the machine it was built on: checked now, before the fuse flip and
+// the archive, so a failure leaves no archive behind.
+const buildRoot = repo;
+for (const f of [stampFile, path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
+  // These files are JSON: on Windows the path is in them as `D:\\a\\...`, so not a plain substring search.
+  if (containsBuildRoot(fs.readFileSync(f, "utf8"), buildRoot, process.platform)) fail(`${path.relative(stage, f)} names the build directory`);
+}
 
 // ---------------------------------------------------------------- fuses, then (macOS) the re-sign
 //
 // The order, fixed here; nothing below this point writes into the staged app:
-//   1. everything inside the package is in place (above), the build stamp included;
+//   1. everything inside the package is in place (above), the build stamp included, and none of it
+//      names the build directory;
 //   2. flip the fuses in the staged executable (Windows, Linux: the binary itself; macOS:
 //      coop-next.app/Contents/Frameworks/Electron Framework.framework/Electron Framework);
 //   3. macOS only: the flip changed bytes in a signed Mach-O and voided its signature (arm64 will not
@@ -327,11 +332,6 @@ if (process.platform === "darwin") {
   run(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe"), ["-a", "-c", "-f", archive, "-C", outDir, name]);
 } else {
   run("tar", ["-czf", archive, "-C", outDir, name]);
-}
-// Nothing in the package may name the machine it was built on.
-const buildRoot = repo;
-for (const f of [stampFile, path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
-  if (fs.readFileSync(f, "utf8").includes(buildRoot)) fail(`${path.relative(stage, f)} names the build directory`);
 }
 const hash = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
 fs.writeFileSync(`${archive}.sha256`, checksumLine(hash, path.basename(archive)));

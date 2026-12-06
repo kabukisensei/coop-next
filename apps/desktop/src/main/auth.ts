@@ -193,7 +193,13 @@ export class AuthController {
         }
       } catch (error) {
         if (!stored && this.flow === flow) {
-          this.set({ state: "signedOut", message: flow.why ?? (error instanceof CredentialStoreError ? error.message : AUTH_MESSAGES.failed) });
+          // The file went unreadable while the app ran: the same state as finding it so at startup.
+          const unreadable = flow.why === undefined && error instanceof CredentialStoreError && error.message === UNREADABLE_SIGN_IN;
+          this.set({
+            state: "signedOut",
+            message: flow.why ?? (error instanceof CredentialStoreError ? error.message : AUTH_MESSAGES.failed),
+            ...(unreadable ? { unreadable: true as const } : {}),
+          });
         }
       } finally {
         clearTimeout(timer);
@@ -228,13 +234,28 @@ export class AuthController {
 
 // ------------------------------------------------------------------ the real flow (pi-ai's openai-codex)
 
-/** Whether the browser flow's fixed loopback port (1455, shared with the Codex CLI) is free here. */
-export function loopbackPortFree(port = 1455, host = "127.0.0.1"): Promise<boolean> {
+/** The host pi-ai's callback listener binds: pinned, so a `PI_OAUTH_CALLBACK_HOST` such as 0.0.0.0 is never used. */
+export const CALLBACK_HOST = "127.0.0.1";
+
+/** Binds `port` on `host` and lets it go: null when that worked, else the error's code. */
+export function probeListen(port: number, host: string): Promise<string | null> {
   return new Promise((resolve) => {
     const server = net.createServer();
-    server.once("error", () => resolve(false));
-    server.listen(port, host, () => server.close(() => resolve(true)));
+    server.once("error", (error: NodeJS.ErrnoException) => resolve(error.code ?? "ERROR"));
+    server.listen(port, host, () => server.close(() => resolve(null)));
   });
+}
+
+/**
+ * Whether the browser flow's fixed loopback port (1455, shared with the Codex CLI) is free here, on
+ * both loopbacks: the redirect is `http://localhost:1455/...`, and `localhost` may resolve to ::1
+ * first, where another listener would take the callback. 127.0.0.1 must bind (pi-ai listens there);
+ * ::1 counts as busy unless the machine has no IPv6 loopback (EADDRNOTAVAIL, EAFNOSUPPORT).
+ */
+export async function loopbackPortFree(port = 1455, probe: (port: number, host: string) => Promise<string | null> = probeListen): Promise<boolean> {
+  if ((await probe(port, CALLBACK_HOST)) !== null) return false;
+  const v6 = await probe(port, "::1");
+  return v6 === null || v6 === "EADDRNOTAVAIL" || v6 === "EAFNOSUPPORT";
 }
 
 function untilAborted(...signals: (AbortSignal | undefined)[]): Promise<never> {
@@ -251,10 +272,12 @@ function untilAborted(...signals: (AbortSignal | undefined)[]): Promise<never> {
  * pi-ai's openai-codex OAuth login, driven by the host. The browser flow (PKCE, loopback callback on
  * 127.0.0.1:1455) is used when its port is free; otherwise the library's device-code flow, whose code
  * the window shows. The library's "paste the redirect URL" prompt is never answered: the window has
- * no paste box, so the callback (or the timeout, or Cancel) ends the flow.
+ * no paste box, so the callback (or the timeout, or Cancel) ends the flow. pi-ai takes the callback's
+ * bind address from `PI_OAUTH_CALLBACK_HOST`; it is pinned to 127.0.0.1 before every login.
  */
 export function codexLogin(deps: { loadOAuth: () => OAuthAuth | Promise<OAuthAuth>; portFree?: () => Promise<boolean> }): LoginRunner {
   return async (signal, events) => {
+    process.env.PI_OAUTH_CALLBACK_HOST = CALLBACK_HOST;
     const oauth = await deps.loadOAuth();
     const method = (await (deps.portFree ?? loopbackPortFree)()) ? "browser" : "device_code";
     const interaction: ProviderAuthInteraction = {
