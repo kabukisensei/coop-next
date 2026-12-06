@@ -171,7 +171,8 @@ export function renderMenu(menu: MenuState, info: SessionModelsInfo | undefined,
     h("div", { class: "dim small0", "data-menu-applies": "" }, "Applies from your next message; a turn that is running keeps its model."),
   ];
   if (!info) return [...out, h("div", { class: "dim" }, "Reading the live catalog…")];
-  if (info.busy) out.push(h("div", { class: "y small0", "data-menu-busy": "" }, "A turn is running: a pick is refused until it ends."));
+  // This window's own view counts too: a turn another client started shows here before the next models answer.
+  if (info.busy || state.busy) out.push(h("div", { class: "y small0", "data-menu-busy": "" }, "A turn is running: a pick is refused until it ends."));
   if (info.unavailable) out.push(h("div", { class: "r small0", "data-menu-unavailable": "" }, displayText(info.unavailable)));
   out.push(
     h(
@@ -248,6 +249,12 @@ export function renderModelSettings(info: SessionModelsInfo | undefined, state: 
         },
         h("span", { class: "n" }, r.role),
         h("span", { class: "v" }, value),
+      ),
+      // Where each value comes from, shown (not only on hover): every effective value has its source.
+      h(
+        "div",
+        { class: "dim small0 rsrc", "data-role-sources": r.role },
+        `model ${sourceWord(r.modelSource)} · reasoning ${sourceWord(r.reasoningSource)}${r.configurationOnly ? ` · ${r.enabled ? "on" : "off"} ${sourceWord(r.enabledSource)}` : ""}`,
       ),
     );
   }

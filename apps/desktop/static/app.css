@@ -116,3 +116,4 @@ button, textarea, input, kbd { font: inherit; }
 .menu .mc { flex-basis: 100%; padding-left: 2ch; font-size: 12px; white-space: normal; }
 .small0 { font-size: 12px; } .gap0 { margin-top: 8px; }
 .side .row .v { text-align: right; overflow-wrap: anywhere; }
+.side .rsrc { text-align: right; margin-bottom: 4px; }

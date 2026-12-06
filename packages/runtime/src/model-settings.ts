@@ -137,7 +137,8 @@ export function resolveModelSettings(input: ResolveModelSettingsInput): Effectiv
   // reasoning_max: the lowest cap set; a person's higher cap does not lift the pack's.
   let reasoningMax: Setting<ReasoningLevel> = { value: "max", source: "default" };
   if (pack.reasoning_max) reasoningMax = { value: pack.reasoning_max, source: "pack" };
-  if (user.reasoning_max) {
+  // The same cap as the pack's stays the pack's: the person's setting changes nothing, so it is not its source.
+  if (user.reasoning_max && !(reasoningMax.source === "pack" && user.reasoning_max === reasoningMax.value)) {
     if (levelAtMost(user.reasoning_max, reasoningMax.value)) reasoningMax = { value: user.reasoning_max, source: "user" };
     else notes.push(`Your reasoning_max ${user.reasoning_max} is above the pack's ${reasoningMax.value}: the pack's applies.`);
   }

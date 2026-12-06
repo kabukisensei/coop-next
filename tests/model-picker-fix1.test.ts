@@ -21,6 +21,7 @@ import { mount, type DocLike, type VNode } from "../apps/desktop/src/renderer/do
 import { displayText as rendererDisplayText } from "../apps/desktop/src/renderer/display-text.ts";
 import { clarityLine, modelChipText, modelNoteText, openMenu, renderMenu, renderModelSettings, selectModel } from "../apps/desktop/src/renderer/picker.ts";
 import { initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
+import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
 import { AnswerOrder, PickQueue } from "../apps/desktop/src/renderer/model-sync.ts";
 import { call, cleanup, createSession, makeFixture, openStream, snapshotOf, startDaemon, waitFor, type Daemon, type Fixture } from "./daemon-helpers.ts";
 
@@ -641,5 +642,137 @@ test("fix1 minor 7: on Windows a rename the file system briefly refuses (EPERM, 
     assert.deepEqual((await loadUserConfig(dir)).models, { default: "gpt-6.1-sol", reasoning_default: "low" }, "a failed save leaves the file as it was");
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Minor 8: role sources shown, the menu's busy line, the cap's source on a tie, and test gaps
+// ---------------------------------------------------------------------------------------------
+
+const ROLE_INFO: SessionModelsInfo = {
+  current: SOL,
+  busy: false,
+  options: [{ modelId: "gpt-6.2-sol", levels: ["low", "medium"], isDefault: true }],
+  settings: [],
+  roles: [
+    { role: "main", model: "gpt-6.2-sol", modelSource: "default", reasoning: "medium", reasoningSource: "user", enabled: true, enabledSource: "default", configurationOnly: false },
+    { role: "explorer", model: "gpt-6-luna", modelSource: "pack", reasoning: "low", reasoningSource: "default", enabled: true, enabledSource: "user", configurationOnly: true },
+  ],
+  notes: [],
+  files: { pack: ".coop/project.yml (models:)", user: "user-config.json (models:)" },
+};
+
+test("fix1 minor 8: every role value is shown with its source, in the window's panel (not only on hover) and in the TUI", () => {
+  const state = reduce(initialViewState(), { type: "frame", frame: snapshotFrame() });
+  const panel = textNodes(renderModelSettings(ROLE_INFO, state)).join("|");
+  assert.ok(panel.includes("model built-in · reasoning yours"), panel);
+  assert.ok(panel.includes("model pack · reasoning built-in · on yours"), panel);
+  const lines = formatModelsInfo(ROLE_INFO);
+  const at = lines.indexOf("  explorer: gpt-6-luna · low · on");
+  assert.ok(at > 0, lines.join("\n"));
+  assert.equal(lines[at + 1], "      from: model pack · reasoning built-in · enabled yours");
+  assert.equal(lines[lines.indexOf("  main: gpt-6.2-sol · medium") + 1], "      from: model built-in · reasoning yours");
+});
+
+test("fix1 minor 8: the open menu says a pick is refused while this window knows a turn runs, even before the models answer says busy", () => {
+  let state = reduce(initialViewState(), { type: "frame", frame: snapshotFrame() });
+  state = reduce(state, { type: "turn_started" });
+  const text = textNodes(renderMenu(openMenu(ROLE_INFO, state), { ...ROLE_INFO, busy: false }, state)).join("|");
+  assert.match(text, /A turn is running: a pick is refused until it ends\./);
+});
+
+test("fix1 minor 8: a person's reasoning_max equal to the pack's leaves the cap the pack's", () => {
+  const s = resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, pack: { reasoning_max: "high" }, user: { reasoning_max: "high" } });
+  assert.deepEqual(s.reasoningMax, { value: "high", source: "pack" });
+  assert.deepEqual(s.notes, []);
+  const lower = resolveModelSettings({ catalog: REAL_LIKE, builtIn: BUILT_IN, pack: { reasoning_max: "high" }, user: { reasoning_max: "low" } });
+  assert.deepEqual(lower.reasoningMax, { value: "low", source: "user" });
+});
+
+const keyIn = (k: string, mods: Partial<KeyInput> = {}): KeyInput => ({ key: k, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, isComposing: false, repeat: false, ...mods });
+
+test("fix1 minor 8: a key that is part of an IME composition does nothing in the menu", () => {
+  const inMenu: KeyContext = { focus: { zone: "menu" }, card: null, busy: false, canOpenClient: false, modelMenu: "open" };
+  for (const k of ["Enter", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Escape"]) {
+    assert.equal(commandForKey(keyIn(k, { isComposing: true }), inMenu), null, k);
+    assert.equal(commandForKey(keyIn(k), inMenu)?.type, "menu-key", k);
+  }
+  assert.equal(commandForKey(keyIn("m", { ctrlKey: true, isComposing: true }), inMenu), null);
+});
+
+test("fix1 minor 8: the live catalog failing to load offers nothing and refuses a pick, without an error page", async () => {
+  const fx = await makeFixture("coop-fix1-catalog-throws-");
+  const faux = fauxProvider({ models: [{ id: "faux-a", reasoning: true }] });
+  const base = createModels();
+  base.setProvider(faux.provider);
+  const models = new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "getAvailable") return async () => Promise.reject(new Error("fetch failed: ECONNRESET"));
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx, { hub: { modelFactory: () => ({ models, model: { provider: faux.provider.id, modelId: "faux-a" }, reasoning: "medium" as const }) } });
+    await createSession(d, fx, "s_throw");
+    const info = await call(d, "GET", "/v1/sessions/s_throw/models");
+    assert.equal(info.status, 200);
+    assert.deepEqual(info.json.options, []);
+    assert.equal(info.json.unavailable, "The live catalog lists no model for this account.");
+    const pick = await call(d, "POST", "/v1/sessions/s_throw/model", { modelId: "faux-a", reasoning: "low" });
+    assert.deepEqual([pick.status, pick.json.code], [422, "model_unavailable"]);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("fix1 minor 8: a pick racing a turn that is starting is refused (409) and the turn keeps its model", async () => {
+  const fx = await makeFixture("coop-fix1-race-");
+  const faux = fauxProvider({ models: [{ id: "faux-a", reasoning: true }, { id: "faux-b", reasoning: true }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const seen: string[] = [];
+  let release!: () => void;
+  const answered = new Promise<void>((r) => (release = r));
+  faux.setResponses([
+    async (_c: unknown, _o: SimpleStreamOptions | undefined, _s: unknown, model: { id: string }) => {
+      seen.push(model.id);
+      await answered;
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  let entered!: () => void;
+  const submitting = new Promise<void>((r) => (entered = r));
+  let letSubmit!: () => void;
+  const submitGate = new Promise<void>((r) => (letSubmit = r));
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx, {
+      hub: {
+        modelFactory: () => ({ models, model: { provider: faux.provider.id, modelId: "faux-a" }, reasoning: "medium" as const }),
+        beforeSubmit: async (_sid, kind) => {
+          if (kind !== "turn") return;
+          entered();
+          await submitGate;
+        },
+      },
+    });
+    await createSession(d, fx, "s_race");
+    const turn = call(d, "POST", "/v1/sessions/s_race/turns", { requestId: "q1", text: "hi" });
+    await submitting; // the turn is being submitted: the pick comes now
+    const pick = call(d, "POST", "/v1/sessions/s_race/model", { modelId: "faux-b", reasoning: "high" });
+    await new Promise((r) => setTimeout(r, 30));
+    letSubmit();
+    assert.equal((await turn).status, 200);
+    const refused = await pick;
+    assert.deepEqual([refused.status, refused.json.code], [409, "model_change_busy"]);
+    release();
+    await waitFor("the turn to end", () => d!.hub.getSnapshot("s_race")?.busy === false);
+    assert.deepEqual(seen, ["faux-a"]);
+    assert.equal(d.hub.getSnapshot("s_race")?.model?.modelId, "faux-a");
+  } finally {
+    release?.();
+    await cleanup(d, fx);
   }
 });

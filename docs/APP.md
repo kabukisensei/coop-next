@@ -312,7 +312,8 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
     is on screen or settling. Nothing in it approves, declines or dismisses anything.
 - **Model settings** (side panel, read-only): the model in use; `allowed`, `default`, `reasoning`,
   `reasoning cap`, each with its source (built-in, pack, yours); the four roles with their model, level
-  and on/off, marked configuration only (only main runs); notes on settings that could not apply; and
+  and on/off, each with its source on a line below (`model pack · reasoning built-in · on yours`; the
+  TUI's `/model` prints the same `from:` line), marked configuration only (only main runs); notes on settings that could not apply; and
   where to change them: the team's limits are a file edit of `.coop/project.yml` (`models:`), yours of
   `user-config.json`. The panel edits neither. **Change model `^M`** opens the picker.
 - **Stream:** user messages, the assistant's streamed text, dim one-line tool lines, approval cards,

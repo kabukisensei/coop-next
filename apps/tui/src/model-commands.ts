@@ -41,6 +41,7 @@ export function parseModelCommand(line: string): ModelCommand | undefined {
 
 const SOURCE: Record<string, string> = { default: "built-in", pack: "pack", user: "yours" };
 const t = (text: string) => displayText(text);
+const src = (source: string) => SOURCE[source] ?? t(source);
 const levelsText = (levels: readonly string[]) => t(levels.join(", "));
 
 function optionLine(o: ModelOptionInfo, currentId: string | undefined): string {
@@ -60,7 +61,10 @@ export function formatModelsInfo(info: SessionModelsInfo): string[] {
   lines.push("Settings (read-only here):", ...info.settings.map((s) => `  ${t(s.name)}: ${t(s.value)} (${SOURCE[s.source] ?? t(s.source)})`));
   lines.push(
     "Roles (configuration only; only main runs):",
-    ...info.roles.map((r) => `  ${t(r.role)}: ${r.model ? t(r.model) : "-"} · ${t(r.reasoning)}${r.configurationOnly ? ` · ${r.enabled ? "on" : "off"}` : ""}`),
+    ...info.roles.flatMap((r) => [
+      `  ${t(r.role)}: ${r.model ? t(r.model) : "-"} · ${t(r.reasoning)}${r.configurationOnly ? ` · ${r.enabled ? "on" : "off"}` : ""}`,
+      `      from: model ${src(r.modelSource)} · reasoning ${src(r.reasoningSource)}${r.configurationOnly ? ` · enabled ${src(r.enabledSource)}` : ""}`,
+    ]),
   );
   for (const note of info.notes) lines.push(`Note: ${displayText(note, NOTE_TEXT_MAX)}`);
   lines.push(`Team limits: ${t(info.files.pack)}. Your own: ${t(info.files.user)}.`);
