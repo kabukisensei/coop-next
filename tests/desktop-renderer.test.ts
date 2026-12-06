@@ -8,6 +8,7 @@ import { parseMarkdownLite } from "../apps/desktop/src/renderer/markup.ts";
 import { Outbox } from "../apps/desktop/src/renderer/queue.ts";
 import { activeCard, answerable, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
 import { renderQueue, renderStream, requestText, shownRequest, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
+import { shownWhole } from "../apps/desktop/src/renderer/state.ts";
 
 // ---------------------------------------------------------------- helpers
 
@@ -646,4 +647,135 @@ test("desktop approvals: hidden and direction-changing characters are written ou
   }
   const clean = mountAll(renderStream(run([{ kind: "approval_requested", approval: approval("apr_c", "c1", "require_approval", "node --version") }])));
   assert.equal(elements(clean).filter((e) => e.attrs.has("data-hidden-chars")).length, 0, "no flag on a clean request");
+});
+
+// ---------------------------------------------------------------- fix round 2: finding 4, nothing of a request is hidden
+
+/** The approval card of `state` for `id`, mounted: its command box, buttons, and the long-request notice. */
+function cardParts(state: ViewState, id: string) {
+  const root = mountAll(renderStream(state));
+  const card = elements(root).find((e) => e.attrs.get("data-item") === "approval" && e.attrs.get("data-id") === id)!;
+  const all = elements(card);
+  return {
+    card,
+    pre: all.find((e) => e.attrs.get("class") === "command")!,
+    button: (action: string) => all.find((e) => e.tag === "button" && e.attrs.get("data-action") === action),
+    notice: all.find((e) => e.attrs.has("data-long")),
+    markers: all.filter((e) => e.attrs.has("data-blank-run")).map((e) => Number(e.attrs.get("data-blank-run"))),
+  };
+}
+
+test("desktop approvals: a command padded with blank lines is cut short, says so, and cannot be approved until all of it is shown", () => {
+  const command = "echo ok" + "\n".repeat(20) + "rm -rf ./sql";
+  const a = approval("apr_long", "c1", "require_approval", command);
+  const p = page(run([{ kind: "approval_requested", approval: a }]));
+
+  const before = cardParts(p.live, "apr_long");
+  assert.equal(textOf(before.pre), command, "the box holds the whole request; nothing is collapsed");
+  assert.equal(before.pre.attrs.get("data-clipped"), "1", "cut short on screen");
+  assert.ok(before.notice, "a notice says how long it is");
+  assert.equal(before.notice.attrs.get("data-long"), "21:39");
+  assert.match(textOf(before.notice), /^⚠ 21 lines, 39 characters: only the start is shown\. Show all of it and read it before approving\./);
+  assert.ok(before.button("expand"), "a Show all control");
+  assert.equal(before.button("approve")!.attrs.has("disabled"), true, "Approve is disabled");
+  assert.equal(before.button("deny")!.attrs.has("disabled"), false, "Deny never waits");
+  assert.deepEqual(before.markers, [19], "the run of blank lines is marked where it is");
+
+  // Keys: the card is drawn and painted, but y does nothing while the request is cut short.
+  p.draw();
+  p.paint();
+  assert.equal(p.press("y"), null, "y cannot approve a card cut short");
+  assert.deepEqual(p.press("n"), { type: "deny", approvalId: "apr_long" }, "n still denies");
+  assert.deepEqual(p.press("a"), { type: "expand", approvalId: "apr_long" }, "a shows all of it");
+  assert.equal(shownWhole(p.drawn, "apr_long"), false, "a click on Approve is dropped too");
+
+  // Shown all: in the live state first; nothing approves until that picture was drawn and painted.
+  p.set(reduce(p.live, { type: "expand", approvalId: "apr_long" }));
+  assert.equal(p.press("y"), null, "expanded in the state, not drawn yet");
+  assert.equal(shownWhole(p.drawn, "apr_long"), false, "not drawn yet, so a click is still dropped");
+  p.draw();
+  assert.equal(p.press("y"), null, "drawn whole, not painted yet");
+  p.paint();
+  assert.deepEqual(p.press("y"), { type: "approve", approvalId: "apr_long" }, "approvable once shown whole on screen");
+  assert.equal(shownWhole(p.drawn, "apr_long"), true);
+
+  const after = cardParts(p.live, "apr_long");
+  assert.equal(after.pre.attrs.has("data-clipped"), false);
+  assert.equal(after.button("expand"), undefined);
+  assert.equal(after.button("approve")!.attrs.has("disabled"), false);
+  assert.match(textOf(after.notice!), /^⚠ 21 lines, 39 characters: scroll to read all of it before approving\.$/, "the notice stays");
+  assert.deepEqual(after.markers, [19]);
+});
+
+test("desktop approvals: short requests show whole with no notice; long ones get a notice; only very long ones are cut short", () => {
+  const cases: [string, string, { notice: boolean; clipped: boolean }][] = [
+    ["one line", "node --version", { notice: false, clipped: false }],
+    ["12 lines", Array.from({ length: 12 }, (_, i) => `echo ${i}`).join("\n"), { notice: false, clipped: false }],
+    ["13 lines", Array.from({ length: 13 }, (_, i) => `echo ${i}`).join("\n"), { notice: true, clipped: false }],
+    ["20 lines", Array.from({ length: 20 }, (_, i) => `echo ${i}`).join("\n"), { notice: true, clipped: false }],
+    ["21 lines", Array.from({ length: 21 }, (_, i) => `echo ${i}`).join("\n"), { notice: true, clipped: true }],
+    ["800 characters", "x".repeat(800), { notice: false, clipped: false }],
+    ["801 characters", "x".repeat(801), { notice: true, clipped: false }],
+    ["a long first argument", `cat ${"a".repeat(2_000)} && rm -rf ./sql`, { notice: true, clipped: true }],
+  ];
+  for (const [what, command, want] of cases) {
+    const state = run([{ kind: "approval_requested", approval: approval("apr_s", "c1", "require_approval", command) }]);
+    const parts = cardParts(state, "apr_s");
+    assert.equal(textOf(parts.pre), command, `${what}: the whole request is in the box`);
+    assert.equal(Boolean(parts.notice), want.notice, `${what}: notice`);
+    assert.equal(parts.pre.attrs.has("data-clipped"), want.clipped, `${what}: cut short`);
+    assert.equal(parts.button("approve")!.attrs.has("disabled"), want.clipped, `${what}: Approve disabled`);
+    assert.equal(Boolean(parts.button("expand")), want.clipped, `${what}: Show all`);
+    assert.equal(activeCard(state)?.clipped, want.clipped ? true : undefined, `${what}: the keys know`);
+  }
+  // A production card is cut short the same way; Show all (a) works there too, and nothing approves it.
+  const prodState = run([{ kind: "approval_requested", approval: approval("apr_pl", "c1", "require_prod_permit", "x\n".repeat(30)) }]);
+  const prodCard = mountAll(renderStream(prodState));
+  assert.ok(elements(prodCard).some((e) => e.attrs.get("data-action") === "expand"));
+  assert.deepEqual(commandForKey(key("a"), ctx({ card: activeCard(prodState) })), { type: "expand", approvalId: "apr_pl" });
+});
+
+test("desktop approvals: a no-break space in place of a space is written out as <U+00A0>", () => {
+  const nbsp = String.fromCodePoint(0xa0);
+  const command = `rm${nbsp}-rf ./build`;
+  assert.deepEqual(shownRequest(command), { text: "rm<U+00A0>-rf ./build", hidden: 1 });
+  const parts = cardParts(run([{ kind: "approval_requested", approval: approval("apr_n", "c1", "require_approval", command) }]), "apr_n");
+  assert.equal(textOf(parts.pre), "rm<U+00A0>-rf ./build");
+  assert.ok(!texts(parts.card).join("").includes(nbsp), "never rendered raw");
+});
+
+test("desktop approvals: every invisible or look-alike character class is written out; tab, line feed, space and letters are not", () => {
+  const hidden = [
+    0x00, 0x07, 0x0d, 0x1b, 0x7f, 0x85, 0x9b, // Cc (not tab or line feed)
+    0xad, 0x600, 0x61c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069, 0xfeff, 0xfff9, 0x110bd, 0x1bca0, 0x1bca3, 0x1d173, 0xe0001, 0xe0041, // Cf
+    0x2028, 0x2029, // Zl, Zp
+    0xd800, 0xdfff, // Cs (lone surrogates)
+    0xa0, 0x1680, 0x2000, 0x2007, 0x200a, 0x202f, 0x205f, 0x3000, // Zs other than the ASCII space
+    0x2800, 0x115f, 0x1160, 0x3164, 0xffa0, // Braille blank, Hangul fillers
+    0xfe00, 0xfe0f, 0x180b, 0xe0100, 0xe01ef, 0x34f, 0x17b4, // variation selectors, other default-ignorables
+  ];
+  for (const cp of hidden) {
+    const c = String.fromCodePoint(cp);
+    const out = shownRequest(`a${c}b`);
+    assert.equal(out.hidden, 1, `U+${cp.toString(16)}`);
+    assert.equal(out.text, `a<U+${cp.toString(16).toUpperCase().padStart(4, "0")}>b`);
+  }
+  assert.deepEqual(shownRequest("a\tb\nc d é 日本 Ω -_./"), { text: "a\tb\nc d é 日本 Ω -_./", hidden: 0 });
+});
+
+test("desktop approvals: runs of three or more blank lines are marked where they are; nothing is collapsed", () => {
+  const cases: [string, number[]][] = [
+    ["a\n\nb", []],
+    ["a\n\n\nb", []],
+    ["a\n\n\n\nb", [3]],
+    ["a\n \n\t\n\nb", [3]],
+    ["\n\n\n\nb", [4]],
+    ["a\n\n\n\nb\n\n\n\n\nc", [3, 4]],
+    ["a\n\n\n", []],
+  ];
+  for (const [command, runs] of cases) {
+    const parts = cardParts(run([{ kind: "approval_requested", approval: approval("apr_b", "c1", "require_approval", command) }]), "apr_b");
+    assert.deepEqual(parts.markers, runs, JSON.stringify(command));
+    assert.equal(textOf(parts.pre), command, `${JSON.stringify(command)}: the text is whole`);
+  }
 });

@@ -3,7 +3,8 @@ import type { HostStatus } from "../shared/bridge.ts";
 import { h, type VNode } from "./dom.ts";
 import { parseMarkdownLite } from "./markup.ts";
 import type { QueuedMessage } from "./queue.ts";
-import { activeCard, isProductionApproval, type ChatItem, type ViewState } from "./state.ts";
+import { markBlankRuns, requestSize, requestText, shownRequest } from "./request.ts";
+import { activeCard, isClipped, isProductionApproval, type ChatItem, type ViewState } from "./state.ts";
 
 /** Longest one-line tool summary shown; the rest is cut (approvals always show the request whole). */
 export const TOOL_LINE_MAX = 240;
@@ -13,37 +14,44 @@ function oneLine(text: string, max = TOOL_LINE_MAX): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-function button(action: string, label: string, key: string, cls: string, id?: string): VNode {
-  return h("button", { type: "button", class: `btn ${cls}`.trim(), "data-action": action, ...(id ? { "data-id": id } : {}) }, `${label} `, h("kbd", {}, key));
+function button(action: string, label: string, key: string, cls: string, id?: string, extra: Record<string, string> = {}): VNode {
+  return h("button", { type: "button", class: `btn ${cls}`.trim(), "data-action": action, ...(id ? { "data-id": id } : {}), ...extra }, `${label} `, h("kbd", {}, key));
 }
 
-/**
- * The request as it will run: a call whose only argument is a string `command` shows that command
- * verbatim; any other call shows all its arguments, exactly (so a `command` never hides a sibling such
- * as a target or an environment).
- */
-export function requestText(approval: PendingApproval): string {
-  const keys = Object.keys(approval.args);
-  const command = approval.args.command;
-  return keys.length === 1 && keys[0] === "command" && typeof command === "string" ? command : JSON.stringify(approval.args, null, 2);
-}
+export { requestText, shownRequest } from "./request.ts";
 
 /**
- * Characters that change how a request looks without being seen: controls (other than tab and line
- * feed), direction marks, embeddings, overrides and isolates, zero-width and invisible characters,
- * line and paragraph separators, variation selectors and tag characters.
+ * The request block of a card: the request as it runs, hidden characters written out, a marker where
+ * three or more blank lines follow, and (above the buttons) how long it is when that is more than a
+ * glance shows. A request too long to show whole is cut short until the person asks for all of it.
  */
-const HIDDEN_CHARS =
-  /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb]|[\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
-
-/** A request as the card shows it: every hidden character written out as `<U+XXXX>`, and how many there were. */
-export function shownRequest(text: string): { text: string; hidden: number } {
-  let hidden = 0;
-  const shown = text.replace(HIDDEN_CHARS, (c) => {
-    hidden++;
-    return `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`;
-  });
-  return { text: shown, hidden };
+function requestBlock(item: Extract<ChatItem, { kind: "approval" }>): { block: VNode; clipped: boolean } {
+  const a = item.approval;
+  const text = requestText(a);
+  const size = requestSize(text);
+  const clipped = isClipped(item);
+  const shown = shownRequest(text);
+  const pieces = markBlankRuns(shown.text).map((p) => (typeof p === "number" ? h("span", { class: "blank-run", "data-blank-run": String(p) }) : p));
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const howLong = `${plural(size.lines, "line")}, ${plural(size.chars, "character")}`;
+  const block = h(
+    "div",
+    {},
+    h("pre", { class: "command", ...(clipped ? { "data-clipped": "1" } : {}) }, ...pieces),
+    shown.hidden > 0 &&
+      h("div", { class: "r", "data-hidden-chars": String(shown.hidden) }, `⚠ ${shown.hidden} hidden or direction-changing character${shown.hidden === 1 ? "" : "s"} in this request, written out as <U+…>.`),
+    size.long &&
+      h(
+        "div",
+        { class: "y long", "data-long": `${size.lines}:${size.chars}` },
+        clipped
+          ? `⚠ ${howLong}: only the start is shown. Show all of it and read it before approving.`
+          : `⚠ ${howLong}: scroll to read all of it before approving.`,
+        clipped && " ",
+        clipped && button("expand", `Show all ${plural(size.lines, "line")}`, "a", "", a.approvalId),
+      ),
+  );
+  return { block, clipped };
 }
 
 function assistantBody(text: string): VNode[] {
@@ -88,15 +96,8 @@ function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boo
     "data-state": item.outcome,
     "data-id": id,
   };
-  const shown = shownRequest(requestText(a));
   // What is shown is what runs: hidden characters are written out, and the card says they are there.
-  const request = h(
-    "div",
-    {},
-    h("pre", { class: "command" }, shown.text),
-    shown.hidden > 0 &&
-      h("div", { class: "r", "data-hidden-chars": String(shown.hidden) }, `⚠ ${shown.hidden} hidden or direction-changing character${shown.hidden === 1 ? "" : "s"} in this request, written out as <U+…>.`),
-  );
+  const { block: request, clipped } = requestBlock(item);
   const resolved = item.outcome === "approved" ? "approved once" : "declined";
   if (prod && item.dismissed && item.outcome === "pending") {
     return h(
@@ -142,7 +143,7 @@ function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boo
       h("div", { class: "dim" }, "exact command, as it will run"),
       request,
       item.outcome === "pending"
-        ? h("div", { class: "actions" }, button("approve", "Approve once", "y", "ok", id), button("deny", "Deny", "n", "dg", id))
+        ? h("div", { class: "actions" }, button("approve", "Approve once", "y", "ok", id, clipped ? { disabled: "", title: "Show all of the request first" } : {}), button("deny", "Deny", "n", "dg", id))
         : h("div", { class: "dim gap", "data-outcome": item.outcome }, resolved),
       h("div", { class: "dim small" }, "approvals are per call, never remembered"),
     ),

@@ -34,10 +34,12 @@ export interface KeyContext {
 export interface ShownCardRef {
   kind: "approval" | "prod";
   approvalId: string;
+  /** Its request is cut short on the card: `y` does nothing, `a` shows all of it. */
+  clipped?: true;
 }
 
 export type Command =
-  | { type: "approve" | "deny" | "copy" | "decline" | "dismiss"; approvalId: string }
+  | { type: "approve" | "deny" | "copy" | "decline" | "dismiss" | "expand"; approvalId: string }
   | { type: "stop" | "send" | "leave-composer" | "open-client" }
   | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string };
 
@@ -47,7 +49,8 @@ const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
  * The command a key press runs, or null to let it through. Typing is never taken: in the composer
  * only Enter (send or queue) and Esc (leave the composer) act. Card keys fire only outside the
  * composer, and only for the card they belong to: y/n for an ordinary approval, c/n/Esc for the
- * production card, and only when that card is the active one on screen. Keys with Ctrl, Alt or Cmd
+ * production card, and only when that card is the active one on screen; `a` shows all of a request cut
+ * short, and `y` does nothing until it was. Keys with Ctrl, Alt or Cmd
  * are left to the system (copy, paste, ...). An auto-repeated key does nothing: holding `y` must not
  * also answer the card that comes up next.
  */
@@ -70,8 +73,10 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     return null;
   }
   if (ctx.settling) return null;
+  if (card?.clipped && k.key === "a") return { type: "expand", approvalId: card.approvalId };
   if (card?.kind === "approval") {
-    if (k.key === "y") return { type: "approve", approvalId: card.approvalId };
+    // A request cut short on the card cannot be approved until all of it was shown.
+    if (k.key === "y") return card.clipped ? null : { type: "approve", approvalId: card.approvalId };
     if (k.key === "n") return { type: "deny", approvalId: card.approvalId };
   }
   if (card?.kind === "prod") {
@@ -98,8 +103,9 @@ export class ShownCard {
 
   /** The active card of the state just drawn. Returns the generation to pass to `painted`. */
   drawn(card: ShownCardRef | null): number {
-    if (card?.approvalId !== this.card?.approvalId || card?.kind !== this.card?.kind) {
-      this.card = card ? { kind: card.kind, approvalId: card.approvalId } : null;
+    // A card shown whole after "Show all" is a new picture too: it waits a frame like a new card.
+    if (card?.approvalId !== this.card?.approvalId || card?.kind !== this.card?.kind || card?.clipped !== this.card?.clipped) {
+      this.card = card ? { kind: card.kind, approvalId: card.approvalId, ...(card.clipped ? { clipped: true as const } : {}) } : null;
       this.armed = false;
       this.gen++;
     }

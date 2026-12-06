@@ -1,11 +1,13 @@
 import type { PendingApproval, StreamFrame } from "@coop/daemon";
+import { requestClips } from "./request.ts";
 
 export type ApprovalOutcome = "pending" | "approved" | "declined";
 
 export type ChatItem =
   | { kind: "message"; id: string; role: "user" | "assistant" | "system"; text: string; streaming: boolean }
   | { kind: "tool"; callId: string; tool: string; status: "running" | "done" | "error"; summary: string }
-  | { kind: "approval"; approval: PendingApproval; outcome: ApprovalOutcome; dismissed: boolean }
+  /** `expanded`: the person asked to see all of a request too long to show whole (`requestClips`). */
+  | { kind: "approval"; approval: PendingApproval; outcome: ApprovalOutcome; dismissed: boolean; expanded?: boolean }
   | { kind: "notice"; id: string; tone: "info" | "error"; text: string };
 
 export interface ViewState {
@@ -25,6 +27,8 @@ export type ViewAction =
   /** The daemon accepted a turn this window sent, and it has not ended yet. */
   | { type: "turn_started" }
   | { type: "dismiss"; approvalId: string }
+  /** Show all of a long request ("Show all"). */
+  | { type: "expand"; approvalId: string }
   | { type: "notice"; tone: "info" | "error"; text: string }
   | { type: "disconnected" };
 
@@ -70,6 +74,13 @@ export function reduce(state: ViewState, action: ViewAction): ViewState {
         ...state,
         items: state.items.map((item) =>
           item.kind === "approval" && item.approval.approvalId === action.approvalId ? { ...item, dismissed: true } : item,
+        ),
+      };
+    case "expand":
+      return {
+        ...state,
+        items: state.items.map((item) =>
+          item.kind === "approval" && item.approval.approvalId === action.approvalId ? { ...item, expanded: true } : item,
         ),
       };
     case "notice":
@@ -170,14 +181,31 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
   }
 }
 
-/** The card the keyboard acts on: the oldest pending approval that was not dismissed. */
-export function activeCard(state: ViewState): { kind: "approval" | "prod"; approvalId: string } | null {
+/** A card whose request is too long to show whole, and that the person has not asked to see all of. */
+export function isClipped(item: Extract<ChatItem, { kind: "approval" }>): boolean {
+  return item.expanded !== true && requestClips(item.approval);
+}
+
+/**
+ * The card the keyboard acts on: the oldest pending approval that was not dismissed. `clipped` is set
+ * while its request is cut short on the card: then nothing may approve it.
+ */
+export function activeCard(state: ViewState): { kind: "approval" | "prod"; approvalId: string; clipped?: true } | null {
   for (const item of state.items) {
     if (item.kind === "approval" && item.outcome === "pending" && !item.dismissed) {
-      return { kind: isProductionApproval(item.approval) ? "prod" : "approval", approvalId: item.approval.approvalId };
+      return { kind: isProductionApproval(item.approval) ? "prod" : "approval", approvalId: item.approval.approvalId, ...(isClipped(item) ? { clipped: true as const } : {}) };
     }
   }
   return null;
+}
+
+/**
+ * Whether an approval may be approved from the window: its card, as last drawn, showed the whole
+ * request (it was short enough, or the person had shown all of it). Checked on top of `answerable`.
+ */
+export function shownWhole(drawn: ViewState | null, approvalId: string): boolean {
+  const item = drawn?.items.find((i) => i.kind === "approval" && i.approval.approvalId === approvalId);
+  return item?.kind === "approval" && !isClipped(item);
 }
 
 /**

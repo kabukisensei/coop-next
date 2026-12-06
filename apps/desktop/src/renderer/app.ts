@@ -2,7 +2,7 @@ import type { CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { draw } from "./dom.ts";
 import { commandForKey, ShownCard, type Command, type FocusZone } from "./keys.ts";
 import { Outbox } from "./queue.ts";
-import { activeCard, answerable, initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
+import { activeCard, answerable, initialViewState, reduce, shownWhole, type ViewAction, type ViewState } from "./state.ts";
 import { elapsedText, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
@@ -120,6 +120,8 @@ async function run(cmd: Command): Promise<void> {
     case "decline":
       // Keys and clicks alike: only a card that is drawn, and still waiting, is answered.
       if (!answerable(drawnState, state, cmd.approvalId)) return;
+      // Approve also needs the card, as drawn, to have shown the whole request.
+      if (cmd.type === "approve" && !shownWhole(drawnState, cmd.approvalId)) return;
       return post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { approved: cmd.type === "approve" });
     case "copy": {
       const a = approvalById(cmd.approvalId);
@@ -128,6 +130,8 @@ async function run(cmd: Command): Promise<void> {
     }
     case "dismiss":
       return dispatch({ type: "dismiss", approvalId: cmd.approvalId });
+    case "expand":
+      return dispatch({ type: "expand", approvalId: cmd.approvalId });
     case "stop":
       return post(sessionPath("/abort"), {});
     case "send": {

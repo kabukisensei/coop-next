@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
-import { DEMO_COMMAND, DEMO_PROD_COMMAND, DEMO_PROMPT } from "./fake-model.ts";
+import { DEMO_COMMAND, DEMO_LONG_COMMAND, DEMO_LONG_PROMPT, DEMO_PROD_COMMAND, DEMO_PROMPT } from "./fake-model.ts";
 
 /** A throwaway client: a repository with a nonprod-only pack, and its own client and machine dirs. */
 export async function makeSmokeFixture(): Promise<{ repoRoot: string; clientBaseDir: string; machineDir: string; cleanup(): Promise<void> }> {
@@ -199,6 +199,34 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   await until("the stop notice", `[...document.querySelectorAll("[data-item=notice]")].some((e) => e.textContent.startsWith("Stopped"))`);
   check((await count("[data-state=pending]")) === 0, "a card still waits after Stop");
   check(await js<boolean>(`document.getElementById("working").hidden`), "the working strip stays after the turn");
+
+  step("a long request is cut short; neither y nor a click approves it until Show all (a)");
+  await typeAndSend(DEMO_LONG_PROMPT);
+  const longCard = "[data-kind=approval][data-state=pending]";
+  await until("the long approval card", `document.querySelector("${longCard} pre[data-clipped]")`);
+  await until("its waiting answer", `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes("A long check waits"))`);
+  await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
+  await armed("the long approval", longCard);
+  const longId = await js<string>(`document.querySelector("${longCard}").dataset.id`);
+  check((await text(`${longCard} .command`)) === DEMO_LONG_COMMAND, "the long request is not all in the box");
+  check(await js<boolean>(`(() => { const pre = document.querySelector("${longCard} .command"); return pre.scrollHeight > pre.clientHeight + 20; })()`), "the long request is not cut short on screen");
+  check(/^⚠ 21 lines, \d+ characters: only the start is shown/.test(await text(`${longCard} [data-long]`)), `no notice on the long request: ${await text(`${longCard} [data-long]`)}`);
+  check((await js<string>(`getComputedStyle(document.querySelector("${longCard} [data-blank-run]"), "::before").content`)).includes("19 blank lines"), "the run of blank lines is not marked");
+  check(await js<boolean>(`document.querySelector("${longCard} [data-action=approve]").disabled`), "Approve is not disabled on a request cut short");
+  key("y");
+  await click(`${longCard} [data-action=approve]`);
+  await new Promise((r) => setTimeout(r, 300));
+  check((await count(longCard)) === 1, "y or a click approved a request cut short");
+  await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
+  key("a");
+  await until("the request shown whole", `document.querySelector("${longCard} .command:not([data-clipped])")`);
+  check(await js<boolean>(`(() => { const pre = document.querySelector("${longCard} .command"); return pre.scrollHeight <= pre.clientHeight + 1; })()`), "the whole request still scrolls inside its box");
+  check(!(await js<boolean>(`document.querySelector("${longCard} [data-action=approve]").disabled`)), "Approve stays disabled after Show all");
+  await armed("the long approval, shown whole", longCard);
+  key("y");
+  await until("the long approval resolved", `document.querySelector('[data-id="${longId}"][data-state=approved]')`);
+  await until("the long run", `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes("Ran the long check once"))`);
+  await idle();
 
   if (rendererErrors.length > 0) throw new Error(`renderer errors: ${rendererErrors.join("; ")}`);
 }

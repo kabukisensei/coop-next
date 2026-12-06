@@ -55,7 +55,12 @@ button, textarea, input, kbd { font: inherit; }
 .card .b { padding: 10px 12px; }
 .card.prod { border-color: #6b2f3c; background: #1d1620; } .card.prod .h { color: var(--red); }
 .card.prod.active { border-color: var(--red); }
-.command { color: var(--cyan); white-space: pre-wrap; max-height: 320px; overflow: auto; }
+/* A request never scrolls inside its box: it is shown whole, or cut short with "Show all" (Approve waits). */
+.command { color: var(--cyan); white-space: pre-wrap; overflow-wrap: anywhere; }
+.command[data-clipped] { max-height: calc(1.55em * 12); overflow: hidden; border-bottom: 1px dashed var(--yellow); }
+.command .blank-run::before { content: "[" attr(data-blank-run) " blank lines]"; color: var(--bg); background: var(--yellow); border-radius: 3px; padding: 0 4px; font-size: 12px; }
+.long { margin-top: 8px; font-size: 13px; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
 .card.prod .command { color: var(--fg); }
 .gap { margin-top: 12px; } .small { font-size: 12px; margin-top: 8px; }
 .card ol { padding-left: 3ch; }

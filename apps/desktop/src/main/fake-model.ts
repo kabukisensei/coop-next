@@ -13,6 +13,10 @@ import type { SessionModelChoice } from "@coop/daemon";
 export const DEMO_PROMPT = "demo";
 /** Not on the read allowlist, so it needs an ordinary approval; harmless wherever it runs. */
 export const DEMO_COMMAND = "node --version";
+/** Typing this runs a request long enough that the card cuts it short until "Show all". */
+export const DEMO_LONG_PROMPT = "demo long";
+/** Harmless, but padded with blank lines so the end would sit below the fold (fix round 2, finding 4). */
+export const DEMO_LONG_COMMAND = `echo checking status${"\n".repeat(20)}node --version`;
 /** Names production, so the kernel asks for a production go-ahead the daemon never gives. */
 export const DEMO_PROD_COMMAND = "sqlsc deploy --target prod --project sql/Acme.sqlproj";
 
@@ -39,6 +43,16 @@ function commandOf(messages: Message[], result: Message): string | undefined {
   return undefined;
 }
 
+/** The bash command of the turn's latest call: what an approval note asks to retry. */
+function lastCommand(messages: Message[]): string | undefined {
+  let command: string | undefined;
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    for (const block of m.content) if (block.type === "toolCall") command = String((block.arguments as { command?: unknown }).command);
+  }
+  return command;
+}
+
 const call = (lead: string, command: string) =>
   fauxAssistantMessage([fauxText(lead), fauxToolCall("bash", { command })], { stopReason: "toolUse" });
 
@@ -50,11 +64,15 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
   const said = turnStart >= 0 ? textOf(messages[turnStart]!) : "";
   if (last && isNote(last)) {
     return textOf(last).includes("approved")
-      ? call("Running the approved command once.", DEMO_COMMAND)
+      ? call("Running the approved command once.", lastCommand(messages.slice(turnStart)) ?? DEMO_COMMAND)
       : fauxAssistantMessage(fauxText("Understood. Nothing was run for that request."));
   }
   if (last?.role === "toolResult") {
     const command = commandOf(messages, last);
+    if (command === DEMO_LONG_COMMAND) {
+      const approved = messages.slice(turnStart).some((m) => isNote(m) && textOf(m).includes("approved"));
+      return fauxAssistantMessage(fauxText(approved ? "Ran the long check once, as approved." : "A long check waits for you."));
+    }
     if (command === DEMO_PROD_COMMAND) return call("That one needs a production go-ahead. Next, a local check:", DEMO_COMMAND);
     const approvedEarlier = messages.slice(turnStart).some((m) => isNote(m) && textOf(m).includes("approved"));
     const failed = (last as { isError?: boolean }).isError === true;
@@ -69,6 +87,7 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
     );
   }
   if (said.trim().toLowerCase() === DEMO_PROMPT) return call("Checking the deploy path first.", DEMO_PROD_COMMAND);
+  if (said.trim().toLowerCase() === DEMO_LONG_PROMPT) return call("A long check:", DEMO_LONG_COMMAND);
   return fauxAssistantMessage(
     fauxText(`Fake model: nothing left this machine.\nYou said: ${said}\n\nType \`${DEMO_PROMPT}\` to see an ordinary approval and a production block.`),
   );
