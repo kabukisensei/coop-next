@@ -1,0 +1,144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Runs the real package script for this OS, with a stand-in for Electron's prebuilt runtime (the
+// unit suite runs before the binary is fetched), and checks the folder, the archive and the checksum.
+// pnpm deploys offline, from the lockfile and the local store. The CI job runs the real thing:
+// package with the real Electron, unpack elsewhere, and run the self-test from there.
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const desktop = path.join(repo, "apps", "desktop");
+const version = (JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8")) as { version: string }).version;
+const plat = process.platform === "win32" ? "win" : process.platform === "darwin" ? "mac" : process.platform;
+const name = `coop-next-desktop-${version}-${plat}-${process.arch}`;
+
+function fakeElectronDist(dir: string): void {
+  const write = (rel: string, text = "stand-in") => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), text);
+  };
+  write("LICENSE", "MIT (Electron)");
+  write("LICENSES.chromium.html", "<html>chromium</html>");
+  if (process.platform === "darwin") {
+    write("Electron.app/Contents/MacOS/Electron");
+    write("Electron.app/Contents/Resources/default_app.asar");
+  } else {
+    write(process.platform === "win32" ? "electron.exe" : "electron");
+    write("resources/default_app.asar");
+  }
+}
+
+function filesUnder(dir: string): { files: string[]; links: string[] } {
+  const files: string[] = [];
+  const links: string[] = [];
+  const stack = [dir];
+  while (stack.length > 0) {
+    const d = stack.pop()!;
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isSymbolicLink()) links.push(p);
+      else if (e.isDirectory()) stack.push(p);
+      else files.push(p);
+    }
+  }
+  return { files, links };
+}
+
+test("desktop package: the script builds a self-contained folder, an archive and its SHA-256 for this OS", { timeout: 300_000 }, () => {
+  if (!fs.existsSync(path.join(desktop, "dist", "main", "main.js"))) throw new Error("run pnpm build before the tests (AGENTS.md order)");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "coop-package-test-"));
+  try {
+    const electron = path.join(tmp, "electron-dist");
+    fakeElectronDist(electron);
+    const out = path.join(tmp, "out");
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", path.join(desktop, "scripts", "package.ts"), "--out", out, "--electron-dist", electron], {
+      cwd: desktop,
+      encoding: "utf8",
+      ...(process.platform === "win32" ? { windowsHide: true } : {}),
+    });
+    assert.equal(result.status, 0, `package script failed:\n${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /MB unpacked/);
+
+    const stage = path.join(out, name);
+    const ext = process.platform === "linux" ? ".tar.gz" : ".zip";
+    const archive = path.join(out, `${name}${ext}`);
+    if (process.platform === "win32") assert.equal(path.basename(archive), `coop-next-desktop-${version}-win-${process.arch}.zip`);
+    assert.ok(fs.existsSync(archive), "the archive");
+    const sum = fs.readFileSync(`${archive}.sha256`, "utf8");
+    assert.equal(sum, `${crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex")}  ${path.basename(archive)}\n`);
+
+    // The runtime, renamed; its sample app removed; ours in resources/app.
+    const resources = process.platform === "darwin" ? path.join(stage, "coop-next.app", "Contents", "Resources") : path.join(stage, "resources");
+    if (process.platform === "darwin") assert.ok(fs.existsSync(path.join(stage, "coop-next.app", "Contents", "MacOS", "Electron")));
+    else assert.ok(fs.existsSync(path.join(stage, process.platform === "win32" ? "coop-next.exe" : "coop-next")));
+    assert.ok(!fs.existsSync(path.join(resources, "default_app.asar")));
+    const app = path.join(resources, "app");
+    const meta = JSON.parse(fs.readFileSync(path.join(stage, "PACKAGE.json"), "utf8")) as { executable: string; version: string };
+    assert.equal(meta.version, version);
+    assert.ok(fs.existsSync(path.join(stage, ...meta.executable.split("/"))), "PACKAGE.json names the executable");
+
+    // The app: compiled output, static files with the fonts and their licence, production dependencies.
+    for (const rel of [
+      "dist/main/main.js",
+      "dist/preload/preload.cjs",
+      "dist/renderer/app.js",
+      "static/index.html",
+      "static/app.css",
+      "static/fonts/JetBrainsMono-Regular.woff2",
+      "static/fonts/OFL.txt",
+      "node_modules/@coop/runtime/dist/index.js",
+      "node_modules/@coop/daemon/dist/index.js",
+      "node_modules/@coop/config/dist/index.js",
+      "node_modules/@coop/policy/dist/index.js",
+      "node_modules/@earendil-works/pi-ai/package.json",
+    ]) {
+      assert.ok(fs.existsSync(path.join(app, ...rel.split("/"))), rel);
+    }
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(app, "package.json"), "utf8")), {
+      name: "@coop/desktop",
+      productName: "coop-next",
+      version,
+      private: true,
+      type: "module",
+      main: "./dist/main/main.js",
+    });
+    assert.ok(!fs.existsSync(path.join(app, "node_modules", "electron")), "no dev dependency");
+    assert.ok(!fs.existsSync(path.join(app, "src")), "no sources");
+    assert.ok(!fs.existsSync(path.join(app, "node_modules", ".pnpm")), "no pnpm store");
+    const { files, links } = filesUnder(app);
+    assert.deepEqual(links, [], "no symlinks (Windows unpacks them badly)");
+    assert.ok(files.length > 100);
+    // Nothing names the build directory.
+    for (const f of [path.join(app, "package.json"), ...files.filter((f) => f.includes(`${path.sep}@coop${path.sep}`) && f.endsWith("package.json"))]) {
+      assert.ok(!fs.readFileSync(f, "utf8").includes(repo), `${f} names the build directory`);
+    }
+
+    // Licences and the README.
+    assert.ok(fs.existsSync(path.join(stage, "LICENSE")) && fs.existsSync(path.join(stage, "LICENSES.chromium.html")));
+    const readme = fs.readFileSync(path.join(stage, "README.txt"), "utf8");
+    for (const must of [/Sign in/, /Sign out/, /sign-in\.bin/, /recent-clients\.json/, /not code-signed/, /OFL\.txt/, /Ctrl\+O/]) assert.match(readme, must);
+    if (process.platform === "win32") assert.match(readme, /SmartScreen/);
+    if (process.platform === "win32") assert.match(readme, /\r\n/, "Notepad-friendly line ends");
+
+    // The archive holds exactly that one folder.
+    const unpacked = path.join(tmp, "unpacked");
+    fs.mkdirSync(unpacked);
+    const x =
+      process.platform === "darwin"
+        ? spawnSync("ditto", ["-x", "-k", archive, unpacked])
+        : process.platform === "win32"
+          ? spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe"), ["-x", "-f", archive, "-C", unpacked])
+          : spawnSync("tar", ["-xzf", archive, "-C", unpacked]);
+    assert.equal(x.status, 0);
+    assert.deepEqual(fs.readdirSync(unpacked), [name]);
+    assert.ok(fs.existsSync(path.join(unpacked, name, "PACKAGE.json")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
