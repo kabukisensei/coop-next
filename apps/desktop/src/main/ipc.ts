@@ -13,6 +13,21 @@ export class IpcRefusal extends Error {
 
 const ID = "[A-Za-z0-9_-]{1,64}";
 
+/** Most attachment ids one call names (the host never holds more unsent: attach.ts `MAX_HELD`). */
+export const MAX_ATTACHMENT_IDS = 30;
+
+/** An attachment id the window may name: what the host's `AttachmentStore` makes. */
+const ATTACHMENT_ID = /^att_[0-9a-f]{16}$/;
+
+/** A list of attachment ids from the window: at most `max`, each one the host could have made; duplicates dropped. */
+export function attachmentIdList(raw: unknown, max = MAX_ATTACHMENT_IDS): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > max || !raw.every((id) => typeof id === "string" && ATTACHMENT_ID.test(id))) {
+    throw new IpcRefusal("attachments must be a short list of attachment ids.");
+  }
+  return [...new Set(raw as string[])];
+}
+
 interface Route {
   method: "GET" | "POST";
   pattern: RegExp;
@@ -47,12 +62,21 @@ function routes(sid: string): Route[] {
       method: "POST",
       pattern: new RegExp(`^/v1/sessions/${sid}/turns$`),
       body: (raw) => {
-        const b = exactKeys(raw, ["requestId", "text"]);
+        const b = exactKeys(raw, ["requestId", "text", "mode", "attachments"]);
         if (typeof b.requestId !== "string" || !new RegExp(`^${ID}$`).test(b.requestId)) {
           throw new IpcRefusal("requestId must be 1-64 letters, digits, '_' or '-'.");
         }
         if (typeof b.text !== "string" || b.text.trim() === "") throw new IpcRefusal("text must be a non-empty string.");
-        return { requestId: b.requestId, text: b.text };
+        // A steer is never implied: only the exact word, and a turn says so or says nothing.
+        if (b.mode !== undefined && b.mode !== "turn" && b.mode !== "steer") throw new IpcRefusal('mode must be "turn" or "steer".');
+        // Attachments cross as ids of what the host holds (attach.ts); the host puts the bytes in.
+        const attachments = attachmentIdList(b.attachments);
+        return {
+          requestId: b.requestId,
+          text: b.text,
+          ...(b.mode !== undefined ? { mode: b.mode } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+        };
       },
     },
     { method: "POST", pattern: new RegExp(`^/v1/sessions/${sid}/abort$`), body: () => ({}) },
