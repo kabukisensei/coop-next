@@ -38,6 +38,7 @@ import type {
   PendingApproval,
   PendingSteer,
   QuestionAnswerBody,
+  SessionModel,
   SessionSnapshot,
   StreamFrame,
   SubmitTurnRequest,
@@ -265,6 +266,8 @@ interface ManagedSession {
   /** `repoRoot` as sessions compare it (real path; case-folded where its file system ignores case). */
   repoKey?: string;
   turn?: ActiveTurn | undefined;
+  /** The model and reasoning level the session's calls use, read from the harness when it opened. */
+  model?: SessionModel | undefined;
   /** From the session's model choice: why a model error may be a missing sign-in. */
   signInProblem?: (() => Promise<string | undefined>) | undefined;
   seq: number;
@@ -496,6 +499,7 @@ export class SessionHub {
         if (boundFormat !== "current") await writeRepoBinding(bindingPath, repoKey);
       }
       managed.coop = coop;
+      managed.model = await coop.rootModel();
       managed.signInProblem = signInProblem;
       managed.repoRoot = repoRoot;
       managed.repoKey = repoKey;
@@ -1315,6 +1319,7 @@ export class SessionHub {
       pendingSteers: Array.from(s.pendingSteers.values())
         .filter((steer) => steer.announced)
         .map(publicSteer),
+      ...(s.model ? { model: { ...s.model } } : {}),
     };
   }
 

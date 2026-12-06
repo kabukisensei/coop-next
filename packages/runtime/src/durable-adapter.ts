@@ -954,6 +954,13 @@ export interface CoopInputDisplay {
   attachments?: readonly CoopAttachmentChip[];
 }
 
+/** A conversation's model and reasoning level (`"off"`: no reasoning option is sent). */
+export interface CoopModelInUse {
+  provider: string;
+  modelId: string;
+  reasoning: ModelThinkingLevel;
+}
+
 export interface CoopHarness {
   readonly registry: CoopToolRegistry;
   readonly kernel: PolicyKernel;
@@ -973,6 +980,11 @@ export interface CoopHarness {
    * yet. Reads only: unlike `root()` it never creates the root, and it reads no entries.
    */
   rootCwd(): Promise<string | undefined>;
+  /**
+   * The model and reasoning level the root conversation's calls use: those stored with it, or, before it
+   * exists, those `root()` will create it with. Undefined when neither names a model. Reads only.
+   */
+  rootModel(): Promise<CoopModelInUse | undefined>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
   /**
@@ -1269,6 +1281,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     async rootCwd() {
       const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
       return conversation ? (await conversation.agent(context)).cwd : undefined;
+    },
+    async rootModel() {
+      const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
+      if (conversation) {
+        const agent = await conversation.agent(context);
+        return agent.model ? { provider: agent.model.provider, modelId: agent.model.modelId, reasoning: agent.thinkingLevel } : undefined;
+      }
+      return opts.model ? { provider: opts.model.provider, modelId: opts.model.modelId, reasoning: opts.reasoning ?? "off" } : undefined;
     },
     async prompt(text, options) {
       const conversation = await root();
