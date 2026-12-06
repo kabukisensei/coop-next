@@ -229,7 +229,7 @@ export function renderMenu(menu: MenuState, info: SessionModelsInfo | undefined,
 /** The side panel's "model settings": read-only; each value with where it comes from, and how to change it. */
 export function renderModelSettings(info: SessionModelsInfo | undefined, state: ViewState): VNode[] {
   const row = (n: string, v: string, src?: ModelSettingSource, attrs: Record<string, string> = {}) =>
-    h("div", { class: "row", ...attrs }, h("span", { class: "n" }, n), h("span", { class: "v" }, displayText(v), src ? h("span", { class: "dim" }, ` · ${sourceWord(src)}`) : null));
+    h("div", { class: "row", ...attrs }, h("span", { class: "n" }, displayText(n)), h("span", { class: "v" }, displayText(v), src ? h("span", { class: "dim" }, ` · ${sourceWord(src)}`) : null));
   const out: VNode[] = [h("div", { class: "h3 gap", "data-model-settings": "" }, "model settings ", h("span", {}, "read-only"))];
   out.push(row("in use", modelChipText(state) || "none", undefined, { "data-setting": "in-use" }));
   if (!info) return out;
@@ -247,7 +247,7 @@ export function renderModelSettings(info: SessionModelsInfo | undefined, state: 
           "data-role-row": r.role,
           title: `model: ${sourceWord(r.modelSource)} · reasoning: ${sourceWord(r.reasoningSource)}${r.configurationOnly ? ` · enabled: ${sourceWord(r.enabledSource)}` : ""}`,
         },
-        h("span", { class: "n" }, r.role),
+        h("span", { class: "n" }, displayText(r.role)),
         h("span", { class: "v" }, value),
       ),
       // Where each value comes from, shown (not only on hover): every effective value has its source.

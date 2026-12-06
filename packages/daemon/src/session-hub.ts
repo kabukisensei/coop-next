@@ -756,7 +756,7 @@ export class SessionHub {
     const level = start ? (start.reasoning ?? fitReasoning(levels, settings.reasoningDefault.value, settings.reasoningMax.value)) : undefined;
     if (settings.noModel?.cause === "cap") s.noUsableModel = settings.noModel.why;
     if (unfinished || !start || level === undefined) {
-      s.modelNotes.push(`This session's stored model ${stored.modelId} ${why}; it was not changed because ${unfinished ? "a turn was left unfinished" : "no model can be used"}. Pick a model once the turn ends.`);
+      s.modelNotes.push(`This session's stored model ${stored.modelId} ${why}; it was not changed because ${unfinished ? "a turn was left unfinished. Pick a model once the turn ends." : "no model can be used. Change the model settings, then pick a model."}`);
       return;
     }
     await coop.configureRoot({ provider: src.provider, modelId: start.modelId }, level);

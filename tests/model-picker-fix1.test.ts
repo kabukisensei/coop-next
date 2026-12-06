@@ -147,6 +147,15 @@ function hostileInfo(): SessionModelsInfo {
   };
 }
 
+test("fix2: the panel writes out hidden characters in setting and role labels", () => {
+  const info = hostileInfo();
+  info.settings[0]!.name = "extra\nsetting" as SessionModelsInfo["settings"][number]["name"];
+  info.roles[0]!.role = "extra\u202Erole" as SessionModelsInfo["roles"][number]["role"];
+  const panel = textNodes(renderModelSettings(info, initialViewState()));
+  assert.ok(panel.includes("extra<U+000A>setting"));
+  assert.ok(panel.includes("extra<U+202E>role"));
+});
+
 test("fix1 major 1: the menu, chip, fallback note and settings panel draw hostile text on one line, escaped and bounded", () => {
   const info = hostileInfo();
   let state = reduce(initialViewState(), { type: "frame", frame: snapshotFrame({ model: info.current! }) });
@@ -276,6 +285,27 @@ function codex() {
   const signIn = () => credentials.modify("openai-codex", async () => ({ type: "oauth", access: "fake-access", refresh: "fake-refresh", expires: Date.now() + 3_600_000 }));
   return { factory, signIn };
 }
+
+test("fix2: an idle resumed session with no usable model tells the person how to proceed", async () => {
+  const fx = await makeFixture("coop-fix2-idle-cap-");
+  const c = codex();
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx, { hub: { modelFactory: c.factory } });
+    await createSession(d, fx, "s_idle");
+    await d.stop();
+    d = undefined;
+    await writePackModels(fx, ["  allow: [gpt-6.2-sol]", "  reasoning_max: off"]);
+    d = await startDaemon(fx, { hub: { modelFactory: c.factory } });
+    await createSession(d, fx, "s_idle");
+    const res = await call(d, "GET", "/v1/sessions/s_idle/models");
+    assert.equal(res.status, 200);
+    assert.equal(res.json.busy, false);
+    assert.match(res.json.notes[0], /no model can be used\. Change the model settings, then pick a model\.$/);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
 
 test("fix1 major 2: on pi-ai's real catalog, reasoning_max off opens the session on a model that has off, never on gpt-6.2-sol · off", async () => {
   const fx = await makeFixture("coop-fix1-cap-off-");
