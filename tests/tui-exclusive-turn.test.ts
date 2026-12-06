@@ -33,11 +33,15 @@ const APPROVAL_CARD = "--- POLICY KERNEL APPROVAL REQUIRED ---";
 const QUESTION_CARD = "--- QUESTION (decision)";
 const APPROVE_PROMPT = "Approve this action? [y/N]: ";
 
-/** Captures console.log while the test runs (the client prints its cards there). */
-function captureLog(): { lines: string[]; restore(): void } {
+/** Captures console.log while the test runs (the client prints its cards there); `onLine` sees each line as printed. */
+function captureLog(onLine?: (line: string) => void): { lines: string[]; restore(): void } {
   const lines: string[] = [];
   const log = console.log;
-  console.log = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+  console.log = (...args: unknown[]) => {
+    const line = args.map(String).join(" ");
+    lines.push(line);
+    onLine?.(line);
+  };
   return { lines, restore: () => (console.log = log) };
 }
 
@@ -71,10 +75,17 @@ const count = (text: string, needle: string) => text.split(needle).length - 1;
 test("tui exclusive turn: an approval and a charter question open together; one card is on screen, and 'yes' answers only that card (real readline)", async () => {
   const fx = await makeFixture("coop-tui-turn-");
   let d: Daemon | undefined;
-  const log = captureLog();
+  const sid = "s_tui_turn";
+  // What the daemon held open at the moment each card was printed: the post is part of the turn, so
+  // the second card prints only once the first card's answer was taken.
+  const atCard: { card: string; approvalsOpen: number; questionsOpen: number }[] = [];
+  const log = captureLog((line) => {
+    const card = cardsIn([line])[0];
+    const snap = card && d?.hub.getSnapshot(sid);
+    if (card && snap) atCard.push({ card, approvalsOpen: snap.pendingApprovals.length, questionsOpen: snap.questions?.length ?? 0 });
+  });
   try {
     d = await startDaemon(fx);
-    const sid = "s_tui_turn";
     await createSession(d, fx, sid);
     const stream = await openStream(d, sid);
     fx.faux.setResponses([
@@ -101,6 +112,7 @@ test("tui exclusive turn: an approval and a charter question open together; one 
       assert.deepEqual(opsOf(stream, "question_answered"), [], "the line typed for the approval never answered the question");
       await waitFor("the question card, after the approval", () => (cardsIn(log.lines).length === 2 && count(t.shown(), "> ") === 1) || undefined);
       assert.deepEqual(cardsIn(log.lines), ["approval", "question"]);
+      assert.deepEqual(atCard[1], { card: "question", approvalsOpen: 0, questionsOpen: 1 }, "the question card waited for the approval's post");
       t.type("2");
       const answered = await waitFor("question answered", () => opsOf(stream, "question_answered")[0]);
       assert.deepEqual(answered.answer.optionIds, ["dev"]);
@@ -110,6 +122,7 @@ test("tui exclusive turn: an approval and a charter question open together; one 
       assert.deepEqual(opsOf(stream, "approval_resolved"), [], "the line typed for the question never approved anything");
       assert.equal((await snapshotOf(d, sid)).pendingApprovals.length, 1);
       await waitFor("the approval card, after the question", () => (cardsIn(log.lines).length === 2 && t.shown().includes(APPROVE_PROMPT)) || undefined);
+      assert.deepEqual(atCard[1], { card: "approval", approvalsOpen: 1, questionsOpen: 0 }, "the approval card waited for the answer's post");
       t.type("n");
       const resolved = await waitFor("approval resolved", () => opsOf(stream, "approval_resolved")[0]);
       assert.equal(resolved.approved, false);
@@ -120,7 +133,7 @@ test("tui exclusive turn: an approval and a charter question open together; one 
     await client;
   } finally {
     log.restore();
-    await d?.hub.abortTurn("s_tui_turn").catch(() => undefined);
+    await d?.hub.abortTurn(sid).catch(() => undefined);
     await cleanup(d, fx);
   }
 });
@@ -129,12 +142,16 @@ test("tui exclusive turn: invalid answers to a question on screen never let a wa
   const fx = await makeFixture("coop-tui-retry-");
   let d: Daemon | undefined;
   let client: Awaited<ReturnType<typeof attachQuestionClient>> | undefined;
-  const log = captureLog();
+  const sid = "s_tui_retry";
+  // Questions the daemon held open when the approval card was printed (the answer's post is in the turn).
+  let questionsOpenAtApprovalCard: number | undefined;
+  const log = captureLog((line) => {
+    if (line.includes(APPROVAL_CARD)) questionsOpenAtApprovalCard = d?.hub.getSnapshot(sid)?.questions?.length;
+  });
   const t = realTerminal();
   const prompts = createPromptQueue(t.terminal);
   try {
     d = await startDaemon(fx);
-    const sid = "s_tui_retry";
     await createSession(d, fx, sid);
     const stream = await openStream(d, sid);
     // Numbers only: "yes" is not a valid answer to this question.
@@ -166,6 +183,7 @@ test("tui exclusive turn: invalid answers to a question on screen never let a wa
 
     await waitFor("the approval card, now", () => (cardsIn(log.lines).length === 2 && t.shown().includes(APPROVE_PROMPT)) || undefined);
     assert.deepEqual(cardsIn(log.lines), ["question", "approval"]);
+    assert.equal(questionsOpenAtApprovalCard, 0, "the approval card waited for the answer's post");
     assert.equal(approvalBody, undefined);
     t.type("yes");
     await approving;
@@ -176,7 +194,7 @@ test("tui exclusive turn: invalid answers to a question on screen never let a wa
     prompts.close();
     t.terminal.close();
     await client?.done.catch(() => undefined);
-    await d?.hub.abortTurn("s_tui_retry").catch(() => undefined);
+    await d?.hub.abortTurn(sid).catch(() => undefined);
     await cleanup(d, fx);
   }
 });
