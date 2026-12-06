@@ -491,3 +491,87 @@ test("desktop IPC: a turn or steer names at most 10 attachment ids (what one mes
   assert.deepEqual(validateDaemonRequest(req(10), SID).body?.attachments, ids(10));
   assert.throws(() => validateDaemonRequest(req(11), SID), (e: unknown) => e instanceof IpcRefusal);
 });
+
+// ---------------------------------------------------------------- Fix round 2, Major 1: JPEG/PNG header parser
+
+test("desktop attach: JPEG FF 00 bypass and disallowed markers return undefined; valid pre-SOS markers, fill bytes and strict SOF/PNG bounds hold", async () => {
+  const { decodable, imageHeaderSize } = await import("../apps/desktop/src/main/attach.ts");
+  const sof = (marker: number, width: number, height: number, declaredLength = 11): Buffer => {
+    const b = Buffer.alloc(13);
+    b.set([0xff, marker, (declaredLength >> 8) & 0xff, declaredLength & 0xff, 0x08], 0);
+    b.writeUInt16BE(height, 5);
+    b.writeUInt16BE(width, 7);
+    b.set([0x01, 0x01, 0x11, 0x00], 9);
+    return b;
+  };
+  const seg = (marker: number, payloadLen = 2): Buffer => {
+    const len = payloadLen + 2;
+    const b = Buffer.alloc(len + 2);
+    b.set([0xff, marker, (len >> 8) & 0xff, len & 0xff], 0);
+    return b;
+  };
+
+  // Exact neon2.md attack payload: FF D8 FF 00 <len> <real-looking 65535x65535 JPEG> <fake 10x10 SOF0>.
+  const innerBomb = Buffer.concat([
+    seg(0xdb, 4),
+    seg(0xc4, 4),
+    sof(0xc0, 65535, 65535),
+    Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0xff, 0xd9]),
+  ]);
+  const ff00Len = innerBomb.length + 2;
+  const bombPayload = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0x00, (ff00Len >> 8) & 0xff, ff00Len & 0xff]),
+    innerBomb,
+    sof(0xc0, 10, 10),
+  ]);
+  assert.equal(imageHeaderSize(bombPayload), undefined, "FF 00 must not skip over a real 65535x65535 SOF to a fake 10x10 SOF");
+  assert.equal(decodable(bombPayload), false);
+
+  // Dropped via attach:drop: passes daemon FF D8 FF magic, but never handed to nativeImage thumbnailer.
+  let decodedCount = 0;
+  const store = new AttachmentStore({ fs: untouchable, thumbnail: () => (decodedCount++, "data:image/png;base64,AAAA") });
+  const [chip] = await store.addDropped([{ name: "bomb.jpg", bytes: new Uint8Array(bombPayload) }], []);
+  assert.equal(chip!.refused, undefined, "valid JPEG magic is still accepted as an attachment");
+  assert.equal(decodedCount, 0, "parser-differential JPEG must never reach nativeImage");
+  assert.equal(chip!.thumbnail, undefined);
+
+  // Disallowed markers before SOF: 00, 01, 02-BF, C8, D0-D8, F0, and trailing FF-only bytes.
+  for (const bad of [0x00, 0x01, 0x02, 0x55, 0xbf, 0xc8, 0xd0, 0xd7, 0xd8, 0xf0]) {
+    const withBad = Buffer.concat([Buffer.from([0xff, 0xd8]), seg(bad, 2), sof(0xc0, 10, 10)]);
+    assert.equal(imageHeaderSize(withBad), undefined, `marker 0x${bad.toString(16)} must be rejected`);
+  }
+  assert.equal(imageHeaderSize(Buffer.from([0xff, 0xd8, 0xff, 0xff, 0xff, 0xff])), undefined, "trailing FF fill bytes with no marker");
+
+  // Valid pre-SOS markers (DQT, DRI, APP0, APP15, COM, DHT, DAC) + stray 0xFF fill bytes + progressive/arithmetic SOFs still parse.
+  for (const marker of [0xc0, 0xc2, 0xc9, 0xca, 0xcf]) {
+    const valid = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      Buffer.from([0xff, 0xff]), // legal fill bytes right after SOI (still starts with FF D8 FF)
+      seg(0xe0, 4),
+      seg(0xdb, 4),
+      seg(0xdd, 2),
+      seg(0xef, 2),
+      seg(0xfe, 4),
+      seg(0xc4, 2),
+      seg(0xcc, 2),
+      Buffer.from([0xff, 0xff, 0xff]), // legal fill bytes before SOF
+      sof(marker, 320, 240),
+    ]);
+    assert.deepEqual(imageHeaderSize(valid), { width: 320, height: 240 }, `SOF 0x${marker.toString(16)} with fill bytes`);
+  }
+
+  // SOF with length < 8, or SOF segment truncated past end of buffer.
+  assert.equal(imageHeaderSize(Buffer.concat([Buffer.from([0xff, 0xd8]), sof(0xc0, 10, 10, 7)])), undefined, "SOF length < 8");
+  assert.equal(imageHeaderSize(Buffer.concat([Buffer.from([0xff, 0xd8]), sof(0xc0, 10, 10, 20)])), undefined, "SOF extends past end of buffer");
+  assert.equal(imageHeaderSize(Buffer.concat([Buffer.from([0xff, 0xd8]), sof(0xc0, 10, 10)]).subarray(0, 12)), undefined, "truncated SOF segment");
+
+  // PNG defense-in-depth: require >= 33 bytes and IHDR chunk length === 13.
+  const fullPng = pngHeader(64, 48);
+  assert.equal(fullPng.length, 33);
+  assert.deepEqual(imageHeaderSize(fullPng), { width: 64, height: 48 });
+  assert.equal(imageHeaderSize(fullPng.subarray(0, 24)), undefined, "24-byte truncated PNG rejected");
+  assert.equal(imageHeaderSize(fullPng.subarray(0, 32)), undefined, "32-byte truncated PNG rejected");
+  const badIhdrLen = Buffer.from(fullPng);
+  badIhdrLen.writeUInt32BE(12, 8);
+  assert.equal(imageHeaderSize(badIhdrLen), undefined, "PNG IHDR length != 13 rejected");
+});

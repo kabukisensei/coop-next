@@ -211,31 +211,42 @@ export const MAX_DECODE_PIXELS = 33_554_432;
 /** JPEG start-of-frame markers (SOF0-SOF3, SOF5-SOF7, SOF9-SOF11, SOF13-SOF15): DHT (C4), JPG (C8) and DAC (CC) are not frames. */
 const JPEG_SOF = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
 
+/** Valid JPEG markers before SOS: SOF/DHT/DAC (C0-CF except C8), DQT-EXP (DB-DF), APP0-APP15 (E0-EF), COM (FE). */
+function isPreSosJpegMarker(marker: number): boolean {
+  return (
+    (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc8) ||
+    (marker >= 0xdb && marker <= 0xdf) ||
+    (marker >= 0xe0 && marker <= 0xef) ||
+    marker === 0xfe
+  );
+}
+
 /**
  * The size a PNG (IHDR) or JPEG (SOF) header declares, read in plain JS without decoding anything.
  * Undefined for any other type (GIF and WebP are never decoded in main) or a header cut short or malformed.
  */
 export function imageHeaderSize(bytes: Buffer): { width: number; height: number } | undefined {
-  if (bytes.length >= 24 && bytes.subarray(0, 8).equals(MAGIC["image/png"]!) && bytes.toString("latin1", 12, 16) === "IHDR") {
+  if (
+    bytes.length >= 33 &&
+    bytes.subarray(0, 8).equals(MAGIC["image/png"]!) &&
+    bytes.readUInt32BE(8) === 13 &&
+    bytes.toString("latin1", 12, 16) === "IHDR"
+  ) {
     return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
   }
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return undefined;
   let i = 2;
   while (i + 4 <= bytes.length) {
     if (bytes[i] !== 0xff) return undefined;
-    let marker = bytes[i + 1]!;
-    // Fill bytes: any number of 0xFF before a marker.
-    while (marker === 0xff && i + 2 < bytes.length) marker = bytes[++i + 1]!;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-      i += 2; // markers without a length
-      continue;
-    }
-    if (marker === 0xd9 || marker === 0xda) return undefined; // the image ends, or its data starts, before any frame header
+    // Fill bytes: any number of 0xFF before a marker is legal in JPEG.
+    while (i + 1 < bytes.length && bytes[i + 1] === 0xff) i++;
     if (i + 4 > bytes.length) return undefined;
+    const marker = bytes[i + 1]!;
+    if (!isPreSosJpegMarker(marker)) return undefined;
     const length = bytes.readUInt16BE(i + 2);
-    if (length < 2) return undefined;
+    if (length < 2 || i + 2 + length > bytes.length) return undefined;
     if (JPEG_SOF.has(marker)) {
-      if (i + 9 > bytes.length) return undefined;
+      if (length < 8) return undefined;
       return { width: bytes.readUInt16BE(i + 7), height: bytes.readUInt16BE(i + 5) };
     }
     i += 2 + length;
