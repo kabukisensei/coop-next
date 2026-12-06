@@ -62,9 +62,20 @@ export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
     label: "a private key block",
     pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
   },
-  { id: "bearer", label: "a bearer token", pattern: /\bBearer\s+[A-Za-z0-9\-._~+/]{20,}=*/i },
+  {
+    id: "bearer",
+    label: "a bearer token",
+    // Case spelled out (no `i` flag) so the token must look like one: a digit, or upper and lower case.
+    // Prose such as "Bearer authentication_handler_class" passes.
+    pattern:
+      /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?=[\w.~+/-]*\d|[\w.~+/-]*[A-Z][\w.~+/-]*[a-z]|[\w.~+/-]*[a-z][\w.~+/-]*[A-Z])[A-Za-z0-9._~+/-]{20,}=*/,
+  },
   { id: "jwt", label: "a JSON Web Token", pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/ },
-  { id: "account-key", label: "a storage account key (AccountKey=)", pattern: /\bAccountKey\s*=\s*[A-Za-z0-9+/]{16,}={0,2}/i },
+  {
+    id: "account-key",
+    label: "a storage account key (AccountKey=)",
+    pattern: /\bAccountKey["']?\s*[:=]\s*["']?[A-Za-z0-9+/]{16,}={0,2}/i,
+  },
   {
     id: "shared-access-signature",
     label: "a shared access signature",
@@ -73,7 +84,13 @@ export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
   {
     id: "connection-password",
     label: "a connection string with a password",
-    pattern: /(?:^|;)\s*(?:Password|Pwd)\s*=\s*(?!['"]?\s*(?:;|$))[^;\r\n]+/im,
+    // Only on a line that is a connection string: it also names a server, database or user ID
+    // (`Server=`, `Data Source=`, `Host=`, `Database=`, `Initial Catalog=`, `dbname=`, `User ID=`,
+    // `Uid=`, `Username=`). `/m` scopes that to the line. The value must be one: an empty value or
+    // empty quotes, an SQL parameter (`@p`), NULL, a `<placeholder>` or a `${VARIABLE}` passes, so
+    // `SET password = HASHBYTES(...)` and `pwd = /srv/app` on lines of their own pass.
+    pattern:
+      /^(?=[^\r\n]*?(?:^|[;\s"'{])(?:Server|Data Source|Host|Address|Database|Initial Catalog|dbname|User ?ID|Uid|Username)\s*=)[^\r\n]*?(?:^|[;\s"'{])(?:Password|Pwd)[ \t]*=[ \t]*(?!['"][ \t]*['"]|[;"]|$|@\w|NULL\b|<[^>\r\n]*>|\$\{)[^;\r\n]+/im,
   },
   {
     id: "url-credentials",
@@ -89,7 +106,9 @@ export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
   {
     id: "aws-secret-key",
     label: "an AWS secret access key",
-    pattern: /\baws_secret_access_key\s*[:=]\s*["']?[A-Za-z0-9/+=]{30,}/i,
+    // Any spelling of the key (`aws_secret_access_key`, `AWS-SECRET-ACCESS-KEY`, `awsSecretAccessKey`),
+    // quoted or not, before `:` or `=` (JSON, YAML, ini, env).
+    pattern: /(?<![A-Za-z0-9])aws[_-]?secret[_-]?access[_-]?key["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{30,}/i,
   },
   { id: "google-api-key", label: "a Google API key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
   { id: "gcp-service-account", label: "a cloud service account key", pattern: /"type"\s*:\s*"service_account"/ },
@@ -97,7 +116,12 @@ export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
   { id: "slack-token", label: "a Slack token", pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}/ },
   { id: "api-secret-key", label: "an API secret key (sk-...)", pattern: /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/ },
   { id: "stripe-key", label: "a payment provider live key", pattern: /\b[rs]k_live_[0-9A-Za-z]{20,}/ },
-  { id: "azure-client-secret", label: "an Azure client secret", pattern: /\b[A-Za-z0-9_~.-]{3}\dQ~[A-Za-z0-9_~.-]{31,34}\b/ },
+  {
+    id: "azure-client-secret",
+    label: "an Azure client secret",
+    // Explicit boundaries: a secret may start or end with `~`, `.` or `-`, where `\b` does not hold.
+    pattern: /(?<![A-Za-z0-9_~.-])[A-Za-z0-9_~.-]{3}\dQ~[A-Za-z0-9_~.-]{31,34}(?![A-Za-z0-9_~.-])/,
+  },
   { id: "npm-token", label: "an npm token", pattern: /\bnpm_[A-Za-z0-9]{36}\b/ },
 ];
 
