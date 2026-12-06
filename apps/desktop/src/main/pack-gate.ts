@@ -1,6 +1,6 @@
 import path from "node:path";
 import { ConfigSecurityError, loadProjectPack, ProjectConfigError, verifyRepositoryRoot, type ProjectConfig, type ResolvedScope } from "@coop/config";
-import type { EnvironmentLabel } from "../shared/bridge.ts";
+import type { EnvironmentLabel, HostStatus } from "../shared/bridge.ts";
 
 /** What the window may show of a pack: its client id and environment names, nothing else. */
 export interface PackVerdict {
@@ -247,6 +247,15 @@ export function judgePackDocument(project: ProjectConfig, document: unknown): Pa
   const keyProblem = inspectPackDocument(document);
   const verdict = judgePack(project);
   return keyProblem === undefined ? verdict : { ...verdict, refusal: keyProblem };
+}
+
+/**
+ * The window's status for a refused pack. A refusal for declaring no nonprod environment (the root
+ * pack's, or the scope's at the open) carries `reason: "no-nonprod"`, so the window names that reason
+ * rather than production.
+ */
+export function refusedStatus(clientId: string, environments: EnvironmentLabel[], message: string): Extract<HostStatus, { state: "refused" }> {
+  return { state: "refused", clientId, environments, message, ...(message === NO_NONPROD_REFUSAL ? { reason: "no-nonprod" as const } : {}) };
 }
 
 /**

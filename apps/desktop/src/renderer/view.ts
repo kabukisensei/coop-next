@@ -1,5 +1,5 @@
 import type { PendingApproval } from "@coop/daemon";
-import type { HostStatus } from "../shared/bridge.ts";
+import type { AuthState, HostStatus, RecentClient } from "../shared/bridge.ts";
 import { h, type VNode } from "./dom.ts";
 import { parseMarkdownLite } from "./markup.ts";
 import type { QueuedMessage } from "./queue.ts";
@@ -15,7 +15,8 @@ function oneLine(text: string, max = TOOL_LINE_MAX): string {
 }
 
 function button(action: string, label: string, key: string, cls: string, id?: string, extra: Record<string, string> = {}): VNode {
-  return h("button", { type: "button", class: `btn ${cls}`.trim(), "data-action": action, ...(id ? { "data-id": id } : {}), ...extra }, `${label} `, h("kbd", {}, key));
+  const attrs = { type: "button", class: `btn ${cls}`.trim(), "data-action": action, ...(id ? { "data-id": id } : {}), ...extra };
+  return key ? h("button", attrs, `${label} `, h("kbd", {}, key)) : h("button", attrs, label);
 }
 
 export { requestText, shownRequest } from "./request.ts";
@@ -150,8 +151,23 @@ function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boo
   );
 }
 
+/** A notice; the daemon's sign-in line carries the Sign in action while nobody is signed in. */
+function noticeLine(item: Extract<ChatItem, { kind: "notice" }>, auth: AuthState | undefined): VNode {
+  const action =
+    item.signIn && auth
+      ? auth.state === "signedOut"
+        ? h("span", { class: "na" }, button("sign-in", "Sign in", "^S", "p"))
+        : auth.state === "signingIn"
+          ? h("span", { class: "na dim" }, "signing in… finish in your browser")
+          : auth.state === "signedIn"
+            ? h("span", { class: "na g" }, "signed in · send your message again")
+            : h("span", { class: "na r" }, auth.reason)
+      : null;
+  return h("div", { class: `notice ${item.tone}`, "data-item": "notice", "data-tone": item.tone, ...(item.signIn ? { "data-sign-in": "1" } : {}) }, item.text, action);
+}
+
 /** The chat stream: messages, tool lines, cards and notices, in order. */
-export function renderStream(state: ViewState): VNode[] {
+export function renderStream(state: ViewState, auth?: AuthState): VNode[] {
   const active = activeCard(state);
   const waiting = new Map<string, PendingApproval>();
   for (const item of state.items) {
@@ -173,7 +189,7 @@ export function renderStream(state: ViewState): VNode[] {
       case "approval":
         return approvalCard(item, active?.approvalId === item.approval.approvalId);
       case "notice":
-        return h("div", { class: `notice ${item.tone}`, "data-item": "notice", "data-tone": item.tone }, item.text);
+        return noticeLine(item, auth);
     }
   });
 }
@@ -243,6 +259,35 @@ export function renderTop(status: HostStatus): { client: VNode[]; session: strin
   return { client, session: status.state === "open" ? `session ${status.sessionId.replace(/^s_/, "").slice(0, 4)}` : "" };
 }
 
+/**
+ * The sign-in, at the right of the top bar: a Sign in button (signed out), the device code and Cancel
+ * (signing in), "signed in" with Sign out, or why sign-in is off on this machine.
+ */
+export function renderAuth(auth: AuthState): VNode[] {
+  switch (auth.state) {
+    case "signedOut":
+      return [
+        auth.message ? h("span", { class: "dim am", "data-auth-message": "", title: auth.message }, auth.message) : null,
+        auth.unreadable ? button("sign-out", "Sign out", "", "no") : button("sign-in", "Sign in", "^S", "p"),
+      ].filter((n): n is VNode => n !== null);
+    case "signingIn":
+      return [
+        h("span", { class: "y" }, "signing in…"),
+        auth.userCode ? h("span", { class: "dim" }, "code ", h("b", { class: "code", "data-user-code": "" }, auth.userCode)) : h("span", { class: "dim" }, "finish in your browser"),
+        button("cancel-sign-in", "Cancel", "esc", "no"),
+      ];
+    case "signedIn":
+      return [h("span", { class: "g", "data-signed-in": "", ...(auth.accountLabel ? { title: auth.accountLabel } : {}) }, "● signed in"), button("sign-out", "Sign out", "", "no")];
+    case "unavailable":
+      return [h("span", { class: "r", "data-auth-unavailable": "", title: auth.reason }, "no secure storage on this machine")];
+  }
+}
+
+/** The status bar's sign-in word. */
+export function authWord(auth: AuthState): string {
+  return auth.state === "signedIn" ? "signed in" : auth.state === "signingIn" ? "signing in" : auth.state === "unavailable" ? "sign-in off: no secure storage" : "signed out";
+}
+
 export function renderSide(status: HostStatus, connection: string): VNode[] {
   if (status.state !== "open") return [];
   const row = (n: string, v: string, cls = "") => h("div", { class: "row" }, h("span", { class: "n" }, n), h("span", { class: cls }, v));
@@ -265,8 +310,8 @@ export function renderGate(status: HostStatus): VNode[] {
       h(
         "div",
         { class: "card prod", "data-item": "refusal" },
-        h("div", { class: "h" }, h("span", {}, "NOT OPENED · production gate")),
-        h("div", { class: "b" }, h("div", {}, status.message), h("div", { class: "actions" }, button("open-client", "Open another client", "o", ""))),
+        h("div", { class: "h" }, h("span", {}, status.reason === "no-nonprod" ? "NOT OPENED · no nonprod environment" : "NOT OPENED · production gate")),
+        h("div", { class: "b" }, h("div", {}, status.message), h("div", { class: "actions" }, button("open-client", "Open another client", "^O", "")), ...recentButtons(status.recent)),
       ),
     ];
   }
@@ -275,7 +320,22 @@ export function renderGate(status: HostStatus): VNode[] {
       "div",
       { class: "card", "data-item": "no-client" },
       h("div", { class: "h" }, h("span", {}, "no client open")),
-      h("div", { class: "b" }, h("div", {}, status.message ?? "Open a client folder (a repository with .coop/project.yml)."), h("div", { class: "actions" }, button("open-client", "Open client", "o", "p"))),
+      h(
+        "div",
+        { class: "b" },
+        h("div", {}, status.message ?? "Open a client folder: a repository with .coop/project.yml."),
+        h("div", { class: "actions" }, button("open-client", "Open a client folder", "^O", "p")),
+        ...recentButtons(status.recent),
+      ),
     ),
+  ];
+}
+
+/** The remembered folders, newest first, each with its number key. Folder names only. */
+function recentButtons(recent: RecentClient[] | undefined): VNode[] {
+  if (!recent || recent.length === 0) return [];
+  return [
+    h("div", { class: "dim gap" }, "recent"),
+    h("div", { class: "actions recent" }, ...recent.slice(0, 5).map((r, i) => button("open-recent", r.label, String(i + 1), "", String(i)))),
   ];
 }

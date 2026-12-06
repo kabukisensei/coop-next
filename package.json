@@ -10,11 +10,13 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "node --experimental-strip-types --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:package": "node --experimental-strip-types --test tests/desktop-package.test.ts"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "~1.5.2",
     "@types/node": "^22.10.0",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "yaml": "^2.7.0"
   }
 }

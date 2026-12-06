@@ -4,11 +4,14 @@
 export const LAUNCH_FLAGS = {
   "--client": { value: true },
   "--fake-model": { value: false },
+  "--fake-auth": { value: false },
   "--smoke": { value: false },
   "--screenshot": { value: true },
+  "--captures": { value: true },
 } as const;
 
-export const LAUNCH_USAGE = "usage: coop-desktop [--client <folder>] [--fake-model] | coop-desktop --smoke [--screenshot <file.png>]";
+export const LAUNCH_USAGE =
+  "usage: coop-desktop [--client <folder>] [--fake-model [--fake-auth]] | coop-desktop --smoke [--screenshot <file.png>] [--captures <dir>]";
 
 export type LaunchPlan = { ok: true; mode: "normal" | "smoke"; forward: string[] } | { ok: false; message: string };
 
@@ -40,8 +43,10 @@ export function planLaunch(argv: readonly string[]): LaunchPlan {
     }
     forward.push(`${flag}=${value}`);
   }
-  if (!smoke && forward.some((a) => a.startsWith("--screenshot="))) {
-    return { ok: false, message: `coop-desktop: --screenshot belongs to --smoke. ${LAUNCH_USAGE}` };
+  for (const smokeOnly of ["--screenshot", "--captures"]) {
+    if (!smoke && forward.some((a) => a.startsWith(`${smokeOnly}=`))) {
+      return { ok: false, message: `coop-desktop: ${smokeOnly} belongs to --smoke. ${LAUNCH_USAGE}` };
+    }
   }
   return { ok: true, mode: smoke ? "smoke" : "normal", forward };
 }

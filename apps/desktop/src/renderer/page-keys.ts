@@ -1,4 +1,4 @@
-import { commandForKey, ShownCard, type Command, type FocusZone, type KeyInput } from "./keys.ts";
+import { commandForKey, ShownCard, type Command, type FocusZone, type KeyContext, type KeyInput } from "./keys.ts";
 import { activeCard, answerable, shownWhole, type ViewState } from "./state.ts";
 
 /**
@@ -34,9 +34,12 @@ export class PageKeys {
     return this.shown.current()?.approvalId ?? "";
   }
 
-  /** The command a key press runs. The card is the one painted as active, never the live state's. */
-  command(k: KeyInput, focus: FocusZone, live: ViewState, canOpenClient: boolean): Command | null {
-    return commandForKey(k, { focus, card: this.shown.current(), settling: this.shown.settling, busy: live.busy, canOpenClient });
+  /**
+   * The command a key press runs. The card is the one painted as active, never the live state's.
+   * `more`: the remembered folders the first-run card offers, and the sign-in state's name.
+   */
+  command(k: KeyInput, focus: FocusZone, live: ViewState, canOpenClient: boolean, more: Pick<KeyContext, "recent" | "auth"> = {}): Command | null {
+    return commandForKey(k, { focus, card: this.shown.current(), settling: this.shown.settling, busy: live.busy, canOpenClient, ...more });
   }
 
   /**

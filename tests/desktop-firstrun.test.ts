@@ -1,0 +1,277 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import type { StreamFrame } from "../packages/daemon/src/index.ts";
+import { SIGN_IN_MESSAGE } from "../packages/runtime/src/index.ts";
+import type { AuthState, HostStatus } from "../apps/desktop/src/shared/bridge.ts";
+import { h, mount, type VNode } from "../apps/desktop/src/renderer/dom.ts";
+import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
+import { initialViewState, isSignInEnd, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
+import { authWord, renderAuth, renderGate, renderStream } from "../apps/desktop/src/renderer/view.ts";
+import { MAX_RECENT, normalizeClientPath, RecentClients } from "../apps/desktop/src/main/recent.ts";
+import { openHost, type OpenHost } from "../apps/desktop/src/main/host.ts";
+import { validateDaemonRequest } from "../apps/desktop/src/main/ipc.ts";
+import { memoryCredentialStore } from "../apps/desktop/src/main/credential-store.ts";
+import { AUTH_PROVIDER_ID } from "../apps/desktop/src/main/auth.ts";
+
+/** Polls `check` until it returns a value, or fails after `ms`. */
+async function waitFor<T>(label: string, check: () => T | undefined | false, ms = 20_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = check();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** The text a VNode tree shows, as the DOM would (text nodes joined). */
+function textOf(nodes: (VNode | string | null | undefined | false)[]): string {
+  return nodes.map((n) => (!n ? "" : typeof n === "string" ? n : textOf(n.children as never))).join("");
+}
+const actions = (nodes: VNode[]): string[] => {
+  const out: string[] = [];
+  const walk = (n: VNode | string | null | undefined | false) => {
+    if (!n || typeof n === "string") return;
+    if (n.attrs["data-action"]) out.push(n.attrs["data-action"]);
+    n.children.forEach((c) => walk(c as never));
+  };
+  nodes.forEach(walk);
+  return out;
+};
+
+// ---------------------------------------------------------------- recent clients
+
+test("desktop recent clients: Windows spellings of one folder are one entry", () => {
+  const win = (p: string) => normalizeClientPath(p, "win32");
+  for (const p of ["C:\\Work\\Acme", "c:\\work\\acme", "c:/Work/Acme/", "C:\\Work\\Acme\\", "C:\\Work\\.\\Acme", "C:\\Work\\X\\..\\Acme"]) {
+    assert.equal(win(p)?.toLowerCase(), "c:\\work\\acme", p);
+    assert.ok(win(p)!.startsWith("C:"), "the drive letter is upper case");
+  }
+  assert.equal(win("C:\\"), "C:\\", "a drive root keeps its separator");
+  assert.equal(win("work\\acme"), undefined, "relative paths are not remembered");
+  assert.equal(win("C:work"), undefined, "a drive-relative path is not absolute");
+  assert.equal(normalizeClientPath("/home/a/acme/", "linux"), "/home/a/acme");
+  assert.equal(normalizeClientPath("/home/a/../a/acme", "linux"), "/home/a/acme");
+  assert.equal(normalizeClientPath("C:\\Work\\Acme", "linux"), undefined, "a Windows path means nothing on Linux");
+  assert.equal(normalizeClientPath("/x\u0000y", "linux"), undefined);
+});
+
+test("desktop recent clients: newest first, at most five, paths only, and they survive a restart", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-recent-"));
+  try {
+    const file = path.join(tmp, "userData", "recent-clients.json");
+    const recent = new RecentClients(file, "win32");
+    await recent.load();
+    assert.deepEqual(recent.list(), []);
+    for (const p of ["C:\\c\\one", "C:\\c\\two", "C:\\c\\three", "C:\\c\\four", "C:\\c\\five", "C:\\c\\six", "c:/C/two/"]) await recent.add(p);
+    assert.equal(recent.list().length, MAX_RECENT);
+    assert.deepEqual(recent.list(), ["C:\\C\\two", "C:\\c\\six", "C:\\c\\five", "C:\\c\\four", "C:\\c\\three"], "re-opening moves a folder to the top, once");
+    assert.deepEqual(
+      recent.labels().map((l) => l.label),
+      ["two", "six", "five", "four", "three"],
+      "buttons show folder names only",
+    );
+    assert.equal(recent.get(0), "C:\\C\\two");
+    assert.equal(recent.get(5), undefined);
+    assert.equal(recent.get(-1), undefined);
+    assert.equal(recent.get(1.5), undefined);
+
+    // On disk: version and paths, nothing else.
+    const onDisk = JSON.parse(await fs.readFile(file, "utf8"));
+    assert.deepEqual(Object.keys(onDisk).sort(), ["paths", "v"]);
+    const again = new RecentClients(file, "win32");
+    await again.load();
+    assert.deepEqual(again.list(), recent.list());
+
+    // A hand-edited file: duplicates, relative paths, junk and more than five are cleaned on load.
+    await fs.writeFile(file, JSON.stringify({ v: 1, paths: ["C:\\a", "c:/A/", "rel\\x", 42, "C:\\b", "C:\\c", "C:\\d", "C:\\e", "C:\\f"] }));
+    await again.load();
+    assert.deepEqual(again.list(), ["C:\\a", "C:\\b", "C:\\c", "C:\\d", "C:\\e"]);
+    await fs.writeFile(file, "{not json");
+    await again.load();
+    assert.deepEqual(again.list(), [], "an unreadable file is an empty list");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("desktop recent clients: two folders with one name are told apart by their parent", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-recent-twin-"));
+  try {
+    const recent = new RecentClients(path.join(tmp, "r.json"), "linux");
+    await recent.add("/work/acme/repo");
+    await recent.add("/work/globex/repo");
+    await recent.add("/work/solo");
+    assert.deepEqual(
+      recent.labels().map((l) => l.label),
+      ["solo", "globex/repo", "acme/repo"],
+    );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("desktop recent clients: only a folder that opened is remembered, never a refused one, and nothing from its pack", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-recent-host-"));
+  let host: OpenHost | undefined;
+  try {
+    const repoRoot = path.join(tmp, "acme-repo");
+    await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
+    await fs.writeFile(
+      path.join(repoRoot, ".coop", "project.yml"),
+      "schema_version: 1\nclient_id: acme-secret-client\nrepositories: []\nfabric:\n  environments:\n    dev: { workspace: Acme-Dev-Workspace, tier: nonprod }\n",
+    );
+    const result = await openHost({ repoRoot, fakeModel: true, clientBaseDir: path.join(tmp, "clients"), machineDir: path.join(tmp, "machine") });
+    assert.equal(result.kind, "open");
+    host = result.kind === "open" ? result.host : undefined;
+    const file = path.join(tmp, "recent.json");
+    const recent = new RecentClients(file);
+    await recent.add(repoRoot);
+    const text = await fs.readFile(file, "utf8");
+    assert.ok(!text.includes("acme-secret-client") && !text.includes("Acme-Dev-Workspace") && !text.includes("tier"), text);
+  } finally {
+    await host?.close();
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------- the first-run card
+
+test("desktop first run: the card offers Open a client folder (Ctrl+O) and the recent folders as numbered buttons", () => {
+  const none: HostStatus = { state: "none", recent: [{ label: "acme-repo" }, { label: "globex-repo" }] };
+  const card = renderGate(none);
+  assert.deepEqual(actions(card), ["open-client", "open-recent", "open-recent"]);
+  const shown = textOf(card);
+  assert.match(shown, /Open a client folder/);
+  assert.match(shown, /\^O/);
+  assert.match(shown, /acme-repo 1/);
+  assert.match(shown, /globex-repo 2/);
+  // Mountable through the allowlisted DOM writer.
+  const doc = { createElement: (tag: string) => ({ tag, setAttribute() {}, appendChild() {} }) as never, createTextNode: (t: string) => ({ t }) as never };
+  for (const n of card) mount(doc, n);
+  // A refusal keeps its reason and still offers the recent folders.
+  const refused = renderGate({ state: "refused", clientId: "acme", environments: [], message: "This pack declares no nonprod environment, so no session was opened.", reason: "no-nonprod", recent: [{ label: "acme-repo" }] });
+  assert.match(textOf(refused), /NOT OPENED · no nonprod environment/);
+  assert.match(textOf(refused), /declares no nonprod environment/);
+  assert.deepEqual(actions(refused), ["open-client", "open-recent"]);
+  // No recent folders: just the button.
+  assert.deepEqual(actions(renderGate({ state: "none" })), ["open-client"]);
+});
+
+const key = (k: string, mods: Partial<KeyInput> = {}): KeyInput => ({ key: k, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, isComposing: false, ...mods });
+const ctx = (extra: Partial<KeyContext> = {}): KeyContext => ({ focus: { zone: "page" }, card: null, busy: false, canOpenClient: false, ...extra });
+
+test("desktop keys: Ctrl+O opens a client and 1-5 a recent one, only while none is open", () => {
+  assert.deepEqual(commandForKey(key("o", { ctrlKey: true }), ctx({ canOpenClient: true })), { type: "open-client" });
+  assert.deepEqual(commandForKey(key("O", { metaKey: true }), ctx({ canOpenClient: true })), { type: "open-client" }, "Cmd+O on macOS");
+  assert.deepEqual(commandForKey(key("o", { ctrlKey: true }), ctx({ canOpenClient: true, focus: { zone: "composer" } })), { type: "open-client" });
+  assert.equal(commandForKey(key("o", { ctrlKey: true }), ctx()), null, "a session is open");
+  assert.equal(commandForKey(key("o", { ctrlKey: true, altKey: true }), ctx({ canOpenClient: true })), null);
+  assert.equal(commandForKey(key("o", { ctrlKey: true, shiftKey: true }), ctx({ canOpenClient: true })), null);
+  assert.deepEqual(commandForKey(key("1"), ctx({ canOpenClient: true, recent: 2 })), { type: "open-recent", index: 0 });
+  assert.deepEqual(commandForKey(key("2"), ctx({ canOpenClient: true, recent: 2 })), { type: "open-recent", index: 1 });
+  assert.equal(commandForKey(key("3"), ctx({ canOpenClient: true, recent: 2 })), null, "no third folder");
+  assert.equal(commandForKey(key("1"), ctx({ recent: 2 })), null, "a session is open");
+  assert.equal(commandForKey(key("1"), ctx({ canOpenClient: true, recent: 2, focus: { zone: "composer" } })), null, "typing is never taken");
+});
+
+test("desktop keys: Ctrl+S signs in only while signed out; Esc cancels a sign-in after cards and a busy turn", () => {
+  assert.deepEqual(commandForKey(key("s", { ctrlKey: true }), ctx({ auth: "signedOut" })), { type: "sign-in" });
+  assert.deepEqual(commandForKey(key("s", { ctrlKey: true }), ctx({ auth: "signedOut", focus: { zone: "composer" } })), { type: "sign-in" });
+  for (const auth of ["signingIn", "signedIn", "unavailable"] as const) assert.equal(commandForKey(key("s", { ctrlKey: true }), ctx({ auth })), null, auth);
+  assert.equal(commandForKey(key("s"), ctx({ auth: "signedOut" })), null, "plain s is just a letter");
+  assert.deepEqual(commandForKey(key("Escape"), ctx({ auth: "signingIn" })), { type: "cancel-sign-in" });
+  assert.deepEqual(commandForKey(key("Escape"), ctx({ auth: "signingIn", busy: true })), { type: "stop" }, "a busy turn stops first");
+  assert.deepEqual(commandForKey(key("Escape"), ctx({ auth: "signingIn", focus: { zone: "composer" } })), { type: "leave-composer" });
+  assert.equal(commandForKey(key("Escape"), ctx({ auth: "signedIn" })), null);
+});
+
+// ---------------------------------------------------------------- sign-in in the window
+
+function ended(reason: string, message?: string): ViewState {
+  let state = reduce(initialViewState(), {
+    type: "frame",
+    frame: { type: "snapshot", snapshot: { sessionId: "s_1", clientId: "acme", seq: 0, workflow: {} as never, messages: [], busy: true, pendingApprovals: [], pendingQuestions: [] } } as StreamFrame,
+  });
+  state = reduce(state, { type: "frame", frame: { type: "delta", seq: 1, op: { kind: "turn_ended", reason, ...(message ? { message } : {}) } } as StreamFrame });
+  return state;
+}
+
+test("desktop sign-in in the window: the daemon's sign-in line becomes a Sign in action in the chat", () => {
+  assert.equal(isSignInEnd("model_error", SIGN_IN_MESSAGE), true);
+  assert.equal(isSignInEnd("model_error", "rate limited"), false);
+  assert.equal(isSignInEnd("run_failed", SIGN_IN_MESSAGE), false);
+  assert.equal(isSignInEnd("model_error", undefined), false);
+
+  const state = ended("model_error", SIGN_IN_MESSAGE);
+  const signedOut = renderStream(state, { state: "signedOut" });
+  assert.deepEqual(actions(signedOut), ["sign-in"]);
+  assert.match(textOf(signedOut), /\^S/);
+  assert.deepEqual(actions(renderStream(state, { state: "signingIn" })), [], "no second Sign in while one runs");
+  assert.match(textOf(renderStream(state, { state: "signedIn" })), /send your message again/);
+  // Another model error carries no Sign in.
+  assert.deepEqual(actions(renderStream(ended("model_error", "The provider is overloaded."), { state: "signedOut" })), []);
+});
+
+test("desktop sign-in in the window: each state's top-bar view, and nothing in it but the state's own fields", () => {
+  const cases: Array<[AuthState, string[], RegExp]> = [
+    [{ state: "signedOut" }, ["sign-in"], /Sign in \^S/],
+    [{ state: "signedOut", message: "Sign-in was cancelled." }, ["sign-in"], /cancelled/],
+    [{ state: "signedOut", message: "The stored sign-in cannot be read", unreadable: true }, ["sign-out"], /cannot be read/],
+    [{ state: "signingIn" }, ["cancel-sign-in"], /finish in your browser/],
+    [{ state: "signingIn", userCode: "ABCD-1234" }, ["cancel-sign-in"], /code ABCD-1234/],
+    [{ state: "signedIn", accountLabel: "person@acme.invalid" }, ["sign-out"], /signed in/],
+    [{ state: "unavailable", reason: "No secure storage on this machine" }, [], /no secure storage on this machine/],
+  ];
+  for (const [auth, acts, shown] of cases) {
+    const view = renderAuth(auth);
+    assert.deepEqual(actions(view), acts, JSON.stringify(auth));
+    assert.match(textOf(view), shown);
+  }
+  assert.equal(authWord({ state: "signedIn" }), "signed in");
+  assert.equal(authWord({ state: "signedOut" }), "signed out");
+  // The DOM writer accepts every state's view (no tag or attribute outside its allowlist).
+  const doc = { createElement: (tag: string) => ({ tag, setAttribute() {}, appendChild() {} }) as never, createTextNode: (t: string) => ({ t }) as never };
+  for (const [auth] of cases) for (const n of renderAuth(auth)) mount(doc, n);
+  assert.ok(h("b", {}, "x"));
+});
+
+// ---------------------------------------------------------------- sign in -> chat, through the host
+
+test("desktop host: with --fake-auth, the fake model refuses until signed in, then answers (sign in -> chat)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-signin-chat-"));
+  let host: OpenHost | undefined;
+  try {
+    const repoRoot = path.join(tmp, "acme-repo");
+    await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
+    await fs.writeFile(path.join(repoRoot, ".coop", "project.yml"), "schema_version: 1\nclient_id: acme\nrepositories: []\nfabric:\n  environments:\n    dev: { workspace: Acme-Dev, tier: nonprod }\n");
+    const credentials = memoryCredentialStore();
+    const result = await openHost({ repoRoot, fakeModel: true, credentials, clientBaseDir: path.join(tmp, "clients"), machineDir: path.join(tmp, "machine") });
+    host = result.kind === "open" ? result.host : undefined;
+    assert.ok(host);
+    const sid = host.status.sessionId;
+    const frames: StreamFrame[] = [];
+    const stop = host.subscribe((f) => frames.push(f), () => undefined);
+    await waitFor("snapshot", () => frames.some((f) => f.type === "snapshot"));
+    const ops = () => frames.flatMap((f) => (f.type === "delta" ? [f.op] : []));
+    const turn = (requestId: string, text: string) =>
+      host!.request(validateDaemonRequest({ method: "POST", path: `/v1/sessions/${sid}/turns`, body: { requestId, text } }, sid));
+
+    assert.equal((await turn("r1", "hello")).status, 200);
+    const first = await waitFor("the first turn's end", () => ops().find((op) => op.kind === "turn_ended"));
+    assert.deepEqual(first, { kind: "turn_ended", reason: "model_error", message: SIGN_IN_MESSAGE });
+
+    await credentials.modify(AUTH_PROVIDER_ID, async () => ({ type: "oauth", access: "fake-a", refresh: "fake-r", expires: Date.now() + 60_000 }));
+    assert.equal((await turn("r2", "hello again")).status, 200);
+    await waitFor("the echo", () => ops().some((op) => op.kind === "message_added" && op.message.text.includes("You said: hello again")));
+    assert.equal(ops().filter((op) => op.kind === "turn_ended").at(-1)?.kind, "turn_ended");
+    stop();
+  } finally {
+    await host?.close();
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

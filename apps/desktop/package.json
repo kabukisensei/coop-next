@@ -1,9 +1,14 @@
 {
   "name": "@coop/desktop",
   "version": "0.1.0",
+  "productName": "coop-next",
   "private": true,
   "type": "module",
   "main": "./dist/main/main.js",
+  "files": [
+    "dist",
+    "static"
+  ],
   "bin": {
     "coop-desktop": "./dist/launch.js"
   },
@@ -14,13 +19,17 @@
     "@earendil-works/pi-ai": "~1.5.2"
   },
   "devDependencies": {
-    "electron": "45.6.1"
+    "@electron/fuses": "2.1.3",
+    "electron": "45.6.1",
+    "yaml": "^2.7.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "fetch-electron": "install-electron",
     "start": "node dist/launch.js",
-    "smoke": "node dist/launch.js --smoke"
+    "smoke": "node dist/launch.js --smoke",
+    "package": "node --experimental-strip-types scripts/package.ts",
+    "smoke-package": "node --experimental-strip-types scripts/smoke-package.ts"
   }
 }

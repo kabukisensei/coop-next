@@ -16,7 +16,42 @@ export const CHANNELS = {
   request: "daemon:request",
   /** send (host -> renderer): a stream frame or a connection change. */
   event: "daemon:event",
+  /** invoke: open a remembered client folder, by its place in the recent list (only while none is open). */
+  openRecent: "app:open-recent",
+  /** invoke: the sign-in state (an `AuthUpdate`); also sent (host -> renderer) on every change. */
+  authState: "auth:state",
+  /** invoke: start the provider sign-in in the system browser (no arguments). */
+  signIn: "auth:signIn",
+  /** invoke: cancel a sign-in in progress (no arguments). */
+  cancelSignIn: "auth:cancel",
+  /** invoke: delete the stored sign-in (no arguments). */
+  signOut: "auth:signOut",
 } as const;
+
+/**
+ * The sign-in as the window sees it. Never a token, a code from a redirect, or a URL: `userCode` is the
+ * device code a person types on the provider's page, `accountLabel` the account's email at most.
+ */
+export type AuthState =
+  | { state: "signedOut"; message?: string; unreadable?: true }
+  | { state: "signingIn"; userCode?: string }
+  | { state: "signedIn"; accountLabel?: string }
+  | { state: "unavailable"; reason: string };
+
+/**
+ * The sign-in state as it crosses to the window. `revision` rises by one on every change in the host,
+ * and every change is pushed; replies to calls carry the revision current when they were made. A reply
+ * and a push can arrive in either order, so the window keeps the highest revision it has seen.
+ */
+export interface AuthUpdate {
+  revision: number;
+  auth: AuthState;
+}
+
+/** A remembered client folder as a button shows it: its folder name, never the whole path. */
+export interface RecentClient {
+  label: string;
+}
 
 export interface EnvironmentLabel {
   name: string;
@@ -25,8 +60,8 @@ export interface EnvironmentLabel {
 
 /** What the window shows about the host. Never a path, a port or the token. */
 export type HostStatus =
-  | { state: "none"; message?: string }
-  | { state: "refused"; clientId: string; environments: EnvironmentLabel[]; message: string }
+  | { state: "none"; message?: string; recent?: RecentClient[] }
+  | { state: "refused"; clientId: string; environments: EnvironmentLabel[]; message: string; reason?: "no-nonprod"; recent?: RecentClient[] }
   | { state: "open"; clientId: string; environments: EnvironmentLabel[]; sessionId: string; model: string };
 
 export interface DaemonRequest {
@@ -51,4 +86,10 @@ export interface CoopBridge {
   copy(text: string): Promise<void>;
   request(req: DaemonRequest): Promise<DaemonResponse>;
   onEvent(listener: (event: HostEvent) => void): void;
+  openRecent(index: number): Promise<HostStatus>;
+  auth(): Promise<AuthUpdate>;
+  signIn(): Promise<AuthUpdate>;
+  cancelSignIn(): Promise<AuthUpdate>;
+  signOut(): Promise<AuthUpdate>;
+  onAuth(listener: (update: AuthUpdate) => void): void;
 }

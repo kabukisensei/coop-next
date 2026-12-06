@@ -29,6 +29,10 @@ export interface KeyContext {
   busy: boolean;
   /** No client is open: the window offers Open client. */
   canOpenClient: boolean;
+  /** How many remembered client folders the first-run card offers (keys 1..n). */
+  recent?: number;
+  /** The sign-in state's name: Ctrl+S signs in while signed out; Esc cancels a sign-in in progress. */
+  auth?: "signedOut" | "signingIn" | "signedIn" | "unavailable";
 }
 
 export interface ShownCardRef {
@@ -40,7 +44,8 @@ export interface ShownCardRef {
 
 export type Command =
   | { type: "approve" | "deny" | "copy" | "decline" | "dismiss" | "expand"; approvalId: string }
-  | { type: "stop" | "send" | "leave-composer" | "open-client" }
+  | { type: "stop" | "send" | "leave-composer" | "open-client" | "sign-in" | "cancel-sign-in" | "sign-out" }
+  | { type: "open-recent"; index: number }
   | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string };
 
 const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
@@ -51,11 +56,19 @@ const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
  * composer, and only for the card they belong to: y/n for an ordinary approval, c/n/Esc for the
  * production card, and only when that card is the active one on screen; `a` shows all of a request cut
  * short, and `y` does nothing until it was. Keys with Ctrl, Alt or Cmd
- * are left to the system (copy, paste, ...). An auto-repeated key does nothing: holding `y` must not
+ * are left to the system (copy, paste, ...), except the app's own Ctrl/Cmd+O (open a client) and
+ * Ctrl/Cmd+S (sign in), which answer no card. An auto-repeated key does nothing: holding `y` must not
  * also answer the card that comes up next.
  */
 export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
-  if (k.repeat || k.isComposing || modified(k)) return null;
+  if (k.repeat || k.isComposing) return null;
+  // The two app shortcuts with a modifier (Ctrl, or Cmd on macOS), from any focus: they type nothing.
+  if ((k.ctrlKey || k.metaKey) && !k.altKey && !k.shiftKey) {
+    const key = k.key.toLowerCase();
+    if (key === "o" && ctx.canOpenClient) return { type: "open-client" };
+    if (key === "s" && ctx.auth === "signedOut") return { type: "sign-in" };
+  }
+  if (modified(k)) return null;
   const { focus, card } = ctx;
   if (focus.zone === "composer") {
     if (k.key === "Enter" && !k.shiftKey) return { type: "send" };
@@ -85,7 +98,9 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     if (k.key === "Escape") return { type: "dismiss", approvalId: card.approvalId };
   }
   if (k.key === "Escape" && ctx.busy) return { type: "stop" };
+  if (k.key === "Escape" && ctx.auth === "signingIn") return { type: "cancel-sign-in" };
   if (k.key === "o" && ctx.canOpenClient) return { type: "open-client" };
+  if (ctx.canOpenClient && /^[1-5]$/.test(k.key) && Number(k.key) <= (ctx.recent ?? 0)) return { type: "open-recent", index: Number(k.key) - 1 };
   return null;
 }
 

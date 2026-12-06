@@ -9,12 +9,41 @@ import { childEnv, LAUNCH_FLAGS, planLaunch, retryWithoutSandbox } from "../apps
 // Fix round 1, finding 3: the launcher forwards only its own flags and starts Electron without
 // NODE_* / ELECTRON_* variables.
 
-test("desktop launcher: exactly its own four flags are accepted, and forwarded one argument each", () => {
-  assert.deepEqual(Object.keys(LAUNCH_FLAGS).sort(), ["--client", "--fake-model", "--screenshot", "--smoke"]);
+test("desktop launcher: exactly its own six flags (A1's four, A2's --fake-auth and --captures) are accepted, and forwarded one argument each", () => {
+  assert.deepEqual(Object.keys(LAUNCH_FLAGS).sort(), ["--captures", "--client", "--fake-auth", "--fake-model", "--screenshot", "--smoke"]);
   assert.deepEqual(planLaunch([]), { ok: true, mode: "normal", forward: [] });
   assert.deepEqual(planLaunch(["--client", "/work/acme repo", "--fake-model"]), { ok: true, mode: "normal", forward: ["--client=/work/acme repo", "--fake-model"] });
   assert.deepEqual(planLaunch(["--client=C:\\work\\acme-repo"]), { ok: true, mode: "normal", forward: ["--client=C:\\work\\acme-repo"] });
   assert.deepEqual(planLaunch(["--smoke", "--screenshot", "/tmp/a1.png"]), { ok: true, mode: "smoke", forward: ["--smoke", "--screenshot=/tmp/a1.png"] });
+});
+
+test("desktop launcher: A2's --fake-auth and --captures pass as their own flags only, --captures with --smoke only", () => {
+  assert.deepEqual(planLaunch(["--client", "/work/acme", "--fake-model", "--fake-auth"]), {
+    ok: true,
+    mode: "normal",
+    forward: ["--client=/work/acme", "--fake-model", "--fake-auth"],
+  });
+  assert.deepEqual(planLaunch(["--smoke", "--captures", "/tmp/caps", "--screenshot=/tmp/a.png"]), {
+    ok: true,
+    mode: "smoke",
+    forward: ["--smoke", "--captures=/tmp/caps", "--screenshot=/tmp/a.png"],
+  });
+  for (const argv of [
+    ["--fake-auth=yes"],
+    ["--fake-auth=1", "--fake-model"],
+    ["--captures", "/tmp/caps"],
+    ["--captures=/tmp/caps", "--fake-model"],
+    ["--smoke", "--captures"],
+    ["--smoke", "--captures", "--inspect"],
+    ["--smoke", "--captures=--inspect"],
+    ["--FAKE-AUTH"],
+    ["--fake-auth", "--no-sandbox"],
+  ]) {
+    const plan = planLaunch(argv);
+    assert.equal(plan.ok, false, argv.join(" "));
+    assert.ok(!plan.ok && plan.message.startsWith("coop-desktop: ") && !plan.message.includes("\n"), argv.join(" "));
+  }
+  // The app, not the launcher, refuses --fake-auth without --fake-model (flags.ts, desktop-auth tests).
 });
 
 test("desktop launcher: Electron, Chromium and Node switches, and anything else, are refused with one line", () => {

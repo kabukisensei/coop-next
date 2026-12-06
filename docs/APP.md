@@ -1,14 +1,26 @@
-# coop·next desktop app (slice A1)
+# coop·next desktop app (slices A1 and A2)
 
 `apps/desktop` (`@coop/desktop`) is the first runnable host of the coop-next daemon. The Electron main
 process starts the daemon in-process on loopback, opens one session for one client, and shows a chat
 window that talks to it. Windows comes first; Linux and macOS build and run the same code (CI runs the
 smoke test on all three).
 
+A1 built the chat window. A2 makes it usable end to end with nothing to install: a portable build per
+OS, a sign-in with the ChatGPT Business account stored encrypted by the OS, and a first-run card to
+open a client folder. A person on a Windows VM follows [Trying it on the Windows VM](#trying-it-on-the-windows-vm).
+
 ![The A1 window, captured headless by the smoke run](app-mockups/a1-actual-chat.png)
 
 The approved mockups are in [`app-mockups/`](app-mockups/) (`1-chat`, `2-review`, `3-lineage`,
-`4-approvals`, `5-composer`). A1 builds the parts of 1, 4 and 5 shown above.
+`4-approvals`, `5-composer`). A1 builds the parts of 1, 4 and 5 shown above. A2 adds no screen beyond
+the first-run card and the sign-in states; these are real captures from the smoke run (and, for "no
+secure storage", from a real launch on a Linux machine without a keyring):
+
+| | |
+| :--- | :--- |
+| ![First run](app-mockups/a2-first-run.png) First run: Open a client folder, recent folders | ![Refused](app-mockups/a2-refused-no-nonprod.png) A pack with no nonprod environment is refused |
+| ![Signed out](app-mockups/a2-signed-out.png) Signed out: the sign-in line in the chat is a Sign in button | ![Signing in](app-mockups/a2-signing-in.png) Signing in: the code and Cancel |
+| ![Signed in](app-mockups/a2-signed-in.png) Signed in | ![Unavailable](app-mockups/a2-unavailable.png) No secure storage: sign-in is off |
 
 ## Run it
 
@@ -21,11 +33,16 @@ pnpm --filter @coop/desktop fetch-electron   # once: downloads the pinned Electr
 pnpm --filter @coop/desktop start --client <repoRoot> --fake-model
 ```
 
-- `--client <repoRoot>`: a repository that holds `.coop/project.yml`. Without it, a folder picker opens.
+- `--client <repoRoot>`: a repository that holds `.coop/project.yml`. Without it, the window opens on
+  the first-run card (below).
 - `--fake-model`: a scripted model with no network use. Type `demo` to see an ordinary approval and a
   production card; anything else is echoed back.
-- Without `--fake-model` the configured provider is used. A1 stores no sign-in (see below), so the first
-  turn ends with the daemon's `model_error` and its one-line sign-in message in the chat.
+- `--fake-auth` (only together with `--fake-model`): a sign-in that never leaves the machine. Sign in
+  shows a fake code and finishes after a moment; the fake model refuses until then, as the real
+  provider does. The credential stays in memory.
+- Without the fakes, the configured provider (ChatGPT Business, `openai-codex`) is used with the
+  stored sign-in. Signed out, the first turn ends with the daemon's `model_error` sign-in line, which
+  the window turns into a **Sign in** button.
 
 `fetch-electron` runs Electron's own `install-electron`. It downloads the binary for this platform and
 checks it against the checksums shipped in the `electron` npm package. Nothing downloads at run time:
@@ -40,13 +57,17 @@ namespaces. Ubuntu 23.10+ restricts these through AppArmor; allow them with
 profile. The launcher does not pass `--no-sandbox` (or any other Chromium switch) on.
 
 **What the launcher accepts.** Exactly `--client <folder>` (or `--client=<folder>`), `--fake-model`,
-`--smoke` and, with `--smoke` only, `--screenshot <file>`. Anything else, such as `--inspect`,
+`--fake-auth`, `--smoke` and, with `--smoke` only, `--screenshot <file>` and `--captures <dir>`.
+Anything else, such as `--inspect`,
 `--remote-debugging-port`, `--no-sandbox`, `--disable-web-security`, `--js-flags` or
 `--user-data-dir`, ends the launcher with exit code 2 and one line, and Electron is not started. A
 value may not start with `-`. Electron starts without any `NODE_*` or `ELECTRON_*` environment
 variable (`NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `ELECTRON_RUN_AS_NODE`, `ELECTRON_NO_ASAR`,
-`ELECTRON_ENABLE_LOGGING`, ...). The development binary has no fuses set (see Roadmap), so these two
-rules are what keep such switches out of the process that holds the daemon's token.
+`ELECTRON_ENABLE_LOGGING`, ...). The development binary in `node_modules` has no fuses set, so in a
+development run these two rules are what keep such switches out of the process that holds the
+daemon's token. The packaged build is started without the launcher; there its fuses do this (see
+[Fuses](#fuses-packaged-build)). The launcher
+only lets `--fake-auth` through; the app itself still refuses it without `--fake-model` (`flags.ts`).
 
 **macOS**: as above. The development binary is unsigned (see Packaging).
 
@@ -58,17 +79,28 @@ pnpm --filter @coop/desktop smoke                            # Windows, macOS
 pnpm --filter @coop/desktop smoke --screenshot out.png       # also save a capture of the window
 ```
 
-The smoke run creates a throwaway client (a nonprod pack, client and machine directories in a temp
-folder) and starts the host with `--fake-model`. It drives the real window as a person would:
+The smoke run creates throwaway clients (a nonprod pack, a pack with no environment, client and
+machine directories in a temp folder) and its own profile directory, and starts the host with
+`--fake-model --fake-auth`. It drives the real window as a person would:
 
-- typing, and Enter;
-- a mouse click on the Approve button;
-- `n` to decline the production card;
-- Esc to dismiss a card, then Esc to stop a turn.
+- the first-run card: both folders offered as recent; `2` opens the pack with no nonprod environment
+  and the window shows the refusal; a mouse click on the other opens the session;
+- signed out, a first turn ends with the sign-in line; a click on its **Sign in** shows the fake code;
+  the flow is released and the window says signed in;
+- typing, and Enter; a mouse click on the Approve button; an auto-repeated `n` that does nothing,
+  then `n` to decline the production card;
+- Esc to dismiss a card, then Esc to stop a turn;
+- a long request cut short: neither `y` nor a click approves it until `a` (Show all);
+- Sign out, then Ctrl+S and Esc to cancel a sign-in;
+- last, it asks the window to open DevTools. A development run must open them (and close them
+  again), which proves the check can see them; a packaged build must keep them closed.
 
-It runs four turns: hostile text echoed back, the demo (an ordinary approval and a production card),
-a message queued while the demo runs, and a stopped turn. It asserts the DOM after each step. Then it
-shuts down, checks that the daemon no longer answers, and exits 0.
+It runs six turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
+production card), a message queued while the demo runs, a stopped turn, and the long request. It asserts the DOM after
+each step. Before the window steps it round-trips a random credential through the real `safeStorage`
+store where the OS offers secure storage (Windows, macOS, a Linux desktop with a keyring) and says so
+where it does not. Then it shuts down, checks that the daemon no longer answers, and exits 0.
+`--captures <dir>` saves the first-run, refusal and sign-in captures shown above.
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
@@ -95,6 +127,10 @@ Electron main (host)                                   renderer (sandboxed page)
   drops it reconnects, and the daemon starts again from a fresh snapshot.
 - `src/main/window.ts` holds the window options and the handlers that deny navigation and permissions.
 - `src/main/fake-model.ts` is the `--fake-model` script (pi-ai's faux provider).
+- `src/main/credential-store.ts`, `auth.ts`, `auth-ipc.ts`: the sign-in (A2, below).
+- `src/main/single-instance.ts`, `flags.ts`, `recent.ts`: one process; the command line and the fake
+  gate; the recent client folders.
+- `scripts/package.ts`, `scripts/smoke-package.ts`: the portable build and its self-test.
 - `src/main/smoke.ts` holds the self-test; `src/launch.ts` starts Electron and runs the self-test.
 - `src/renderer/` is vanilla TypeScript compiled by `tsc` (no framework, no bundler):
   - `state.ts`: the pure reducer;
@@ -120,6 +156,24 @@ nothing it can call returns the token, the port or a filesystem path.
 | `app:copy` | invoke | Puts at most 64 KiB of text on the clipboard (Copy request) |
 | `daemon:request` | invoke | One request to the daemon, after `validateDaemonRequest` |
 | `daemon:event` | host to window | Stream frames and connection changes |
+| `app:open-recent` | invoke | Opens a remembered folder by its place in the list (an integer 0-4), only while none is open |
+| `auth:state` | invoke, and host to window | The sign-in state with its revision, `{revision, auth}`; `auth` is `signedOut {message?}`, `signingIn {userCode?}`, `signedIn {accountLabel?}` or `unavailable {reason}` |
+| `auth:signIn` | invoke | Starts the sign-in (no arguments) |
+| `auth:cancel` | invoke | Cancels a sign-in in progress (no arguments) |
+| `auth:signOut` | invoke | Deletes the stored sign-in (no arguments) |
+
+**The window converges on the host's sign-in state.** Every change in the host raises a revision by
+one and is pushed; each `auth:` reply carries the revision current when the call finished. A reply and
+a push travel separately (on macOS CI the "signing in" reply once arrived after the pushed code and
+hid it), and a push sent before the page listens is lost. So the window (`src/renderer/auth-sync.ts`)
+keeps only a higher revision than it holds, subscribes before it pulls the state, and pulls again
+after every action. The smoke waits for the host's state, then for the window to have drawn that
+revision (`data-auth-revision`), and only then checks what is shown.
+
+The four `auth:` calls refuse any argument: the window can start, cancel or end a sign-in, never name a
+URL, a provider or a flag. No reply, state or log line carries a token, an authorization code, the
+OAuth `state` or a URL (a test scans every reply, state change and log line of a full fake sign-in,
+and of a failing one, for them).
 
 `validateDaemonRequest` forwards only these routes, for the open session only. Each path is matched
 exactly: no query, no fragment, no other session, no absolute or protocol-relative URL.
@@ -144,7 +198,8 @@ at Electron's defaults. Electron 45 has no remote module.
 - Every permission request, permission check and device permission is denied.
 - The same handlers are installed on every web contents the app creates (`web-contents-created`), not
   only on the window's own.
-- DevTools are off unless the app runs unpackaged (a development run). There is no default menu: none
+- DevTools are off unless the run is a development run (see [Packaged or not](#packaged-or-not-the-build-stamp)).
+  The self-test asks the window to open them and checks the answer. There is no default menu: none
   on Windows and Linux, and on macOS only the app menu (hide, quit) and Edit, so there is no Reload,
   Toggle Developer Tools or Help item.
 - The page's CSP is
@@ -163,6 +218,9 @@ scrolls inside its box: see "Ordinary approval" below for long requests.
 
 - The host refuses to open a session for a pack that declares any production environment or
   production target. The window explains why, with a red environment pill.
+- A pack is also refused if it declares **no** nonprod environment (fail closed): with nothing
+  declared, the host cannot tell a nonprod destination from an undeclared production one. The window
+  then names that reason (`NOT OPENED · no nonprod environment`) instead of the production gate.
 - A pack is opened only if it declares at least one nonprod environment, and none of its
   environments marked nonprod has a key or workspace that says production (`prod`, `production` as a
   word: `Acme-Prod`, `copy_of_prod`, `AcmeProd`, `01prod`, `v2prod`). Names are judged after folding
@@ -189,6 +247,8 @@ scrolls inside its box: see "Ordinary approval" below for long requests.
   production target, at least one nonprod environment and none named like production, the root pack's
   raw document read again, and every listed repository's own pack. So a pack edited between the two
   checks is refused too; the pills then show the read that refused.
+- A `tier` written as a sequence or a mapping is refused by the pack reader (the daemon answers 422
+  with the same line); the window shows that line.
 - A production card has no approve button. The daemon answers 403 to approving it anyway, and a
   typed permit cannot cross IPC.
 
@@ -237,23 +297,382 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
   - Keys and clicks send an answer only for a card that is drawn and still waiting (`PageKeys`, the
     page's key glue, kept out of `app.ts` so tests drive it as the page does).
   - `e`/`del` act only on the queued row that has focus.
-  - Keys held with Ctrl, Alt or Cmd are left to the system.
+  - Keys held with Ctrl, Alt or Cmd are left to the system, except two app shortcuts that work from
+    any focus: Ctrl+O (Cmd+O) opens a client while none is open, and Ctrl+S (Cmd+S) signs in while
+    signed out. Esc cancels a sign-in in progress (after a card and a busy turn). On the first-run
+    card, `1`-`5` open a recent folder.
+  - The sign-in keys follow the same rules: a card that arrives while signing in, or signed out,
+    takes no key (not even Esc) until it has been on screen a frame; then Esc acts on the card, not
+    the sign-in. A held-down Ctrl+S does nothing. A redraw for a sign-in change
+    neither arms a card early nor disarms one already on screen.
 
 The lineage, changes and runs tabs are shown, disabled, with a "soon" tooltip. They draw no data.
 
-## Model sign-in: what is missing
+## Sign-in (A2)
 
-`createConfiguredModels` reads a pi-ai `CredentialStore`. The pinned pi-ai (1.5.2) ships only
-`InMemoryCredentialStore` and documents that apps inject their own persistent store; it exports no file
-or keychain store. A1 therefore stores nothing and passes no store, so the configured provider
-(`openai-codex`) has no sign-in, and a turn ends with `model_error` and the daemon's sign-in line.
+The only provider is ChatGPT Business (`openai-codex`, `packages/runtime/src/configured-models.ts`).
+Client data goes to no other provider. The app has its **own** sign-in: it never reads or writes Pi's
+`~/.pi/agent/auth.json`.
 
-Two owner decisions are needed before a real sign-in:
+**Flow.** **Sign in** (top bar, or the button on the chat's sign-in line, or Ctrl+S) starts pi-ai's
+openai-codex OAuth flow in the main process (`openaiCodexProvider().auth.oauth`, which lazily loads
+`dist/auth/oauth/openai-codex.js`; `src/main/auth.ts` drives it):
 
-- where the persistent store lives (a file in the client or machine tier, or the OS keychain);
-- how an OAuth refresh is locked across processes (a refresh rotates the token).
+- **Browser flow (preferred).** PKCE, with a loopback callback server on `127.0.0.1:1455` (the
+  library's fixed redirect, `http://localhost:1455/auth/callback`). The app opens the authorization
+  URL in the system browser; the person signs in there; the browser comes back to the loopback
+  server; the library exchanges the code. The library also offers "paste the redirect URL" as a
+  fallback prompt; the window has no paste box, so the app never answers it.
+- **Device code (fallback).** When port 1455 is taken (the Codex CLI uses it too), the app picks the
+  library's device-code flow instead: the window shows the code, and the app opens the verification
+  page (`https://auth.openai.com/codex/device`) where the person types it.
+- **Limits.** One flow at a time (a second Sign in returns the running state). Cancel (or Esc) aborts
+  it. A flow still running after 15 minutes (the device code's own lifetime) is aborted.
+- **What the window sees.** The state only. Errors are a fixed set of one-line messages; a library
+  error is never shown, because it can quote a redirect URL with `code=`/`state=` or a token response.
+  The host logs nothing about sign-in.
 
-A login flow (`models.login`) then needs a window prompt. None of this is invented in A1.
+**The browser opens only checked URLs.** `shell.openExternal` is called only with a URL that passes
+`validateAuthUrl`: a string of at most 2048 characters with no spaces, control characters or
+backslashes; `https:`; host exactly `auth.openai.com`; the default port; no user name or password; and
+text that starts with `https://auth.openai.com/` as written. The one host is taken from the library's
+flow definition: `AUTH_BASE_URL` is `https://auth.openai.com`, and both URLs the flow hands the host
+are built on it (`/oauth/authorize`, `/codex/device`). Lookalikes (IDN homographs, which parse to
+punycode; `auth.openai.com.evil.example`; `auth.openai.com@evil.example`; a trailing dot), other
+schemes (`javascript:`, `file:`, `data:`, `vbscript:`, `ms-settings:`) and overlong URLs are refused
+with a message that does not repeat the URL.
+
+**Storage: what is encrypted where.**
+
+| What | Where | Protection |
+| :--- | :--- | :--- |
+| The OAuth credential (access token, refresh token, expiry, account id) | `<userData>/sign-in.bin` | Encrypted as a whole by Electron `safeStorage`: DPAPI (Windows, tied to the Windows account), the login Keychain (macOS), the desktop keyring (Linux). File mode 0600 where the OS has modes |
+| Recent client folders (at most 5) | `<userData>/recent-clients.json` | Plain JSON, paths only: nothing from a pack |
+| Session history | `~/.coop/clients/<client>/` (the daemon's, unchanged) | Plain files, as before |
+
+`<userData>` is `%APPDATA%\coop-next` on Windows, `~/Library/Application Support/coop-next` on
+macOS, `~/.config/coop-next` on Linux (`productName` is `coop-next`).
+
+- `SafeStorageCredentialStore` (`src/main/credential-store.ts`) implements pi-ai's `CredentialStore`.
+  Writes are serialized in the process. Each write goes to a new temp file (mode 0600, synced) that is
+  renamed over the old one, retried briefly when Windows holds the target; a failed write leaves the
+  old file whole and removes the temp file.
+- pi-ai refreshes a token inside `modify`, so the rotated token is written back through the same file
+  (tested with the real `openai-codex` provider object and a fake exchange).
+- **No secure storage, no sign-in.** When `safeStorage.isEncryptionAvailable()` is false, or on Linux
+  when `getSelectedStorageBackend()` is `basic_text` (no keyring: Chromium's fallback key is a
+  constant), nothing is stored; the top bar says "no secure storage on this machine".
+- **An unreadable file** (another Windows account's DPAPI blob, a reset keychain, a damaged file)
+  means "signed out", with one line in the top bar. It is never deleted or overwritten, except by
+  **Sign out**, the one button shown in that state.
+- **Sign out** deletes the credential, and the file with it.
+- `--fake-auth` uses an in-memory store with the same surface: fake credentials never reach the disk.
+- **Why the synchronous `safeStorage` calls stay (Electron 45.6.1).** Electron 45.6.1 marks
+  `isEncryptionAvailable`, `encryptString` and `decryptString` deprecated, and logs a warning for each
+  on first use (seen in the macOS CI log). Its docs point to `isAsyncEncryptionAvailable`,
+  `encryptStringAsync` and `decryptStringAsync`, which are not marked experimental. The store keeps the
+  synchronous calls, and the stored format does not change, for three reasons:
+  - The docs promise one direction only: data from `encryptString` can be read by `decryptStringAsync`.
+    Nothing says a file written by `encryptStringAsync` reads back the same way on Windows (DPAPI) or
+    macOS (Keychain), and neither could be tried here.
+  - On Linux (Xvfb, no keyring, the `basic_text` backend) the two disagree about availability:
+    `isEncryptionAvailable()` is false, while `isAsyncEncryptionAvailable()` resolves true. Switching
+    would change what "no secure storage, no sign-in" rests on.
+  - With Chromium's plain-text key forced on both sides (`setUsePlainTextEncryption(true)`, Linux),
+    both write `v10` blobs of the same length and each reads the other's. That shows the format is
+    unchanged on Linux only.
+
+  Moving to the async calls means: test the round trip both ways on Windows and macOS (the CI smoke's
+  secure-storage step does this), keep the Linux `basic_text` refusal, then switch the whole store at once.
+
+**Single instance.** `app.requestSingleInstanceLock()` makes one process own the store and its token
+refreshes, so two processes never race a refresh that rotates the token. A second launch quits and
+brings the first window to the front. The second launch's command line and folder are ignored.
+
+**Fakes cannot be reached from outside.** `--fake-model`, `--fake-auth` and `--smoke` are read once
+from the process's own argv. Nothing the window can call takes a flag. No pack field reads them. The
+app registers no URL protocol. A second launch's argv is ignored. `--fake-auth` alone is refused. A
+packaged build refuses all three unless `COOP_APP_ALLOW_FAKES=1` is set in its environment, which the
+CI smoke of the unpacked archive does. ("Packaged" means Electron's flag or the build stamp: see
+[Packaged or not](#packaged-or-not-the-build-stamp).)
+
+## First run (A2)
+
+Started without `--client`, the window shows one card, **Open a client folder `^O`** (the native
+folder picker). Below it are the folders opened before, newest first, as buttons with `1`-`5`.
+
+- Remembered folders: at most 5, under userData, paths only. A folder is remembered only once it has
+  opened.
+- Windows spellings of one folder (`c:/Work/acme/`, `C:\work\acme`) are one entry.
+- A button shows the folder's name, with its parent's name when two names collide; never the full path.
+- Opening a folder reads and judges its pack. A refusal shows its reason, with the same buttons to
+  open another.
+- One client per run, as in A1.
+
+## Portable build (A2)
+
+No installer and no code signing (on macOS only the ad-hoc re-sign the fuse flip needs; see
+[Fuses](#fuses-packaged-build)).
+
+```sh
+pnpm build
+pnpm --filter @coop/desktop fetch-electron
+pnpm --filter @coop/desktop package          # -> apps/desktop/out/
+pnpm --filter @coop/desktop smoke-package apps/desktop/out/<archive>   # Linux: under xvfb-run -a
+```
+
+`package` builds, for the current OS, `apps/desktop/out/coop-next-desktop-<version>-<os>-<arch>/`:
+
+- Electron's prebuilt runtime, renamed: `coop-next.exe` on Windows, `coop-next` on Linux,
+  `coop-next.app` on macOS. Electron's sample app is removed.
+- `resources/app`: the compiled app (`dist/`, `static/` with the fonts and `OFL.txt`) and its
+  production dependencies only, as real directories with no symlinks, so the zip unpacks the same on
+  Windows. The script assembles this itself (`scripts/package-plan.ts` is the pure part):
+  - the workspace packages the app needs (`@coop/config`, `daemon`, `policy`, `runtime`,
+    `tools-coop`) are found from the manifests. Their `dist/` is copied to `node_modules/@coop/<name>`
+    with a manifest cut to what Node resolves;
+  - their registry dependencies install from a lockfile pruned out of `pnpm-lock.yaml` (exact
+    versions, integrity kept), in a standalone temp directory:
+    `pnpm install --frozen-lockfile --prod --ignore-scripts --ignore-workspace --config.node-linker=hoisted`;
+  - the install uses the store the repository's install used. What that store lacks is fetched
+    (`--prefer-offline`), so a fresh machine works; `--offline` and `--store-dir <dir>` are options;
+  - every copy target is a fixed relative name under `resources/app`. An absolute or drive-qualified
+    segment is refused.
+  - pnpm's bookkeeping and `.bin` shims are removed, and the app manifest is cut to what Electron
+    reads, so nothing names the build machine.
+
+  **Why not `pnpm deploy`.** With a shared lockfile, pnpm 10 joins `path.relative(deployDir, pkgDir)`
+  onto the deploy directory. On Windows CI the checkout is on `D:` and the temp directory on `C:`.
+  Across drives that "relative" path is absolute, so the join named
+  `C:\...\Temp\coop-desktop-deploy-x\D:\a\...\packages\config` (ENOENT). pnpm's own workaround,
+  `forceLegacyDeploy`, is the deploy that "doesn't use the shared lockfile", so the package would no
+  longer hold the lockfile's versions. It also could not be tried on Windows here.
+
+  **Tests.** `tests/desktop-package-plan.test.ts` covers the pure part on fixtures for both path flavours,
+  including that `D:`/`C:` layout. `tests/desktop-package.test.ts` runs the real script `--offline` and
+  skips, saying why, when the store cannot serve it. The `package-desktop` CI job runs that test with
+  the network (`COOP_PACKAGE_TEST_NETWORK=1`), never skipped.
+- `LICENSE` and `LICENSES.chromium.html` (Electron's), a `README.txt` (how to run, the unsigned
+  warning, where data lives, how to sign out and delete data, licences), and `PACKAGE.json` (version,
+  executable).
+
+Next to that folder it writes `coop-next-desktop-<version>-win-x64.zip` (Windows), `…-linux-x64.tar.gz`
+(Linux) or `…-mac-arm64.zip` (macOS, `ditto`), and a `.sha256` file for it.
+
+**Size** (Linux x64, measured here): 138.7 MB archive, 364.7 MB unpacked. The app is 90.4 MB of that;
+the rest is Electron. The Windows and macOS sizes are reported by the CI job's log.
+
+`smoke-package` unpacks the archive into a new temp directory outside the checkout and runs from
+there. It checks the build stamp is there and well-formed. It checks that the build refuses `--smoke`
+without `COOP_APP_ALLOW_FAKES=1` (exit 2), then runs the full self-test with it, which must report
+DevTools kept closed. On Windows and Linux it does both again on a copy of the executable named
+`electron` (`electron.exe`) (see [Packaged or not](#packaged-or-not-the-build-stamp)). It also reads the
+fuses back and runs the fuse probes (next section).
+The CI job `package-desktop` does this on all three OSes and keeps the
+archive and its checksum as a workflow artifact for 14 days. No release or tag is created.
+
+### Fuses (packaged build)
+
+A packaged build is started directly (double-click, or from a shell that may have `NODE_OPTIONS`
+set), so the launcher's environment scrubbing and flag allowlist do not apply to it. Its Electron
+fuses close those doors instead. Fuses are bytes in the Electron binary itself (on macOS in
+`Electron Framework` inside the bundle), so they hold however the executable is started.
+`scripts/package.ts` flips them in the **staged copy only**, with `@electron/fuses` (`scripts/fuses.ts`).
+The development binary in `node_modules` is never touched.
+
+| Fuse | Packaged build | Why |
+| :--- | :--- | :--- |
+| `RunAsNode` | **off** | `ELECTRON_RUN_AS_NODE=1` would turn the app into a plain Node that runs any script |
+| `EnableNodeOptionsEnvironmentVariable` | **off** | `NODE_OPTIONS` (`--require`, `--inspect`, ...) from the caller's environment is ignored |
+| `EnableNodeCliInspectArguments` | **off** | `--inspect`, `--inspect-brk` on the command line are ignored |
+| `EnableCookieEncryption` | **on** | cookies on disk are encrypted with the OS key store |
+| `GrantFileProtocolExtraPrivileges` | on (as shipped) | **Needed.** The window loads `static/index.html` from `file://`, and that page loads its renderer with `<script type="module" src="../dist/renderer/app.js">`. Module scripts are fetched in CORS mode; without this privilege the page's origin is `null` and Chromium blocks the script ("Access to script at 'file:///…/app.js' from origin 'null' has been blocked by CORS policy"). The window stays blank and the smoke fails at the first-run card (tried on Linux). Turning it off needs the page served another way (a privileged custom scheme, or a classic script) |
+| `OnlyLoadAppFromAsar` | off (as shipped) | Required on only for a package with an ASAR. This one has none: the app is the directory `resources/app` |
+| `EnableEmbeddedAsarIntegrityValidation`, `LoadBrowserProcessSpecificV8Snapshot`, `WasmTrapHandlers` | as shipped (off, off, on) | not changed |
+
+**The order in `package.ts`** (nothing after step 2 writes into the staged app):
+
+1. Stage everything: Electron, `resources/app` with its build stamp `coop-build.json`, `README.txt`,
+   `PACKAGE.json`.
+2. Flip the fuses in the staged executable (`coop-next.exe`, `coop-next`; on macOS
+   `coop-next.app/Contents/Frameworks/Electron Framework.framework/Electron Framework`).
+3. **macOS only:** re-sign. The flip changed bytes in a signed Mach-O, which voids its signature, and
+   Apple Silicon (arm64) will not run code whose signature is invalid. Electron's fuse documentation
+   calls for resetting the ad-hoc signature after flipping. So:
+   `codesign --sign - --force --preserve-metadata=entitlements,requirements,flags,runtime --deep coop-next.app`
+   (what `@electron/fuses`' own `resetAdHocDarwinSignature` runs), then
+   `codesign --verify --deep --verbose=1 coop-next.app`. The signature seals the bundle's resources,
+   which is why it comes after every write into the bundle. This is ad hoc, not a Developer ID
+   signature: Gatekeeper still treats the app as unsigned.
+4. Read the fuses back from the staged executable. Any fuse not as required stops the script.
+5. Make the archive and its SHA-256.
+
+**What is checked, and where:**
+
+- `tests/desktop-fuses.test.ts` (unit, any OS): the table; a fixture wire as Electron 45 ships it fails,
+  naming each fuse; one wrong, removed or missing fuse fails; a flip in place changes exactly the
+  required bytes; a macOS bundle is read through its framework; the probe helpers.
+- `tests/desktop-package.test.ts`: the package script on a stand-in Electron that carries a fixture
+  wire; the result reads back right (`check-fuses.ts`). The stand-in only skips the macOS signing.
+- CI `package-desktop`, step **Read back the packaged executable's fuses**: `scripts/check-fuses.ts`
+  on the staged folder; exit 1 names each wrong fuse.
+- CI `package-desktop`, step **Self-test the unpacked archive, outside the checkout**
+  (`smoke-package.ts`), on the extracted archive:
+  - reads the fuses back;
+  - starts the packaged executable directly with `NODE_OPTIONS=--require=<probe>`. The probe writes a
+    marker file; the marker must not appear and the app must run as itself;
+  - the same on a copy named `electron` (`electron.exe`), on Windows and Linux, with `--smoke` (which
+    the copy refuses, being packaged by its stamp). Electron already drops
+    `--require` from `NODE_OPTIONS` in a packaged app, and decides "packaged" by the executable's
+    name (anything but `electron`). So only this copy shows the fuse at work: with the fuse on, its
+    marker is written (tried). The macOS bundle's executable is named `Electron`, so there the run
+    as shipped is already that case;
+  - starts it with `ELECTRON_RUN_AS_NODE=1 <probe script>`. The script must not run and the app must
+    run as itself.
+
+  Each probe first runs under plain Node, where it must write its marker, so a broken probe fails
+  instead of passing.
+
+### Packaged or not (the build stamp)
+
+Electron's `app.isPackaged` is decided by the executable's name: anything but `electron`
+(`electron.exe`) counts as packaged. The macOS bundle's executable is `coop-next.app/Contents/MacOS/Electron`,
+so the macOS package counted as a development run. CI showed it: the macOS self-test of the unpacked
+archive failed with `the packaged build ran --smoke without COOP_APP_ALLOW_FAKES=1 (exit 0)`. A copy of
+the Windows or Linux executable renamed to `electron` did the same (tried on Linux): it ran the fakes
+without the variable and allowed DevTools.
+
+So the app does not rely on `app.isPackaged` alone:
+
+- `package.ts` writes a **build stamp**, `coop-build.json`, into the app directory:
+  `resources/app/coop-build.json` (macOS: `coop-next.app/Contents/Resources/app/coop-build.json`). It
+  holds `{"packaged": true, "version": "<version>", "commit": "<git commit, or unknown>"}`, and no paths
+  or machine names. It is written with the rest of the app, before the fuse flip, so on macOS the
+  ad-hoc re-sign seals it with the bundle's other resources.
+- `src/main/packaged.ts` (no Electron import, unit-tested under plain Node) decides once, at startup:
+  **packaged if Electron's flag is true, or if the stamp file exists.** It looks only at
+  `<app.getAppPath()>/coop-build.json`. `app.getAppPath()` is the app directory Electron loaded, which
+  in a package is always `resources/app` beside the executable (the package has no default app, so no
+  other app can be named on the command line). Never the working directory, never an environment
+  variable.
+- **Fail closed.** A stamp file that exists but cannot be read, or is malformed (not JSON, wrong shape,
+  `packaged` not `true`), still means packaged. Only "Electron says no, and there is no stamp file" is a
+  development run. The development run has no stamp: `apps/desktop` never gets one.
+- Every packaged-only rule uses that one answer: the refusal of `--fake-model`/`--fake-auth`/`--smoke`
+  without `COOP_APP_ALLOW_FAKES=1` and its error dialog, and DevTools. The application menu is the same
+  in both kinds of run (none on Windows and Linux; app and Edit on macOS), and nothing else (first run,
+  recent folders, the launcher) depends on it. `main.ts` no longer reads `app.isPackaged`.
+
+**macOS executable name: not renamed.** Renaming the bundle's executable to `coop` would also make
+Electron's own flag true. That means changing `CFBundleExecutable` and the binary's name, and probably
+`CFBundleName`, then re-signing. Electron finds its helper apps (`… Helper.app` in
+`Contents/Frameworks`) by name, and the usual packagers rename the helpers and their `Info.plist`s
+together with the executable. Whether renaming only the main executable is safe could not be tried
+without a Mac, so it is not done. The stamp alone is the fix. The only visible effect is the process
+name `Electron` in Activity Monitor.
+
+**Checks:**
+
+- `tests/desktop-packaged.test.ts`: `isPackagedBuild()` with the flag true; flag false with a stamp;
+  flag false with a malformed or unreadable stamp (packaged); flag false and no stamp (development).
+  The reader on real files: a stamp in the working directory, or named by an environment variable,
+  changes nothing. A guard fails if `isPackaged` is read anywhere in the apps' or packages' sources
+  outside `packaged.ts`.
+- `tests/desktop-devtools.test.ts`: the self-test's DevTools check, on fakes.
+- `tests/desktop-package.test.ts`: the package script's output carries a well-formed stamp for this
+  version, written before the fuse flip, naming no path; the archive carries it too.
+- CI `package-desktop`, step **Self-test the unpacked archive, outside the checkout**
+  (`smoke-package.ts`): the stamp is there and well-formed; the executable as shipped refuses the
+  fakes and its self-test keeps DevTools closed. On macOS that run is the case that failed before. On
+  Windows and Linux the same two checks run on a copy named `electron` (`electron.exe`), which Electron
+  calls unpackaged.
+
+## Trying it on the Windows VM
+
+What you need: the VM, a browser on it, the Cooptimize ChatGPT Business account, and a client
+repository on a local drive (`C:\…`) whose `.coop/project.yml` declares at least one `tier: nonprod`
+environment and no `tier: production` one.
+
+1. **Download.** In GitHub, open the repository's Actions tab, then the latest green CI run on the
+   branch. Under Artifacts, download `coop-next-desktop-Windows`. Artifacts expire after 14 days.
+2. **Check (optional).** In PowerShell: `Get-FileHash .\coop-next-desktop-*-win-x64.zip`. Compare it
+   with the `.sha256` file in the same artifact.
+3. **Unzip** to a folder you can write to, e.g. `C:\Tools\coop-next`. If Windows marks the zip as
+   downloaded, right-click it first: Properties, Unblock.
+4. **Run** `coop-next.exe`. SmartScreen says "Windows protected your PC": choose **More info**, then
+   **Run anyway** (the build is unsigned).
+   - Expect: the window with the **Open a client folder `^O`** card, and **Sign in `^S`** at the top
+     right. *Screenshot this.*
+   - If the top right says "no secure storage on this machine" instead, DPAPI is unavailable for this
+     account: stop and report it with a screenshot.
+5. **Sign in.** Press **Sign in**. The default browser opens `auth.openai.com`. Sign in with the
+   business account.
+   - The browser then shows a "Signed in" page, and the window says **● signed in**. *Screenshot both.*
+   - If the window shows a code instead, port 1455 was taken: type the code on the page that opened.
+6. **Open the client.** Press **Open a client folder** and pick the repository.
+   - Expect: the client chip and a green environment pill. *Screenshot this.*
+   - A pack declaring production, or no nonprod environment, shows a red NOT OPENED card with the
+     reason. *Screenshot that card if you get it.*
+7. **First question.** Type a question about the repository and press Enter.
+   - Expect: a streamed answer. Tool calls show as dim lines, and anything that needs approval shows
+     a card with the exact command. *Screenshot the answer.*
+8. **Restart.** Close the window and start `coop-next.exe` again.
+   - Expect: still signed in, and the client is offered under "recent".
+   - Starting it a second time while it runs only brings the window to the front.
+9. **Sign out.** Press **Sign out**. `%APPDATA%\coop-next\sign-in.bin` is gone. *Screenshot the
+   signed-out top bar.*
+10. **Fuses.** Close the app. In PowerShell, in the unzipped folder (here `C:\Tools\coop-next`):
+
+    ```powershell
+    Set-Content probe.cjs "require('fs').writeFileSync('C:/Tools/coop-next/probe-ran.txt', 'ran')"
+    $env:ELECTRON_RUN_AS_NODE = "1"; .\coop-next.exe .\probe.cjs
+    ```
+
+    - Expect: the normal window opens. Close it. `Test-Path probe-ran.txt` prints **False**.
+
+    ```powershell
+    Remove-Item Env:ELECTRON_RUN_AS_NODE
+    Copy-Item coop-next.exe electron.exe
+    $env:NODE_OPTIONS = "--require=C:/Tools/coop-next/probe.cjs"; .\electron.exe
+    ```
+
+    - Expect: the normal window opens. Close it. `Test-Path probe-ran.txt` prints **False**.
+    - Clean up: `Remove-Item Env:NODE_OPTIONS; Remove-Item electron.exe, probe.cjs`.
+    - If either prints **True**, the fuses are not set: stop using the build and report it.
+
+Report anything else: the step, what you saw, and the screenshot.
+
+## Known limits (A2)
+
+- **Unverified here:**
+  - the real ChatGPT Business sign-in and a real model turn (no network or account in this build
+    environment);
+  - Windows DPAPI and the macOS Keychain behind `safeStorage` (the CI smoke round-trips a credential
+    through them on GitHub's runners, but that run has not been seen yet);
+  - the packaged app on Windows and macOS (CI only).
+- The account label is the email in the access token's profile claim (`https://api.openai.com/profile`),
+  when present. It is shown only as the "signed in" tooltip.
+- The library's "paste the redirect URL" fallback is not offered.
+  - Where the browser cannot reach `127.0.0.1:1455` (a browser on another machine), the browser flow
+    cannot finish. Close the Codex CLI (or whatever holds the port) and sign in again.
+  - When the port is busy, the app falls back to the device code. That flow is disabled for some
+    servers (OpenAI then answers 404, and the window says sign-in did not complete).
+- One sign-in per Windows account and machine. A credential is tied to DPAPI/Keychain, so copying
+  `sign-in.bin` to another machine gives "cannot be read" there.
+- The packaged build's fuses are set (see [Fuses](#fuses-packaged-build)). It still has no ASAR, so
+  `OnlyLoadAppFromAsar` and ASAR integrity are not set, and `GrantFileProtocolExtraPrivileges` stays
+  on (the `file://` page needs it).
+- "Packaged" no longer depends on the executable's name. The build stamp makes the macOS bundle
+  (executable `Electron`) and any copy renamed to `electron` (`electron.exe`) packaged: they refuse the
+  fakes without `COOP_APP_ALLOW_FAKES=1` and have no DevTools. A damaged stamp still counts as
+  packaged. Deleting the stamp from an unpacked copy *and* renaming its executable to `electron` gives
+  a development run; that needs write access to the app folder, which already lets someone change the
+  app itself. The macOS fix is proven by CI only (no Mac here). The macOS executable keeps the name
+  `Electron` (see [Packaged or not](#packaged-or-not-the-build-stamp)).
+- **Linux:** the archive's `chrome-sandbox` is not setuid. Chromium needs unprivileged user
+  namespaces. Without a keyring (GNOME Keyring or KWallet), sign-in is off.
+- **macOS:** the zip is unsigned and not notarised. Gatekeeper needs right-click, Open (or removing
+  the quarantine attribute).
 
 ## What A1 does not do
 
@@ -263,24 +682,26 @@ A login flow (`models.login`) then needs a window prompt. None of this is invent
 - One client per run, one session per client. Switching clients means restarting the app.
 - Tool lines are not part of the daemon's snapshot, so a reconnect redraws messages and pending cards
   but not earlier tool lines.
-- No packaging, installer, auto-update or code signing.
+- No installer, auto-update or code signing (A2 adds a portable, unsigned build).
 
 ## Roadmap
 
-- **A2: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply.
-- **A3: lineage.** The lineage tab (mockup 3), from `coop-data-doc`'s `lineage_impact`.
-- **A4: attachments and steer.** Mockup 5's `+` and Steer. This needs daemon work: an attachment input
-  on turns, and a steer endpoint that adds input to a running turn at a safe point.
-- **Packaging and signing.** Installers per OS (Windows first), with code signing (Authenticode;
-  Apple Developer ID and notarisation) and a decided update channel. Electron fuses set for production:
-  `RunAsNode` off, `EnableNodeOptionsEnvironmentVariable` off, `EnableNodeCliInspectArguments` off,
-  `GrantFileProtocolExtraPrivileges` off, `EnableCookieEncryption` on, and with an ASAR,
-  `OnlyLoadAppFromAsar` on and ASAR integrity on. Fuses are bits in the Electron binary itself. A1
-  runs the shared development binary from `node_modules` with no packaging step, so none are set yet:
-  flipping them there would rewrite the downloaded binary in place (on Apple Silicon that also voids
-  its ad-hoc signature, so it would not start until re-signed), and needs `@electron/fuses`, a
-  dependency A1 does not take. Until then the launcher's flag allowlist and environment scrubbing are
-  the enforcement.
+- **A2 (done): real sign-in, first run, portable build.**
+- **A3: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply.
+- **A4: lineage.** The lineage tab (mockup 3), from `coop-data-doc`'s `lineage_impact`.
+- **A5: attachments and steer.** Mockup 5's `+` and Steer. This needs daemon work first:
+  - an attachment input on turns;
+  - a steer endpoint that adds input to a running turn at a safe point.
+- **Installers and signing.** Installers per OS (Windows first), with code signing (Authenticode;
+  Apple Developer ID and notarisation) and a decided update channel. The portable build's fuses are
+  set and checked (see [Fuses](#fuses-packaged-build)). Still to do here: an ASAR, with
+  `OnlyLoadAppFromAsar` on and ASAR integrity on; `GrantFileProtocolExtraPrivileges` off, once the
+  window's page no longer loads from `file://` (a privileged custom scheme); a macOS executable named
+  after the app, with its helpers, once it can be tried on a Mac (the build already counts as
+  packaged through its stamp). The development run keeps the unfused shared binary
+  in `node_modules`: flipping fuses there would rewrite the downloaded binary in place (and on Apple
+  Silicon void its signature). There the launcher's flag allowlist and environment scrubbing are the
+  enforcement.
 
 ## Electron version
 
