@@ -4,6 +4,7 @@ import { app, BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent
 import { CHANNELS, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
 import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
+import { oneAtATime } from "./one-at-a-time.ts";
 import { makeSmokeFixture, runSmoke } from "./smoke.ts";
 import { createMainWindow } from "./window.ts";
 
@@ -50,6 +51,10 @@ if (args.smoke) {
 
 async function openClient(repoRoot: string): Promise<void> {
   const result = await openHost({ ...hostOptions, repoRoot });
+  if (result.kind === "open" && host) {
+    await result.host.close(); // one client per run: never replace (and orphan) the open one
+    return;
+  }
   if (result.kind === "open") {
     host = result.host;
     status = host.status;
@@ -57,6 +62,18 @@ async function openClient(repoRoot: string): Promise<void> {
     status = result.status;
   }
 }
+
+/** The folder picker, then the open: one at a time, so a second Open while one runs is ignored. */
+const pickAndOpen = oneAtATime(
+  async (): Promise<HostStatus> => {
+    if (host || !win) return status; // one client per run in A1
+    const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
+    const dir = picked.filePaths[0];
+    if (!picked.canceled && dir) await openClient(dir);
+    return status;
+  },
+  () => status,
+);
 
 function send(event: HostEvent): void {
   if (win && !win.isDestroyed()) win.webContents.send(CHANNELS.event, event);
@@ -94,13 +111,7 @@ function registerIpc(): void {
     );
     return status;
   });
-  handle(CHANNELS.openClient, async () => {
-    if (host || !win) return status; // one client per run in A1
-    const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
-    const dir = picked.filePaths[0];
-    if (!picked.canceled && dir) await openClient(dir);
-    return status;
-  });
+  handle(CHANNELS.openClient, () => pickAndOpen());
   handle(CHANNELS.copy, (text) => {
     if (typeof text === "string" && text.length <= 64 * 1024) clipboard.writeText(text);
   });
@@ -136,11 +147,7 @@ async function main(): Promise<void> {
   }
   win = createMainWindow({ BrowserWindow }, preload, true);
   win.removeMenu();
-  if (!args.smoke && !args.client) {
-    const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
-    const dir = picked.filePaths[0];
-    if (!picked.canceled && dir) await openClient(dir);
-  }
+  if (!args.smoke && !args.client) await pickAndOpen();
   await win.loadFile(indexFile);
   if (!fixture) return;
 

@@ -13,6 +13,7 @@ import { IpcRefusal, MAX_IPC_BODY_BYTES, validateDaemonRequest } from "../apps/d
 import { assertNoProductionScope, assertOpenedScope, inspectPackDocument, judgePack, judgePackDocument, namesProduction, NO_NONPROD_REFUSAL, PackRefusal, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
 import { parseSse } from "../apps/desktop/src/main/events.ts";
 import { createMainWindow } from "../apps/desktop/src/main/window.ts";
+import { oneAtATime } from "../apps/desktop/src/main/one-at-a-time.ts";
 
 const SID = "s_0000aaaa-bbbb-cccc-dddd-eeeeffff0000";
 
@@ -587,4 +588,34 @@ test("desktop production gate: the opened scope's repositories are judged again 
   } finally {
     await cleanup(fx);
   }
+});
+
+// ---------------------------------------------------------------- fix round 1: minor #7
+
+test("desktop host: a second Open while one is still running does not start another (no orphaned daemon)", async () => {
+  let starts = 0;
+  let finish!: (value: string) => void;
+  const open = oneAtATime(
+    () => {
+      starts++;
+      return new Promise<string>((resolve) => (finish = resolve));
+    },
+    () => "busy",
+  );
+  const first = open();
+  assert.equal(await open(), "busy", "the second call returns at once");
+  assert.equal(await open(), "busy");
+  assert.equal(starts, 1, "only one open ran");
+  finish("opened");
+  assert.equal(await first, "opened");
+  const again = open();
+  assert.equal(starts, 2, "once it is done, the next call runs");
+  finish("opened again");
+  assert.equal(await again, "opened again");
+  const failing = oneAtATime(async () => {
+    starts++;
+    throw new Error("dialog failed");
+  }, () => "busy");
+  await assert.rejects(failing(), /dialog failed/);
+  await assert.rejects(failing(), /dialog failed/, "a failure does not leave it stuck as busy");
 });
