@@ -162,9 +162,23 @@ Tool lines are cut to one line. Approval requests are always shown whole, exactl
 
 - The host refuses to open a session for a pack that declares any production environment or
   production target. The window explains why, with a red environment pill.
-- Only packs whose declared environments are all nonprod are opened (a pack that declares none is
-  accepted). The same check runs again on the scope the daemon resolves when it opens the session,
-  so a pack edited to add production between the two checks is refused too.
+- A pack is opened only if it declares at least one nonprod environment, and none of its
+  environments marked nonprod has a key or workspace that says production (`prod`, `production` as a
+  word: `Acme-Prod`, `copy_of_prod`, `AcmeProd`).
+- Before that, the pack's raw document is searched: a key that names a destination (case variants of
+  `fabric`, `environments`, `guardrails`, `production_targets`, `tier`; and `servers`, `targets`,
+  `databases`, `workspaces`, `production`, `prod`, `productionTargets`, ... anywhere in the document)
+  is refused, naming the key, unless it is the schema's own key in its own place. The loader would
+  drop it silently. The document comes from the daemon's own strict read (no duplicate keys, no
+  aliases); `@coop/config`'s schema is unchanged. This can refuse a harmless key, such as an
+  `mcp.servers` block: such a pack is refused until it is moved out of the pack.
+- Every repository the pack declares is checked for its own `.coop/project.yml`, at the real
+  directory its path reaches (links followed). One that exists is loaded and judged the same way; one
+  refusal, or a pack that cannot be read, refuses the whole session. Repositories declared by a
+  nested pack are not followed further.
+- The same checks run again when the daemon opens the session, on the scope it resolved: no
+  production target, at least one nonprod environment and none named like production, and every listed
+  repository's own pack. So a pack edited between the two checks is refused too.
 - A production card has no approve button. The daemon answers 403 to approving it anyway, and a
   typed permit cannot cross IPC.
 
@@ -197,6 +211,10 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
   - In the composer only Enter (send or queue) and Esc (leave the box) act; typing is never taken.
   - Outside it, card keys act only on the active card (the oldest pending, undismissed one): `y`/`n`
     for an ordinary approval, `c`/`n`/`esc` for a production card.
+  - The active card is the one on screen: taken from the state last drawn, and only after it has been
+    painted for a full frame. A card that just arrived, or was just promoted, takes no key before that.
+  - An auto-repeated key (a key held down) and a key that belongs to an IME composition do nothing.
+  - Keys and clicks send an answer only for a card that is drawn and still waiting.
   - `e`/`del` act only on the queued row that has focus.
   - Keys held with Ctrl, Alt or Cmd are left to the system.
 
