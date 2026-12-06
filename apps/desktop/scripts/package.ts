@@ -27,6 +27,7 @@ import {
   installArgs,
   libraryManifest,
   packagedAppDir,
+  pnpmInvocation,
   prunedLockfile,
   under,
   workspaceClosure,
@@ -56,24 +57,19 @@ function run(cmd: string, args: string[], opts: SpawnSyncOptions = {}): void {
   if (result.status !== 0) fail(`${path.basename(cmd)} ${args[0] ?? ""} exited with ${result.status}`);
 }
 
-/** pnpm, as the one running this script, without a shell where possible: [command, leading args, options]. */
-function pnpmCommand(): [string, string[], SpawnSyncOptions] {
-  const exec = process.env.npm_execpath;
-  if (exec && /pnpm/i.test(path.basename(exec))) {
-    if (/\.(c|m)?js$/.test(exec)) return [process.execPath, [exec], {}];
-    return [exec, [], {}];
-  }
-  // Started outside pnpm: the pnpm on PATH (a .cmd shim on Windows needs cmd.exe; the arguments are ours).
-  if (process.platform === "win32") return ["pnpm.cmd", [], { shell: true }];
-  return ["pnpm", [], {}];
+/** pnpm, as the one running this script, or the one on PATH: never through a shell (package-plan.ts). */
+function pnpmCommand(): [string, string[]] {
+  const found = pnpmInvocation({ platform: process.platform, env: process.env, execPath: process.execPath, exists: (f) => fs.existsSync(f) });
+  if (!found) fail("pnpm was not found as a program this script can start without a shell: run it through pnpm (pnpm --filter @coop/desktop package).");
+  return [found.command, found.args];
 }
 function pnpm(args: string[], cwd: string): void {
-  const [cmd, lead, opts] = pnpmCommand();
-  run(cmd, [...lead, ...args], { ...opts, cwd });
+  const [cmd, lead] = pnpmCommand();
+  run(cmd, [...lead, ...args], { cwd });
 }
 function pnpmOutput(args: string[], cwd: string): string {
-  const [cmd, lead, opts] = pnpmCommand();
-  const result = spawnSync(cmd, [...lead, ...args], { ...opts, cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+  const [cmd, lead] = pnpmCommand();
+  const result = spawnSync(cmd, [...lead, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
   if (result.status !== 0) fail(`pnpm ${args.join(" ")} exited with ${result.status}`);
   return result.stdout;
 }

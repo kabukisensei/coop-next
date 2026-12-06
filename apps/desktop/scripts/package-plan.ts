@@ -212,3 +212,52 @@ export function installArgs(opts: { storeDir?: string | undefined; offline: bool
 export function isColdStoreFailure(output: string): boolean {
   return /ERR_PNPM_NO_OFFLINE_(META|TARBALL)|ERR_PNPM_META_FETCH_FAIL/.test(output);
 }
+
+/** How the package script starts pnpm: a program and its leading arguments. Never through a shell. */
+export interface PnpmInvocation {
+  command: string;
+  args: string[];
+}
+
+/**
+ * pnpm, started without a shell. Run through pnpm, `npm_execpath` names it: its JS entry runs under
+ * this Node, a native pnpm (`@pnpm/exe`) directly. Started some other way, the first pnpm on PATH:
+ * elsewhere than Windows by name (execvp, no shell). On Windows a `pnpm.exe` is started by its full
+ * path; a `pnpm.cmd` shim is not started at all (Node refuses a .cmd without `shell: true` since
+ * 18.20.2 / 20.12.2, CVE-2024-27980, and through cmd.exe a store path holding `&` or `%` would be
+ * parsed as a command), but the JS entry it points to is, when it is one of the known layouts: the npm
+ * global prefix (`node_modules/pnpm/bin/pnpm.cjs`), Corepack's shims in Node's directory
+ * (`node_modules/corepack/dist/pnpm.js`), a `node_modules/.bin` directory (`../pnpm/bin/pnpm.cjs`).
+ * Undefined when none is found: the caller says to run the script through pnpm.
+ */
+export function pnpmInvocation(ctx: {
+  platform: string;
+  env: Readonly<Record<string, string | undefined>>;
+  execPath: string;
+  exists: (file: string) => boolean;
+}): PnpmInvocation | undefined {
+  const p = ctx.platform === "win32" ? path.win32 : path.posix;
+  const exec = ctx.env.npm_execpath;
+  if (exec && /pnpm/i.test(p.basename(exec)) && p.isAbsolute(exec)) {
+    if (/\.(c|m)?js$/i.test(exec)) return { command: ctx.execPath, args: [exec] };
+    if (!/\.(cmd|bat)$/i.test(exec)) return { command: exec, args: [] };
+  }
+  if (ctx.platform !== "win32") return { command: "pnpm", args: [] };
+  // Windows spells the variable Path; entries may be quoted.
+  const pathVar = Object.entries(ctx.env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
+  for (const raw of pathVar.split(";")) {
+    const dir = raw.trim().replace(/^"(.*)"$/, "$1");
+    if (dir === "" || !p.isAbsolute(dir)) continue;
+    const exe = p.join(dir, "pnpm.exe");
+    if (ctx.exists(exe)) return { command: exe, args: [] };
+    if (!ctx.exists(p.join(dir, "pnpm.cmd"))) continue;
+    const entries = [
+      p.join(dir, "node_modules", "pnpm", "bin", "pnpm.cjs"),
+      p.join(dir, "node_modules", "corepack", "dist", "pnpm.js"),
+      ...(p.basename(dir).toLowerCase() === ".bin" ? [p.join(dir, "..", "pnpm", "bin", "pnpm.cjs")] : []),
+    ];
+    const entry = entries.find((e) => ctx.exists(e));
+    if (entry) return { command: ctx.execPath, args: [entry] };
+  }
+  return undefined;
+}

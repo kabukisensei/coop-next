@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +14,7 @@ import {
   installArgs,
   isColdStoreFailure,
   libraryManifest,
+  pnpmInvocation,
   prunedLockfile,
   under,
   workspaceClosure,
@@ -207,4 +209,52 @@ test("desktop package plan: the packaged build (resources/app, renamed executabl
     assert.match(fakeFlagsRefusal(parseArgs(argv), { isPackaged: true, env: {} }) ?? "", /refuses them unless COOP_APP_ALLOW_FAKES=1/, argv.join(" "));
     assert.equal(fakeFlagsRefusal(parseArgs(argv), { isPackaged: true, env: { COOP_APP_ALLOW_FAKES: "1" } }), undefined);
   }
+});
+
+test("desktop package: pnpm is started without a shell; on Windows a .cmd shim is never spawned, its JS entry is", () => {
+  const node = "C:\\Program Files\\nodejs\\node.exe";
+  const win = (env: Record<string, string>, files: string[]) =>
+    pnpmInvocation({ platform: "win32", env, execPath: node, exists: (f) => files.some((x) => x.toLowerCase() === f.toLowerCase()) });
+
+  // Run through pnpm: its own entry.
+  assert.deepEqual(win({ npm_execpath: "C:\\tools\\pnpm\\bin\\pnpm.cjs" }, []), { command: node, args: ["C:\\tools\\pnpm\\bin\\pnpm.cjs"] });
+  assert.deepEqual(win({ npm_execpath: "C:\\pnpm\\pnpm.exe" }, []), { command: "C:\\pnpm\\pnpm.exe", args: [] });
+  // A .cmd as npm_execpath is not started; PATH is searched instead.
+  assert.equal(win({ npm_execpath: "C:\\npm\\pnpm.cmd" }, ["C:\\npm\\pnpm.cmd"]), undefined);
+
+  // Started outside pnpm: the npm global prefix, Corepack in Node's directory, a node_modules\\.bin.
+  const npmPrefix = "C:\\Users\\A User & Co\\AppData\\Roaming\\npm";
+  assert.deepEqual(win({ Path: `C:\\Windows\\System32;"${npmPrefix}"` }, [`${npmPrefix}\\pnpm.cmd`, `${npmPrefix}\\node_modules\\pnpm\\bin\\pnpm.cjs`]), {
+    command: node,
+    args: [`${npmPrefix}\\node_modules\\pnpm\\bin\\pnpm.cjs`],
+  });
+  assert.deepEqual(win({ PATH: "C:\\Program Files\\nodejs" }, ["C:\\Program Files\\nodejs\\pnpm.cmd", "C:\\Program Files\\nodejs\\node_modules\\corepack\\dist\\pnpm.js"]), {
+    command: node,
+    args: ["C:\\Program Files\\nodejs\\node_modules\\corepack\\dist\\pnpm.js"],
+  });
+  assert.deepEqual(win({ PATH: "D:\\setup\\node_modules\\.bin" }, ["D:\\setup\\node_modules\\.bin\\pnpm.cmd", "D:\\setup\\node_modules\\pnpm\\bin\\pnpm.cjs"]), {
+    command: node,
+    args: ["D:\\setup\\node_modules\\pnpm\\bin\\pnpm.cjs"],
+  });
+  // A native pnpm.exe by its full path, before a .cmd in the same directory (cmd.exe's PATHEXT order).
+  assert.deepEqual(win({ PATH: "C:\\pnpm" }, ["C:\\pnpm\\pnpm.cmd", "C:\\pnpm\\pnpm.exe"]), { command: "C:\\pnpm\\pnpm.exe", args: [] });
+  // A shim whose entry is unknown is skipped; with nothing else, no command (the script says why).
+  assert.equal(win({ PATH: "C:\\odd;relative\\dir" }, ["C:\\odd\\pnpm.cmd", "relative\\dir\\pnpm.exe"]), undefined);
+  assert.equal(win({}, []), undefined);
+  // Whatever it finds, it is never a .cmd or .bat (Node 22 refuses those without a shell).
+  for (const r of [win({ PATH: npmPrefix }, [`${npmPrefix}\\pnpm.cmd`, `${npmPrefix}\\node_modules\\pnpm\\bin\\pnpm.cjs`])]) assert.ok(r && !/\.(cmd|bat)$/i.test(r.command));
+
+  // Elsewhere: by name (execvp, no shell), or pnpm's own entry.
+  assert.deepEqual(pnpmInvocation({ platform: "linux", env: {}, execPath: "/usr/bin/node", exists: () => false }), { command: "pnpm", args: [] });
+  assert.deepEqual(pnpmInvocation({ platform: "darwin", env: { npm_execpath: "/opt/pnpm/bin/pnpm.cjs" }, execPath: "/usr/bin/node", exists: () => false }), {
+    command: "/usr/bin/node",
+    args: ["/opt/pnpm/bin/pnpm.cjs"],
+  });
+
+  // On this machine, what it finds starts (no shell) and is pnpm.
+  const here = pnpmInvocation({ platform: process.platform, env: process.env, execPath: process.execPath, exists: (f) => fs.existsSync(f) });
+  assert.ok(here, "a pnpm on this machine");
+  const version = spawnSync(here.command, [...here.args, "--version"], { encoding: "utf8" });
+  assert.equal(version.status, 0, `${version.error?.message ?? ""}${version.stderr}`);
+  assert.match(version.stdout.trim(), /^\d+\.\d+\.\d+/);
 });
