@@ -1,4 +1,4 @@
-# coop·next desktop app (slices A1 and A2)
+# coop·next desktop app (slices A1, A2 and A3)
 
 `apps/desktop` (`@coop/desktop`) is the first runnable host of the coop-next daemon. The Electron main
 process starts the daemon in-process on loopback, opens one session for one client, and shows a chat
@@ -7,7 +7,9 @@ smoke test on all three).
 
 A1 built the chat window. A2 makes it usable end to end with nothing to install: a portable build per
 OS, a sign-in with the ChatGPT Business account stored encrypted by the OS, and a first-run card to
-open a client folder. A person on a Windows VM follows [Trying it on the Windows VM](#trying-it-on-the-windows-vm).
+open a client folder. A3 wires the composer to the daemon's steer and attachments (slice 1c): `+`,
+drag-and-drop and a pasted screenshot attach files, and Alt+Enter steers a running turn (see
+[Composer: attachments and steer (A3)](#composer-attachments-and-steer-a3)). A person on a Windows VM follows [Trying it on the Windows VM](#trying-it-on-the-windows-vm).
 
 ![The A1 window, captured headless by the smoke run](app-mockups/a1-actual-chat.png)
 
@@ -97,12 +99,26 @@ machine directories in a temp folder) and its own profile directory, and starts 
 - last, it asks the window to open DevTools. A development run must open them (and close them
   again), which proves the check can see them; a packaged build must keep them closed.
 
-It runs six turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
-production card), a message queued while the demo runs, a stopped turn, and the long request. It asserts the DOM after
+- attachments (A3): `+` with the test's stand-in for the picker (never a native dialog) attaches an
+  image and a Markdown file, with chips and a preview and no path anywhere in the page; Ctrl+U attaches
+  a `.env` and a text file holding a fake key, and both show red chips with the daemon's reason; a
+  dropped `File` the page made itself is refused (it has no path) and Delete removes its chip; Enter
+  sends, and the model reports one image and one document; nothing of the fake key reaches the page;
+- steer (A3): `demo steer` holds its first answer; Alt+Enter steers it with an image; the strip says
+  accepted; the steer is placed and answered in the same turn. Then the window's frames are held back
+  while the daemon ends the next turn, so a steer goes out to a turn that has ended: the strip says
+  refused with the daemon's line and offers **Send as a new message** and **Queue it**; nothing is sent
+  until the first is clicked.
+
+It runs ten turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
+production card), a message queued while the demo runs, a stopped turn, the long request, a message
+with two attachments, a steered turn, a turn that ends before its steer, and that steer sent as a new
+message. It asserts the DOM after
 each step. Before the window steps it round-trips a random credential through the real `safeStorage`
 store where the OS offers secure storage (Windows, macOS, a Linux desktop with a keyring) and says so
 where it does not. Then it shuts down, checks that the daemon no longer answers, and exits 0.
-`--captures <dir>` saves the first-run, refusal and sign-in captures shown above.
+`--captures <dir>` saves the first-run, refusal and sign-in captures shown above, and A3's chips and
+steer captures.
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
@@ -163,6 +179,10 @@ nothing it can call returns the token, the port or a filesystem path.
 | `auth:signIn` | invoke | Starts the sign-in (no arguments) |
 | `auth:cancel` | invoke | Cancels a sign-in in progress (no arguments) |
 | `auth:signOut` | invoke | Deletes the stored sign-in (no arguments) |
+| `attach:pick` | invoke | The native file picker (A3); the host reads what is picked and answers one chip per file. Argument: the ids the message being written holds |
+| `attach:drop` | invoke | Files dropped on the window, by path. The preload turns a dropped `File` into its path (`webUtils.getPathForFile`) and sends it here; the page never sees it |
+| `attach:paste` | invoke | The image on the clipboard (a pasted screenshot), read by the host |
+| `attach:release` | invoke | Forget attachment ids the window no longer holds (a removed chip or queued message) |
 
 **The window converges on the host's sign-in state.** Every change in the host raises a revision by
 one and is pushed; each `auth:` reply carries the revision current when the call finished. A reply and
@@ -181,13 +201,16 @@ and of a failing one, for them).
 exactly: no query, no fragment, no other session, no absolute or protocol-relative URL.
 
 - `GET /v1/sessions/:id/snapshot`
-- `POST /v1/sessions/:id/turns`, with body `{ requestId, text }`
+- `POST /v1/sessions/:id/turns`, with body `{ requestId, text, mode?, attachments? }`: `mode` only as
+  `"turn"` or `"steer"`; `attachments` only as a list of at most 30 ids the host made (`att_` and 16
+  hex digits). The host puts the held bytes in on its way to the daemon (A3).
 - `POST /v1/sessions/:id/abort`, with body `{}`
 - `POST /v1/sessions/:id/approvals/:approvalId`, with body `{ approved }` only
 
 The body checks:
 
-- A body with any other field is refused. In particular, a `typedPermit` never crosses IPC.
+- A body with any other field is refused. In particular, a `typedPermit` never crosses IPC, and neither
+  does a file's path or its bytes.
 - Bodies over 256 KiB are refused.
 - Opening sessions, questions and health stay with the host.
 
@@ -205,9 +228,11 @@ at Electron's defaults. Electron 45 has no remote module.
   on Windows and Linux, and on macOS only the app menu (hide, quit) and Edit, so there is no Reload,
   Toggle Developer Tools or Help item.
 - The page's CSP is
-  `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; …`.
+  `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'none'; …`.
   No remote script, style, font or image loads, and the page itself opens no connection: all traffic
-  goes through IPC.
+  goes through IPC. `data:` images are for attachment previews only (A3): the page has no `img` tag
+  in general; one preview node becomes an `img`, and only for a PNG `data:` URL of at most 24 KiB that
+  the host made.
 
 **Model and daemon text never becomes HTML.** Views return element descriptions. `dom.ts` mounts them
 with `createElement` and `createTextNode` only, from a short allowlist of tags and attributes (no
@@ -281,6 +306,8 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
 - **Working strip:** what the turn is doing, elapsed time, and **Stop `esc`**, which calls the daemon's
   abort.
 - **Composer:**
+  - **`+ ^U`** attaches files, and **Steer `Alt+↵`** (`⌥↵` on macOS) shows beside Queue while a turn
+    runs (A3, below).
   - **Send `↵`**, which reads **Queue `↵`** while a turn runs. A message typed then waits in the
     queue, where it can be edited (`e`) or removed (`del`), and goes out when `turn_ended` arrives,
     one at a time.
@@ -309,6 +336,101 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
     neither arms a card early nor disarms one already on screen.
 
 The lineage, changes and runs tabs are shown, disabled, with a "soon" tooltip. They draw no data.
+
+## Composer: attachments and steer (A3)
+
+![Chips: an image with its preview, a document, two refused secret files](app-mockups/a3-attachments.png)
+
+| | |
+| :--- | :--- |
+| ![Steer accepted](app-mockups/a3-steer-accepted.png) A turn runs: Queue and Steer, a steer accepted | ![Steer refused](app-mockups/a3-steer-refused.png) A steer the turn ended before: the two choices |
+
+**What ships.**
+
+- **Attach**: the **`+ ^U`** button (or Ctrl+U, Cmd+U on macOS), dropping files anywhere on the window,
+  and pasting a screenshot (an image on the clipboard with no text; pasted text stays text) into the
+  composer. Files are chosen and read by the main process (`src/main/attach.ts`); the page gets a chip
+  per file: an id, the name, the kind, the size, and for an image a small preview. Never the bytes or
+  the path.
+- **Chips** above the composer: the name, the kind (the extension, or a preview for an image), the
+  size, and **✕ `del`** (a focused chip takes Delete). A refused file shows a red chip with the
+  daemon's reason (a secret-file name, secret content, too large, an unsupported type, PDF/Office "not
+  supported yet") and is never sent. The reason never repeats the secret. A sent message shows its
+  chips (name, type, size) under it, from the daemon's transcript, so a reconnect redraws them.
+- **One permanent line** under the composer says what is not checked, in DESIGN 4.7's words: the
+  secret check is a backstop, not a guarantee; images are not scanned (no OCR); encoded, wrapped or
+  split secrets are not caught.
+- **Send paths**: Enter sends a turn when the session is free, and queues while a turn runs (the
+  client-side queue, unchanged). A queued message keeps its attachments through an edit, and a removed
+  one releases them. **Steer `Alt+↵`** (`⌥↵` on macOS) sends the text and attachments with
+  `mode: "steer"`. It is shown only while a turn runs, is never the default, and Enter alone never
+  steers.
+- **Steer states** in the strip under the working line, from the daemon's stream: accepted (goes in at
+  the next safe point), waiting behind a pending approval (the stream's own line), placed (then it is a
+  user message marked **steer** in the chat), withdrawn (by Stop, with the stream's line; ✕ puts it
+  away), refused (`steer_no_turn`, `steer_turn_ended`, or any other refusal: the daemon's line, with
+  **Send as a new message `↵`**, **Queue it `q`** and **✕ `del`**). Nothing is sent again by itself.
+  Send as a new message goes before the rest of the queue; Queue it goes at its end. Both keep the
+  refused steer's requestId (the daemon did not use it up) and its attachments.
+- **After a reconnect** the snapshot is the truth: pending steers from `pendingSteers`, steered messages
+  from their `steer` mark, chips from each message's `attachments`. A steer's HTTP reply and its stream
+  frames can arrive in either order: the stream's state wins, a refusal from either side is final, and a
+  reply that comes after the turn ended leaves nothing behind (`composer.ts`, `SteerBook`).
+
+**Keys** (every action is a button with its key shown in it):
+
+| Key | Where | Does |
+| :--- | :--- | :--- |
+| `↵` | composer | Send when the session is free; Queue while a turn runs |
+| `Alt+↵` (`⌥↵`) | composer, while a turn runs | Steer the running turn with the text and attachments. Nothing when no turn runs |
+| `Ctrl+U` (`Cmd+U`) | anywhere, while a session is open | Attach files (the picker) |
+| `del` | a focused chip | Remove it (the host forgets the file) |
+| `↵`, `q`, `del` | a focused refused steer's row | Send as a new message, Queue it, put it away |
+| `del` | a focused withdrawn steer's row | Put it away |
+
+The A1/A2 rules hold with these controls in play: card keys act only on the card painted as active,
+an auto-repeated key or one inside an IME composition does nothing (Alt+Enter too), typing in the
+composer never reaches a card, and a request cut short still cannot be approved before Show all. A
+steer is never drawn, keyed or enabled as an approval: its rows carry no approval id or action, and a
+steer answers no card (the daemon's rule). While a picker (files or client folder) is on top of the
+window, no page key acts at all, Alt+Enter and Ctrl+U included. A focused chip or steer row takes only
+its own keys: `y`, `n`, `a` and Esc do nothing there, as on a queued row. The `+` and Steer buttons
+are ordinary buttons: with one focused, the page's keys are what they were.
+
+**Limits** (the daemon's, applied by the host before a file is read):
+
+| | |
+| :--- | :--- |
+| Image (PNG, JPEG, WebP, GIF) | 5 MB each, at most 5 per message |
+| Text document (`.txt .md .csv .tsv .json .yml .yaml .sql .xml .log`) | 200 KB each, at most 5 per message |
+| All attachments of one message | 12 MB together |
+| One pick, drop or paste | 10 files; more are refused one by one |
+| Held unsent by the host (drafts, queued messages, refused steers) | 30 files, 36 MB |
+| Pasted screenshot | read only up to 64 MB; a PNG over 5 MB is re-encoded as JPEG |
+| Preview | at most 64 px on its longer side, PNG, at most 24 KiB as a `data:` URL; otherwise none |
+
+**How a file is judged** (`AttachmentStore`), in this order, nothing read until the last steps:
+
+1. Its path, from the text alone: a local path only, by the same rule as a client folder (no UNC
+   share `\\server\share`, no device path `\\.\`, `\\?\`, no drive-relative `C:x`, on Windows a drive
+   path only, no Windows device name such as `CON.txt`).
+2. Its name and type, by the daemon's own check (`prepareAttachments`, with a stand-in body of the
+   declared type): secret-file names, SVG, PDF/Office ("not supported yet"), other types, names the
+   daemon refuses (controls, bidi characters, `:`, device names). The file is not touched for these.
+3. The file: a folder is refused; a link is followed only to a file in the same folder as the link
+   (a link out of it is refused); the real path must be local too (a mapped network drive or a
+   junction to a share is refused); anything but a regular file (a device, a pipe) is refused.
+4. Its size, from `stat`, against the limits above and what the message already holds.
+5. Only then is it opened, checked to be the same file, and read: at most its limit plus one byte.
+6. The bytes go through the daemon's full check (magic bytes, UTF-8, secret content). A refusal
+   there is a red chip too, before anything is sent.
+
+The daemon checks everything again when the message is sent. Names are display text only: shown with
+hidden and direction characters written out as `<U+XXXX>`, never joined into a path. Attachments go
+from the host to its daemon; the page names ids.
+
+**Trying it**: start with `--fake-model`; type `demo steer` and, while it waits a few seconds, type a
+steer and press Alt+Enter. The fake model's echo says how many images and documents it received.
 
 ## Sign-in (A2)
 
@@ -642,7 +764,45 @@ environment and no `tier: production` one.
     - Clean up: `Remove-Item Env:NODE_OPTIONS; Remove-Item electron.exe, probe.cjs`.
     - If either prints **True**, the fuses are not set: stop using the build and report it.
 
+11. **Attach (A3).** Open the client again (recent folder), then:
+    - **Drag a file from Explorer** (a small `.md` or `.png` from Documents) onto the window.
+      Expect: a chip with its name and size (and a preview for an image). *Screenshot this.*
+    - **Paste a screenshot**: press Win+Shift+S, take a region, then click into the message box and
+      press Ctrl+V. Expect: a chip named `screenshot-<date>-<time>.png` with a preview. Send it with a
+      question; the answer comes back as usual. *Screenshot the chip.*
+    - **A OneDrive file** that is online-only (the cloud icon in Explorer): attach it with `+`.
+      Report what happens: a chip, a red chip with a reason, or a download prompt from OneDrive.
+      *Screenshot it.*
+    - **A file on a network share**: in the `+` picker, go to `\\<server>\<share>` (or a mapped drive
+      such as `Z:`) and pick a file. Expect: a red chip, "This file cannot be attached: its path is a
+      network (UNC) or device path" (or "it leads to a path that ..." for a mapped drive). It is never
+      sent. *Screenshot it.*
+    - **A secret file**: attach a file named `.env` (any content). Expect: a red chip saying its name
+      looks like an environment file.
+12. **Steer (A3).** Ask a question that takes a while (for example, to look through a folder). While
+    it runs, the composer shows **Queue `↵`** and **Steer `Alt+↵`**. Type a short steer and press
+    Alt+Enter. Expect: the strip says accepted, then the steer shows in the chat marked **steer**, and
+    the answer takes it into account. *Screenshot both.*
+
 Report anything else: the step, what you saw, and the screenshot.
+
+## Known limits (A3)
+
+- **Unverified here** (Linux only, under Xvfb): dragging a file from Explorer or Finder (the smoke
+  drops a page-made `File`, which has no path), pasting a real screenshot (Win+Shift+S, Cmd+Shift+4),
+  OneDrive online-only placeholders (reading one may make OneDrive download it, or fail), mapped
+  network drives and junctions on a real Windows machine (tested with an injected `realpath`), and the
+  `⌥↵` label on a Mac.
+- **A dropped file's path comes from the renderer process.** The page never sees it, but the preload
+  runs in the same process, so a compromised renderer could name any local path. The host applies
+  every rule above to such a path (local only, secret names and contents refused, the daemon checks
+  again), and the bytes go only to this session's model. It cannot be told apart from a real drop.
+- A pasted image is read by the host from the system clipboard when the page reports a paste with an
+  image in it; the page cannot pass image bytes itself.
+- Images are not scanned for secrets (no OCR); see DESIGN 4.7 for what the text scan cannot catch.
+- A file attached and then changed before it is sent goes as it was when attached.
+- A steer withdrawn by Stop or a failed run offers no resend: its attachments were sent with it and
+  are no longer held. Type it again.
 
 ## Known limits (A2)
 
@@ -678,8 +838,7 @@ Report anything else: the step, what you saw, and the screenshot.
 
 ## What A1 does not do
 
-- No review-before-apply, lineage view, runs view, attachments or steering. Steer and the attach (+)
-  button are hidden. The daemon can do both now (`DESIGN.md` 4.7); the window's UI is A5.
+- No review-before-apply, lineage view or runs view. (Attachments and steer came in A3.)
 - No answers to `ask_user` questions. The window says a question was asked; Stop ends the turn.
 - One client per run, one session per client. Switching clients means restarting the app.
 - Tool lines are not part of the daemon's snapshot, so a reconnect redraws messages and pending cards
@@ -691,9 +850,9 @@ Report anything else: the step, what you saw, and the screenshot.
 - **A2 (done): real sign-in, first run, portable build.**
 - **A3: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply.
 - **A4: lineage.** The lineage tab (mockup 3), from `coop-data-doc`'s `lineage_impact`.
-- **A5: attachments and steer.** Mockup 5's `+` and Steer. The daemon work is done (`DESIGN.md` 4.7):
-  - an attachment input on turns and steers (images and text documents; PDF/Office not yet);
-  - `mode: "steer"` on the turns route, which adds input to a running turn at a safe point.
+- **Attachments and steer (done, shipped as slice A3; this roadmap listed it as A5).** Mockup 5's `+`
+  and Steer, on the daemon's slice 1c (`DESIGN.md` 4.7). Still to come: PDF and Office documents (the
+  daemon refuses them as "not supported yet" until a vetted extractor exists).
 - **Installers and signing.** Installers per OS (Windows first), with code signing (Authenticode;
   Apple Developer ID and notarisation) and a decided update channel. The portable build's fuses are
   set and checked (see [Fuses](#fuses-packaged-build)). Still to do here: an ASAR, with
