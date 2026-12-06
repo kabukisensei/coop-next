@@ -10,9 +10,18 @@ export interface PackVerdict {
   refusal?: string;
 }
 
+/**
+ * Characters a person cannot see, or that change how the text around them reads: controls, format
+ * characters (zero-width, direction marks and overrides, the soft hyphen, tags), line and paragraph
+ * separators, lone surrogates, and default-ignorables (variation selectors, Hangul fillers, ...).
+ */
+const INVISIBLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu;
+/** The same, less tab, line feed and carriage return, which a pack's text may hold. */
+const INVISIBLE_IN_PACK = /(?![\t\n\r])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+
 /** A pack-chosen name as the window shows it: printable, short. */
 function label(value: string, max: number): string {
-  const clean = value.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, "").trim();
+  const clean = value.replace(INVISIBLE, "").trim();
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
@@ -30,21 +39,44 @@ export class PackRefusal extends Error {
   }
 }
 
-/** The words of a key or name: split at separators, camelCase and letter-digit boundaries, lowercased. */
-function words(value: string): string[] {
+/**
+ * The words of a key or name: compatibility forms folded (fullwidth letters, ligatures) and accents
+ * dropped, then split at separators, camelCase and letter-digit boundaries (both ways), lowercased.
+ */
+function splitWords(value: string): string[] {
   return value
-    .normalize("NFKC")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .replace(/([A-Za-z])([0-9])/g, "$1 $2")
+    .replace(/([0-9])([a-z])/g, "$1 $2")
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 }
 
-/** Whether a name says production: `/\b(prod|production)\b/i`, with `_`, camelCase and digits also counted as boundaries. */
+/**
+ * Both readings of a name that holds invisible characters: with them dropped (`p<ZWSP>rod` reads as
+ * `prod`, as the window would show it) and with them as separators. A name is judged by either.
+ */
+function readings(value: string): string[][] {
+  const dropped = value.replace(INVISIBLE, "");
+  return dropped === value ? [splitWords(value)] : [splitWords(dropped), splitWords(value.replace(INVISIBLE, " "))];
+}
+
+/**
+ * Whether a name says production: `/\b(prod|production)\b/i`, with `_`, camelCase and digits also
+ * counted as boundaries, and invisible characters read both ways. The pill's colour uses this too.
+ */
 export function namesProduction(name: string): boolean {
-  return words(name).some((w) => w === "prod" || w === "production");
+  return readings(name).some((ws) => ws.some((w) => w === "prod" || w === "production"));
+}
+
+/** A pack's text with every invisible character written out as `<U+XXXX>`, for a refusal to name it. */
+function writtenOut(value: string, max: number): string {
+  const out = value.replace(INVISIBLE, (c) => `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`);
+  return out.length > max ? `${out.slice(0, max - 1)}…` : out;
 }
 
 function namedProductionRefusal(name?: string): string {
@@ -78,8 +110,7 @@ const DESTINATION_WORDS = new Set([
 ]);
 
 function isDestinationKey(key: string): boolean {
-  const ws = words(key);
-  return DESTINATION_WORDS.has(ws.join("")) || ws.some((w) => DESTINATION_WORDS.has(w));
+  return readings(key).some((ws) => DESTINATION_WORDS.has(ws.join("")) || ws.some((w) => DESTINATION_WORDS.has(w)));
 }
 
 /**
@@ -116,14 +147,26 @@ export function inspectPackDocument(document: unknown): string | undefined {
   while (stack.length > 0) {
     const { value, at } = stack.pop()!;
     if (Array.isArray(value)) {
+      const hidden = value.findIndex((item) => typeof item === "string" && INVISIBLE_IN_PACK.test(item));
+      if (hidden >= 0) {
+        return `This pack was not opened: item ${hidden + 1} of its list "${writtenOut(at.at(-1) ?? "", 40)}" holds an invisible or direction-changing character. Remove it.`;
+      }
       value.forEach((item, i) => stack.push({ value: item, at: [...at, `[${i}]`] }));
       continue;
     }
     if (!isRecord(value)) continue;
     const environmentNames = at.length === 2 && at[0] === "fabric" && at[1] === "environments";
     for (const [key, child] of Object.entries(value)) {
+      const where = at.length === 0 ? "at the top level" : `under ${at.map((k) => writtenOut(k, 24)).join(".")}`;
+      // An invisible character in a key, an environment name or a value (a workspace) could make it
+      // read as something else, to a person and to this gate.
+      if (INVISIBLE_IN_PACK.test(key)) {
+        return `This pack was not opened: its key "${writtenOut(key, 60)}" (${where}) holds an invisible or direction-changing character. Remove it.`;
+      }
+      if (typeof child === "string" && INVISIBLE_IN_PACK.test(child)) {
+        return `This pack was not opened: the value of its key "${writtenOut(key, 40)}" (${where}) holds an invisible or direction-changing character. Remove it.`;
+      }
       if (!environmentNames && isDestinationKey(key) && !schemaKeyAt(at, key)) {
-        const where = at.length === 0 ? "at the top level" : `under ${at.map((k) => label(k, 24)).join(".")}`;
         return `This pack was not opened: its key "${label(key, 40)}" (${where}) names a destination this app does not read, so it would be ignored without a word. Use the schema's own keys (fabric.environments, guardrails.production_targets) or remove it.`;
       }
       stack.push({ value: child, at: [...at, key] });

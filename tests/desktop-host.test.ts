@@ -811,3 +811,71 @@ test("desktop production gate: mcp.fabric and mcp.fabric_sqlendpoint pass only a
     assert.ok(why?.includes(`"${key}"`), `refuses ${key}: ${why}`);
   }
 });
+
+// ---------------------------------------------------------------- fix round 2: finding 2 (invisible characters, digit boundaries)
+
+const cp = (n: number) => String.fromCodePoint(n);
+const INVISIBLE_RE = /[\p{Cf}\p{Cc}]/u;
+
+test("desktop production gate: digits before a lowercase word, invisible characters, accents and wide forms cannot hide production", () => {
+  const productionNames = [
+    "1prod", "01prod", "v2prod", "env2production", "2Prod",
+    `p${cp(0x200b)}rod`, `p${cp(0xad)}rod`, `pr${cp(0x2060)}od`, `P${cp(0x200d)}ROD`, `pro${cp(0xfeff)}d`, `p${cp(0x202e)}rod`, `pro${cp(0xfe0f)}d`, `p${cp(0x115f)}rod`,
+    `${cp(0xff50)}${cp(0xff52)}${cp(0xff4f)}${cp(0xff44)}`, `pro${cp(0x301)}d`, `pr${cp(0xf6)}d`, `Acme-Pr${cp(0x200b)}od`,
+    `acme-prod${cp(0x200b)}copy`, // dropped, the joiner hides the boundary ("prodcopy"); read as a separator, it does not
+  ];
+  for (const name of productionNames) assert.equal(namesProduction(name), true, JSON.stringify(name));
+  for (const fine of ["dev", "uat2", "test1", "2nd", "v2", "products", "prodigy", "reproduce", "Acme-Dev2", `d${cp(0x200b)}ev`]) {
+    assert.equal(namesProduction(fine), false, JSON.stringify(fine));
+  }
+});
+
+test("desktop production gate: a zero-width environment name is refused, and its pill is red, never a green PROD", () => {
+  for (const name of [`p${cp(0x200b)}rod`, "01prod", `P${cp(0x200c)}ROD`, `pr${cp(0x2060)}od`]) {
+    const verdict = judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" }, [name]: { workspace: "Acme-Test", tier: "nonprod" } }));
+    assert.ok(verdict.refusal, JSON.stringify(name));
+    const pill = verdict.environments.find((e) => e.name.toLowerCase() === "prod" || e.name === "01prod");
+    assert.ok(pill, `the pill shows it: ${JSON.stringify(verdict.environments)}`);
+    assert.equal(pill.tier, "production", `${JSON.stringify(name)}: red, not green`);
+    assert.ok(!INVISIBLE_RE.test(pill.name), "the pill name holds no invisible character");
+  }
+  const workspace = judgePack(pack({ dev: { workspace: `Acme-Pr${cp(0x200b)}od`, tier: "nonprod" } }));
+  assert.match(workspace.refusal ?? "", /says production/);
+  assert.equal(workspace.environments[0]!.tier, "production");
+});
+
+test("desktop production gate: an invisible or direction-changing character anywhere in a pack's keys or values refuses it, naming the key", () => {
+  const base = { schema_version: 1, client_id: "acme", repositories: [], fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod" } } } };
+  const z = cp(0x200b);
+  const refused: [unknown, RegExp][] = [
+    [{ ...base, fabric: { environments: { [`d${z}ev`]: { workspace: "Acme-Dev", tier: "nonprod" } } } }, /its key "d<U\+200B>ev" \(under fabric\.environments\) holds an invisible/],
+    [{ ...base, fabric: { environments: { dev: { workspace: `Acme-D${z}ev`, tier: "nonprod" } } } }, /the value of its key "workspace" \(under fabric\.environments\.dev\) holds an invisible/],
+    [{ ...base, [`ser${cp(0x2060)}vers`]: ["x"] }, /its key "ser<U\+2060>vers" \(at the top level\) holds an invisible/],
+    [{ ...base, mcp: { [`fab${cp(0x202e)}ric`]: { enabled: true } } }, /its key "fab<U\+202E>ric" \(under mcp\)/],
+    [{ ...base, guardrails: { committable_doc_paths: ["docs/", `x${cp(0xfeff)}.md`] } }, /item 2 of its list "committable_doc_paths" holds an invisible/],
+    [{ ...base, client_id: `ac${cp(0xad)}me` }, /the value of its key "client_id" \(at the top level\)/],
+    [{ ...base, tools: { data_doc: { output_dir: `docs${cp(0x1b)}[2K` } } }, /the value of its key "output_dir" \(under tools\.data_doc\)/],
+  ];
+  for (const [document, why] of refused) {
+    const refusal = inspectPackDocument(document);
+    assert.match(refusal ?? "", why);
+    assert.ok(!refusal!.includes("\n") && !INVISIBLE_RE.test(refusal!), `one line, every invisible character written out: ${refusal}`);
+  }
+  assert.equal(inspectPackDocument({ ...base, tools: { data_doc: { output_dir: "docs\tdata\r\nmore" } } }), undefined, "tab, CR and LF are allowed in values");
+  assert.equal(inspectPackDocument({ ...base, client_id: "café-données" }), undefined, "accented letters are fine");
+});
+
+test("desktop host: a pack naming an environment p<ZWSP>rod or 01prod is refused, and the refused pill is red", async () => {
+  for (const name of [`p${cp(0x200b)}rod`, "01prod"]) {
+    const { fx, result } = await openDocument("coop-desk-zw-", { schema_version: 1, client_id: "acme", repositories: [], fabric: { environments: { [name]: { workspace: "Acme-Test", tier: "nonprod" } } } });
+    try {
+      if (result.kind === "open") await result.host.close();
+      assert.ok(result.kind === "closed" && result.status.state === "refused", JSON.stringify(name));
+      assert.deepEqual(result.status.environments, [{ name: name === "01prod" ? "01prod" : "prod", tier: "production" }]);
+      assert.match(result.status.message, name === "01prod" ? /says production/ : /<U\+200B>/);
+      await assert.rejects(fs.access(fx.clientBaseDir), "no session storage was created");
+    } finally {
+      await cleanup(fx);
+    }
+  }
+});
