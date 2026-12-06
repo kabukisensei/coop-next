@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { safeStorage, type BrowserWindow } from "electron";
-import type { AuthState } from "../shared/bridge.ts";
+import type { AuthState, AuthUpdate } from "../shared/bridge.ts";
 import { SafeStorageCredentialStore } from "./credential-store.ts";
 import { DEMO_COMMAND, DEMO_PROD_COMMAND, DEMO_PROMPT } from "./fake-model.ts";
 
@@ -79,7 +79,8 @@ export interface SmokeOptions {
   captures?: string;
   /** Lets the fake sign-in finish (it waits, so the window can be checked mid-flow). */
   releaseSignIn(): void;
-  authState(): AuthState;
+  /** The host's sign-in state and its revision. */
+  authUpdate(): AuthUpdate;
 }
 
 /**
@@ -133,6 +134,22 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     wc.sendInputEvent({ type: "mouseDown", x: at!.x, y: at!.y, button: "left", clickCount: 1 });
     wc.sendInputEvent({ type: "mouseUp", x: at!.x, y: at!.y, button: "left", clickCount: 1 });
   };
+  /**
+   * Sign-in steps wait on state, not on time: first for the host to reach the state, then for the
+   * window to have drawn that revision (or a later one). The caller then checks what the window shows.
+   */
+  const authSettles = async (what: string, ok: (auth: AuthState) => boolean, ms = 30_000): Promise<AuthUpdate> => {
+    const deadline = Date.now() + ms;
+    let host = opts.authUpdate();
+    while (!ok(host.auth)) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for the host: ${what} (host: ${host.auth.state}, revision ${host.revision})`);
+      await new Promise((r) => setTimeout(r, 25));
+      host = opts.authUpdate();
+    }
+    await until(`the window at auth revision ${host.revision} (${what})`, `Number(document.body.dataset.authRevision) >= ${host.revision}`);
+    return host;
+  };
+  const windowAuth = () => js<string>(`document.body.dataset.auth + " r" + document.body.dataset.authRevision + " | " + document.getElementById("auth").innerText`);
   const idle = () => until("the turn to end", `document.body.dataset.busy === "0" && !document.querySelector("[data-streaming='1']")`);
 
   win.focus();
@@ -197,12 +214,18 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
 
   step("sign in: the fake flow shows a code; nothing opens a browser");
   await click("[data-item=notice][data-sign-in='1'] [data-action=sign-in]");
-  await until("signing in, with a code", `document.body.dataset.auth === "signingIn" && /^FAKE-[0-9A-F]{4}$/.test(document.querySelector("[data-user-code]")?.textContent ?? "")`);
+  const signing = await authSettles("signing in, with a code", (a) => a.state === "signingIn" && a.userCode !== undefined);
+  const code = signing.auth.state === "signingIn" ? signing.auth.userCode : undefined;
+  check(/^FAKE-[0-9A-F]{4}$/.test(code ?? ""), `the fake code: ${code}`);
+  check(
+    (await js<string>("document.body.dataset.auth")) === "signingIn" && (await text("[data-user-code]")) === code,
+    `the window does not show signing in with the host's code: ${await windowAuth()}`,
+  );
   check((await text("#auth [data-action=cancel-sign-in] kbd")) === "esc", "Cancel shows esc");
   await capture("a2-signing-in");
   opts.releaseSignIn();
-  await until("signed in", `document.body.dataset.auth === "signedIn" && document.querySelector("#auth [data-signed-in]")`);
-  check(opts.authState().state === "signedIn", "the host is signed in");
+  await authSettles("signed in", (a) => a.state === "signedIn");
+  check((await js<string>("document.body.dataset.auth")) === "signedIn" && (await count("#auth [data-signed-in]")) === 1, `the window does not show signed in: ${await windowAuth()}`);
   check((await text("#status")).includes("signed in"), "the status bar says signed in");
   check(!/fake-refresh|eyJ|access/i.test(await page()), "something token-like is shown in the window");
   await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
@@ -289,15 +312,19 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
 
   step("sign out, then cancel a sign-in with esc");
   await click("#auth [data-action=sign-out]");
-  await until("signed out", `document.body.dataset.auth === "signedOut"`);
-  check(opts.authState().state === "signedOut", "the host is signed out");
+  await authSettles("signed out", (a) => a.state === "signedOut");
+  check((await js<string>("document.body.dataset.auth")) === "signedOut", `the window does not show signed out: ${await windowAuth()}`);
   await js(`document.getElementById("stream").focus()`);
   wc.sendInputEvent({ type: "keyDown", keyCode: "S", modifiers: ["control"] });
   wc.sendInputEvent({ type: "keyUp", keyCode: "S", modifiers: ["control"] });
-  await until("signing in again", `document.body.dataset.auth === "signingIn"`);
+  await authSettles("signing in again", (a) => a.state === "signingIn");
+  check((await js<string>("document.body.dataset.auth")) === "signingIn", `the window does not show signing in: ${await windowAuth()}`);
   key("Escape");
-  await until("cancelled", `document.body.dataset.auth === "signedOut" && (document.querySelector("[data-auth-message]")?.textContent ?? "").includes("cancelled")`);
-  check(opts.authState().state === "signedOut", "the host cancelled the flow");
+  await authSettles("cancelled", (a) => a.state === "signedOut" && (a.message ?? "").includes("cancelled"));
+  check(
+    (await js<string>("document.body.dataset.auth")) === "signedOut" && (await text("[data-auth-message]")).includes("cancelled"),
+    `the window does not show the cancelled sign-in: ${await windowAuth()}`,
+  );
 
   if (rendererErrors.length > 0) throw new Error(`renderer errors: ${rendererErrors.join("; ")}`);
 }

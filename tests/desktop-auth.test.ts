@@ -33,7 +33,7 @@ import {
 } from "../apps/desktop/src/main/auth.ts";
 import { authIpcHandlers } from "../apps/desktop/src/main/auth-ipc.ts";
 import { IpcRefusal } from "../apps/desktop/src/main/ipc.ts";
-import type { AuthState } from "../apps/desktop/src/shared/bridge.ts";
+import type { AuthState, AuthUpdate } from "../apps/desktop/src/shared/bridge.ts";
 
 /** Polls `check` until it returns a value, or fails after `ms`. */
 async function waitFor<T>(label: string, check: () => T | undefined | false, ms = 10_000): Promise<T> {
@@ -557,7 +557,7 @@ test("desktop sign-in: only a plain email from the token's profile claim becomes
 
 // ---------------------------------------------------------------- IPC, and no token anywhere
 
-test("desktop sign-in IPC: the four channels take no arguments; replies are states only", async () => {
+test("desktop sign-in IPC: the four channels take no arguments; replies are the state and its revision only", async () => {
   const { dir, store } = await memoryStore();
   try {
     const controller = new AuthController({ store, login: fakeLogin({ delayMs: 0 }), openExternal: async () => undefined });
@@ -570,7 +570,7 @@ test("desktop sign-in IPC: the four channels take no arguments; replies are stat
       }
     }
     assert.equal(controller.state.state, "signedOut", "refused calls changed nothing");
-    assert.deepEqual(await handlers.get("auth:state")!(), { state: "signedOut" });
+    assert.deepEqual(await handlers.get("auth:state")!(), { revision: 1, auth: { state: "signedOut" } });
   } finally {
     await dir.cleanup();
   }
@@ -624,7 +624,7 @@ test("desktop sign-in: no token, code or state value appears in any IPC reply, s
     await failing.init();
     failing.signIn();
     await failing.running;
-    replies.push(structuredClone(failing.state));
+    replies.push(structuredClone(failing.update));
 
     assert.ok(issued, "the fake flow issued a credential");
     assert.equal(opened.length, 1);
@@ -633,7 +633,7 @@ test("desktop sign-in: no token, code or state value appears in any IPC reply, s
     const seen = JSON.stringify({ replies, pushed, logged, writes });
     for (const s of secrets) assert.ok(!seen.includes(s), `a secret leaked: ${s.slice(0, 6)}…`);
     assert.ok(!/code=|state=|https?:\/\//.test(JSON.stringify({ replies, pushed })), "no URL in any state");
-    assert.ok(replies.some((r) => (r as AuthState).state === "signedIn"), "the run did sign in");
+    assert.ok(replies.some((r) => (r as AuthUpdate).auth.state === "signedIn"), "the run did sign in");
   } finally {
     Object.assign(console, originals);
     process.stdout.write = stdoutWrite as typeof process.stdout.write;

@@ -1,4 +1,5 @@
 import type { AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
+import { connectAuth } from "./auth-sync.ts";
 import { draw } from "./dom.ts";
 import { commandForKey, type Command, type FocusZone } from "./keys.ts";
 import { Outbox } from "./queue.ts";
@@ -13,6 +14,7 @@ const sendButton = $("send");
 
 let status: HostStatus = { state: "none" };
 let auth: AuthState = { state: "signedOut" };
+let authRevision = -1;
 let state: ViewState = initialViewState();
 let connection = "connecting";
 let editingId: string | null = null;
@@ -65,6 +67,8 @@ function render(): void {
   draw(document, $("side"), renderSide(status, connection));
   draw(document, $("auth"), renderAuth(auth));
   document.body.dataset.auth = auth.state;
+  // The host's revision this drawing shows (the smoke waits on it).
+  document.body.dataset.authRevision = String(authRevision);
   if (drawnState !== state || drawnStatus !== status || drawnAuth !== auth) {
     drawnState = state;
     drawnStatus = status;
@@ -157,11 +161,11 @@ async function run(cmd: Command): Promise<void> {
       status = await coop.openRecent(cmd.index);
       return start();
     case "sign-in":
-      return setAuth(await coop.signIn());
+      return authSync.act(() => coop.signIn());
     case "cancel-sign-in":
-      return setAuth(await coop.cancelSignIn());
+      return authSync.act(() => coop.cancelSignIn());
     case "sign-out":
-      return setAuth(await coop.signOut());
+      return authSync.act(() => coop.signOut());
   }
 }
 
@@ -209,16 +213,17 @@ coop.onEvent((event: HostEvent) => {
   if (frame.type === "delta" && frame.op.kind === "turn_ended") outbox.turnEnded();
 });
 
-function setAuth(next: AuthState): void {
-  auth = next;
+// Pushes and replies may cross: the newest revision wins (auth-sync.ts).
+const authSync = connectAuth(coop, (update) => {
+  auth = update.auth;
+  authRevision = update.revision;
   schedule();
-}
-coop.onAuth(setAuth);
+});
 
 async function start(): Promise<void> {
   state = initialViewState();
   status = await coop.start();
-  auth = await coop.auth();
+  await authSync.refresh();
   schedule();
   if (status.state === "open") composer.focus();
 }

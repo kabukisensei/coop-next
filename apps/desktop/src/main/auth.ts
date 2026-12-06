@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import net from "node:net";
 import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "@earendil-works/pi-ai";
-import type { AuthState } from "../shared/bridge.ts";
+import type { AuthState, AuthUpdate } from "../shared/bridge.ts";
 import { CredentialStoreError, UNREADABLE_SIGN_IN, type StorageAvailability, type StoredState } from "./credential-store.ts";
 
 /** The provider the app signs in to: ChatGPT Business, the runtime's `CONFIGURED_PROVIDER_ID`. */
@@ -84,7 +84,8 @@ export interface AuthControllerOptions {
   openExternal(url: string): Promise<void>;
   /** The whole flow's limit. Default 15 minutes (the device code's own lifetime). */
   timeoutMs?: number;
-  onChange?(state: AuthState): void;
+  /** Every change, with its revision (one more than the last). */
+  onChange?(state: AuthState, revision: number): void;
 }
 
 const USER_CODE = /^[A-Z0-9-]{4,16}$/;
@@ -112,6 +113,8 @@ function isOAuthCredential(value: unknown): value is OAuthCredential {
  */
 export class AuthController {
   state: AuthState = { state: "signedOut" };
+  /** Rises by one on every change, so the window can tell a newer state from an older one. */
+  revision = 0;
   private readonly opts: AuthControllerOptions;
   private flow: { abort: AbortController; why?: string } | undefined;
   /** The running flow, for tests to wait on. */
@@ -123,8 +126,14 @@ export class AuthController {
 
   private set(state: AuthState): AuthState {
     this.state = state;
-    this.opts.onChange?.(state);
+    this.revision += 1;
+    this.opts.onChange?.(state, this.revision);
     return state;
+  }
+
+  /** The current state and its revision, as the window receives it. */
+  get update(): AuthUpdate {
+    return { revision: this.revision, auth: this.state };
   }
 
   /** Reads what is stored: signed in, signed out (perhaps with an unreadable file), or unavailable. */

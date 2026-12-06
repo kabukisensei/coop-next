@@ -18,7 +18,7 @@ export const CHANNELS = {
   event: "daemon:event",
   /** invoke: open a remembered client folder, by its place in the recent list (only while none is open). */
   openRecent: "app:open-recent",
-  /** invoke: the sign-in state; also sent (host -> renderer) whenever it changes. */
+  /** invoke: the sign-in state (an `AuthUpdate`); also sent (host -> renderer) on every change. */
   authState: "auth:state",
   /** invoke: start the provider sign-in in the system browser (no arguments). */
   signIn: "auth:signIn",
@@ -37,6 +37,16 @@ export type AuthState =
   | { state: "signingIn"; userCode?: string }
   | { state: "signedIn"; accountLabel?: string }
   | { state: "unavailable"; reason: string };
+
+/**
+ * The sign-in state as it crosses to the window. `revision` rises by one on every change in the host,
+ * and every change is pushed; replies to calls carry the revision current when they were made. A reply
+ * and a push can arrive in either order, so the window keeps the highest revision it has seen.
+ */
+export interface AuthUpdate {
+  revision: number;
+  auth: AuthState;
+}
 
 /** A remembered client folder as a button shows it: its folder name, never the whole path. */
 export interface RecentClient {
@@ -77,9 +87,9 @@ export interface CoopBridge {
   request(req: DaemonRequest): Promise<DaemonResponse>;
   onEvent(listener: (event: HostEvent) => void): void;
   openRecent(index: number): Promise<HostStatus>;
-  auth(): Promise<AuthState>;
-  signIn(): Promise<AuthState>;
-  cancelSignIn(): Promise<AuthState>;
-  signOut(): Promise<AuthState>;
-  onAuth(listener: (state: AuthState) => void): void;
+  auth(): Promise<AuthUpdate>;
+  signIn(): Promise<AuthUpdate>;
+  cancelSignIn(): Promise<AuthUpdate>;
+  signOut(): Promise<AuthUpdate>;
+  onAuth(listener: (update: AuthUpdate) => void): void;
 }

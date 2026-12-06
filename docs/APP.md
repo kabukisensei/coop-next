@@ -140,10 +140,18 @@ nothing it can call returns the token, the port or a filesystem path.
 | `daemon:request` | invoke | One request to the daemon, after `validateDaemonRequest` |
 | `daemon:event` | host to window | Stream frames and connection changes |
 | `app:open-recent` | invoke | Opens a remembered folder by its place in the list (an integer 0-4), only while none is open |
-| `auth:state` | invoke, and host to window | The sign-in state: `signedOut {message?}`, `signingIn {userCode?}`, `signedIn {accountLabel?}`, `unavailable {reason}` |
+| `auth:state` | invoke, and host to window | The sign-in state with its revision, `{revision, auth}`; `auth` is `signedOut {message?}`, `signingIn {userCode?}`, `signedIn {accountLabel?}` or `unavailable {reason}` |
 | `auth:signIn` | invoke | Starts the sign-in (no arguments) |
 | `auth:cancel` | invoke | Cancels a sign-in in progress (no arguments) |
 | `auth:signOut` | invoke | Deletes the stored sign-in (no arguments) |
+
+**The window converges on the host's sign-in state.** Every change in the host raises a revision by
+one and is pushed; each `auth:` reply carries the revision current when the call finished. A reply and
+a push travel separately (on macOS CI the "signing in" reply once arrived after the pushed code and
+hid it), and a push sent before the page listens is lost. So the window (`src/renderer/auth-sync.ts`)
+keeps only a higher revision than it holds, subscribes before it pulls the state, and pulls again
+after every action. The smoke waits for the host's state, then for the window to have drawn that
+revision (`data-auth-revision`), and only then checks what is shown.
 
 The four `auth:` calls refuse any argument: the window can start, cancel or end a sign-in, never name a
 URL, a provider or a flag. No reply, state or log line carries a token, an authorization code, the

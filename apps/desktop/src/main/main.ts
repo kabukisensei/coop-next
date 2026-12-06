@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { CHANNELS, type AuthState, type HostEvent, type HostStatus } from "../shared/bridge.ts";
+import { CHANNELS, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
@@ -64,7 +64,7 @@ function start(): void {
     });
   }
 
-  function send(channel: string, payload: HostEvent | AuthState): void {
+  function send(channel: string, payload: HostEvent | AuthUpdate): void {
     if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
   }
 
@@ -105,7 +105,8 @@ function start(): void {
         : codexLogin({ loadOAuth: () => openaiCodexProvider().auth.oauth! }),
       // The fake flow's URL is validated like a real one, then not opened.
       openExternal: fakeAuth ? async () => undefined : (url) => shell.openExternal(url),
-      onChange: (state) => send(CHANNELS.authState, state),
+      // Every change is pushed, with its revision.
+      onChange: (state, revision) => send(CHANNELS.authState, { revision, auth: state }),
     });
     await auth.init();
 
@@ -190,7 +191,7 @@ function start(): void {
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(args.captures ? { captures: args.captures } : {}),
         releaseSignIn: () => releaseSignIn?.(),
-        authState: () => auth.state,
+        authUpdate: () => auth.update,
       });
     } catch (error) {
       code = 1;
