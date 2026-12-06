@@ -195,7 +195,7 @@ Smaller limits from the last review, deferred:
 
 ### 4.7 Steer and attachments (Slice 1c)
 
-Daemon protocol only. The window's Steer button and `+` (attach) stay hidden until slice A5 (`docs/APP.md`).
+Daemon protocol. The window's Steer button and `+` (attach) use it since the app's slice A3 (`docs/APP.md`, "Composer: attachments and steer").
 
 #### Steer
 
@@ -270,7 +270,7 @@ Turns and steers take `attachments: [{ name, mediaType, data }]`, with `data` as
 - **A steer held behind an approval is memory-only**, like approvals and grants (§4.6). A daemon stop withdraws it (`daemon_closed`), but no client is connected to see that. After the restart, neither the snapshot nor the transcript holds it. A client should treat a steer missing from both as not sent. A steer queued in the runtime (any other accepted steer) survives (6d above).
 - **A steer sent while an approval is pending can reach the model before the person decides**, when a run is still working. It goes in at that run's next boundary. If the model then tries the blocked call again, it is blocked again (new card); the open card stays open.
 - **Recovery withdraws restored steers** together with other unsettled inputs once the root is idle (§4.6, "Recovery withdraws more than the daemon's own inputs"): a steer whose resumed run ends without a boundary is reported withdrawn, not placed.
-- **Deferred:** PDF/Office extraction, the window's steer and attachment UI, content scanning of images, a per-session attachment budget.
+- **Deferred:** PDF/Office extraction, content scanning of images, a per-session attachment budget. (The window's steer and attachment UI shipped in the app's slice A3.)
 
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 

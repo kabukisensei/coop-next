@@ -26,7 +26,36 @@ export const CHANNELS = {
   cancelSignIn: "auth:cancel",
   /** invoke: delete the stored sign-in (no arguments). */
   signOut: "auth:signOut",
+  /** invoke: the file picker for attachments (`+`, Ctrl+U); answers when it closes, with an id for what was picked (never a path). */
+  attachPick: "attach:pick",
+  /** invoke: `(id, draft)`: the host reads the files `attach:pick` answered `id` for, and answers one chip per file. */
+  attachPicked: "attach:picked",
+  /** invoke: room for a drop, `(count, bytes)` from the sizes Chromium knows, asked before the preload reads any of it. */
+  attachReserve: "attach:reserve",
+  /** invoke: files dropped on the window, `(ticket, items, draft)`: `{ name, bytes }` the preload read through Chromium (never a path). */
+  attachDrop: "attach:drop",
+  /** invoke: the image on the clipboard (a pasted screenshot), read by the host. */
+  attachPaste: "attach:paste",
+  /** invoke: forget attachments the window no longer holds (a removed chip or queued message). */
+  attachRelease: "attach:release",
 } as const;
+
+/**
+ * An attachment as the window sees it: never its bytes or its path. The host holds the bytes under
+ * `id` until they are sent with a message (the window names the ids in a turn or steer body).
+ */
+export interface AttachmentView {
+  id: string;
+  /** Display text only (hidden and direction characters written out as <U+XXXX>), never a path. */
+  name: string;
+  kind: "image" | "text" | "file";
+  /** Bytes, when known. */
+  size?: number;
+  /** A small PNG preview (`data:image/png;base64,...`), images only. */
+  thumbnail?: string;
+  /** Why it is not sent (the daemon's rule and reason, never the file's content). Never sent. */
+  refused?: { code: string; message: string };
+}
 
 /**
  * The sign-in as the window sees it. Never a token, a code from a redirect, or a URL: `userCode` is the
@@ -92,4 +121,22 @@ export interface CoopBridge {
   cancelSignIn(): Promise<AuthUpdate>;
   signOut(): Promise<AuthUpdate>;
   onAuth(listener: (update: AuthUpdate) => void): void;
+  /**
+   * The file picker: resolves when the dialog closes, with an id for what was picked ("" for nothing).
+   * No path crosses. The window is under the dialog only until then.
+   */
+  attachPick(): Promise<string>;
+  /**
+   * The files picked under `id`, read by the host. `draft` names the attachments the message being
+   * written already holds (the host counts them against the per-message limits); one chip per file.
+   */
+  attachPicked(id: string, draft: string[]): Promise<AttachmentView[]>;
+  /**
+   * Files dropped on the window: the preload asks the host for room first (count and sizes), then reads
+   * each one's bytes through Chromium (only what a person really dropped) and sends name and bytes to the
+   * host. No path crosses, to the host or to the page. Rejects, reading nothing, when there is no room.
+   */
+  attachDropped(files: ArrayLike<unknown>, draft: string[]): Promise<AttachmentView[]>;
+  attachClipboard(draft: string[]): Promise<AttachmentView[]>;
+  releaseAttachments(ids: string[]): Promise<void>;
 }

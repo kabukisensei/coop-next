@@ -19,6 +19,10 @@ export type FocusZone =
   | { zone: "queued"; id: string }
   /** The model menu (it has the focus while it is open). */
   | { zone: "menu" }
+  /** An attachment chip of the message being written (the chip or its remove button). */
+  | { zone: "chip"; id: string }
+  /** A refused or withdrawn steer's row in the running strip (the row itself, not one of its buttons). */
+  | { zone: "steer"; id: string; canResend: boolean }
   | { zone: "page" };
 
 export interface KeyContext {
@@ -42,6 +46,10 @@ export interface KeyContext {
   auth?: "signedOut" | "signingIn" | "signedIn" | "unavailable" | "unreadable";
   /** The model menu: absent while no session is open (Ctrl+M does nothing then). */
   modelMenu?: "open" | "closed";
+  /** A dialog (the file or folder picker) is on top of the window: no key acts on the page. */
+  dialog?: boolean;
+  /** A session is open and its stream drawn: Ctrl+U attaches a file. */
+  canAttach?: boolean;
 }
 
 /** The sign-in state as the keys see it: an unreadable stored sign-in is not "signed out". */
@@ -65,7 +73,12 @@ export type Command =
   | { type: "menu-key"; key: "up" | "down" | "left" | "right" | "enter" | "escape" }
   /** Clicks on the menu's rows. */
   | { type: "pick-model" | "pick-level"; id: string }
-  | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string };
+  | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string }
+  /** Attach files (`+`, Ctrl+U), and steer the running turn (Alt+Enter in the composer, while a turn runs). */
+  | { type: "attach" | "steer" }
+  | { type: "remove-chip"; id: string }
+  /** A refused steer: send it as a new message, queue it, or put its row away. Never an approval. */
+  | { type: "steer-send" | "steer-queue" | "steer-dismiss"; id: string };
 
 const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
 
@@ -94,15 +107,22 @@ const MENU_KEYS: Record<string, "up" | "down" | "left" | "right" | "enter" | "es
  */
 export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
   if (k.repeat || k.isComposing) return null;
-  // The two app shortcuts with a modifier (Ctrl, or Cmd on macOS), from any focus: they type nothing.
+  // A picker on top of the window has the keys; nothing on the page may act behind it.
+  if (ctx.dialog) return null;
+  // The app shortcuts with a modifier (Ctrl, or Cmd on macOS), from any focus: they type nothing.
   if ((k.ctrlKey || k.metaKey) && !k.altKey && !k.shiftKey) {
     const key = k.key.toLowerCase();
     if (key === "o" && ctx.canOpenClient) return { type: "open-client" };
     if (key === "s" && ctx.auth === "signedOut") return { type: "sign-in" };
     if (key === "m" && ctx.modelMenu !== undefined) return { type: "model-menu" };
+    if (key === "u" && ctx.canAttach) return { type: "attach" };
+  }
+  const { focus, card } = ctx;
+  // Alt+Enter (Option+Enter) in the composer steers the running turn; with no turn running it does nothing.
+  if (focus.zone === "composer" && k.key === "Enter" && k.altKey && !k.ctrlKey && !k.metaKey && !k.shiftKey) {
+    return ctx.busy ? { type: "steer" } : null;
   }
   if (modified(k)) return null;
-  const { focus, card } = ctx;
   if (focus.zone === "composer") {
     if (k.key === "Enter" && !k.shiftKey) return { type: "send" };
     if (k.key === "Escape") return { type: "leave-composer" };
@@ -121,6 +141,15 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
   if (focus.zone === "menu" && ctx.modelMenu === "open" && card === null && !ctx.settling) {
     const menuKey = MENU_KEYS[k.key];
     return menuKey ? { type: "menu-key", key: menuKey } : null;
+  }
+  // A chip and a steer row take their own keys only; no card key reaches past them.
+  if (focus.zone === "chip") return k.key === "Delete" ? { type: "remove-chip", id: focus.id } : null;
+  if (focus.zone === "steer") {
+    if (k.key === "Delete") return { type: "steer-dismiss", id: focus.id };
+    if (!focus.canResend) return null;
+    if (k.key === "Enter" && !k.shiftKey) return { type: "steer-send", id: focus.id };
+    if (k.key === "q") return { type: "steer-queue", id: focus.id };
+    return null;
   }
   if (ctx.settling) return null;
   if (card?.clipped && k.key === "a") return { type: "expand", approvalId: card.approvalId };

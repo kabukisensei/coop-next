@@ -42,7 +42,7 @@ test("top bar: a snapshot without the field (an older daemon) draws nothing and 
   const old = reduce(initialViewState(), frame(snapshot()));
   assert.equal("model" in old, false);
   assert.equal(modelLabel(old), "");
-  const expected: ViewState = { ready: true, sessionId: "s_1", seq: 0, busy: false, items: [], notices: 0 };
+  const expected: ViewState = { ready: true, sessionId: "s_1", seq: 0, busy: false, items: [], notices: 0, steers: [] };
   assert.deepEqual(old, expected);
 
   // Reconnecting to an older daemon drops a line an earlier snapshot drew.

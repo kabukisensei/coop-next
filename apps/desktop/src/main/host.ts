@@ -22,6 +22,8 @@ export interface HostOptions {
   machineDir?: string;
   /** Whose path rules apply (`clientPathProblem`). Default this machine's; tests play Windows on Linux. */
   platform?: NodeJS.Platform;
+  /** With `fakeModel`: what the steer demo's first answer waits for (fake-model.ts `DEMO_STEER_PROMPT`). */
+  fakeHold?: () => Promise<void>;
 }
 
 /** A client opened by this host: its daemon, its session, and nothing the window may not see. */
@@ -76,7 +78,7 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
   const modelFactory = async ({ scope }: { scope: ResolvedScope }): Promise<SessionModelChoice> => {
     await assertOpenedScope(realRoot, scope);
     const credentials = opts.credentials;
-    if (opts.fakeModel) return createFakeModel(credentials ? { credentials } : {});
+    if (opts.fakeModel) return createFakeModel({ ...(credentials ? { credentials } : {}), ...(opts.fakeHold ? { hold: opts.fakeHold } : {}) });
     return createConfiguredModels({}, credentials ? { credentials } : {});
   };
   const hub = new SessionHub({
