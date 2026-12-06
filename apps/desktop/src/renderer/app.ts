@@ -1,9 +1,9 @@
-import type { CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
+import type { AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { draw } from "./dom.ts";
 import { commandForKey, type Command, type FocusZone } from "./keys.ts";
 import { Outbox } from "./queue.ts";
 import { activeCard, initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
-import { elapsedText, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText } from "./view.ts";
+import { authWord, elapsedText, renderAuth, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
@@ -12,6 +12,7 @@ const composer = $("composer") as HTMLTextAreaElement;
 const sendButton = $("send");
 
 let status: HostStatus = { state: "none" };
+let auth: AuthState = { state: "signedOut" };
 let state: ViewState = initialViewState();
 let connection = "connecting";
 let editingId: string | null = null;
@@ -39,6 +40,7 @@ function dispatch(action: ViewAction): void {
 // changed, so a redraw never takes a person's text selection or a half-edited queued message.
 let drawnState: ViewState | null = null;
 let drawnStatus: HostStatus | null = null;
+let drawnAuth: AuthState | null = null;
 let queueDirty = true;
 
 function redrawQueue(): void {
@@ -61,11 +63,14 @@ function render(): void {
   draw(document, $("client"), top.client);
   $("session").textContent = top.session;
   draw(document, $("side"), renderSide(status, connection));
-  if (drawnState !== state || drawnStatus !== status) {
+  draw(document, $("auth"), renderAuth(auth));
+  document.body.dataset.auth = auth.state;
+  if (drawnState !== state || drawnStatus !== status || drawnAuth !== auth) {
     drawnState = state;
     drawnStatus = status;
+    drawnAuth = auth;
     const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40;
-    draw(document, stream, status.state === "open" ? renderStream(state) : renderGate(status));
+    draw(document, stream, status.state === "open" ? renderStream(state, auth) : renderGate(status));
     if (atBottom) stream.scrollTop = stream.scrollHeight;
     const working = $("working");
     working.hidden = !(status.state === "open" && state.busy);
@@ -80,7 +85,7 @@ function render(): void {
   sendButton.firstChild!.textContent = queueing ? "Queue " : "Send ";
   composer.disabled = status.state !== "open";
   (sendButton as HTMLButtonElement).disabled = status.state !== "open";
-  $("status").textContent = status.state === "open" ? `${status.model} · ${connection}` : "no session";
+  $("status").textContent = `${status.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
   document.body.dataset.ready = status.state === "open" && state.ready ? "1" : "0";
   document.body.dataset.busy = state.busy ? "1" : "0";
 }
@@ -148,6 +153,15 @@ async function run(cmd: Command): Promise<void> {
     case "open-client":
       status = await coop.openClient();
       return start();
+    case "open-recent":
+      status = await coop.openRecent(cmd.index);
+      return start();
+    case "sign-in":
+      return setAuth(await coop.signIn());
+    case "cancel-sign-in":
+      return setAuth(await coop.cancelSignIn());
+    case "sign-out":
+      return setAuth(await coop.signOut());
   }
 }
 
@@ -167,6 +181,8 @@ document.addEventListener("keydown", (event) => {
     card: status.state === "open" ? activeCard(state) : null,
     busy: state.busy,
     canOpenClient: status.state !== "open",
+    recent: status.state === "open" ? 0 : (status.recent?.length ?? 0),
+    auth: auth.state,
   });
   if (!cmd) return;
   event.preventDefault();
@@ -178,7 +194,7 @@ document.addEventListener("click", (event) => {
   if (!btn) return;
   const action = btn.getAttribute("data-action")!;
   const id = btn.getAttribute("data-id") ?? "";
-  void run({ type: action, approvalId: id, id } as Command);
+  void run({ type: action, approvalId: id, id, index: Number(id) } as Command);
 });
 
 coop.onEvent((event: HostEvent) => {
@@ -193,9 +209,16 @@ coop.onEvent((event: HostEvent) => {
   if (frame.type === "delta" && frame.op.kind === "turn_ended") outbox.turnEnded();
 });
 
+function setAuth(next: AuthState): void {
+  auth = next;
+  schedule();
+}
+coop.onAuth(setAuth);
+
 async function start(): Promise<void> {
   state = initialViewState();
   status = await coop.start();
+  auth = await coop.auth();
   schedule();
   if (status.state === "open") composer.focus();
 }

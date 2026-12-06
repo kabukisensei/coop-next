@@ -1,12 +1,21 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { BrowserWindow } from "electron";
+import crypto from "node:crypto";
+import { safeStorage, type BrowserWindow } from "electron";
+import type { AuthState } from "../shared/bridge.ts";
+import { SafeStorageCredentialStore } from "./credential-store.ts";
 import { DEMO_COMMAND, DEMO_PROD_COMMAND, DEMO_PROMPT } from "./fake-model.ts";
 
-/** A throwaway client: a repository with a nonprod-only pack, and its own client and machine dirs. */
-export async function makeSmokeFixture(): Promise<{ repoRoot: string; clientBaseDir: string; machineDir: string; cleanup(): Promise<void> }> {
+/**
+ * Throwaway clients: a repository with a nonprod-only pack, one whose pack declares no environment
+ * (refused), and their own client and machine dirs.
+ */
+export async function makeSmokeFixture(): Promise<{ tmp: string; repoRoot: string; bareRoot: string; clientBaseDir: string; machineDir: string; cleanup(): Promise<void> }> {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-desktop-smoke-"));
+  const bareRoot = path.join(tmp, "bare-repo");
+  await fs.mkdir(path.join(bareRoot, ".coop"), { recursive: true });
+  await fs.writeFile(path.join(bareRoot, ".coop", "project.yml"), "schema_version: 1\nclient_id: acme-bare\nrepositories: []\n", "utf8");
   const repoRoot = path.join(tmp, "acme-repo");
   await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
   await fs.mkdir(path.join(repoRoot, "docs"), { recursive: true });
@@ -27,7 +36,9 @@ export async function makeSmokeFixture(): Promise<{ repoRoot: string; clientBase
     "utf8",
   );
   return {
+    tmp,
     repoRoot,
+    bareRoot,
     clientBaseDir: path.join(tmp, "clients"),
     machineDir: path.join(tmp, "machine"),
     // Windows may hold a just-closed SQLite file for a moment.
@@ -40,11 +51,43 @@ function check(ok: unknown, what: string): void {
 }
 
 /**
+ * The real credential store on this machine's safeStorage (DPAPI, Keychain, or the Linux keyring):
+ * a random credential round-trips through a file, encrypted. Where the OS gives no secure storage
+ * (Linux without a keyring), it says so; sign-in is then off in the app, as the window shows.
+ */
+export async function smokeSecureStorage(file: string): Promise<void> {
+  const store = new SafeStorageCredentialStore({ file, safeStorage });
+  const available = store.availability();
+  if (!available.ok) {
+    console.log(`smoke: secure storage: not available on this machine (${available.reason})`);
+    return;
+  }
+  const credential = { type: "oauth" as const, access: crypto.randomBytes(24).toString("hex"), refresh: crypto.randomBytes(24).toString("hex"), expires: Date.now() + 60_000 };
+  await store.modify("smoke-check", async () => credential);
+  const bytes = await fs.readFile(file);
+  check(!bytes.includes(Buffer.from(credential.access)), "the credential file holds the token in plain text");
+  const back = await new SafeStorageCredentialStore({ file, safeStorage }).read("smoke-check");
+  check(JSON.stringify(back) === JSON.stringify(credential), "the credential did not round-trip through safeStorage");
+  await store.delete("smoke-check");
+  check(!(await fs.access(file).then(() => true, () => false)), "sign out left the file");
+  console.log(`smoke: secure storage round trip ok (${process.platform})`);
+}
+
+export interface SmokeOptions {
+  screenshot?: string;
+  /** A directory for captures of the first-run card and each sign-in state. */
+  captures?: string;
+  /** Lets the fake sign-in finish (it waits, so the window can be checked mid-flow). */
+  releaseSignIn(): void;
+  authState(): AuthState;
+}
+
+/**
  * Drives the real window as a person would (typing, Enter, a mouse click on the Approve button, card
  * keys) through one echo turn with hostile text, one demo turn with an ordinary approval and a
  * production card, a queued message, and a stopped turn; asserts the DOM after each step.
  */
-export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }): Promise<void> {
+export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<void> {
   const wc = win.webContents;
   const rendererErrors: string[] = [];
   wc.on("console-message", (event) => {
@@ -100,9 +143,42 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   const csp = await js<string>(`document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content ?? ""`);
   check(csp.includes("default-src 'none'") && csp.includes("connect-src 'none'"), "the CSP is missing or weak");
   check(await js<boolean>(`window.open("https://example.invalid/") === null`), "window.open was allowed");
-  check((await js<string>("Object.keys(window.coop).sort().join()")) === "copy,onEvent,openClient,request,start", "the bridge exposes more than its five calls");
+  const bridge = "auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,request,signIn,signOut,start";
+  check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes more than its eleven calls");
   const refused = await js<{ status: number }>(`window.coop.request({ method: "GET", path: "/v1/health" })`);
   check(refused.status === 0, "the window reached a daemon route outside its allowlist");
+
+  const capture = async (name: string) => {
+    if (!opts.captures) return;
+    await js(`document.activeElement?.blur()`);
+    await new Promise((r) => setTimeout(r, 150));
+    await fs.mkdir(opts.captures, { recursive: true });
+    await fs.writeFile(path.join(opts.captures, `${name}.png`), (await wc.capturePage()).toPNG());
+    step(`captured ${name}`);
+  };
+
+  step("first run: the open-a-client card, with the remembered folders");
+  await until("the first-run card", `document.querySelector("[data-item=no-client]")`);
+  const recentLabels = () => js<string>(`[...document.querySelectorAll("[data-action=open-recent]")].map((b) => b.textContent).join("|")`);
+  check((await recentLabels()) === "acme-repo 1|bare-repo 2", `recent buttons: ${await recentLabels()}`);
+  check((await text("[data-action=open-client]")).includes("^O"), "the open button shows Ctrl+O");
+  check(await js<boolean>(`document.getElementById("composer").disabled`), "the composer is usable with no client");
+  check((await js<string>("document.body.dataset.auth")) === "signedOut", "signed out at first");
+  check((await text("#auth [data-action=sign-in] kbd")) === "^S", "the Sign in button shows its key");
+  await capture("a2-first-run");
+  const page = () => js<string>(`document.body.innerText`);
+  check(!(await page()).includes(path.sep + "acme-repo") && !(await page()).includes(os.tmpdir()), "a folder path is shown in the window");
+
+  step("a remembered pack with no nonprod environment is refused, with its reason");
+  await js(`document.getElementById("stream").focus()`);
+  key("2");
+  await until("the refusal", `document.querySelector("[data-item=refusal]")`);
+  check((await text("[data-item=refusal] .h")).includes("no nonprod environment"), "the refusal names its reason");
+  check((await text("[data-item=refusal]")).includes("declares no nonprod environment"), "the refusal shows the gate's message");
+  check((await text("[data-client]")) === "acme-bare", "the refused pack's client id");
+
+  step("open the nonprod client from the recent list, by mouse");
+  await click("[data-action=open-recent][data-id='0']");
 
   step("session opens");
   await until("the first snapshot", `document.body.dataset.ready === "1"`);
@@ -110,15 +186,35 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   check((await text("[data-env]")) === "DEV", "environment pill");
   check((await count(".tab.off[title='soon']")) === 3, "the three later tabs are disabled with a 'soon' tooltip");
 
+  step("signed out: the first turn ends with the sign-in line, and Sign in right there");
+  await typeAndSend("hello before signing in");
+  await until("the sign-in notice", `document.querySelector("[data-item=notice][data-sign-in='1'] [data-action=sign-in]")`);
+  await idle();
+  check((await text("[data-sign-in='1']")).includes("sign-in"), "the notice carries the daemon's sign-in line");
+  check((await text("#status")).includes("signed out"), "the status bar says signed out");
+  await capture("a2-signed-out");
+
+  step("sign in: the fake flow shows a code; nothing opens a browser");
+  await click("[data-item=notice][data-sign-in='1'] [data-action=sign-in]");
+  await until("signing in, with a code", `document.body.dataset.auth === "signingIn" && /^FAKE-[0-9A-F]{4}$/.test(document.querySelector("[data-user-code]")?.textContent ?? "")`);
+  check((await text("#auth [data-action=cancel-sign-in] kbd")) === "esc", "Cancel shows esc");
+  await capture("a2-signing-in");
+  opts.releaseSignIn();
+  await until("signed in", `document.body.dataset.auth === "signedIn" && document.querySelector("#auth [data-signed-in]")`);
+  check(opts.authState().state === "signedIn", "the host is signed in");
+  check((await text("#status")).includes("signed in"), "the status bar says signed in");
+  check(!/fake-refresh|eyJ|access/i.test(await page()), "something token-like is shown in the window");
+
   step("hostile text stays text");
   const title = await js<string>("document.title");
   const hostile = `<img src=x onerror="document.title='owned'"><script>document.title='owned'</script> [x](javascript:alert(1)) ${"A".repeat(5_000)}`;
   await typeAndSend(hostile);
   await until("the echo", `[...document.querySelectorAll("[data-role=assistant]")].some((e) => e.textContent.includes("You said:"))`);
   await idle();
+  await capture("a2-signed-in");
   check((await count("#stream img, #stream script, #stream a, #stream iframe")) === 0, "hostile text became elements");
   check((await js<string>("document.title")) === title, "hostile text ran");
-  check((await text("[data-role=user]")) === hostile, "the user message is not shown verbatim");
+  check((await js<string>(`[...document.querySelectorAll("[data-role=user]")].at(-1)?.textContent ?? ""`)) === hostile, "the user message is not shown verbatim");
 
   step("demo turn: production card and ordinary approval");
   await typeAndSend(DEMO_PROMPT);
@@ -188,6 +284,18 @@ export async function runSmoke(win: BrowserWindow, opts: { screenshot?: string }
   await until("the stop notice", `[...document.querySelectorAll("[data-item=notice]")].some((e) => e.textContent.startsWith("Stopped"))`);
   check((await count("[data-state=pending]")) === 0, "a card still waits after Stop");
   check(await js<boolean>(`document.getElementById("working").hidden`), "the working strip stays after the turn");
+
+  step("sign out, then cancel a sign-in with esc");
+  await click("#auth [data-action=sign-out]");
+  await until("signed out", `document.body.dataset.auth === "signedOut"`);
+  check(opts.authState().state === "signedOut", "the host is signed out");
+  await js(`document.getElementById("stream").focus()`);
+  wc.sendInputEvent({ type: "keyDown", keyCode: "S", modifiers: ["control"] });
+  wc.sendInputEvent({ type: "keyUp", keyCode: "S", modifiers: ["control"] });
+  await until("signing in again", `document.body.dataset.auth === "signingIn"`);
+  key("Escape");
+  await until("cancelled", `document.body.dataset.auth === "signedOut" && (document.querySelector("[data-auth-message]")?.textContent ?? "").includes("cancelled")`);
+  check(opts.authState().state === "signedOut", "the host cancelled the flow");
 
   if (rendererErrors.length > 0) throw new Error(`renderer errors: ${rendererErrors.join("; ")}`);
 }

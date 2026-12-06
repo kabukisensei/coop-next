@@ -85,4 +85,11 @@ button, textarea, input, kbd { font: inherit; }
 #composer::before { content: "❯"; }
 #composer:disabled { opacity: .5; }
 .hint { color: var(--dim); font-size: 12px; margin-top: 6px; }
+.auth { display: flex; align-items: center; gap: 10px; font-size: 12px; white-space: nowrap; }
+.auth .am { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+.auth .btn { padding: 1px 10px; font-size: 12px; }
+.auth .code { color: var(--fg); font-weight: 700; letter-spacing: .08em; }
+.notice .na { display: block; margin-top: 6px; }
+.notice .na .btn { font-size: 12px; padding: 1px 10px; }
+.recent .btn { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 .status { height: 28px; flex: none; display: flex; align-items: center; padding: 0 16px; background: var(--bg2); border-top: 1px solid var(--bd); font-size: 12px; color: var(--dim); }

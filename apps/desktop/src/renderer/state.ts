@@ -6,7 +6,7 @@ export type ChatItem =
   | { kind: "message"; id: string; role: "user" | "assistant" | "system"; text: string; streaming: boolean }
   | { kind: "tool"; callId: string; tool: string; status: "running" | "done" | "error"; summary: string }
   | { kind: "approval"; approval: PendingApproval; outcome: ApprovalOutcome; dismissed: boolean }
-  | { kind: "notice"; id: string; tone: "info" | "error"; text: string };
+  | { kind: "notice"; id: string; tone: "info" | "error"; text: string; signIn?: true };
 
 export interface ViewState {
   /** A snapshot arrived since the stream (re)connected. */
@@ -37,9 +37,14 @@ export function isProductionApproval(approval: PendingApproval): boolean {
   return approval.decision.action === "require_prod_permit";
 }
 
-function notice(state: ViewState, tone: "info" | "error", text: string): ViewState {
+function notice(state: ViewState, tone: "info" | "error", text: string, signIn = false): ViewState {
   const id = `notice-${state.notices + 1}`;
-  return { ...state, notices: state.notices + 1, items: [...state.items, { kind: "notice", id, tone, text }] };
+  return { ...state, notices: state.notices + 1, items: [...state.items, { kind: "notice", id, tone, text, ...(signIn ? { signIn: true as const } : {}) }] };
+}
+
+/** A model error whose line is the daemon's sign-in message: the window offers Sign in right there. */
+export function isSignInEnd(reason: string, message: string | undefined): boolean {
+  return reason === "model_error" && typeof message === "string" && /\bsign[- ]in\b/i.test(message);
 }
 
 /** Why a turn ended, as one line; `answered` needs none. */
@@ -162,7 +167,7 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
         items: next.items.map((item) => (item.kind === "message" && item.streaming ? { ...item, streaming: false } : item)),
       };
       const line = turnEndLine(op.reason, op.message);
-      return line ? notice(ended, line.tone, line.text) : ended;
+      return line ? notice(ended, line.tone, line.text, isSignInEnd(op.reason, op.message)) : ended;
     }
     default:
       // workflow_updated, question_resolved, and ops added later: nothing to draw in A1.
