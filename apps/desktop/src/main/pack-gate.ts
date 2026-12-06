@@ -134,6 +134,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isContainer(value: unknown): value is object {
+  return typeof value === "object" && value !== null;
+}
+
+/** Deeper than this, a pack is refused: a real one nests four levels (fabric.environments.<env>.workspace). */
+export const MAX_PACK_DEPTH = 32;
+
+/** A place in the document: its key (or `[i]`), and its parent's place. */
+interface PathNode {
+  key: string;
+  parent: PathNode | null;
+  depth: number;
+}
+
+/** The keys from the top down to `node`. */
+function pathOf(node: PathNode | null): string[] {
+  const keys: string[] = [];
+  for (let n = node; n !== null; n = n.parent) keys.push(n.key);
+  return keys.reverse();
+}
+
+/** Where a key sits, for a refusal: "at the top level", or "under a.b.c", cut short when deep. */
+function where(node: PathNode | null): string {
+  if (node === null) return "at the top level";
+  const keys = pathOf(node).map((k) => writtenOut(k, 24));
+  return `under ${keys.length > 8 ? [...keys.slice(0, 4), "…", ...keys.slice(-3)].join(".") : keys.join(".")}`;
+}
+
 /**
  * The pack's raw document, read before `judgePack`: the loader keeps only the exact keys it knows, so
  * a destination written under another spelling (`Production_Targets`, `Fabric`, `servers`, a top-level
@@ -143,33 +171,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Returns a one-line refusal naming the key, or undefined.
  */
 export function inspectPackDocument(document: unknown): string | undefined {
-  const stack: { value: unknown; at: string[] }[] = [{ value: document, at: [] }];
+  // Only containers wait on the stack, and each knows its place by a link to its parent, so memory
+  // stays in proportion to the document however deep it nests; a path is spelled out only to refuse.
+  const stack: { value: object; at: PathNode | null }[] = isContainer(document) ? [{ value: document, at: null }] : [];
   while (stack.length > 0) {
     const { value, at } = stack.pop()!;
-    if (Array.isArray(value)) {
-      const hidden = value.findIndex((item) => typeof item === "string" && INVISIBLE_IN_PACK.test(item));
-      if (hidden >= 0) {
-        return `This pack was not opened: item ${hidden + 1} of its list "${writtenOut(at.at(-1) ?? "", 40)}" holds an invisible or direction-changing character. Remove it.`;
+    const depth = at === null ? 0 : at.depth;
+    const push = (child: unknown, key: string): string | undefined => {
+      if (!isContainer(child)) return undefined;
+      if (depth + 1 > MAX_PACK_DEPTH) {
+        return `This pack was not opened: it nests deeper than ${MAX_PACK_DEPTH} levels (${where(at)}), which no pack needs.`;
       }
-      value.forEach((item, i) => stack.push({ value: item, at: [...at, `[${i}]`] }));
+      stack.push({ value: child, at: { key, parent: at, depth: depth + 1 } });
+      return undefined;
+    };
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const item: unknown = value[i];
+        if (typeof item === "string" && INVISIBLE_IN_PACK.test(item)) {
+          return `This pack was not opened: item ${i + 1} of its list "${writtenOut(at?.key ?? "", 40)}" holds an invisible or direction-changing character. Remove it.`;
+        }
+        const deep = push(item, `[${i}]`);
+        if (deep) return deep;
+      }
       continue;
     }
-    if (!isRecord(value)) continue;
-    const environmentNames = at.length === 2 && at[0] === "fabric" && at[1] === "environments";
+    const environmentNames = depth === 2 && at!.key === "environments" && at!.parent!.key === "fabric";
     for (const [key, child] of Object.entries(value)) {
-      const where = at.length === 0 ? "at the top level" : `under ${at.map((k) => writtenOut(k, 24)).join(".")}`;
       // An invisible character in a key, an environment name or a value (a workspace) could make it
       // read as something else, to a person and to this gate.
       if (INVISIBLE_IN_PACK.test(key)) {
-        return `This pack was not opened: its key "${writtenOut(key, 60)}" (${where}) holds an invisible or direction-changing character. Remove it.`;
+        return `This pack was not opened: its key "${writtenOut(key, 60)}" (${where(at)}) holds an invisible or direction-changing character. Remove it.`;
       }
       if (typeof child === "string" && INVISIBLE_IN_PACK.test(child)) {
-        return `This pack was not opened: the value of its key "${writtenOut(key, 40)}" (${where}) holds an invisible or direction-changing character. Remove it.`;
+        return `This pack was not opened: the value of its key "${writtenOut(key, 40)}" (${where(at)}) holds an invisible or direction-changing character. Remove it.`;
       }
-      if (!environmentNames && isDestinationKey(key) && !schemaKeyAt(at, key)) {
-        return `This pack was not opened: its key "${label(key, 40)}" (${where}) names a destination this app does not read, so it would be ignored without a word. Use the schema's own keys (fabric.environments, guardrails.production_targets) or remove it.`;
+      if (!environmentNames && isDestinationKey(key) && !schemaKeyAt(pathOf(at), key)) {
+        return `This pack was not opened: its key "${label(key, 40)}" (${where(at)}) names a destination this app does not read, so it would be ignored without a word. Use the schema's own keys (fabric.environments, guardrails.production_targets) or remove it.`;
       }
-      stack.push({ value: child, at: [...at, key] });
+      const deep = push(child, key);
+      if (deep) return deep;
     }
   }
   return undefined;

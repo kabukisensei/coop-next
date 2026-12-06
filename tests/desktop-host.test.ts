@@ -17,6 +17,8 @@ import { appMenuTemplate, hardenEveryWebContents } from "../apps/desktop/src/mai
 import { oneAtATime } from "../apps/desktop/src/main/one-at-a-time.ts";
 import { loadProjectPack } from "../packages/config/src/index.ts";
 import { makeSmokeFixture } from "../apps/desktop/src/main/smoke.ts";
+import { spawn } from "node:child_process";
+import { MAX_PACK_DEPTH } from "../apps/desktop/src/main/pack-gate.ts";
 
 const SID = "s_0000aaaa-bbbb-cccc-dddd-eeeeffff0000";
 
@@ -878,4 +880,44 @@ test("desktop host: a pack naming an environment p<ZWSP>rod or 01prod is refused
       await cleanup(fx);
     }
   }
+});
+
+// ---------------------------------------------------------------- fix round 2: finding 3 (a deep pack in bounded memory)
+
+test("desktop production gate: a deeply nested 256 KiB pack is judged within a fixed memory budget and in bounded time", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-desk-deep-"));
+  try {
+    const child = spawn(
+      process.execPath,
+      ["--max-old-space-size=256", "--experimental-strip-types", "--no-warnings", path.join(import.meta.dirname, "fixtures", "deep-pack-child.ts"), tmp],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d: Buffer) => (out += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (err += d.toString()));
+    const code = await new Promise<number | null>((resolve) => child.on("exit", (c) => resolve(c)));
+    assert.equal(code, 0, `the gate stayed within a 256 MB heap: ${err.split("\n").filter(Boolean).slice(-3).join(" | ")}`);
+    const result = JSON.parse(out) as { bytes: number; yaml: string; js: string; shallow?: string; ms: number };
+    assert.ok(result.bytes > 200_000, "the pack is near the loader's 256 KiB cap");
+    assert.match(result.yaml, new RegExp(`nests deeper than ${MAX_PACK_DEPTH} levels|not valid YAML`), "the file is refused, by the gate or by the parser");
+    assert.match(result.js, new RegExp(`^This pack was not opened: it nests deeper than ${MAX_PACK_DEPTH} levels \\(under x\\.\\[0\\]`));
+    assert.ok(!result.js.includes("\n") && result.js.length < 400, "one short line, however deep");
+    assert.equal(result.shallow, undefined, "inside the cap, 120,000 numbers pass");
+    assert.ok(result.ms < 60_000, `bounded time: ${result.ms} ms`);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("desktop production gate: depth up to the cap passes; one more level is refused, naming where", () => {
+  const at = (depth: number) => {
+    let value: unknown = { enabled: true };
+    for (let i = 1; i < depth; i++) value = { level: value }; // the innermost mapping sits `depth` levels down
+    return { schema_version: 1, client_id: "acme", deep: value };
+  };
+  assert.equal(inspectPackDocument(at(MAX_PACK_DEPTH)), undefined);
+  assert.match(inspectPackDocument(at(MAX_PACK_DEPTH + 1)) ?? "", /^This pack was not opened: it nests deeper than 32 levels \(under deep\.level\.level\.level\.…\.level\.level\.level\), which no pack needs\.$/);
+  assert.equal(inspectPackDocument({ ...at(2), fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod" } } } }), undefined);
+  assert.match(inspectPackDocument({ fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod", Tier: "production" } } } }) ?? "", /"Tier" \(under fabric\.environments\.dev\)/, "places are still named after the rewrite");
 });
