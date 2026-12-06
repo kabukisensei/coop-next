@@ -13,6 +13,7 @@ import { IpcRefusal, MAX_IPC_BODY_BYTES, validateDaemonRequest } from "../apps/d
 import { assertNoProductionScope, assertOpenedScope, inspectPackDocument, judgePack, judgePackDocument, namesProduction, NO_NONPROD_REFUSAL, PackRefusal, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
 import { parseSse } from "../apps/desktop/src/main/events.ts";
 import { createMainWindow } from "../apps/desktop/src/main/window.ts";
+import { appMenuTemplate, hardenEveryWebContents } from "../apps/desktop/src/main/window.ts";
 import { oneAtATime } from "../apps/desktop/src/main/one-at-a-time.ts";
 
 const SID = "s_0000aaaa-bbbb-cccc-dddd-eeeeffff0000";
@@ -107,6 +108,7 @@ function fakeElectron() {
     openHandler?: (details: { url: string }) => { action: string };
     permissionRequest?: (contents: unknown, permission: string, cb: (granted: boolean) => void) => void;
     permissionCheck?: (...args: unknown[]) => boolean;
+    devicePermission?: (...args: unknown[]) => boolean;
   } = {};
   class FakeBrowserWindow {
     webContents = {
@@ -115,6 +117,7 @@ function fakeElectron() {
       session: {
         setPermissionRequestHandler: (fn: typeof record.permissionRequest) => (record.permissionRequest = fn),
         setPermissionCheckHandler: (fn: typeof record.permissionCheck) => (record.permissionCheck = fn),
+        setDevicePermissionHandler: (fn: typeof record.permissionCheck) => (record.devicePermission = fn),
       },
     };
     constructor(options: Record<string, any>) {
@@ -618,4 +621,54 @@ test("desktop host: a second Open while one is still running does not start anot
   }, () => "busy");
   await assert.rejects(failing(), /dialog failed/);
   await assert.rejects(failing(), /dialog failed/, "a failure does not leave it stuck as busy");
+});
+
+// ---------------------------------------------------------------- fix round 1: minor #6
+
+test("desktop window: devtools only when asked (a development run), and the main frame and subframes may not navigate", () => {
+  const plain = fakeElectron();
+  createMainWindow({ BrowserWindow: plain.BrowserWindow as never }, "/p.cjs", false);
+  assert.equal(plain.record.options!.webPreferences.devTools, false, "off unless the caller says this is a development run");
+  const dev = fakeElectron();
+  createMainWindow({ BrowserWindow: dev.BrowserWindow as never }, "/p.cjs", false, true);
+  assert.equal(dev.record.options!.webPreferences.devTools, true);
+  let prevented = false;
+  plain.handlers.get("will-frame-navigate")!({ preventDefault: () => (prevented = true) }, "file:///elsewhere.html");
+  assert.equal(prevented, true, "will-frame-navigate");
+  assert.equal(plain.record.devicePermission!({ deviceType: "usb" }), false, "device permissions");
+});
+
+test("desktop window: every web contents the app creates gets the same denials", () => {
+  const listeners = new Map<string, (event: unknown, contents: unknown) => void>();
+  hardenEveryWebContents({ on: (event: string, fn: (event: unknown, contents: unknown) => void) => listeners.set(event, fn) } as never);
+  const created = listeners.get("web-contents-created");
+  assert.ok(created, "a web-contents-created hook");
+  // A later web contents (a second window, a webview that slipped through, devtools): the fake records its handlers.
+  const fake = fakeElectron();
+  const contents = new fake.BrowserWindow({}).webContents;
+  created({}, contents);
+  for (const name of ["will-navigate", "will-frame-navigate", "will-redirect", "will-attach-webview"]) {
+    let prevented = false;
+    fake.handlers.get(name)!({ preventDefault: () => (prevented = true) }, "https://example.invalid/");
+    assert.equal(prevented, true, name);
+  }
+  assert.deepEqual(fake.record.openHandler!({ url: "https://example.invalid/" }), { action: "deny" });
+  let granted: boolean | undefined;
+  fake.record.permissionRequest!({}, "media", (g) => (granted = g));
+  assert.equal(granted, false);
+  assert.equal(fake.record.permissionCheck!({}, "media", "file://", {}), false);
+  assert.equal(fake.record.devicePermission!({}), false);
+});
+
+test("desktop window: no default menu: none on Windows and Linux; on macOS only the app and Edit menus", () => {
+  assert.equal(appMenuTemplate("win32"), null);
+  assert.equal(appMenuTemplate("linux"), null);
+  const mac = appMenuTemplate("darwin")!;
+  const items = mac.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : []));
+  const roles = items.map((i) => i.role).filter(Boolean);
+  for (const role of ["reload", "forceReload", "toggleDevTools", "viewMenu", "help", "windowMenu", "about"]) {
+    assert.ok(!roles.includes(role as never), role);
+  }
+  assert.ok(items.every((i) => i.click === undefined && i.accelerator === undefined), "no item of our own that could open anything");
+  for (const role of ["copy", "paste", "cut", "selectAll", "undo", "redo", "quit"]) assert.ok(roles.includes(role as never), role);
 });

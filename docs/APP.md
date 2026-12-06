@@ -139,9 +139,14 @@ The body checks:
 subframes), `sandbox: true` and `webviewTag: false`. `webSecurity` and the other web preferences stay
 at Electron's defaults. Electron 45 has no remote module.
 
-- `will-navigate`, `will-redirect` and `will-attach-webview` are prevented, and
-  `setWindowOpenHandler` denies every window.
-- Every permission request and permission check is denied.
+- `will-navigate`, `will-frame-navigate`, `will-redirect` and `will-attach-webview` are prevented,
+  and `setWindowOpenHandler` denies every window.
+- Every permission request, permission check and device permission is denied.
+- The same handlers are installed on every web contents the app creates (`web-contents-created`), not
+  only on the window's own.
+- DevTools are off unless the app runs unpackaged (a development run). There is no default menu: none
+  on Windows and Linux, and on macOS only the app menu (hide, quit) and Edit, so there is no Reload,
+  Toggle Developer Tools or Help item.
 - The page's CSP is
   `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; …`.
   No remote script, style, font or image loads, and the page itself opens no connection: all traffic

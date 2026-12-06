@@ -1,12 +1,12 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, type IpcMainInvokeEvent } from "electron";
 import { CHANNELS, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
 import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
 import { oneAtATime } from "./one-at-a-time.ts";
 import { makeSmokeFixture, runSmoke } from "./smoke.ts";
-import { createMainWindow } from "./window.ts";
+import { appMenuTemplate, createMainWindow, hardenEveryWebContents } from "./window.ts";
 
 interface Args {
   client?: string | undefined;
@@ -145,7 +145,10 @@ async function main(): Promise<void> {
   } else if (args.client) {
     await openClient(args.client);
   }
-  win = createMainWindow({ BrowserWindow }, preload, true);
+  // No default menu (Reload, Toggle Developer Tools, Learn More): on macOS only the app and Edit menus.
+  const menu = appMenuTemplate(process.platform);
+  Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
+  win = createMainWindow({ BrowserWindow }, preload, true, !app.isPackaged);
   win.removeMenu();
   if (!args.smoke && !args.client) await pickAndOpen();
   await win.loadFile(indexFile);
@@ -171,6 +174,9 @@ async function main(): Promise<void> {
   if (code === 0) console.log("smoke: ok");
   app.exit(code);
 }
+
+// Every web contents, this window's and any later one, gets the same denials from the moment it exists.
+hardenEveryWebContents(app);
 
 app.on("window-all-closed", () => {
   if (!args.smoke) void shutdown().finally(() => app.quit());
