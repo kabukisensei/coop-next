@@ -11,7 +11,7 @@ import { h, mount, type VNode } from "../apps/desktop/src/renderer/dom.ts";
 import { commandForKey, keyAuth, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
 import { initialViewState, isSignInEnd, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
 import { authWord, renderAuth, renderGate, renderStream } from "../apps/desktop/src/renderer/view.ts";
-import { MAX_RECENT, normalizeClientPath, RecentClients } from "../apps/desktop/src/main/recent.ts";
+import { clientPathProblem, MAX_RECENT, normalizeClientPath, RecentClients } from "../apps/desktop/src/main/recent.ts";
 import { openHost, type OpenHost } from "../apps/desktop/src/main/host.ts";
 import { validateDaemonRequest } from "../apps/desktop/src/main/ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore, UNREADABLE_SIGN_IN, type SafeStorageLike } from "../apps/desktop/src/main/credential-store.ts";
@@ -335,5 +335,93 @@ test("desktop sign-in: a stored sign-in that becomes unreadable after startup le
     assert.deepEqual(seen.map((u) => u.revision), seen.map((_u, i) => i + 1), "every change reached the window, in revision order");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- Windows UNC and drive-relative client paths
+
+test("desktop client paths: UNC, device and drive-relative paths are refused from their text; on Windows only drive paths", () => {
+  const refusedOnWindows = [
+    "\\\\fileserver\\share\\client-repo",
+    "//fileserver/share/client-repo",
+    "\\\\?\\C:\\work\\acme",
+    "\\\\.\\C:\\work\\acme",
+    "\\work\\acme",
+    "/work/acme",
+    "C:work\\acme",
+    "C:\\work\\CON",
+    "C:\\work\\acme:stream",
+    "",
+  ];
+  for (const p of refusedOnWindows) assert.ok(clientPathProblem(p, "win32"), `win32 refuses ${JSON.stringify(p)}`);
+  for (const p of ["C:\\work\\acme", "c:/work/acme", "D:\\"]) assert.equal(clientPathProblem(p, "win32"), undefined, p);
+  // The same lexical rule on every OS; elsewhere a POSIX path is local.
+  for (const p of ["//fileserver/share/client-repo", "\\\\fileserver\\share", "/work/nul", "/work/a:b"]) assert.ok(clientPathProblem(p, "linux"), p);
+  assert.equal(clientPathProblem("/work/acme", "linux"), undefined);
+  assert.equal(clientPathProblem("/work/acme", "darwin"), undefined);
+
+  // Nothing of the kind is remembered as a recent folder.
+  for (const p of ["\\\\fileserver\\share\\client-repo", "//fileserver/share/x", "\\work\\acme", "\\\\?\\C:\\work\\acme", "C:\\work\\aux"]) {
+    assert.equal(normalizeClientPath(p, "win32"), undefined, p);
+  }
+  assert.equal(normalizeClientPath("//fileserver/share/x", "linux"), undefined);
+  assert.equal(normalizeClientPath("C:\\work\\acme", "win32"), "C:\\work\\acme");
+});
+
+test("desktop client paths: a recents file listing a UNC share or a rooted path keeps only the drive paths", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-recent-unc-"));
+  try {
+    const file = path.join(tmp, "recent-clients.json");
+    await fs.writeFile(file, JSON.stringify({ v: 1, paths: ["\\\\fileserver\\share\\acme", "C:\\work\\acme", "\\work\\globex", "//fileserver/x"] }));
+    const recent = new RecentClients(file, "win32");
+    await recent.load();
+    assert.deepEqual(recent.list(), ["C:\\work\\acme"]);
+    await recent.add("\\\\fileserver\\share\\initech");
+    assert.deepEqual(recent.list(), ["C:\\work\\acme"], "a picked UNC folder is not added");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("desktop client paths: openHost refuses a UNC or non-drive path before resolving or reading anything (Windows rules played on this OS)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-unc-host-"));
+  const opened: OpenHost[] = [];
+  try {
+    // A real client folder that this OS would open: only the path rule can refuse it.
+    const repoRoot = path.join(tmp, "acme-repo");
+    await fs.mkdir(path.join(repoRoot, ".coop"), { recursive: true });
+    await fs.writeFile(path.join(repoRoot, ".coop", "project.yml"), "schema_version: 1\nclient_id: acme\nrepositories: []\nfabric:\n  environments:\n    dev: { workspace: Acme-Dev, tier: nonprod }\n");
+    const dirs = { fakeModel: true, clientBaseDir: path.join(tmp, "clients"), machineDir: path.join(tmp, "machine") };
+    const control = await openHost({ ...dirs, repoRoot });
+    if (control.kind === "open") opened.push(control.host);
+    assert.equal(control.kind, "open", "the folder itself opens");
+
+    // Spellings of that same folder this OS resolves and opens, which the rule refuses.
+    const onWindows = process.platform === "win32";
+    const noDrive = onWindows ? repoRoot.slice(2) : repoRoot; // \Users\...: rooted on the current drive
+    const twoSlashes = onWindows ? `\\\\?\\${repoRoot}` : `/${repoRoot}`; // POSIX resolves "//tmp/x" to "/tmp/x"
+    const cases: Array<[string, NodeJS.Platform | undefined, RegExp]> = [
+      // Windows: a path without a drive letter.
+      [noDrive, "win32", /not on a local drive/],
+      // Any OS: two leading slashes name a network share or a device path.
+      [twoSlashes, undefined, /network \(UNC\) or device path/],
+      ["\\\\fileserver\\share\\client-repo", "win32", /network \(UNC\) or device path/],
+      ["\\client-repo", "win32", /not on a local drive/],
+      ["C:client-repo", "win32", /':' only after a leading drive letter/],
+    ];
+    for (const [p, platform, why] of cases) {
+      const result = await openHost({ ...dirs, repoRoot: p, ...(platform ? { platform } : {}) });
+      if (result.kind === "open") opened.push(result.host);
+      assert.equal(result.kind, "closed", `${p} (${platform ?? "this OS"})`);
+      if (result.kind === "closed") {
+        assert.equal(result.status.state, "none");
+        const message = (result.status as { message?: string }).message ?? "";
+        assert.match(message, why, p);
+        assert.ok(!message.includes("fileserver") && !message.includes(tmp), "the path is not repeated");
+      }
+    }
+  } finally {
+    for (const h of opened) await h.close();
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
