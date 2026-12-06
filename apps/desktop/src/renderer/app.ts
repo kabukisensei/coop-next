@@ -131,7 +131,8 @@ function render(): void {
   attachButton.disabled = status.state !== "open" || dialogs > 0;
   document.body.dataset.dialog = dialogs > 0 ? "1" : "0";
   composer.disabled = status.state !== "open";
-  (sendButton as HTMLButtonElement).disabled = status.state !== "open";
+  // Nothing on the page acts while a picker is on top of it: Send included (the keys: keys.ts).
+  (sendButton as HTMLButtonElement).disabled = status.state !== "open" || dialogs > 0;
   $("status").textContent = `${status.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
   document.body.dataset.ready = status.state === "open" && state.ready ? "1" : "0";
   document.body.dataset.busy = state.busy ? "1" : "0";
@@ -328,6 +329,8 @@ document.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("click", (event) => {
+  // A picker is on top: no button on the page acts (a chip's ✕, a card's Approve, Send, ...).
+  if (dialogs > 0) return;
   const btn = (event.target as Element | null)?.closest("button[data-action]");
   if (!btn) return;
   const action = btn.getAttribute("data-action")!;

@@ -460,6 +460,21 @@ export class AttachmentStore {
     return run;
   }
 
+  /**
+   * Takes the image on the system clipboard (`read`: Electron's `clipboard.read`). A clipboard that
+   * cannot be read (on Windows, another program may hold it open) gives one refused chip with a plain
+   * line, never the OS's error text. Nothing on it: no chip.
+   */
+  async addClipboard(read: () => Promise<readonly ClipboardItemLike[]>, toJpeg: (png: Buffer) => Buffer | undefined, rawDraft: unknown): Promise<AttachmentView[]> {
+    let image: Awaited<ReturnType<typeof clipboardImage>>;
+    try {
+      image = await clipboardImage(await read(), toJpeg);
+    } catch {
+      return [this.refused("screenshot", undefined, new Refusal("attachment_unreadable", "The clipboard could not be read. Try again."), "image")];
+    }
+    return image ? this.addImage(image, rawDraft) : [];
+  }
+
   /** Forgets attachments (a chip removed, a queued message removed, a message sent). Unknown ids are ignored. */
   release(rawIds: unknown): void {
     for (const id of attachmentIds(rawIds)) this.held.delete(id);

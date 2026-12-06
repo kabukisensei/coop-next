@@ -6,7 +6,7 @@ import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, na
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { defaultClientBaseDir, defaultMachineDir } from "@coop/config";
-import { AttachmentStore, clipboardImage, clipboardJpeg, makeThumbnail, MAX_LIST_LENGTH, sendWithAttachments } from "./attach.ts";
+import { AttachmentStore, clipboardJpeg, makeThumbnail, MAX_LIST_LENGTH, sendWithAttachments } from "./attach.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
@@ -142,6 +142,9 @@ function start(): void {
     const pasteGate = new PasteGate({ platform: process.platform });
     // The self-test's stand-in for the file picker: the paths the next pick answers (never a native dialog).
     const smokePicks: string[][] = [];
+    // The self-test can keep that stand-in "open" (a picker on top of the window) until it lets it go.
+    const pickHold = new Latch();
+    let holdPicks = false;
     // The self-test can hold the stream's frames back (a window that has not heard the turn end yet).
     let heldEvents: HostEvent[] | undefined;
     const forward = (event: HostEvent) => (heldEvents ? heldEvents.push(event) : send(CHANNELS.event, event));
@@ -219,6 +222,7 @@ function start(): void {
         if (!host || !win) return [];
         let paths: string[];
         if (args.smoke) {
+          if (holdPicks) await pickHold.wait();
           paths = smokePicks.shift() ?? [];
         } else {
           const picked = await dialog.showOpenDialog(win, { title: "Attach files", properties: ["openFile", "multiSelections"] });
@@ -234,9 +238,7 @@ function start(): void {
     handle(CHANNELS.attachPaste, async (draft) => {
       // Only right after a real paste key in this focused window, once per paste (paste-gate.ts).
       if (!host || !pasteGate.take(win)) return [];
-      const image = await clipboardImage(await clipboard.read(), (png) => clipboardJpeg((b) => nativeImage.createFromBuffer(b), png));
-      if (!image) return [];
-      return attachments.addImage(image, draft);
+      return attachments.addClipboard(() => clipboard.read(), (png) => clipboardJpeg((b) => nativeImage.createFromBuffer(b), png), draft);
     });
     handle(CHANNELS.attachRelease, (ids) => {
       attachments.release(ids);
@@ -291,6 +293,10 @@ function start(): void {
           },
           held: () => attachments.count,
           denied: path.join(userData, "recent-clients.json"),
+          holdPick: (on: boolean) => {
+            holdPicks = on;
+            if (!on) pickHold.open();
+          },
           imageOnClipboard: () => clipboard.write([new ClipboardItem({ "image/png": new Blob([new Uint8Array(smokePng())], { type: "image/png" }) })]),
         },
       });

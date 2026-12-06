@@ -167,6 +167,8 @@ export interface SmokeOptions {
     held(): number;
     /** A file in a place the app keeps to itself (its profile): picking it is refused. */
     denied: string;
+    /** Keeps the next pick's stand-in open, as a picker on top of the window (true), or lets it answer (false). */
+    holdPick(on: boolean): void;
     /** Puts a small PNG on the system clipboard (and nothing else). */
     imageOnClipboard(): Promise<void>;
   };
@@ -529,6 +531,18 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     check(A.held() === 2, `the host holds ${A.held()} attachments, not 2`);
     const folder = path.dirname(A.files.image);
     check(!(await js<string>(`document.documentElement.outerHTML`)).includes(folder), "a file's folder is in the window");
+
+    step("while the file picker is on top, nothing on the page acts: Send is disabled, a chip's ✕ does nothing");
+    A.holdPick(true);
+    A.pickNext([]);
+    await click("#attach");
+    await until("the picker on top", `document.body.dataset.dialog === "1"`);
+    check(await js<boolean>(`document.getElementById("send").disabled`), "Send is enabled while the picker is on top");
+    await js(`document.querySelector("#chips [data-chip] button[data-action=remove-chip]").click()`);
+    A.holdPick(false);
+    await until("the picker closed", `document.body.dataset.dialog === "0"`);
+    check((await count("#chips [data-chip]")) === 2 && A.held() === 2, "a click under the picker removed a chip");
+    check(!(await js<boolean>(`document.getElementById("send").disabled`)), "Send stays disabled after the picker closed");
 
     step("a secret file is refused before anything is sent: red chips with the daemon's reason (Ctrl+U)");
     A.pickNext([A.files.secretName, A.files.secretContent]);

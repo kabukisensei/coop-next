@@ -206,7 +206,7 @@ exactly: no query, no fragment, no other session, no absolute or protocol-relati
 
 - `GET /v1/sessions/:id/snapshot`
 - `POST /v1/sessions/:id/turns`, with body `{ requestId, text, mode?, attachments? }`: `mode` only as
-  `"turn"` or `"steer"`; `attachments` only as a list of at most 30 ids the host made (`att_` and 16
+  `"turn"` or `"steer"`; `attachments` only as a list of at most 10 ids (one message's 5 images and 5 documents) the host made (`att_` and 16
   hex digits). The host puts the held bytes in on its way to the daemon (A3).
 - `POST /v1/sessions/:id/abort`, with body `{}`
 - `POST /v1/sessions/:id/approvals/:approvalId`, with body `{ approved }` only

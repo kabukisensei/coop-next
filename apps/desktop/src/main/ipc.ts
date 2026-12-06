@@ -1,3 +1,4 @@
+import { MAX_IMAGES, MAX_TEXT_DOCUMENTS } from "@coop/daemon";
 import type { DaemonRequest } from "../shared/bridge.ts";
 
 /** Largest request body the renderer may send (serialized JSON). A turn's text is the only big one. */
@@ -15,6 +16,9 @@ const ID = "[A-Za-z0-9_-]{1,64}";
 
 /** Most attachment ids one call names (the host never holds more unsent: attach.ts `MAX_HELD`). */
 export const MAX_ATTACHMENT_IDS = 30;
+
+/** Most attachment ids one turn or steer names: what one message may carry (5 images and 5 documents). */
+export const MAX_MESSAGE_ATTACHMENTS = MAX_IMAGES + MAX_TEXT_DOCUMENTS;
 
 /** An attachment id the window may name: what the host's `AttachmentStore` makes. */
 const ATTACHMENT_ID = /^att_[0-9a-f]{16}$/;
@@ -70,7 +74,7 @@ function routes(sid: string): Route[] {
         // A steer is never implied: only the exact word, and a turn says so or says nothing.
         if (b.mode !== undefined && b.mode !== "turn" && b.mode !== "steer") throw new IpcRefusal('mode must be "turn" or "steer".');
         // Attachments cross as ids of what the host holds (attach.ts); the host puts the bytes in.
-        const attachments = attachmentIdList(b.attachments);
+        const attachments = attachmentIdList(b.attachments, MAX_MESSAGE_ATTACHMENTS);
         return {
           requestId: b.requestId,
           text: b.text,

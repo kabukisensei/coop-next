@@ -480,3 +480,14 @@ test("desktop attach: a drop crosses as the bytes Chromium read for the page, ne
     await assert.rejects(store.addDropped(bad, []), (e: unknown) => e instanceof IpcRefusal, JSON.stringify(bad).slice(0, 60));
   }
 });
+
+// ---------------------------------------------------------------- Minor 9: what one message may name
+
+test("desktop IPC: a turn or steer names at most 10 attachment ids (what one message may carry), so the host never inlines more", async () => {
+  const { IpcRefusal, validateDaemonRequest } = await import("../apps/desktop/src/main/ipc.ts");
+  const SID = "s_0000aaaa-bbbb-cccc-dddd-eeeeffff0000";
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `att_${String(i).padStart(16, "0")}`);
+  const req = (n: number) => ({ method: "POST", path: `/v1/sessions/${SID}/turns`, body: { requestId: "r1", text: "hi", attachments: ids(n) } });
+  assert.deepEqual(validateDaemonRequest(req(10), SID).body?.attachments, ids(10));
+  assert.throws(() => validateDaemonRequest(req(11), SID), (e: unknown) => e instanceof IpcRefusal);
+});

@@ -106,3 +106,17 @@ test("desktop paste: the page asks the host only for a trusted paste event of an
   assert.equal(pastedImageOnly({ isTrusted: true, clipboardData: data(["text/plain"], [{ kind: "string", type: "text/plain" }]) }), false);
   assert.equal(pastedImageOnly({ isTrusted: true, clipboardData: null }), false);
 });
+
+test("desktop paste: a clipboard that cannot be read (locked by another program on Windows) gives one clean refused chip, not the OS's error text", async () => {
+  const { AttachmentStore } = await import("../apps/desktop/src/main/attach.ts");
+  const store = new AttachmentStore();
+  const chips = await store.addClipboard(async () => {
+    throw new Error("OpenClipboard failed (0x800401D0) C:\\Users\\Pat\\AppData\\Local\\Temp\\clip");
+  }, () => undefined, []);
+  assert.equal(chips.length, 1);
+  assert.equal(chips[0]!.refused?.code, "attachment_unreadable");
+  assert.equal(chips[0]!.refused?.message, "The clipboard could not be read. Try again.");
+  assert.ok(!JSON.stringify(chips).includes("OpenClipboard") && !JSON.stringify(chips).includes("Pat"));
+  assert.deepEqual(await store.addClipboard(async () => [], () => undefined, []), [], "nothing on the clipboard: nothing");
+  assert.equal(store.count, 0);
+});
