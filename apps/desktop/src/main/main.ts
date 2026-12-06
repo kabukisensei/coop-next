@@ -1,5 +1,5 @@
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { CHANNELS, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
@@ -32,7 +32,6 @@ function parseArgs(argv: string[]): Args {
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const preload = path.join(appDir, "dist", "preload", "preload.cjs");
 const indexFile = path.join(appDir, "static", "index.html");
-const indexUrl = pathToFileURL(indexFile).href;
 const args = parseArgs(process.argv.slice(1));
 
 let win: BrowserWindow | undefined;
@@ -63,9 +62,20 @@ function send(event: HostEvent): void {
   if (win && !win.isDestroyed()) win.webContents.send(CHANNELS.event, event);
 }
 
-/** Only this window's own page may call the host. */
+/** Whether a frame URL is our index.html, compared as a path (Windows spells drive and case freely). */
+function isOurPage(url: string | undefined): boolean {
+  if (!url?.startsWith("file:")) return false;
+  try {
+    const file = fileURLToPath(url);
+    return process.platform === "win32" ? file.toLowerCase() === indexFile.toLowerCase() : file === indexFile;
+  } catch {
+    return false;
+  }
+}
+
+/** Only this window's own page, in its main frame, may call the host. */
 function fromOurPage(event: IpcMainInvokeEvent): boolean {
-  return win !== undefined && event.sender === win.webContents && event.senderFrame?.url === indexUrl;
+  return win !== undefined && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame && isOurPage(event.senderFrame?.url);
 }
 
 function handle(channel: string, fn: (...args: unknown[]) => unknown): void {

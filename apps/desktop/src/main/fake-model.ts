@@ -57,11 +57,14 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
     const command = commandOf(messages, last);
     if (command === DEMO_PROD_COMMAND) return call("That one needs a production go-ahead. Next, a local check:", DEMO_COMMAND);
     const approvedEarlier = messages.slice(turnStart).some((m) => isNote(m) && textOf(m).includes("approved"));
+    const failed = (last as { isError?: boolean }).isError === true;
     return fauxAssistantMessage(
       fauxText(
-        approvedEarlier
-          ? "Ran `node --version` once, as approved."
-          : "Two calls wait for you: an ordinary approval, and a production deploy I cannot get a go-ahead for here.",
+        !approvedEarlier
+          ? "Two calls wait for you: an ordinary approval, and a production deploy I cannot get a go-ahead for here."
+          : failed
+            ? "Tried `node --version` once, as approved; it did not succeed here."
+            : "Ran `node --version` once, as approved.",
       ),
     );
   }
