@@ -139,9 +139,26 @@ test("legacy ask_user, opted in: one open question per session (with a charter q
       },
     ]);
     await turn(d, sid, "t1");
-    const q = await waitFor("the first-form question", () => opsOf(stream, "question_requested")[0]?.question);
+    // The two calls run together: whichever opens first, the other is refused (either way round).
+    const opened = await waitFor("a question opened", () => opsOf(stream, "question_requested")[0]?.question ?? opsOf(stream, "question")[0]?.question);
     await waitFor("the second call refused", () => opsOf(stream, "tool_status").find((t) => t.tool === "ask_user" && t.status === "error"));
-    assert.equal(opsOf(stream, "question").length, 0, "no charter question opened beside it");
+    assert.equal(opsOf(stream, "question_requested").length + opsOf(stream, "question").length, 1, "never two questions open");
+    let ended = 0;
+    if (opsOf(stream, "question_requested").length === 0) {
+      // The charter question won: answer it, then ask the first form alone for the answer checks below.
+      assert.equal((await call(d, "POST", `/v1/sessions/${sid}/answers`, { questionId: opened.questionId, requestId: "c1", decidedBy: "default" })).status, 200);
+      await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+      ended = 1;
+      fx.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("ask_user", ASK), { stopReason: "toolUse" }),
+        (context) => {
+          seen.push(requestLines(context));
+          return fauxAssistantMessage(fauxText("Line grain."));
+        },
+      ]);
+      await turn(d, sid, "t1b");
+    }
+    const q = await waitFor("the first-form question", () => opsOf(stream, "question_requested")[0]?.question);
 
     const route = `/v1/sessions/${sid}/questions/${q.questionId}`;
     const unknown = await call(d, "POST", route, { selectedOptionId: "nope" });
@@ -155,7 +172,7 @@ test("legacy ask_user, opted in: one open question per session (with a charter q
     assert.equal((await snapshotOf(d, sid)).pendingQuestions.length, 1, "still open after the refused answers");
 
     assert.equal((await call(d, "POST", route, { selectedOptionId: "line" })).status, 200);
-    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[ended]);
     const results = seen[0]!.filter((l) => l.startsWith("toolResult: "));
     assert.ok(results.some((l) => l.includes("another question is already open in this session")), results.join("\n"));
 
@@ -168,9 +185,9 @@ test("legacy ask_user, opted in: one open question per session (with a charter q
       },
     ]);
     await turn(d, sid, "t2");
-    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[1]);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[ended + 1]);
     assert.equal(opsOf(stream, "question_requested").length, 1, "never surfaced again");
-    assert.match(seen[1]!.at(-1) ?? "", /"selectedOptionId":"line".*"repeated":true/);
+    assert.match(seen.at(-1)!.at(-1) ?? "", /"selectedOptionId":"line".*"repeated":true/);
   } finally {
     await cleanup(d, fx);
   }
