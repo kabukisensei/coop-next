@@ -156,7 +156,8 @@ at Electron's defaults. Electron 45 has no remote module.
 with `createElement` and `createTextNode` only, from a short allowlist of tags and attributes (no
 `a`, `img` or `script`; no `href`, `src`, `style` or `on*`). Markdown-lite understands code spans and
 fenced blocks; every other character, including `<tags>` and `[links](javascript:…)`, stays text.
-Tool lines are cut to one line. Approval requests are always shown whole, exactly as they will run.
+Tool lines are cut to one line. An approval request is shown exactly as it will run, and never
+scrolls inside its box: see "Ordinary approval" below for long requests.
 
 **Production gate.** Open issues #3 and #4 (trust in production destinations) are not closed, so:
 
@@ -164,21 +165,30 @@ Tool lines are cut to one line. Approval requests are always shown whole, exactl
   production target. The window explains why, with a red environment pill.
 - A pack is opened only if it declares at least one nonprod environment, and none of its
   environments marked nonprod has a key or workspace that says production (`prod`, `production` as a
-  word: `Acme-Prod`, `copy_of_prod`, `AcmeProd`).
+  word: `Acme-Prod`, `copy_of_prod`, `AcmeProd`, `01prod`, `v2prod`). Names are judged after folding
+  wide forms and accents, and with any invisible character both dropped and read as a separator; the
+  pill's colour comes from the same judgement.
 - Before that, the pack's raw document is searched: a key that names a destination (case variants of
   `fabric`, `environments`, `guardrails`, `production_targets`, `tier`; and `servers`, `targets`,
   `databases`, `workspaces`, `production`, `prod`, `productionTargets`, ... anywhere in the document)
   is refused, naming the key, unless it is the schema's own key in its own place. The loader would
   drop it silently. The document comes from the daemon's own strict read (no duplicate keys, no
-  aliases); `@coop/config`'s schema is unchanged. This can refuse a harmless key, such as an
-  `mcp.servers` block: such a pack is refused until it is moved out of the pack.
+  aliases); `@coop/config`'s schema is unchanged. The starter pack's MCP switches `mcp.fabric` and
+  `mcp.fabric_sqlendpoint` pass (their contents are still searched). This can refuse a harmless key,
+  such as an `mcp.servers` block or a tool's `target_dir`: such a pack is refused until it is moved
+  out of the pack. A test opens every pack the repository ships, nonprod-only, through the host.
+- A key, environment name or string value that holds a control, format, direction-changing,
+  zero-width or other invisible character refuses the pack, naming the key with the character
+  written out as `<U+XXXX>` (tab, CR and LF are allowed in values). A pack nested deeper than 32
+  levels is refused; the search keeps memory in proportion to the document.
 - Every repository the pack declares is checked for its own `.coop/project.yml`, at the real
   directory its path reaches (links followed). One that exists is loaded and judged the same way; one
   refusal, or a pack that cannot be read, refuses the whole session. Repositories declared by a
   nested pack are not followed further.
 - The same checks run again when the daemon opens the session, on the scope it resolved: no
-  production target, at least one nonprod environment and none named like production, and every listed
-  repository's own pack. So a pack edited between the two checks is refused too.
+  production target, at least one nonprod environment and none named like production, the root pack's
+  raw document read again, and every listed repository's own pack. So a pack edited between the two
+  checks is refused too; the pills then show the read that refused.
 - A production card has no approve button. The daemon answers 403 to approving it anyway, and a
   typed permit cannot cross IPC.
 
@@ -194,6 +204,16 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
   production cards, and notices (why a turn ended, e.g. `model_error` with the sign-in line).
 - **Ordinary approval:** shows the raw command exactly. **Approve once `y`**, **Deny `n`**. There is
   no Edit command button, because the daemon cannot edit a blocked call yet.
+  - Hidden characters (controls other than tab and line feed, format and direction characters, line
+    and paragraph separators, lone surrogates, spaces other than the ASCII space, default-ignorables
+    such as variation selectors and Hangul fillers, the Braille blank) are written out as `<U+XXXX>`,
+    and the card counts them.
+  - Three or more blank lines in a row are marked where they are (`[19 blank lines]`); nothing is
+    collapsed.
+  - Over 12 lines or 800 characters, the card says how long the request is, above the buttons.
+  - Over 20 lines or 2000 characters, the card shows the start, with **Show all `a`**. Approve is
+    disabled, `y` does nothing and a click is dropped, until the whole request has been drawn and on
+    screen for a frame. Deny always works. A production card is cut short the same way.
 - **Production card:** **Copy request `c`**, **Decline `n`**, **Dismiss `esc`**. Dismiss folds the
   card to one line; it still holds the turn until Decline or Stop.
 - **Working strip:** what the turn is doing, elapsed time, and **Stop `esc`**, which calls the daemon's
@@ -210,11 +230,12 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
   - Every button shows its key.
   - In the composer only Enter (send or queue) and Esc (leave the box) act; typing is never taken.
   - Outside it, card keys act only on the active card (the oldest pending, undismissed one): `y`/`n`
-    for an ordinary approval, `c`/`n`/`esc` for a production card.
+    for an ordinary approval, `c`/`n`/`esc` for a production card, and `a` on a card cut short.
   - The active card is the one on screen: taken from the state last drawn, and only after it has been
     painted for a full frame. A card that just arrived, or was just promoted, takes no key before that.
   - An auto-repeated key (a key held down) and a key that belongs to an IME composition do nothing.
-  - Keys and clicks send an answer only for a card that is drawn and still waiting.
+  - Keys and clicks send an answer only for a card that is drawn and still waiting (`PageKeys`, the
+    page's key glue, kept out of `app.ts` so tests drive it as the page does).
   - `e`/`del` act only on the queued row that has focus.
   - Keys held with Ctrl, Alt or Cmd are left to the system.
 
