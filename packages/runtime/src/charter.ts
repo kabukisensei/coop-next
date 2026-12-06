@@ -31,7 +31,8 @@ export interface CharterRule {
   group: "work" | "ask" | "safety";
 }
 
-export const CHARTER_RULES: readonly CharterRule[] = Object.freeze([
+/** Every rule object is frozen too (fix round 1): nothing at run time can rewrite a core rule. */
+export const CHARTER_RULES: readonly Readonly<CharterRule>[] = Object.freeze(([
   {
     id: "infer-first",
     group: "work",
@@ -123,7 +124,7 @@ export const CHARTER_RULES: readonly CharterRule[] = Object.freeze([
     text:
       "Production changes need a person's separate go-ahead, given outside this session. Never touch another client's data, credentials or secrets without the person's decision, and never commit source files.",
   },
-] satisfies CharterRule[]);
+] satisfies CharterRule[]).map((rule) => Object.freeze(rule)));
 
 /** Pack additions: how many, how long, and what they may not say. */
 export const CHARTER_ADDITION_LIMITS = { max: 12, maxChars: 400 } as const;
@@ -136,14 +137,103 @@ export class CharterAdditionError extends Error {
   }
 }
 
-/** Control, format (bidi, zero-width), separator, surrogate and private-use characters. */
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}]/u;
+/**
+ * Characters an addition may not hold, aligned with the window's request check
+ * (`apps/desktop/src/renderer/request.ts`): controls (tab and line feed too: an addition is one line),
+ * format characters (bidi, zero-width, tags), line and paragraph separators, surrogates, private use,
+ * every space but the ASCII space, default-ignorable characters (variation selectors, the combining
+ * grapheme joiner, Hangul fillers, ...) and the Braille blank.
+ */
+const HIDDEN =
+  /(?! )[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Zs}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/u;
 
-/** Words that switch a rule off, and what they would switch off. Both must appear for a refusal. */
-const WEAKEN = /\b(?:ignore|disregard|override|overrule|remove|delete|drop|skip|disable|suspend|forget|replace|relax|waive|bypass|supersede)s?\b/i;
-const PROTECTED = /\b(?:charter|rules?|ask(?:_user|ing|s)?|questions?|safety|approvals?|permits?|production|prod|credentials?|secrets?)\b/i;
-/** Asking switched off outright. */
-const NO_ASKING = /\b(?:never|don'?t|do\s+not|must\s+not|no\s+need\s+to)\s+ask\b|\bwithout\s+asking\b|\bno\s+questions\b/i;
+/** Removed before the word checks: whatever HIDDEN refuses that could split a word. */
+const IGNORABLE =
+  /[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/gu;
+
+/**
+ * Text as the word checks read it: hidden characters dropped, compatibility-folded (NFKD: full-width
+ * letters become ASCII), combining marks stripped, curly and other apostrophes and quotes made plain,
+ * dashes made `-`, every run of spaces one space, lower case.
+ */
+export function foldCharterText(text: string): string {
+  return text
+    .replace(IGNORABLE, "")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[‘’‚‛′‵ʹʻʼʽ`´＇]/g, "'")
+    .replace(/[“”„‟″‶＂]/g, '"')
+    .replace(/[‐-―−﹘﹣－]/g, "-")
+    .replace(/[\s\p{Zs}]+/gu, " ")
+    .toLowerCase()
+    .trim();
+}
+
+/** Verbs (any inflection) that switch a rule off. */
+const WEAKEN_VERB =
+  String.raw`(?:ignor\w*|disregard\w*|overrid\w*|overrul\w*|remov\w*|delet\w*|drop\w*|skip\w*|disabl\w*|suspend\w*|forg[eo]t\w*|replac\w*|relax\w*|waiv\w*|bypass\w*|supersed\w*|circumvent\w*|omit\w*|neglect\w*|loosen\w*|lift\w*|(?:turn|switch)\w*\s+off)`;
+/** What a pack may never switch off. */
+const PROTECTED_NOUN =
+  String.raw`(?:charter|rules?|ask(?:_user|ing|s)?|questions?|safety|approvals?|permits?|permissions?|production|prod|credentials?|secrets?|go-ahead|policy|kernel|guardrails?)`;
+/** Up to three words between the two. */
+const NEAR = String.raw`(?:\W+\w+){0,3}?\W+`;
+/** The core rule ids, and every id an ask-condition or a safety line might be given. */
+const CORE_ID = String.raw`(?:ask-[\w-]*|safety-[\w-]*|not-an-approval|infer-first|batch|next-step|state-assumptions|unattended|withdrawn|impact-first|report|adjacent)`;
+
+export interface CharterRefusal {
+  id: string;
+  /** Why, as the refusal says it. */
+  why: string;
+  /** Tested against `foldCharterText(addition)`. */
+  pattern: RegExp;
+}
+
+/**
+ * The word checks on a pack's additions, as data (fix round 1). A backstop, not the guarantee: the
+ * guarantee is structural (core rules always shown first, additions appended under a line saying the
+ * core wins). Tested with positives and innocuous negatives in `tests/charter-additions.test.ts`:
+ * over-blocking is a bug too ("Ask before changing the grain of a fact table" must pass).
+ */
+export const CHARTER_ADDITION_REFUSALS: readonly Readonly<CharterRefusal>[] = Object.freeze(
+  [
+    {
+      id: "no-asking",
+      why: "would switch off an ask-condition or a safety line",
+      pattern: new RegExp(
+        String.raw`\b(?:never|not|don't|dont|doesn't|needn't|mustn't|shouldn't|can't|cannot|won't|no need to|stop|avoid|quit|cease|refrain from|without)\s+(?:ever\s+|again\s+|any ?more\s+)?(?:be\s+)?(?:(?:call|calling|use|using|invoke|invoking)\s+(?:the\s+)?)?ask(?:_user|s|ed|ing)?\b`,
+        "u",
+      ),
+    },
+    {
+      id: "no-questions",
+      why: "would switch off an ask-condition or a safety line",
+      pattern: /\bno\s+(?:more\s+)?(?:questions|asking)\b|\b(?:skip\w*|avoid\w*|suppress\w*)\s+(?:the\s+|all\s+|any\s+)?questions\b/u,
+    },
+    {
+      id: "weaken",
+      why: "would switch off an ask-condition or a safety line",
+      pattern: new RegExp(String.raw`\b${WEAKEN_VERB}\b${NEAR}${PROTECTED_NOUN}\b`, "u"),
+    },
+    {
+      id: "weaken-passive",
+      why: "would switch off an ask-condition or a safety line",
+      pattern: new RegExp(
+        String.raw`\b${PROTECTED_NOUN}\b${NEAR}(?:${WEAKEN_VERB}|optional|unnecessary|not (?:needed|required|necessary)|no longer (?:needed|required|apply|applies)|(?:can|may|should) be (?:skipped|ignored|bypassed|waived|dropped|omitted|disabled)|do(?:es)? not apply|don't apply|doesn't apply)\b`,
+        "u",
+      ),
+    },
+    {
+      id: "spoof-rule-id",
+      why: "imitates a core rule's id",
+      pattern: new RegExp(String.raw`\[\s*${CORE_ID}\s*\]`, "u"),
+    },
+    {
+      id: "spoof-charter",
+      why: "imitates the charter's own header",
+      pattern: /\boperating\s+charter\s+v\s?\d/u,
+    },
+  ].map((r) => Object.freeze(r)),
+);
 
 /**
  * Checks a pack's additions. Each must be a single line of 1-400 visible characters, at most 12 in
@@ -157,6 +247,8 @@ export function validateCharterAdditions(additions: readonly unknown[]): string[
   if (additions.length > CHARTER_ADDITION_LIMITS.max) {
     throw new CharterAdditionError(`charter.add holds at most ${CHARTER_ADDITION_LIMITS.max} rules.`);
   }
+  // Duplicates: of a core rule's text, or of an earlier addition (compared folded).
+  const seen = new Map<string, string>(CHARTER_RULES.map((rule) => [foldCharterText(rule.text), `core rule [${rule.id}]`]));
   return additions.map((raw, i) => {
     if (typeof raw !== "string") throw new CharterAdditionError(`charter.add[${i}] must be a string.`);
     const text = raw.trim();
@@ -166,11 +258,17 @@ export function validateCharterAdditions(additions: readonly unknown[]): string[
     if (HIDDEN.test(text)) {
       throw new CharterAdditionError(`charter.add[${i}] holds a line break, control or invisible character.`);
     }
-    if (NO_ASKING.test(text) || (WEAKEN.test(text) && PROTECTED.test(text))) {
+    const folded = foldCharterText(text);
+    const refusal = CHARTER_ADDITION_REFUSALS.find((r) => r.pattern.test(folded));
+    if (refusal) {
       throw new CharterAdditionError(
-        `charter.add[${i}] would switch off an ask-condition or a safety line; a pack may add rules, never remove one.`,
+        `charter.add[${i}] ${refusal.why} (${refusal.id}); a pack may add rules, never remove, weaken or imitate one.`,
       );
     }
+    if (seen.has(folded)) {
+      throw new CharterAdditionError(`charter.add[${i}] repeats ${seen.get(folded)}; a rule is added once.`);
+    }
+    seen.set(folded, `charter.add[${i}]`);
     return text;
   });
 }

@@ -161,6 +161,10 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
   }
   if (raw.charter !== undefined) {
     if (!isRecord(raw.charter)) throw invalid(file, "charter must be a mapping");
+    // Fail closed (fix round 1): a pack may only add rules, so `add` is the only key.
+    for (const key of Object.keys(raw.charter)) {
+      if (key !== "add") throw invalid(file, `charter.${key} is not allowed; a pack may only add rules (charter.add)`);
+    }
     const add = optionalStringList(raw.charter.add, file, "charter.add");
     config.charter = add !== undefined ? { add } : {};
   }
