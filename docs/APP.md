@@ -310,6 +310,46 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
 
 The lineage, changes and runs tabs are shown, disabled, with a "soon" tooltip. They draw no data.
 
+## Question card (slice A4)
+
+Spec only: not built. The daemon side is done (`DESIGN.md` 4.8). Until this ships, the window says a
+question was asked and Stop ends the turn (see "What A1 does not do"). The roadmap below lists A4 as
+lineage; this card was given the A4 label by the slice 1d brief, and which one keeps it is open.
+
+- **What it shows:** the agent's question (`question` frame, snapshot `questions`): kind (conflict,
+  ambiguity or decision), the question, the context, and 1-4 options, each with its detail.
+- **Not an approval card**, and never drawn like one:
+  - its own colour and label, "Question from the agent";
+  - no Approve, Deny, Allow or Permit wording anywhere on it;
+  - a line under the buttons: "Your answer goes to the agent as information. It approves nothing."
+- **Buttons, each showing its key:**
+  - `1`-`4` for the options, in the order the daemon sends them (the recommended one first). The
+    recommended one is marked "Recommended" and also takes `Enter`.
+  - **Other... `o`**, only when the question allows free text. It opens a one-line box; `Enter` sends
+    the text and `Esc` closes the box.
+  - **Decide for me `esc`**: answers with the recommended option, `decidedBy: "default"`.
+  - For a multi-select question the number keys toggle options and `Enter` sends them; Decide for me
+    still sends the recommended option alone.
+- **Sending:** `POST /v1/sessions/:id/answers` with a fresh `requestId` per answer, kept for retries. A
+  409 `question_answered` or 410 `question_withdrawn` closes the card with that reason; a network
+  failure keeps the card and retries with the same `requestId`.
+- **Closing:** `question_answered` shows the answer under the card (and "decided by default" when it
+  was); `question_withdrawn` shows the reason line (stopped, no answer within the idle limit, the
+  daemon closed). Stop works as for an approval and withdraws the question.
+- **Key rules, as for approval cards** (see "Chat, approvals, queue, keys"):
+  - a key acts only on the active card, after it has been painted for a full frame;
+  - an auto-repeated key or one inside an IME composition does nothing;
+  - keys go to the card only while no dialog is on top of it, and never while the composer has
+    focus.
+  - With an approval card and a question card both waiting, the older one is active; their keys never
+    overlap (`y`/`n`/`a`/`c` against `1`-`4`/`o`/`Enter`/`esc`). `esc` on an active production card
+    still means Dismiss.
+- **Untrusted text:** the question, context, labels and details are model output. They are escaped
+  and never rendered as HTML or Markdown links, and hidden characters are written out as `<U+XXXX>`
+  with a count, as on approval cards. Long text follows the show-all rule: over 20 lines or 2000
+  characters the card shows the start with **Show all `a`**, and the option keys do nothing until the
+  whole text has been drawn and on screen for a frame. Decide for me always works.
+
 ## Sign-in (A2)
 
 The only provider is ChatGPT Business (`openai-codex`, `packages/runtime/src/configured-models.ts`).
