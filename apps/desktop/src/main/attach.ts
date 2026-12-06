@@ -229,6 +229,13 @@ function settler(): { promise: Promise<void>; settle: () => void } {
   return { promise, settle };
 }
 
+/** The real folder a picked file was judged in: its name as realpath gave it, and its identity. */
+interface Folder {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
 interface Held {
   id: string;
   name: string;
@@ -807,7 +814,7 @@ export class AttachmentStore {
       await this.probe(name, mediaType);
       // Every filesystem call for this file, from lstat to the last read, under one deadline.
       const bytes = await this.fsInTime(gen, async (fs, live) => {
-        const real = await this.realFile(p, lib, fs);
+        const { real, folder } = await this.realFile(p, lib, fs);
         // The name the file really has is judged too: a link's target (notes.txt -> .env), or the long
         // name behind a Windows 8.3 short name (MY_SEC~1.TXT -> my_secret.txt).
         const realName = lib.basename(real);
@@ -818,7 +825,7 @@ export class AttachmentStore {
         if (!stat.isFile()) throw new Refusal("attachment_not_file", "This item cannot be attached: it is not a regular file (a device, pipe or socket).");
         size = Number(stat.size);
         this.limits(kind, size, draft);
-        return this.readCapped(real, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES, fs, live);
+        return this.readCapped(real, folder, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES, fs, live);
       });
       size = bytes.length;
       return await this.accept(name, mediaType, kind, bytes, draft, gen);
@@ -832,7 +839,7 @@ export class AttachmentStore {
    * folder as the link (`a.txt` -> `b.txt`); a link out of it (a home directory, another drive, a share)
    * is refused. The real path must be a local path too (a junction above it may lead to a share).
    */
-  private async realFile(p: string, lib: typeof path.posix, fs: IntakeFs): Promise<string> {
+  private async realFile(p: string, lib: typeof path.posix, fs: IntakeFs): Promise<{ real: string; folder: Folder }> {
     let link: Awaited<ReturnType<IntakeFs["lstat"]>>;
     try {
       link = await fs.lstat(p);
@@ -841,10 +848,14 @@ export class AttachmentStore {
     }
     if (link.isDirectory()) throw new Refusal("attachment_not_file", "This is a folder: attach the files in it one by one.");
     let real: string;
-    let realParent: string;
+    let folder: Folder;
     try {
       real = await fs.realpath(p);
-      realParent = await fs.realpath(lib.dirname(p));
+      const realParent = await fs.realpath(lib.dirname(p));
+      // The folder's identity as well as its name: names alone cannot tell two folders apart whose names
+      // differ only in case (a case-sensitive NTFS folder may hold both).
+      const id = await fs.stat(realParent, { bigint: true });
+      folder = { path: realParent, dev: BigInt(id.dev), ino: BigInt(id.ino) };
     } catch {
       throw new Refusal("attachment_unreadable", "This file cannot be attached: the place it links to cannot be read.");
     }
@@ -857,12 +868,46 @@ export class AttachmentStore {
     // The canonical path is kept as realpath gives it (on Windows the long name, not an 8.3 alias).
     // Containment is enforced unconditionally (not gated on lstat.isSymbolicLink), covering TOCTOU swaps
     // between lstat and realpath and Windows non-symlink reparse points.
-    if (!samePath(lib.dirname(real), realParent, this.platform)) {
+    // On Windows a name that differs only in case is the same folder only if it is the same folder
+    // (its identity); exactly the same name needs no second look.
+    if (lib.dirname(real) !== folder.path && !(await this.sameFolder(lib.dirname(real), folder, fs))) {
       throw new Refusal("attachment_link_outside", "This file is a link to a file outside the folder it was picked from. Attach the file itself.");
     }
     const problem = clientPathProblem(real, this.platform);
     if (problem) throw new Refusal("attachment_not_local", `This file cannot be attached: it leads to a path that ${problem}.`);
-    return real;
+    return { real, folder };
+  }
+
+  /**
+   * Whether `dir` is `folder`: the same name (on Windows, without case) and the same identity (dev and
+   * ino as 64-bit numbers), so a case-only sibling in a case-sensitive folder, or a folder swapped for
+   * another of the same name, is not taken for it.
+   */
+  private async sameFolder(dir: string, folder: Folder, fs: IntakeFs): Promise<boolean> {
+    if (!samePath(dir, folder.path, this.platform)) return false;
+    const id = await fs.stat(dir, { bigint: true });
+    return BigInt(id.dev) === folder.dev && BigInt(id.ino) === folder.ino;
+  }
+
+  /**
+   * Where the opened file is now. Windows has no O_NOFOLLOW, and a file can be moved or replaced between
+   * the check and the open: its real place, asked again after the open, must still be in the folder
+   * judged before (the same folder, by identity), and the file there must be the one opened (dev and ino).
+   * Node has no "final path of this handle" call, so the path is asked by name and tied to the handle by
+   * its identity.
+   */
+  private async stillInFolder(real: string, folder: Folder, opened: { dev: number | bigint; ino: number | bigint }, fs: IntakeFs): Promise<void> {
+    const lib = this.platform === "win32" ? path.win32 : path.posix;
+    let there: { dev: number | bigint; ino: number | bigint };
+    try {
+      const again = await fs.realpath(real);
+      if (!(await this.sameFolder(lib.dirname(again), folder, fs))) throw changed();
+      there = await fs.stat(again, { bigint: true });
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      throw changed();
+    }
+    if (BigInt(there.dev) !== BigInt(opened.dev) || BigInt(there.ino) !== BigInt(opened.ino)) throw changed();
   }
 
   /**
@@ -903,7 +948,14 @@ export class AttachmentStore {
    * Reads the file that was judged: the same file (dev and ino, as 64-bit numbers), still a regular file,
    * within the cap when opened, and exactly the size it had then. Never more than `cap + 1` bytes.
    */
-  private async readCapped(real: string, judged: { dev: number | bigint; ino: number | bigint }, cap: number, fs: IntakeFs, live: () => void): Promise<Buffer> {
+  private async readCapped(
+    real: string,
+    folder: Folder,
+    judged: { dev: number | bigint; ino: number | bigint },
+    cap: number,
+    fs: IntakeFs,
+    live: () => void,
+  ): Promise<Buffer> {
     let handle: Awaited<ReturnType<IntakeFs["open"]>>;
     try {
       handle = await fs.open(real, OPEN_FLAGS);
@@ -916,6 +968,8 @@ export class AttachmentStore {
       const now = await handle.stat({ bigint: true });
       live();
       if (!now.isFile() || BigInt(now.dev) !== BigInt(judged.dev) || BigInt(now.ino) !== BigInt(judged.ino)) throw changed();
+      await this.stillInFolder(real, folder, now, fs);
+      live();
       const size = Number(now.size);
       if (size > cap) throw new Refusal("attachment_too_large", `This file is larger than ${cap} bytes (${mb(cap)}).`);
       const buffer = Buffer.alloc(size + 1);

@@ -486,3 +486,124 @@ test("desktop composer: the file picker covers the window only until it closes: 
   assert.deepEqual(await picker.take(crossed[1], []), []);
   assert.equal(store.count, 1);
 });
+
+// ---------------------------------------------------------------- Minor 5: directory identity, and where the opened file is
+
+/**
+ * A small filesystem by table: `real` gives what realpath answers for a path (itself otherwise; a
+ * function to change the answer over time), `ino` each path's file id (folders included), `files` the
+ * content by real path. Records what was opened and how many bytes were read.
+ */
+function tableFs(spec: { files: Record<string, string>; real?: Record<string, string | (() => string)>; ino: Record<string, number | (() => number)> }) {
+  const opened: string[] = [];
+  let bytesRead = 0;
+  const realOf = (p: string) => {
+    const r = spec.real?.[p];
+    return typeof r === "function" ? r() : (r ?? p);
+  };
+  const inoOf = (p: string) => {
+    const i = spec.ino[p];
+    if (i === undefined) throw Object.assign(new Error(`ENOENT ${p}`), { code: "ENOENT" });
+    return typeof i === "function" ? i() : i;
+  };
+  const statOf = (p: string, opts?: { bigint?: boolean }) => {
+    const big = opts?.bigint === true;
+    const file = p in spec.files;
+    const size = file ? Buffer.byteLength(spec.files[p]!) : 0;
+    return { isFile: () => file, isDirectory: () => !file, isSymbolicLink: () => false, size: big ? BigInt(size) : size, dev: big ? 7n : 7, ino: big ? BigInt(inoOf(p)) : inoOf(p) };
+  };
+  const fs: IntakeFs = {
+    lstat: (async (p: string) => statOf(realOf(p))) as never,
+    stat: (async (p: string, opts?: { bigint?: boolean }) => statOf(p, opts)) as never,
+    realpath: (async (p: string) => realOf(p)) as never,
+    open: (async (p: string) => {
+      opened.push(p);
+      const content = Buffer.from(spec.files[p] ?? "");
+      const id = inoOf(p);
+      return {
+        stat: async (opts?: { bigint?: boolean }) => ({ ...statOf(p, opts), ino: opts?.bigint ? BigInt(id) : id }),
+        read: async (buffer: Buffer, offset: number, length: number, position: number) => {
+          const n = Math.max(0, Math.min(length, content.length - position));
+          content.copy(buffer, offset, position, position + n);
+          bytesRead += n;
+          return { bytesRead: n, buffer };
+        },
+        close: async () => undefined,
+      };
+    }) as never,
+  };
+  return { fs, opened, bytesRead: () => bytesRead };
+}
+
+test("desktop attach: Windows: a folder that differs only in case is told apart by its identity (case-sensitive NTFS folders), while drive-letter case, 8.3 names, junctions and OneDrive still pass", async () => {
+  // A case-sensitive folder holds both `Docs` and `docs`: the picked file's real folder is the other one.
+  const caseSibling = tableFs({
+    files: { "C:\\work\\docs\\notes.md": "# other\n" },
+    real: { "C:\\work\\Docs\\notes.md": "C:\\work\\docs\\notes.md" },
+    ino: { "C:\\work\\docs\\notes.md": 30, "C:\\work\\docs": 11, "C:\\work\\Docs": 12 },
+  });
+  const [sibling] = await new AttachmentStore({ platform: "win32", fs: caseSibling.fs }).addPaths(["C:\\work\\Docs\\notes.md"], []);
+  assert.equal(sibling!.refused?.code, "attachment_link_outside", "a case-only sibling folder was taken as the picked one");
+  assert.deepEqual(caseSibling.opened, []);
+
+  // Drive-letter and folder case as typed, the same folder: passes.
+  const typed = tableFs({
+    files: { "C:\\Work\\notes.md": "# notes\n" },
+    real: { "c:\\work\\notes.md": "C:\\Work\\notes.md", "c:\\work": "c:\\work" },
+    ino: { "C:\\Work\\notes.md": 31, "C:\\Work": 13, "c:\\work": 13 },
+  });
+  assert.deepEqual(codes(await new AttachmentStore({ platform: "win32", fs: typed.fs }).addPaths(["c:\\work\\notes.md"], [])), ["ok"]);
+
+  // An 8.3 short name, a junctioned parent folder (local), and a OneDrive folder: pass.
+  const others = tableFs({
+    files: { "C:\\Program Files\\work\\region-report.md": "# report\n", "D:\\data\\work\\plan.md": "# plan\n", "C:\\Users\\p\\OneDrive\\Docs\\todo.md": "# todo\n" },
+    real: {
+      "C:\\PROGRA~1\\work\\REGION~1.MD": "C:\\Program Files\\work\\region-report.md",
+      "C:\\PROGRA~1\\work": "C:\\Program Files\\work",
+      "C:\\Users\\p\\work\\plan.md": "D:\\data\\work\\plan.md",
+      "C:\\Users\\p\\work": "D:\\data\\work",
+    },
+    ino: {
+      "C:\\Program Files\\work\\region-report.md": 32,
+      "C:\\Program Files\\work": 14,
+      "D:\\data\\work\\plan.md": 33,
+      "D:\\data\\work": 15,
+      "C:\\Users\\p\\OneDrive\\Docs\\todo.md": 34,
+      "C:\\Users\\p\\OneDrive\\Docs": 16,
+    },
+  });
+  assert.deepEqual(
+    codes(await new AttachmentStore({ platform: "win32", fs: others.fs }).addPaths(["C:\\PROGRA~1\\work\\REGION~1.MD", "C:\\Users\\p\\work\\plan.md", "C:\\Users\\p\\OneDrive\\Docs\\todo.md"], [])),
+    ["ok", "ok", "ok"],
+  );
+});
+
+test("desktop attach: containment is checked again where the opened file is: a file moved out of its folder, or a folder swapped, after the check is refused before a byte is read", async () => {
+  // Windows has no O_NOFOLLOW: between the check and the open the file is replaced by a reparse point
+  // to a file outside. After the open, its real place is outside the picked folder.
+  let openedYet = false;
+  const moved = tableFs({
+    files: { "C:\\picked\\notes.md": "# notes\n" },
+    real: { "C:\\picked\\notes.md": () => (openedYet ? "C:\\private\\notes.md" : "C:\\picked\\notes.md") },
+    ino: { "C:\\picked\\notes.md": 40, "C:\\private\\notes.md": 40, "C:\\picked": 20, "C:\\private": 21 },
+  });
+  const movedFs: IntakeFs = { ...moved.fs, open: (async (...a: unknown[]) => ((openedYet = true), (moved.fs.open as (...x: unknown[]) => Promise<unknown>)(...a))) as never };
+  const [out] = await new AttachmentStore({ platform: "win32", fs: movedFs }).addPaths(["C:\\picked\\notes.md"], []);
+  assert.equal(out!.refused?.code, "attachment_changed");
+  assert.equal(moved.bytesRead(), 0, "the moved file was read");
+
+  // POSIX: the folder itself is swapped for another one of the same name between the check and the open.
+  let swapped = false;
+  const folder = tableFs({
+    files: { "/home/p/work/notes.md": "# notes\n" },
+    ino: { "/home/p/work/notes.md": 41, "/home/p/work": () => (swapped ? 23 : 22) },
+  });
+  const folderFs: IntakeFs = { ...folder.fs, open: (async (...a: unknown[]) => ((swapped = true), (folder.fs.open as (...x: unknown[]) => Promise<unknown>)(...a))) as never };
+  const [swap] = await new AttachmentStore({ platform: "linux", fs: folderFs }).addPaths(["/home/p/work/notes.md"], []);
+  assert.equal(swap!.refused?.code, "attachment_changed");
+  assert.equal(folder.bytesRead(), 0);
+
+  // Nothing moved: read as usual.
+  const still = tableFs({ files: { "/home/p/work/notes.md": "# notes\n" }, ino: { "/home/p/work/notes.md": 42, "/home/p/work": 24 } });
+  assert.deepEqual(codes(await new AttachmentStore({ platform: "linux", fs: still.fs }).addPaths(["/home/p/work/notes.md"], [])), ["ok"]);
+});

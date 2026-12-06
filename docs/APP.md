@@ -433,10 +433,14 @@ are ordinary buttons: with one focused, the page's keys are what they were.
    the client store (`~/.coop/clients`, other clients' folders included) and the machine folder.
    These are compared as paths (not by a string prefix), as named and as they really are, without
    case on Windows. The name the file really has (a link's target, the long name behind a Windows 8.3
-   short name such as `MY_SEC~1.TXT`) goes through step 2 again.
+   short name such as `MY_SEC~1.TXT`) goes through step 2 again. The file's real folder must be the
+   picked one's real folder by identity too (dev and ino): on Windows a name that differs only in case
+   is the same folder only if it is (a case-sensitive NTFS folder can hold both `Docs` and `docs`).
 4. Its size, from `stat`, against the limits above and what the message already holds.
 5. Only then is it opened (without following a link or waiting on a pipe swapped in since), checked
-   to be the same file (64-bit ids), and read: at most its limit plus one byte, and exactly the size
+   to be the same file (64-bit ids), checked again to be in the folder it was judged in (its real
+   place asked after the open, that folder's identity, and the file there being the one opened:
+   Windows has no flag that refuses a link swapped in before the open), and read: at most its limit plus one byte, and exactly the size
    it had when opened (a file that grew or shrank is refused, never cut short).
 
    Steps 3 to 5 are one filesystem operation under one 30 s deadline: lstat, the realpaths (the file,
