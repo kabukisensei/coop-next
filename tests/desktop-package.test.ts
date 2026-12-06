@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isColdStoreFailure } from "../apps/desktop/scripts/package-plan.ts";
+import { containsBuildRoot } from "../apps/desktop/scripts/package-plan.ts";
 import { fuseWireFixture } from "./fixtures/fuse-wire.ts";
 import { BUILD_STAMP_FILE, isPackagedBuild, parseBuildStamp, stampReader } from "../apps/desktop/src/main/packaged.ts";
 
@@ -143,6 +144,7 @@ test("desktop package: the script builds a self-contained folder, an archive and
     assert.match(stamp.commit, /^([0-9a-f]{40}|unknown)$/);
     assert.deepEqual(Object.keys(JSON.parse(stampText)).sort(), ["commit", "packaged", "version"]);
     assert.ok(!stampText.includes(repo) && !stampText.includes(os.hostname()) && !stampText.includes(tmp), "the stamp names no path or machine");
+    assert.ok(!containsBuildRoot(stampText, repo, process.platform) && !containsBuildRoot(stampText, tmp, process.platform), "the stamp names no path, in any spelling (JSON escapes \\ on Windows)");
     assert.match(result.stdout, /package: build stamp written: (resources|coop-next\.app\/Contents\/Resources)\/app\/coop-build\.json/);
     assert.ok(result.stdout.indexOf("build stamp written") < result.stdout.indexOf("fuses read back"), "the stamp before the fuse flip");
     // And the app, as packaged, reads it: with Electron's flag false (a renamed executable), still packaged.
@@ -157,6 +159,8 @@ test("desktop package: the script builds a self-contained folder, an archive and
     // Nothing names the build directory.
     for (const f of [path.join(app, "package.json"), ...files.filter((f) => f.includes(`${path.sep}@coop${path.sep}`) && f.endsWith("package.json"))]) {
       assert.ok(!fs.readFileSync(f, "utf8").includes(repo), `${f} names the build directory`);
+      // On Windows the JSON holds the path escaped (\\), which a plain substring search misses.
+      assert.ok(!containsBuildRoot(fs.readFileSync(f, "utf8"), repo, process.platform), `${f} names the build directory (in any spelling)`);
     }
 
     // Licences and the README.
@@ -196,6 +200,9 @@ test("desktop package: a package that names the build directory stops before the
     const planted = path.join(electron, resources, "app", "node_modules", "@coop", "zz-planted", "package.json");
     fs.mkdirSync(path.dirname(planted), { recursive: true });
     fs.writeFileSync(planted, JSON.stringify({ name: "@coop/zz-planted", built: repo }));
+    // On Windows that is the escaped spelling only (D:\\a\\...), as JSON.stringify writes any path: the check must find it.
+    if (process.platform === "win32") assert.ok(!fs.readFileSync(planted, "utf8").includes(repo), "the planted file holds the JSON-escaped path, not the raw one");
+    assert.ok(fs.readFileSync(planted, "utf8").includes(JSON.stringify(repo).slice(1, -1)));
     const out = path.join(tmp, "out");
     const result = spawnSync(
       process.execPath,

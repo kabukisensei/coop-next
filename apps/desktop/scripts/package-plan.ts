@@ -192,6 +192,48 @@ export function packagedAppDir(platform: string): string[] {
   return platform === "darwin" ? ["coop-next.app", "Contents", "Resources", "app"] : ["resources", "app"];
 }
 
+/**
+ * Whether `text` (a file in the package: all of them JSON) names `buildRoot`, the checkout's absolute
+ * path, in any of the spellings it can take there: as is, JSON-escaped (on Windows every `\` is
+ * written `\\`), with forward slashes, and on Windows also in its `\\?\` long-path spelling (or
+ * without it, when the root has it) and in any letter case. A hit is the root itself or something
+ * under it: the text after the match must not continue the last name (`D:\a\repo-other` is not
+ * `D:\a\repo`); a separator, a quote, the end, or anything other than a letter, digit, `-`, `_` or
+ * `.` ends it.
+ */
+export function containsBuildRoot(text: string, buildRoot: string, platform: string): boolean {
+  const win = platform === "win32";
+  const roots = new Set([buildRoot]);
+  if (win) {
+    const back = buildRoot.replaceAll("/", "\\");
+    roots.add(back);
+    if (/^\\\\\?\\UNC\\/i.test(back)) roots.add(`\\\\${back.slice(8)}`);
+    else if (back.startsWith("\\\\?\\")) roots.add(back.slice(4));
+    else if (back.startsWith("\\\\")) roots.add(`\\\\?\\UNC\\${back.slice(2)}`);
+    // A drive path's `\\?\D:\...` spelling holds the plain one, so the plain one finds it.
+  }
+  const needles = new Set<string>();
+  for (const r of roots) {
+    for (const form of [r, r.replaceAll("\\", "/")]) {
+      needles.add(form);
+      needles.add(JSON.stringify(form).slice(1, -1));
+    }
+  }
+  const fold = (s: string) => (win ? s.toLowerCase() : s);
+  const hay = fold(text);
+  for (const raw of needles) {
+    if (raw === "") continue;
+    const needle = fold(raw);
+    // A root that ends in a separator (a drive root) holds whatever follows it.
+    const open = /[\\/]$/.test(needle);
+    for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + 1)) {
+      const next = hay.charAt(at + needle.length);
+      if (open || next === "" || !/[\p{L}\p{N}_.-]/u.test(next)) return true;
+    }
+  }
+  return false;
+}
+
 /** The pnpm command that installs the pruned lockfile into a standalone directory. */
 export function installArgs(opts: { storeDir?: string | undefined; offline: boolean }): string[] {
   return [

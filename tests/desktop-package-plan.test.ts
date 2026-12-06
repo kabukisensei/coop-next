@@ -22,6 +22,7 @@ import {
   type Manifest,
   type WorkspacePackage,
 } from "../apps/desktop/scripts/package-plan.ts";
+import { containsBuildRoot } from "../apps/desktop/scripts/package-plan.ts";
 import { fakeFlagsRefusal, parseArgs } from "../apps/desktop/src/main/flags.ts";
 
 // The pure part of the desktop package script, on fixtures: no pnpm, no network, any OS.
@@ -269,4 +270,37 @@ test("CI workflow: the token is read-only for every job (least privilege)", () =
     assert.ok(job.permissions === undefined || JSON.stringify(job.permissions) === JSON.stringify({ contents: "read" }), `${name} widens nothing`);
   }
   assert.ok(Object.values(ci.jobs).some((j) => j.steps.some((s) => s.uses?.startsWith("actions/upload-artifact@"))), "the artifact upload is still there (it needs no token permission)");
+});
+
+test("desktop package: the build-directory check finds the checkout in JSON on Windows (escaped, slashed, long-path, any case), not a sibling", () => {
+  const root = "D:\\a\\coop-next\\coop-next";
+  const json = (v: unknown) => JSON.stringify({ name: "@coop/zz-planted", built: v });
+  const hit = (text: string, r = root, platform = "win32") => containsBuildRoot(text, r, platform);
+
+  // As package.ts sees it on a windows-latest runner: the path JSON-stringified, every \ doubled.
+  assert.ok(json(root).includes("D:\\\\a\\\\coop-next\\\\coop-next") && !json(root).includes(root), "the fixture is the escaped form only");
+  assert.equal(hit(json(root)), true, "JSON-escaped");
+  assert.equal(hit(root), true, "raw");
+  assert.equal(hit(json(`${root}\\packages\\config\\dist`)), true, "a path under it, escaped");
+  assert.equal(hit(json("D:/a/coop-next/coop-next/apps")), true, "forward slashes");
+  assert.equal(hit(json("file:///D:/a/coop-next/coop-next/apps/desktop")), true, "inside a file URL");
+  assert.equal(hit(json("d:\\A\\Coop-Next\\COOP-NEXT")), true, "another letter case");
+  assert.equal(hit(json(`\\\\?\\${root}`)), true, "the \\\\?\\ long-path spelling");
+  assert.equal(hit(json(root), `\\\\?\\${root}`), true, "a long-path root, the plain spelling in the text");
+  assert.equal(hit(json("\\\\?\\UNC\\build-host\\share\\coop-next"), "\\\\build-host\\share\\coop-next"), true, "a UNC root in its \\\\?\\UNC\\ spelling");
+  assert.equal(hit(json("\\\\build-host\\share\\coop-next"), "\\\\?\\UNC\\build-host\\share\\coop-next"), true, "a \\\\?\\UNC\\ root in its plain spelling");
+  assert.equal(hit(`${json(`${root}-other`)} ${json(root)}`), true, "a sibling first does not hide the root later");
+
+  // Not the checkout.
+  assert.equal(hit(json("C:\\Users\\Acme\\coop-next")), false, "an unrelated path");
+  assert.equal(hit(json(`${root}-other`)), false, "a sibling sharing the prefix");
+  assert.equal(hit(json(`${root}2\\x`)), false, "a sibling with a digit after");
+  assert.equal(hit(json(`${root}.old`)), false, "a sibling with a dot after");
+  assert.equal(hit(json({ name: "@coop/desktop", version: "0.1.0" })), false, "a clean manifest");
+  // The case fold is Windows-only: elsewhere paths are case-sensitive.
+  assert.equal(containsBuildRoot(json("/home/ci/Coop-Next"), "/home/ci/coop-next", "linux"), false);
+  assert.equal(containsBuildRoot(json("/home/ci/coop-next/apps"), "/home/ci/coop-next", "linux"), true);
+  assert.equal(containsBuildRoot(json("/home/ci/coop-next-other"), "/home/ci/coop-next", "linux"), false);
+  // A root that is a drive (ends in its separator) holds whatever follows.
+  assert.equal(hit(json("D:\\anything"), "D:\\"), true);
 });

@@ -24,6 +24,7 @@ import {
   archiveName,
   artifactBase,
   checksumLine,
+  containsBuildRoot,
   installArgs,
   libraryManifest,
   packagedAppDir,
@@ -287,7 +288,8 @@ console.log(`package: build stamp written: ${path.relative(stage, stampFile).spl
 // the archive, so a failure leaves no archive behind.
 const buildRoot = repo;
 for (const f of [stampFile, path.join(app, "package.json"), ...fs.readdirSync(path.join(app, "node_modules", "@coop")).map((d) => path.join(app, "node_modules", "@coop", d, "package.json"))]) {
-  if (fs.readFileSync(f, "utf8").includes(buildRoot)) fail(`${path.relative(stage, f)} names the build directory`);
+  // These files are JSON: on Windows the path is in them as `D:\\a\\...`, so not a plain substring search.
+  if (containsBuildRoot(fs.readFileSync(f, "utf8"), buildRoot, process.platform)) fail(`${path.relative(stage, f)} names the build directory`);
 }
 
 // ---------------------------------------------------------------- fuses, then (macOS) the re-sign
