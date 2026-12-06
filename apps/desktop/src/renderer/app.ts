@@ -120,7 +120,7 @@ function render(): void {
     keepFocus("data-chip", () => draw(document, $("chips"), renderDraft(draft.chips)));
   }
   // Steer rows are redrawn only when they change, so a focused row keeps its focus.
-  const rows = status.state === "open" ? steers.rows(state) : [];
+  const rows = status?.state === "open" ? steers.rows(state) : [];
   const rowsKey = JSON.stringify(rows);
   if (rowsKey !== drawnSteers) {
     drawnSteers = rowsKey;
@@ -150,12 +150,12 @@ function keepFocus(attr: string, redraw: () => void): void {
 }
 
 function pathState() {
-  return { open: status.state === "open", ready: state.ready, busy: state.busy, queueing: outbox.isBusy || outbox.items.length > 0, dialog: dialogs.open };
+  return { open: host.current?.state === "open", ready: state.ready, busy: state.busy, queueing: outbox.isBusy || outbox.items.length > 0, dialog: dialogs.open };
 }
 
 /** Takes in files the host chose and read (the picker, a drop, a pasted screenshot) as chips. */
 async function attach(call: () => Promise<AttachmentView[]>): Promise<void> {
-  if (status.state !== "open" || dialogs.open) return;
+  if (host.current?.state !== "open" || dialogs.open) return;
   schedule();
   try {
     draft.add(await call());
@@ -317,7 +317,7 @@ document.addEventListener("keydown", (event) => {
     recent: status?.state === "open" ? 0 : (status?.recent?.length ?? 0),
     auth: keyAuth(auth),
     dialog: dialogs.open,
-    canAttach: status.state === "open" && state.ready,
+    canAttach: status?.state === "open" && state.ready,
   });
   if (!cmd) return;
   event.preventDefault();
@@ -356,7 +356,7 @@ coop.onEvent((event: HostEvent) => {
 document.addEventListener("dragover", (event) => {
   if (!event.dataTransfer?.types.includes("Files")) return;
   event.preventDefault();
-  event.dataTransfer.dropEffect = status.state === "open" ? "copy" : "none";
+  event.dataTransfer.dropEffect = host.current?.state === "open" ? "copy" : "none";
 });
 document.addEventListener("drop", (event) => {
   if (!event.dataTransfer?.types.includes("Files")) return;
