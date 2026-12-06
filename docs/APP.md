@@ -37,8 +37,16 @@ The repository must be on a local drive (`C:\...`): the daemon refuses UNC and d
 **Linux**: needs a display (`xvfb-run -a` for headless). Chromium's sandbox needs unprivileged user
 namespaces. Ubuntu 23.10+ restricts these through AppArmor; allow them with
 `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or give Electron an AppArmor
-profile. `--no-sandbox` is passed through to Chromium, but it turns the OS sandbox off; use it only
-where nothing else works.
+profile. The launcher does not pass `--no-sandbox` (or any other Chromium switch) on.
+
+**What the launcher accepts.** Exactly `--client <folder>` (or `--client=<folder>`), `--fake-model`,
+`--smoke` and, with `--smoke` only, `--screenshot <file>`. Anything else, such as `--inspect`,
+`--remote-debugging-port`, `--no-sandbox`, `--disable-web-security`, `--js-flags` or
+`--user-data-dir`, ends the launcher with exit code 2 and one line, and Electron is not started. A
+value may not start with `-`. Electron starts without any `NODE_*` or `ELECTRON_*` environment
+variable (`NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `ELECTRON_RUN_AS_NODE`, `ELECTRON_NO_ASAR`,
+`ELECTRON_ENABLE_LOGGING`, ...). The development binary has no fuses set (see Roadmap), so these two
+rules are what keep such switches out of the process that holds the daemon's token.
 
 **macOS**: as above. The development binary is unsigned (see Packaging).
 
@@ -64,8 +72,9 @@ shuts down, checks that the daemon no longer answers, and exits 0.
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
-runs the smoke again with `--no-sandbox`. The window's own `sandbox: true` is unchanged, and it is
-asserted by the unit tests.
+runs the smoke again with `--no-sandbox`. Only the self-test does this; a normal launch never does,
+and the unit tests check both. The window's own `sandbox: true` is unchanged, and it is asserted by
+the unit tests. The self-test's throwaway `--user-data-dir` is the launcher's own, also smoke-only.
 
 ## How it fits together
 
@@ -220,7 +229,14 @@ A login flow (`models.login`) then needs a window prompt. None of this is invent
   on turns, and a steer endpoint that adds input to a running turn at a safe point.
 - **Packaging and signing.** Installers per OS (Windows first), with code signing (Authenticode;
   Apple Developer ID and notarisation) and a decided update channel. Electron fuses set for production:
-  `RunAsNode` off, `EnableNodeCliInspectArguments` off, `OnlyLoadAppFromAsar` on, ASAR integrity on.
+  `RunAsNode` off, `EnableNodeOptionsEnvironmentVariable` off, `EnableNodeCliInspectArguments` off,
+  `GrantFileProtocolExtraPrivileges` off, `EnableCookieEncryption` on, and with an ASAR,
+  `OnlyLoadAppFromAsar` on and ASAR integrity on. Fuses are bits in the Electron binary itself. A1
+  runs the shared development binary from `node_modules` with no packaging step, so none are set yet:
+  flipping them there would rewrite the downloaded binary in place (on Apple Silicon that also voids
+  its ad-hoc signature, so it would not start until re-signed), and needs `@electron/fuses`, a
+  dependency A1 does not take. Until then the launcher's flag allowlist and environment scrubbing are
+  the enforcement.
 
 ## Electron version
 
