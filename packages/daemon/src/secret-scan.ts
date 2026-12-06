@@ -87,11 +87,13 @@ export const SECRET_CONTENT_RULES: readonly SecretRule[] = [
     label: "a connection string with a password",
     // Only on a line that is a connection string: it also names a server, database or user ID
     // (`Server=`, `Data Source=`, `Host=`, `Database=`, `Initial Catalog=`, `dbname=`, `User ID=`,
-    // `Uid=`, `Username=`). `/m` scopes that to the line. The value must be one: an empty value or
-    // empty quotes, an SQL parameter (`@p`), NULL, a `<placeholder>` or a `${VARIABLE}` passes, so
-    // `SET password = HASHBYTES(...)` and `pwd = /srv/app` on lines of their own pass.
+    // `Uid=`, `Username=`). `/m` scopes that to the line. The value must be one. Quoted values count
+    // (`Password="..."`, `'...'`, `\"...\"` inside JSON, ODBC `{...}`). Not a password: an empty value,
+    // empty quotes or braces, a quote that only closes the surrounding string (`...;Password="}` in
+    // JSON, `Password=" providerName=` in XML), an SQL parameter (`@p`), NULL, a `<placeholder>` or a
+    // `${VARIABLE}`. So `SET password = HASHBYTES(...)` and `pwd = /srv/app` on lines of their own pass.
     pattern:
-      /^(?=[^\r\n]*?(?:^|[;\s"'{])(?:Server|Data Source|Host|Address|Database|Initial Catalog|dbname|User ?ID|Uid|Username)\s*=)[^\r\n]*?(?:^|[;\s"'{])(?:Password|Pwd)[ \t]*=[ \t]*(?!['"][ \t]*['"]|[;"]|$|@\w|NULL\b|<[^>\r\n]*>|\$\{)[^;\r\n]+/im,
+      /^(?=[^\r\n]*?(?:^|[;\s"'{])(?:Server|Data Source|Host|Address|Database|Initial Catalog|dbname|User ?ID|Uid|Username)[ \t]*=)[^\r\n]*?(?:^|[;\s"'{])(?:Password|Pwd)[ \t]*=[ \t]*(?!\\?['"][ \t]*\\?['"]|\{[ \t]*\}|\\?['"](?=\s|[,;)}\]>/]|$)|;|$|@\w|NULL\b|<[^>\r\n]*>|\$\{)[^;\r\n]+/im,
   },
   {
     id: "url-credentials",

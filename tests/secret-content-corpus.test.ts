@@ -45,6 +45,14 @@ const ACCEPTED: Array<[string, string]> = [
   ["ini: no secrets", "[default]\nregion = westeurope\noutput = json\n"],
   ["markdown: client_secret named", "Set `client_secret` in Key Vault, not in this repo. Rotate `aws_secret_access_key` yearly."],
   ["sql: user and password parameters on one line", "EXEC dbo.usp_create_login @Server = N'db', @Password = @pw;"],
+  // Fix round 2: empty values in their quoted, escaped and braced spellings are still not passwords.
+  ["connection string: empty single-quoted password", "Server=db.example.test;Database=dw;User Id=etl;Password='';"],
+  ["connection string: empty ODBC braces", "Driver={ODBC Driver 18 for SQL Server};Server=db;Uid=etl;Pwd={};"],
+  ["json: empty escaped quotes", '{"Dw": "Server=db;Database=dw;User Id=etl;Password=\\"\\";"}'],
+  ["json: value ends the JSON string", '{"Dw": "Server=db;Database=dw;User Id=etl;Password="}'],
+  ["json: value ends the JSON string, more keys follow", '{"Dw": "Server=db;Database=dw;User Id=etl;Password=", "Timeout": 30}'],
+  ["xml: empty password before the next attribute", '<add name="Dw" connectionString="Server=db;Database=dw;User Id=etl;Password=" providerName="System.Data.SqlClient" />'],
+  ["python: empty connection-string password in single quotes", "conn = 'Server=db;Database=dw;User Id=etl;Password='\nconn += secret_from_vault()"],
 ];
 
 /** [rule id, document, the secret value it holds]. */
@@ -70,6 +78,16 @@ const REFUSED: Array<[string, string, string]> = [
   ["connection-password", join("host=db.example.test port=5432 dbname=dw user=etl ", "password=", PASSWORD), PASSWORD],
   ["connection-password", join("dw:\n  connection: Server=db.example.test;Database=dw;Uid=etl;", "PWD=", PASSWORD, "\n"), PASSWORD],
   ["connection-password", join("Server=db.example.test;Database=dw;User Id=etl;", "Password='", PASSWORD, "';"), PASSWORD],
+  // Fix round 2: double- and single-quoted values, ODBC braces and connection strings inside JSON.
+  ["connection-password", join("Server=db.example.test;Database=dw;User Id=etl;", 'Password="', PASSWORD, '";'), PASSWORD],
+  ["connection-password", join("Data Source=db;Initial Catalog=dw;User ID=etl;", 'password="', PASSWORD, '"'), PASSWORD],
+  ["connection-password", join("Driver={ODBC Driver 18 for SQL Server};Server=db;Uid=etl;", 'Pwd="', PASSWORD, '";'), PASSWORD],
+  ["connection-password", join("Driver={ODBC Driver 18 for SQL Server};Server=db;UID=etl;", "PWD={", PASSWORD, "};"), PASSWORD],
+  ["connection-password", join("host=db.example.test port=5432 dbname=dw user=etl ", 'password="', PASSWORD, '"'), PASSWORD],
+  ["connection-password", join("host=db.example.test dbname=dw user=etl ", "password='", PASSWORD, "' sslmode=require"), PASSWORD],
+  ["connection-password", join('{"ConnectionStrings": {"Dw": "Server=db;Database=dw;User Id=etl;', 'Password=\\"', PASSWORD, '\\";"}}'), PASSWORD],
+  ["connection-password", join('{\n  "dw": "Data Source=db;Initial Catalog=dw;User Id=etl;', "Password='", PASSWORD, "'\"\n}"), PASSWORD],
+  ["connection-password", join('  <add name="Dw" connectionString="Server=db;Database=dw;User Id=etl;', "Password=", PASSWORD, '" />'), PASSWORD],
   ["url-credentials", join("mssql://", "etl:", PASSWORD, "@db.example.test:1433/dw"), PASSWORD],
   ["url-credentials", join('DATABASE_URL="postgres://', "etl:", PASSWORD, '@db.example.test/dw"'), PASSWORD],
   ["client-secret", join("auth:\n  client_id: acme\n  ", "client_", "secret: ", rep("x7Y", 8), "\n"), rep("x7Y", 8)],
