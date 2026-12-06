@@ -390,7 +390,7 @@ pnpm --filter @coop/desktop smoke-package apps/desktop/out/<archive>   # Linux: 
 Next to that folder it writes `coop-next-desktop-<version>-win-x64.zip` (Windows), `…-linux-x64.tar.gz`
 (Linux) or `…-mac-arm64.zip` (macOS, `ditto`), and a `.sha256` file for it.
 
-**Size** (Linux x64, measured here): 138.7 MB archive, 364.9 MB unpacked. The app is 90.6 MB of that;
+**Size** (Linux x64, measured here): 138.7 MB archive, 364.6 MB unpacked. The app is 90.3 MB of that;
 the rest is Electron. The Windows and macOS sizes are reported by the CI job's log.
 
 `smoke-package` unpacks the archive into a new temp directory outside the checkout and runs from
