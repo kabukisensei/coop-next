@@ -143,3 +143,53 @@ test("secrets: questionSecret names the field and kind for every model-authored 
   assert.equal(questionSecret({ ...base, options: [{ id: "line", label: SK_KEY }, { label: "Header" }] })?.field, 'the label of option "line"');
   assert.equal(questionSecret({ ...base, options: [{ label: "Line" }, { label: "Header", tradeoff: CONNECTION }] })?.field, "the tradeoff of options[1]");
 });
+
+// Fix round 2, finding 3: an option's id is model text too (sent in question frames, snapshots and
+// answer deltas), and an id may hold a whole key. Built from parts, like the fakes above.
+const AWS_KEY = join("AKIA", "FAKE0000", "FAKE0000");
+
+test("secrets: questionSecret scans every option id first, and never echoes an id that holds a secret", () => {
+  const base = { question: "Which key do we rotate first?", options: [{ id: "a", label: "Key A", recommended: true }, { id: "b", label: "Key B" }] };
+  assert.equal(questionSecret(base), undefined);
+  const aws = questionSecret({ ...base, options: [{ id: AWS_KEY, label: "Use key A" }, { id: "b", label: "Key B" }] });
+  assert.deepEqual(aws, { field: "the id of options[0]", label: "an AWS access key" });
+  const sk = questionSecret({ ...base, options: [{ id: "a", label: "Key A" }, { id: SK_KEY, label: "Key B", detail: "Ordinary detail." }] });
+  assert.deepEqual(sk, { field: "the id of options[1]", label: "an API secret key (sk-...)" });
+  // A leaky label next to a leaky id: the id is found first, so the message never names it.
+  const both = questionSecret({ ...base, options: [{ id: AWS_KEY, label: `Use ${SK_KEY}` }, { id: "b", label: "Key B" }] });
+  assert.equal(both?.field, "the id of options[0]");
+  for (const found of [aws, sk, both]) assert.ok(!found!.field.includes(AWS_KEY) && !found!.field.includes(SK_KEY), found!.field);
+});
+
+test("secrets: an ask_user call whose option id holds a key fails before any question frame; the key is never sent", async () => {
+  const fx = await makeFixture("coop-q-secret-id-");
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx);
+    const sid = "s_q_secret_id";
+    await createSession(d, fx, sid);
+    const stream = await openStream(d, sid);
+    const seen: string[][] = [];
+    fx.faux.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("ask_user", { ...CHARTER_ASK, options: [{ id: AWS_KEY, label: "Use key A", recommended: true }, { id: "other", label: "Use key B" }] }),
+        { stopReason: "toolUse" },
+      ),
+      (context) => {
+        seen.push(requestLines(context));
+        return fauxAssistantMessage(fauxText("I will name the keys by where they are kept."));
+      },
+    ]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sid}/turns`, { requestId: "t1", text: "Rotate the keys" })).status, 200);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(opsOf(stream, "question").length, 0, "no question frame");
+    assert.deepEqual((await snapshotOf(d, sid)).questions, []);
+    const results = seen[0]!.filter((l) => l.startsWith("toolResult: "));
+    assert.equal(results.length, 1);
+    assert.match(results[0]!, /the id of options\[0\] looks like it holds an AWS access key/);
+    assert.ok(!results[0]!.includes(AWS_KEY), results[0]!);
+    assert.ok(!allFrames(stream).includes(AWS_KEY), "no frame carries the key");
+  } finally {
+    await cleanup(d, fx);
+  }
+});

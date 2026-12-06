@@ -170,6 +170,9 @@ interface QuestionText {
  */
 export function questionSecret(q: QuestionText): { field: string; label: string } | undefined {
   const fields: [string, string | undefined][] = [
+    // Option ids first (fix round 2): sent in every question frame, and named in the messages below, so
+    // an id that holds a secret is found here and named by its position only, never echoed.
+    ...q.options.map((o, i): [string, string | undefined] => [`the id of options[${i}]`, o.id]),
     ["question", q.question],
     ["context", q.context],
     // Options by id: the model's own name for them (the order shown is not the order sent).
