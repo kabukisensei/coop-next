@@ -44,10 +44,11 @@ const DEFERRED_MEDIA_TYPES = /^application\/(?:pdf|msword|rtf|vnd\.ms-|vnd\.open
 
 /**
  * Characters a display name must not hold: path separators and `:` (drive letters, NTFS streams),
- * controls, Unicode line and paragraph separators (they break the one-line header), bidi and invisible
- * format characters.
+ * controls, Unicode line and paragraph separators (they break the one-line header), and every format
+ * character (`\p{Cf}`: bidi controls, zero-width characters, the soft hyphen, tags), which are invisible
+ * and could split a secret file's name.
  */
-const BAD_NAME_CHARS = /[/\\:\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]/;
+const BAD_NAME_CHARS = /[/\\:\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/u;
 
 /** Windows device names: a file named like one (any extension) opens the device. Refused, for any later export. */
 const WINDOWS_DEVICE_STEM = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;

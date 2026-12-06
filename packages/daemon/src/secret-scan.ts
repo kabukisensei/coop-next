@@ -28,11 +28,11 @@ export interface SecretRule {
 }
 
 /**
- * A renamed copy of a secret file: one more extension after the secret one (`server.pem.txt`,
- * `.npmrc.bak`). Markdown is the exception: `auth.json.md` is taken as a document about the file
- * (its content is still scanned).
+ * A renamed copy of a secret file: up to three more extensions after the secret one (`server.pem.txt`,
+ * `.npmrc.bak`, `server.pem.bak.txt`). Markdown last is the exception: `auth.json.md` and
+ * `server.pem.bak.md` are taken as documents about the file (their content is still scanned).
  */
-const COPY_EXT = String.raw`(?:\.(?!md$)[a-z0-9]+)?$`;
+const COPY_EXT = String.raw`(?:(?:\.[a-z0-9]{1,16}){0,2}\.(?!md$)[a-z0-9]{1,16})?$`;
 
 /**
  * File names a secret is usually kept under, case-insensitively. A name is matched after NFKC
@@ -55,10 +55,11 @@ export const SECRET_NAME_RULES: readonly SecretRule[] = [
   { id: "credentials", label: "a credentials file (*credentials*)", pattern: /credentials/i },
   { id: "token-name", label: "a file named like a token (*token*)", pattern: /token/i },
   { id: "secret-name", label: "a file named like a secret (*secret*)", pattern: /secret/i },
-  { id: "npmrc", label: "an npm config file (.npmrc)", pattern: new RegExp(String.raw`(?:^|[._-])npmrc${COPY_EXT}`, "i") },
-  { id: "netrc", label: "a netrc file (.netrc, _netrc)", pattern: new RegExp(String.raw`(?:^|[._-])netrc${COPY_EXT}`, "i") },
-  { id: "kubeconfig", label: "a kubeconfig file", pattern: /kube[._-]?config/i },
-  { id: "auth-json", label: "an auth.json file", pattern: new RegExp(String.raw`(?:^|[._-])auth\.json${COPY_EXT}`, "i") },
+  // A space separates as well as `.`, `_` and `-` (`copy npmrc.txt`, `my kube config.yaml`).
+  { id: "npmrc", label: "an npm config file (.npmrc)", pattern: new RegExp(String.raw`(?:^|[._\s-])npmrc${COPY_EXT}`, "i") },
+  { id: "netrc", label: "a netrc file (.netrc, _netrc)", pattern: new RegExp(String.raw`(?:^|[._\s-])netrc${COPY_EXT}`, "i") },
+  { id: "kubeconfig", label: "a kubeconfig file", pattern: /kube[._\s-]?config/i },
+  { id: "auth-json", label: "an auth.json file", pattern: new RegExp(String.raw`(?:^|[._\s-])auth\.json${COPY_EXT}`, "i") },
 ];
 
 /** A name as the rules see it: NFKC-normalised, without surrounding spaces or trailing dots. */

@@ -74,6 +74,17 @@ const REFUSED: Array<[string, string]> = [
   ["auth.json.txt", "auth-json"],
   ["docker-auth.json", "auth-json"],
   ["AUTH.JSON.bak", "auth-json"],
+  // Fix round 2 (Minor 5): a space as the separator, and up to three more extensions after the secret one.
+  ["my auth.json", "auth-json"],
+  ["copy npmrc.txt", "npmrc"],
+  ["old netrc", "netrc"],
+  ["my kube config.yaml", "kubeconfig"],
+  ["server.pem.bak.txt", "pem"],
+  ["tls.key.old.bak", "key"],
+  ["cert.pfx.2026.bak.txt", "pfx"],
+  ["vault.kdbx.bak.txt", "kdbx"],
+  ["auth.json.bak.txt", "auth-json"],
+  [".npmrc.old.txt", "npmrc"],
 ];
 
 const ORDINARY: string[] = [
@@ -135,6 +146,12 @@ const ORDINARY: string[] = [
   "anim.gif",
   "network-diagram.png",
   "budget.xlsx",
+  // Fix round 2 (Minor 5): a Markdown document about a renamed copy, and near misses with spaces.
+  "server.pem.bak.md",
+  "auth.json.bak.md",
+  "npm install notes.md",
+  "kube notes config.md",
+  "author notes.json",
 ];
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
@@ -187,4 +204,13 @@ test("secret names: full-width and other compatibility spellings are normalised 
     assert.equal(secretNameRule(name)?.id, id, JSON.stringify(name));
     assert.deepEqual([refusal(name).status, refusal(name).code], [422, "attachment_secret_name"], JSON.stringify(name));
   }
+});
+
+test("secret names: any invisible format character (Unicode Cf), such as a soft hyphen, makes a name invalid", () => {
+  for (const name of [".\u00adenv.txt", "cred\u00adentials.json", "notes\u00ad.txt", "a\u180eb.txt", "a\ufff9b.txt", "a\u{e0001}b.txt", "\u0600notes.txt", "id\u200d_rsa.txt"]) {
+    const r = refusal(name);
+    assert.deepEqual([r.status, r.code], [400, "attachment_name_invalid"], JSON.stringify(name));
+  }
+  // Letters, accents and emoji are not format characters.
+  for (const name of ["café-notes.txt", "Größe.csv", "日本語メモ.md", "notes-🙂.txt", "résumé.md"]) assert.equal(refusal(name).status, 200, name);
 });
