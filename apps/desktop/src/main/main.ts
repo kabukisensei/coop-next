@@ -16,7 +16,7 @@ import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
 import { Latch } from "./latch.ts";
 import { oneAtATime } from "./one-at-a-time.ts";
 import { packagedBuild } from "./packaged.ts";
-import { PasteGate } from "./paste-gate.ts";
+import { menuPaste, PasteGate } from "./paste-gate.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { closeSession } from "./shutdown.ts";
 import { claimSingleInstance } from "./single-instance.ts";
@@ -263,10 +263,9 @@ function start(): void {
       await openClient(args.client);
     }
     // No default menu (Reload, Toggle Developer Tools, Learn More): on macOS only the app and Edit menus
-    // (with a custom Paste item so Cmd+V and Edit > Paste both arm PasteGate before webContents.paste()).
-    const menu = appMenuTemplate(process.platform, () => {
-      pasteGate.pasteFromMenu(win);
-    });
+    // (with a custom Paste item so Cmd+V and Edit > Paste both arm PasteGate before webContents.paste();
+    // in any other focused window, such as the file picker's sheet, it is AppKit's ordinary paste).
+    const menu = appMenuTemplate(process.platform, () => menuPaste(pasteGate, win, () => Menu.sendActionToFirstResponder("paste:")));
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
     win = createMainWindow({ BrowserWindow }, preload, true, !packaged);
     pasteGate.watch(win);

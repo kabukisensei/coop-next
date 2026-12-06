@@ -274,3 +274,43 @@ test("desktop paste: a paste key also counts in the tally (Windows, Linux)", () 
   assert.equal(gate.take(win), true);
   assert.deepEqual(gate.tally(), { armed: 1, asked: 1, granted: 1 });
 });
+
+test("desktop paste: macOS Paste with our window not focused (a file picker sheet, DevTools) is the ordinary paste there, and the gate stays shut", async () => {
+  const { appMenuTemplate, PASTE_MENU_ID } = await import("../apps/desktop/src/main/window.ts");
+  const { menuPaste } = await import("../apps/desktop/src/main/paste-gate.ts");
+  let now = 1_000;
+  const gate = new PasteGate({ platform: "darwin", now: () => now });
+  let pastedInPage = 0;
+  let pastedElsewhere = 0;
+  const base = fakeWindow();
+  const win = Object.assign(base, {
+    webContents: { ...base.webContents, paste: () => (pastedInPage++, undefined) },
+  });
+  let target: typeof win | undefined = win;
+  const template = appMenuTemplate("darwin", () => menuPaste(gate, target, () => pastedElsewhere++))!;
+  const item = template.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : [])).find((i) => i.id === PASTE_MENU_ID)!;
+  const click = item.click as () => void;
+
+  // Our focused window: through the gate, never the first responder's paste.
+  click();
+  assert.deepEqual([pastedInPage, pastedElsewhere, gate.tally().armed], [1, 0, 1]);
+  assert.equal(gate.take(win), true);
+
+  // A sheet or DevTools has focus: AppKit's paste goes there; nothing is armed for the page.
+  for (const [what, set, unset] of [
+    ["unfocused", () => (win.focused = false), () => (win.focused = true)],
+    ["minimized", () => (win.minimized = true), () => (win.minimized = false)],
+    ["destroyed", () => (win.destroyed = true), () => (win.destroyed = false)],
+    ["no window yet", () => (target = undefined), () => (target = win)],
+  ] as const) {
+    const elsewhereBefore = pastedElsewhere;
+    set();
+    click();
+    unset();
+    now += 100;
+    assert.equal(pastedElsewhere, elsewhereBefore + 1, `${what}: the ordinary paste`);
+    assert.equal(pastedInPage, 1, `${what}: nothing pasted into the page`);
+    assert.equal(gate.tally().armed, 1, `${what}: the gate is not armed`);
+    assert.equal(gate.take(win), false, `${what}: and back in focus the page still cannot read`);
+  }
+});
