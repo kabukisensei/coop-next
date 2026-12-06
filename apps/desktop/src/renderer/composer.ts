@@ -135,6 +135,16 @@ export class SteerBook {
     this.items = this.items.filter((s) => s.status !== "sent");
   }
 
+  /**
+   * A snapshot (a reconnect): a steer the daemon took (`sent`) that it no longer holds as pending was
+   * placed or withdrawn while the stream was away, so it is dropped here too. One still sending, or
+   * refused (kept for the person to send again), stays.
+   */
+  sync(snapshot: { pendingSteers?: ReadonlyArray<{ requestId: string }> }): void {
+    const pending = new Set((snapshot.pendingSteers ?? []).map((s) => s.requestId));
+    this.items = this.items.filter((s) => s.status !== "sent" || pending.has(s.requestId));
+  }
+
   /** Takes a steer out of the book (to send it again, queue it, or put it away). */
   take(requestId: string): LocalSteer | undefined {
     const item = this.items.find((s) => s.requestId === requestId);

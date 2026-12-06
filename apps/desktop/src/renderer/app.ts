@@ -343,7 +343,10 @@ coop.onEvent((event: HostEvent) => {
   }
   const frame = event.frame;
   dispatch({ type: "frame", frame });
-  if (frame.type === "snapshot") outbox.sync(frame.snapshot.busy);
+  if (frame.type === "snapshot") {
+    outbox.sync(frame.snapshot.busy);
+    steers.sync(frame.snapshot);
+  }
   if (frame.type === "delta" && frame.op.kind === "turn_ended") {
     steers.turnEnded();
     outbox.turnEnded();
