@@ -233,7 +233,7 @@ export function renderGate(status: HostStatus): VNode[] {
       h(
         "div",
         { class: "card prod", "data-item": "refusal" },
-        h("div", { class: "h" }, h("span", {}, "NOT OPENED · production declared")),
+        h("div", { class: "h" }, h("span", {}, "NOT OPENED · production gate")),
         h("div", { class: "b" }, h("div", {}, status.message), h("div", { class: "actions" }, button("open-client", "Open another client", "o", ""))),
       ),
     ];

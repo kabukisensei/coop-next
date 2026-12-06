@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { loadProjectConfig, ProjectConfigError, ConfigSecurityError, verifyRepositoryRoot } from "@coop/config";
+import { loadProjectPack, ProjectConfigError, ConfigSecurityError, verifyRepositoryRoot, type ResolvedScope } from "@coop/config";
 import { CoopDaemonServer, DaemonHttpError, SessionHub, type SessionModelChoice, type StreamFrame } from "@coop/daemon";
 import { createConfiguredModels } from "@coop/runtime";
 import type { DaemonRequest, DaemonResponse, EnvironmentLabel, HostStatus } from "../shared/bridge.ts";
 import { createFakeModel } from "./fake-model.ts";
-import { assertNoProductionScope, judgePack, PRODUCTION_REFUSAL } from "./pack-gate.ts";
+import { assertNoProductionScope, judgePackDocument, PackRefusal } from "./pack-gate.ts";
 import { openEventStream } from "./events.ts";
 
 export interface HostOptions {
@@ -38,15 +38,17 @@ function packProblem(error: unknown): string {
 }
 
 /**
- * Opens a client: reads its pack, refuses one that declares production, then starts the daemon
- * in-process on loopback with a random port and a per-run token, and opens one session.
+ * Opens a client: reads its pack, refuses it unless it passes the production gate (`judgePackDocument`),
+ * then starts the daemon in-process on loopback with a random port and a per-run token, and opens one
+ * session.
  */
 export async function openHost(opts: HostOptions): Promise<OpenResult> {
   let realRoot: string;
-  let verdict: ReturnType<typeof judgePack>;
+  let verdict: ReturnType<typeof judgePackDocument>;
   try {
     realRoot = (await verifyRepositoryRoot(path.resolve(opts.repoRoot))).path;
-    verdict = judgePack(await loadProjectConfig(realRoot));
+    const { config, document } = await loadProjectPack(realRoot);
+    verdict = judgePackDocument(config, document);
   } catch (error) {
     return { kind: "closed", status: { state: "none", message: packProblem(error) } };
   }
@@ -55,7 +57,8 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
     return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: verdict.refusal } };
   }
 
-  const modelFactory = ({ scope }: { scope: Parameters<typeof assertNoProductionScope>[0] }): SessionModelChoice => {
+  // Again on what the daemon actually opened: its own read of the pack.
+  const modelFactory = async ({ scope }: { scope: ResolvedScope }): Promise<SessionModelChoice> => {
     assertNoProductionScope(scope);
     return opts.fakeModel ? createFakeModel() : createConfiguredModels();
   };
@@ -76,8 +79,8 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
     sessionId = (await hub.openSession({ repoRoot: realRoot })).sessionId;
   } catch (error) {
     await close();
-    if (error instanceof Error && error.message === PRODUCTION_REFUSAL) {
-      return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: PRODUCTION_REFUSAL } };
+    if (error instanceof PackRefusal) {
+      return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: error.message } };
     }
     return { kind: "closed", status: { state: "none", message: packProblem(error) } };
   }

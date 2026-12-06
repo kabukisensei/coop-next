@@ -10,7 +10,7 @@ import { SIGN_IN_MESSAGE } from "../packages/runtime/src/index.ts";
 import { DEMO_COMMAND, DEMO_PROD_COMMAND, DEMO_PROMPT } from "../apps/desktop/src/main/fake-model.ts";
 import { openHost, type OpenHost } from "../apps/desktop/src/main/host.ts";
 import { IpcRefusal, MAX_IPC_BODY_BYTES, validateDaemonRequest } from "../apps/desktop/src/main/ipc.ts";
-import { assertNoProductionScope, judgePack, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
+import { assertNoProductionScope, inspectPackDocument, judgePack, judgePackDocument, namesProduction, NO_NONPROD_REFUSAL, PackRefusal, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
 import { parseSse } from "../apps/desktop/src/main/events.ts";
 import { createMainWindow } from "../apps/desktop/src/main/window.ts";
 
@@ -175,7 +175,7 @@ function pack(environments: Record<string, { workspace: string; tier: "nonprod" 
 
 test("desktop production gate: a pack that declares any production environment or target is refused", () => {
   assert.equal(judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" }, test: { workspace: "Acme-Test", tier: "nonprod" } })).refusal, undefined);
-  assert.equal(judgePack(pack({})).refusal, undefined, "no environments declared: nothing declares production");
+  assert.equal(judgePack(pack({})).refusal, NO_NONPROD_REFUSAL, "no environments declared: refused (fix round 1, finding 1)");
   const mixed = judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" }, prod: { workspace: "Acme-Prod", tier: "production" } }));
   assert.equal(mixed.refusal, PRODUCTION_REFUSAL);
   assert.deepEqual(mixed.environments, [
@@ -196,7 +196,7 @@ test("desktop production gate: names the window shows lose control and direction
 });
 
 test("desktop production gate: the session's own scope is checked again when the daemon opens it", () => {
-  const scope = (productionTargets: string[]) => ({ guardrails: { productionTargets } }) as unknown as ResolvedScope;
+  const scope = (productionTargets: string[], nonproductionTargets = ["dev", "Acme-Dev"]) => ({ guardrails: { productionTargets, nonproductionTargets } }) as unknown as ResolvedScope;
   assert.doesNotThrow(() => assertNoProductionScope(scope([])));
   assert.throws(() => assertNoProductionScope(scope(["Acme-Prod"])), (e: unknown) => e instanceof Error && e.message === PRODUCTION_REFUSAL);
 });
@@ -365,4 +365,129 @@ test("desktop events: SSE text splits into frames; partial and malformed frames 
   const { frames, rest } = parseSse(`data: ${JSON.stringify(hello)}\n\ndata: {broken\n\ndata: 42\n\ndata: {"type":"snap`);
   assert.deepEqual(frames, [hello]);
   assert.equal(rest, 'data: {"type":"snap');
+});
+
+// ---------------------------------------------------------------- fix round 1: the pack gate fails closed
+
+test("desktop production gate: a pack must declare at least one nonprod environment", () => {
+  assert.equal(judgePack({ schema_version: 1, client_id: "acme", repositories: [] }).refusal, NO_NONPROD_REFUSAL, "no fabric at all");
+  assert.equal(judgePack({ schema_version: 1, client_id: "acme", repositories: [], fabric: {} }).refusal, NO_NONPROD_REFUSAL, "fabric without environments");
+  assert.equal(judgePack(pack({})).refusal, NO_NONPROD_REFUSAL, "fabric.environments: {}");
+  assert.equal(judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" } })).refusal, undefined);
+});
+
+test("desktop production gate: an environment marked nonprod but named or placed like production is refused", () => {
+  for (const [name, workspace] of [
+    ["prod", "Acme-Dev"],
+    ["Production", "Acme-Dev"],
+    ["copy-of-prod", "Acme-Dev"],
+    ["dev", "Acme-Prod"],
+    ["dev", "Acme Production"],
+    ["dev", "acme_prod"],
+    ["dev", "AcmeProd"],
+    ["dev", "PROD-01"],
+  ] as const) {
+    const verdict = judgePack(pack({ dev0: { workspace: "Acme-Dev", tier: "nonprod" }, [name]: { workspace, tier: "nonprod" } }));
+    assert.match(verdict.refusal ?? "", /marked nonprod but its name or workspace says production/, `${name} / ${workspace}`);
+    assert.ok(verdict.environments.some((e) => e.tier === "production"), "the pill shows it as production");
+    assert.ok(!JSON.stringify(verdict).includes(workspace === "Acme-Dev" ? "\u0000" : workspace), "no workspace is shown");
+  }
+  for (const fine of ["dev", "test", "nonprod", "uat", "products", "Acme-Dev", "reproduce", "prodigy"]) {
+    assert.equal(namesProduction(fine), false, fine);
+    assert.equal(judgePack(pack({ [fine]: { workspace: `Acme-${fine}`, tier: "nonprod" } })).refusal, undefined, fine);
+  }
+});
+
+test("desktop production gate: a destination key the loader would drop is refused, naming the key", () => {
+  const base = { schema_version: 1, client_id: "acme", repositories: [], fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod" } } } };
+  assert.equal(inspectPackDocument(base), undefined);
+  assert.equal(
+    inspectPackDocument({ ...base, guardrails: { production_targets: [], committable_doc_paths: ["*.md"] }, mcp: { tools: ["x"] }, tools: { data_doc: { output_dir: "d" } } }),
+    undefined,
+    "schema keys in their own places, and harmless unknown keys, pass",
+  );
+  const refused: [unknown, string][] = [
+    [{ ...base, Fabric: { environments: { prod: { workspace: "Acme-Prod", tier: "production" } } } }, "Fabric"],
+    [{ ...base, fabric: { Environments: { prod: { workspace: "Acme-Prod", tier: "production" } } } }, "Environments"],
+    [{ ...base, fabric: { environments: { dev: { workspace: "Acme-Dev", tier: "nonprod", Tier: "production" } } } }, "Tier"],
+    [{ ...base, Guardrails: { production_targets: ["Acme-Live"] } }, "Guardrails"],
+    [{ ...base, guardrails: { Production_Targets: ["Acme-Live"] } }, "Production_Targets"],
+    [{ ...base, guardrails: { productionTargets: ["Acme-Live"] } }, "productionTargets"],
+    [{ ...base, guardrails: { "production-targets": ["Acme-Live"] } }, "production-targets"],
+    [{ ...base, production_targets: ["Acme-Live"] }, "production_targets"],
+    [{ ...base, environments: { prod: { workspace: "Acme-Prod", tier: "production" } } }, "environments"],
+    [{ ...base, servers: ["sql-live.example.invalid"] }, "servers"],
+    [{ ...base, targets: ["Acme-Live"] }, "targets"],
+    [{ ...base, databases: ["AcmeDW"] }, "databases"],
+    [{ ...base, workspaces: ["Acme-Live"] }, "workspaces"],
+    [{ ...base, production: { workspace: "Acme-Live" } }, "production"],
+    [{ ...base, prod: "Acme-Live" }, "prod"],
+    [{ ...base, PROD: "Acme-Live" }, "PROD"],
+    [{ ...base, tier: "production" }, "tier"],
+    [{ ...base, mcp: { servers: { warehouse: { url: "https://example.invalid" } } } }, "servers"],
+    [{ ...base, repositories: [{ name: "w", path: "./w", role: "tsql", targets: ["Acme-Live"] }] }, "targets"],
+    [{ ...base, tools: { data_doc: { prod_database: "AcmeDW" } } }, "prod_database"],
+  ];
+  for (const [document, key] of refused) {
+    const why = inspectPackDocument(document);
+    assert.ok(why !== undefined, `refuses ${key}`);
+    assert.ok(why.includes(`"${key}"`), `names ${key}: ${why}`);
+    assert.ok(!why.includes("\n"), "one line");
+    assert.equal(judgePackDocument(base as ProjectConfig, document).refusal, why, "judgePackDocument refuses it too, before the environments are judged");
+  }
+});
+
+test("desktop production gate: the scope the daemon opens must still hold a nonprod environment and no production-named one", () => {
+  const scope = (nonproductionTargets: string[] | undefined) =>
+    ({ guardrails: { productionTargets: [], ...(nonproductionTargets ? { nonproductionTargets } : {}) } }) as unknown as ResolvedScope;
+  assert.doesNotThrow(() => assertNoProductionScope(scope(["dev", "Acme-Dev"])));
+  assert.throws(() => assertNoProductionScope(scope(undefined)), (e: unknown) => e instanceof PackRefusal && e.message === NO_NONPROD_REFUSAL);
+  assert.throws(() => assertNoProductionScope(scope([])), (e: unknown) => e instanceof PackRefusal && e.message === NO_NONPROD_REFUSAL);
+  assert.throws(() => assertNoProductionScope(scope(["dev", "Acme-Prod"])), (e: unknown) => e instanceof PackRefusal && /says production/.test(e.message));
+});
+
+async function rawFixture(prefix: string, lines: string[]): Promise<Fixture> {
+  const fx = await fixture(prefix, "    dev: { workspace: Acme-Dev, tier: nonprod }");
+  await fs.writeFile(path.join(fx.repoRoot, ".coop", "project.yml"), [...lines, ""].join("\n"), "utf8");
+  return fx;
+}
+
+test("desktop host: packs that fail open in A1 are refused before any session or daemon exists", async () => {
+  const head = ["schema_version: 1", "client_id: acme", "repositories: []"];
+  const dev = ["fabric:", "  environments:", "    dev: { workspace: Acme-Dev, tier: nonprod }"];
+  const cases: [string, string[], RegExp][] = [
+    ["no environments", [...head], /declares no nonprod environment/],
+    ["empty environments", [...head, "fabric:", "  environments: {}"], /declares no nonprod environment/],
+    ["mis-cased guardrails key", [...head, ...dev, "guardrails:", "  Production_Targets: [Acme-Live]"], /"Production_Targets"/],
+    ["mis-cased fabric", [...head, ...dev, "Fabric:", "  environments:", "    live: { workspace: Acme-Live, tier: production }"], /"Fabric"/],
+    ["servers key", [...head, ...dev, "servers: [sql-live.example.invalid]"], /"servers"/],
+    ["prod-named nonprod", [...head, "fabric:", "  environments:", "    dev: { workspace: Acme-Prod, tier: nonprod }"], /says production/],
+  ];
+  for (const [what, lines, why] of cases) {
+    const fx = await rawFixture("coop-desk-gate-", lines);
+    try {
+      const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+      if (result.kind === "open") await result.host.close(); // a wrong open still ends its daemon, so the failure is reported
+      assert.ok(result.kind === "closed" && result.status.state === "refused", what);
+      assert.match(result.status.message ?? "", why, what);
+      await assert.rejects(fs.access(fx.clientBaseDir), `${what}: no session storage was created`);
+    } finally {
+      await cleanup(fx);
+    }
+  }
+  // The strict loader is the daemon's own: a duplicate key or an alias is not a pack at all.
+  for (const [what, lines] of [
+    ["duplicate key", [...head, ...dev, "fabric:", "  environments: {}"]],
+    ["alias", [...head, "fabric:", "  environments: &e", "    dev: { workspace: Acme-Dev, tier: nonprod }", "guardrails:", "  production_targets: *e"]],
+  ] as const) {
+    const fx = await rawFixture("coop-desk-yaml-", [...lines]);
+    try {
+      const result = await openHost({ repoRoot: fx.repoRoot, fakeModel: true, clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir });
+      if (result.kind === "open") await result.host.close();
+      assert.ok(result.kind === "closed" && result.status.state === "none", what);
+      assert.match(result.status.message ?? "", /not valid YAML/, what);
+    } finally {
+      await cleanup(fx);
+    }
+  }
 });
