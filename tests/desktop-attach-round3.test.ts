@@ -204,7 +204,7 @@ test("desktop attach: a reservation is checked before anything is retained: its 
       realpath: untouchable.realpath,
       open: untouchable.open,
     },
-    readTimeoutMs: 60_000,
+    readTimeoutMs: 5_000,
   });
   const running = blocking.addPaths(["/home/p/slow.md"], []);
   const badDraft = blocking.addDropped([{ name: "a.md", bytes: md("# a\n") }], ["not-an-id"]);
@@ -407,7 +407,7 @@ test("desktop attach: a filesystem call that never answers (lstat, realpath, a k
 
 test("desktop attach: clear() lets go of intakes waiting behind a stalled call: they end at once, and a new window's drop does not wait", { timeout: 20_000 }, async () => {
   const slow = stallingFs("lstat");
-  const store = new AttachmentStore({ platform: "linux", fs: slow.fs, readTimeoutMs: 60_000 });
+  const store = new AttachmentStore({ platform: "linux", fs: slow.fs, readTimeoutMs: 5_000 });
   const png = pngHeader(4, 3);
   const stuck = store.addPaths(["/home/p/slow/slow.md"], []);
   await until("the stalled lstat", () => slow.calls() === 1);
@@ -434,6 +434,21 @@ test("desktop attach: clear() lets go of intakes waiting behind a stalled call: 
   assert.ok((await stuck).every((c) => c.refused));
   assert.equal(store.count, 1);
   assert.equal(store.pendingCount, 0);
+
+  // The stalled intake alone in the queue (nothing waiting behind it): after clear(), the new window's
+  // drop does not queue behind it either.
+  const alone = stallingFs("lstat");
+  const lone = new AttachmentStore({ platform: "linux", fs: alone.fs, readTimeoutMs: 5_000 });
+  const stuckAlone = lone.addPaths(["/home/p/slow/slow.md"], []);
+  await until("the stalled lstat", () => alone.calls() === 1);
+  lone.clear();
+  const next = lone.addDropped([{ name: "next.md", bytes: new Uint8Array(Buffer.from("# next\n")) }], []);
+  let nextDone = false;
+  void next.then(() => (nextDone = true));
+  await until("the new window's drop, with the stalled intake the last in the queue", () => nextDone, 1000);
+  assert.deepEqual(codes(await next), ["ok"]);
+  alone.release();
+  assert.ok((await stuckAlone).every((c) => c.refused));
 });
 
 // ---------------------------------------------------------------- Minor 4: the picker's close, told apart from the read after it
