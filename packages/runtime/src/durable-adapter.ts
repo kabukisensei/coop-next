@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Models } from "@earendil-works/pi-ai";
+import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   ConversationBusy,
   ConversationIdle,
@@ -383,6 +383,12 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
     // Opens the file for writing: jail check, no backup (it changes no content).
     const g = await this.gate(p, c, false);
     return g.ok ? this.inner.flushFile(g.value, c) : g;
+  }
+
+  async flushDir(p: string, c: Context): Promise<Result<void, FileError>> {
+    // Windows opens the directory for writing to flush it: jail check, no backup (it changes no content).
+    const g = await this.gate(p, c, false);
+    return g.ok ? this.inner.flushDir(g.value, c) : g;
   }
 
   // --- subprocesses: credentials stripped ---------------------------------------------------
@@ -782,6 +788,11 @@ export interface OpenCoopHarnessOptions {
   models: Models;
   /** Model of the root conversation when it is first created. */
   model?: { provider: string; modelId: string };
+  /**
+   * Reasoning level of the root conversation when it is first created (pi-durable's `thinkingLevel`,
+   * sent as pi-ai's `reasoning` option of every model call). Default pi-durable's "off": none is sent.
+   */
+  reasoning?: ModelThinkingLevel;
   /** Default "sqlite" at `sqlitePath` (default `scope.paths.sqlitePath`); "memory" for unit tests. */
   storage?: "sqlite" | "memory";
   sqlitePath?: string;
@@ -943,6 +954,13 @@ export interface CoopInputDisplay {
   attachments?: readonly CoopAttachmentChip[];
 }
 
+/** A conversation's model and reasoning level (`"off"`: no reasoning option is sent). */
+export interface CoopModelInUse {
+  provider: string;
+  modelId: string;
+  reasoning: ModelThinkingLevel;
+}
+
 export interface CoopHarness {
   readonly registry: CoopToolRegistry;
   readonly kernel: PolicyKernel;
@@ -962,6 +980,11 @@ export interface CoopHarness {
    * yet. Reads only: unlike `root()` it never creates the root, and it reads no entries.
    */
   rootCwd(): Promise<string | undefined>;
+  /**
+   * The model and reasoning level the root conversation's calls use: those stored with it, or, before it
+   * exists, those `root()` will create it with. Undefined when neither names a model. Reads only.
+   */
+  rootModel(): Promise<CoopModelInUse | undefined>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
   /**
@@ -1238,7 +1261,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
 
   const root = (): Promise<Conversation> =>
     harness.root(context, {
-      agent: { cwd: opts.cwd, ...(opts.model ? { model: opts.model } : {}) },
+      agent: {
+        cwd: opts.cwd,
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.reasoning ? { thinkingLevel: opts.reasoning } : {}),
+      },
     });
 
   return {
@@ -1254,6 +1281,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     async rootCwd() {
       const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
       return conversation ? (await conversation.agent(context)).cwd : undefined;
+    },
+    async rootModel() {
+      const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
+      if (conversation) {
+        const agent = await conversation.agent(context);
+        return agent.model ? { provider: agent.model.provider, modelId: agent.model.modelId, reasoning: agent.thinkingLevel } : undefined;
+      }
+      return opts.model ? { provider: opts.model.provider, modelId: opts.model.modelId, reasoning: opts.reasoning ?? "off" } : undefined;
     },
     async prompt(text, options) {
       const conversation = await root();

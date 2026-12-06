@@ -645,6 +645,38 @@ test("GuardedDurableEnv: rename, flush, temp names and symlinked directories can
   }
 });
 
+test("GuardedDurableEnv: flushDir (pi-durable 1.8) is jail-checked and reaches the real directory inside the jail", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-flushdir-"));
+  const scope = makeScope(tmpRoot);
+  const repoRoot = scope.allowedWriteRoots[0]!;
+  const outside = path.join(tmpRoot, "outside");
+  await fs.mkdir(path.join(repoRoot, "docs"), { recursive: true });
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(repoRoot, "docs", "notes.md"), "notes\n", "utf8");
+
+  const { models, model } = makeFaux();
+  const coop = await openCoopHarness({ sessionId: "s_flushdir", scope, cwd: repoRoot, models, model, storage: "memory" });
+  const env = coop.env();
+  const c = coop.context;
+  try {
+    // Windows opens a directory with write access to flush it: outside the jail it is refused.
+    const refused = await env.flushDir(outside, c);
+    assert.equal(refused.ok, false);
+    assert.equal(!refused.ok && refused.error.code, "permission_denied");
+    // Inside the jail it reaches the raw environment: a directory flushes...
+    const flushed = await env.flushDir("docs", c);
+    assert.equal(flushed.ok, true, !flushed.ok ? flushed.error.message : "");
+    // ...and a file is no directory (the raw environment's own answer, so the call went through).
+    const notDir = await env.flushDir("docs/notes.md", c);
+    assert.equal(notDir.ok, false);
+    assert.equal(!notDir.ok && notDir.error.code, "not_directory");
+    assert.equal(await exists(scope.paths.backupsDir), false, "a flush backs nothing up");
+  } finally {
+    await coop.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test("durable harness: only plain read tools are callable from other tools; nested mutating calls are denied", async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-dh-f7-"));
   const scope = makeScope(tmpRoot);

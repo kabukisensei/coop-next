@@ -1,6 +1,6 @@
 import { createModels, InMemoryCredentialStore, type CredentialStore, type Models } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { selectModelForRole, type RouterConfig } from "./model-router.ts";
+import { chooseReasoningLevel, selectModelForRole, type ReasoningLevel, type RouterConfig } from "./model-router.ts";
 
 /** Where stored sign-ins live: pi-ai's credential store interface (one credential per provider id). */
 export type CoopCredentialStore = CredentialStore;
@@ -15,6 +15,10 @@ export const SIGN_IN_MESSAGE =
 export interface ModelChoice {
   models: Models;
   model: { provider: string; modelId: string };
+  /** Reasoning level of the model calls: `DEFAULT_REASONING_LEVEL`, or the nearest level `model` supports. */
+  reasoning: ReasoningLevel;
+  /** Why this model and this reasoning level (the router's reason, then the reasoning choice's). */
+  reason: string;
   /**
    * Why a failed model request may be a missing sign-in: the message to show, or undefined when a
    * credential is stored. Reads the credential store only; never refreshes a token or calls the network.
@@ -32,20 +36,22 @@ export interface ConfiguredModelsOptions {
 
 /**
  * The configured provider for a daemon session: ChatGPT Business (`openai-codex`) only, the coder
- * model picked by `selectModelForRole`. Requests are authenticated from `options.credentials`; with no
+ * model picked by `selectModelForRole`, at the reasoning level `chooseReasoningLevel` validates for it. Requests are authenticated from `options.credentials`; with no
  * stored login the first request fails before any network call, and the run ends with a model error.
  */
 export function createConfiguredModels(routerConfig: RouterConfig = {}, options: ConfiguredModelsOptions = {}): ModelChoice {
   const credentials = options.credentials ?? new InMemoryCredentialStore();
   const models = createModels({ credentials });
   models.setProvider(openaiCodexProvider());
-  const candidates = models
-    .getModels(CONFIGURED_PROVIDER_ID)
-    .map((m) => ({ provider: m.provider, modelId: m.id, available: true }));
+  const catalog = models.getModels(CONFIGURED_PROVIDER_ID);
+  const candidates = catalog.map((m) => ({ provider: m.provider, modelId: m.id, available: true }));
   const selection = selectModelForRole("coder", candidates, routerConfig);
+  const reasoning = chooseReasoningLevel(catalog.find((m) => m.id === selection.modelId)!);
   return {
     models,
     model: { provider: selection.provider, modelId: selection.modelId },
+    reasoning: reasoning.level,
+    reason: `${selection.reason} ${reasoning.reason}`,
     signInProblem: async () => {
       const stored = await credentials.read(CONFIGURED_PROVIDER_ID).catch(() => undefined);
       return stored ? undefined : SIGN_IN_MESSAGE;

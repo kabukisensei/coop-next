@@ -2,11 +2,12 @@ import type { AttachmentView, AuthState, CoopBridge, HostEvent, HostStatus } fro
 import { connectAuth } from "./auth-sync.ts";
 import { Dialogs, Draft, pastedImageOnly, pickFiles, sendDraft, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
 import { draw } from "./dom.ts";
+import { HostStatusCopy } from "./host-status.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
-import { authWord, elapsedText, renderAuth, renderDraft, renderGate, renderQueue, renderSide, renderSteers, renderStream, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
+import { authWord, elapsedText, modelLabel, renderAuth, renderDraft, renderMain, renderQueue, renderSide, renderSteers, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
@@ -23,7 +24,8 @@ const steers = new SteerBook();
 // the dialog is open, not while the files picked in it are read afterwards.
 const dialogs = new Dialogs();
 
-let status: HostStatus = { state: "none" };
+// The host's status, undefined until its first answer: nothing is drawn from a status it did not send.
+const host = new HostStatusCopy();
 let auth: AuthState = { state: "signedOut" };
 let authRevision = -1;
 let state: ViewState = initialViewState();
@@ -54,7 +56,7 @@ function dispatch(action: ViewAction): void {
 // What was last drawn: the stream is redrawn only when the state changed, and the queue only when it
 // changed, so a redraw never takes a person's text selection or a half-edited queued message.
 let drawnState: ViewState | null = null;
-let drawnStatus: HostStatus | null = null;
+let drawnStatus: HostStatus | undefined | null = null;
 let drawnAuth: AuthState | null = null;
 let queueDirty = true;
 let draftDirty = true;
@@ -78,10 +80,12 @@ function schedule(): void {
 }
 
 function render(): void {
-  const top = renderTop(status);
+  const status = host.current;
+  const top = status ? renderTop(status) : { client: [], session: "" };
   draw(document, $("client"), top.client);
   $("session").textContent = top.session;
-  draw(document, $("side"), renderSide(status, connection));
+  $("model").textContent = status?.state === "open" ? modelLabel(state) : "";
+  draw(document, $("side"), status ? renderSide(status, connection) : []);
   draw(document, $("auth"), renderAuth(auth));
   document.body.dataset.auth = auth.state;
   // The host's revision this drawing shows (the smoke waits on it).
@@ -91,10 +95,10 @@ function render(): void {
     drawnStatus = status;
     drawnAuth = auth;
     const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40;
-    draw(document, stream, status.state === "open" ? renderStream(state, auth) : renderGate(status));
+    draw(document, stream, renderMain(status, state, auth));
     if (atBottom) stream.scrollTop = stream.scrollHeight;
     const working = $("working");
-    working.hidden = !(status.state === "open" && state.busy);
+    working.hidden = !(status?.state === "open" && state.busy);
     draw(document, working, working.hidden ? [] : renderWorking(state, Date.now() - busySince));
   }
   const generation = keys.drew(drawnState!, drawnStatus?.state === "open");
@@ -126,16 +130,16 @@ function render(): void {
   sendButton.firstChild!.textContent = queueing ? "Queue " : "Send ";
   // Steer is offered only while a turn runs, beside Queue (which stays what Enter does).
   const steerable = sendPath("steer", pathState()) === "steer";
-  steerButton.hidden = !(status.state === "open" && state.ready && state.busy);
+  steerButton.hidden = !(status?.state === "open" && state.ready && state.busy);
   steerButton.disabled = !steerable;
   sendButton.classList.toggle("p", steerButton.hidden);
-  attachButton.disabled = status.state !== "open" || dialogs.open;
+  attachButton.disabled = status?.state !== "open" || dialogs.open;
   document.body.dataset.dialog = dialogs.open ? "1" : "0";
-  composer.disabled = status.state !== "open";
+  composer.disabled = status?.state !== "open";
   // Nothing on the page acts while a picker is on top of it: Send included (the keys: keys.ts).
-  (sendButton as HTMLButtonElement).disabled = status.state !== "open" || dialogs.open;
-  $("status").textContent = `${status.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
-  document.body.dataset.ready = status.state === "open" && state.ready ? "1" : "0";
+  (sendButton as HTMLButtonElement).disabled = status?.state !== "open" || dialogs.open;
+  $("status").textContent = `${status?.state === "open" ? `${status.model} · ${connection}` : "no session"} · ${authWord(auth)}`;
+  document.body.dataset.ready = status?.state === "open" && state.ready ? "1" : "0";
   document.body.dataset.busy = state.busy ? "1" : "0";
 }
 /** Redraws a region, then gives the focus back to the element that had it (same `attr` value), if it is still there. */
@@ -213,7 +217,8 @@ async function run(cmd: Command): Promise<void> {
       return post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { approved: cmd.type === "approve" });
     case "copy": {
       const a = approvalById(cmd.approvalId);
-      if (a) await coop.copy(`coop-next production request\nclient: ${status.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${shownRequest(requestText(a)).text}`);
+      const status = host.current;
+      if (a) await coop.copy(`coop-next production request\nclient: ${status?.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${shownRequest(requestText(a)).text}`);
       return dispatch({ type: "notice", tone: "info", text: "Request copied. It still needs a person's go-ahead, given outside this session." });
     }
     case "dismiss":
@@ -249,7 +254,7 @@ async function run(cmd: Command): Promise<void> {
     case "remove-queued":
       return outbox.remove(cmd.id);
     case "open-client":
-      status = await dialogs.around(() => coop.openClient(), schedule);
+      await host.take(dialogs.around(() => coop.openClient(), schedule));
       return start();
     case "attach":
       // The window is under the picker until it closes, not while the picked files are read after.
@@ -281,7 +286,7 @@ async function run(cmd: Command): Promise<void> {
       return;
     }
     case "open-recent":
-      status = await coop.openRecent(cmd.index);
+      await host.take(coop.openRecent(cmd.index));
       return start();
     case "sign-in":
       return authSync.act(() => coop.signIn());
@@ -307,8 +312,9 @@ function focusZone(): FocusZone {
 }
 
 document.addEventListener("keydown", (event) => {
-  const cmd = keys.command(event, focusZone(), state, status.state !== "open", {
-    recent: status.state === "open" ? 0 : (status.recent?.length ?? 0),
+  const status = host.current;
+  const cmd = keys.command(event, focusZone(), state, status?.state !== "open", {
+    recent: status?.state === "open" ? 0 : (status?.recent?.length ?? 0),
     auth: keyAuth(auth),
     dialog: dialogs.open,
     canAttach: status.state === "open" && state.ready,
@@ -378,7 +384,7 @@ async function start(): Promise<void> {
   draft.chips = [];
   steers.items = [];
   draftDirty = true;
-  status = await coop.start();
+  const status = await host.take(coop.start());
   await authSync.refresh();
   schedule();
   if (status.state === "open") composer.focus();

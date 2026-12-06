@@ -198,6 +198,13 @@ keeps only a higher revision than it holds, subscribes before it pulls the state
 after every action. The smoke waits for the host's state, then for the window to have drawn that
 revision (`data-auth-revision`), and only then checks what is shown.
 
+**The window draws the client gate from the host's status only.** It holds no status of its own until
+the host first answers (`src/renderer/host-status.ts`); until then the stream pane is empty. The window
+once started from a made-up "no client open", and a frame drawn when the sign-in reply landed before
+`app:start`'s answer showed the first-run card without the remembered folders (macOS CI). The status
+has no pushes, and each reply carries the host's status as of that reply, in order, so the last reply
+is the newest and no revision is needed.
+
 The four `auth:` calls refuse any argument: the window can start, cancel or end a sign-in, never name a
 URL, a provider or a flag. No reply, state or log line carries a token, an authorization code, the
 OAuth `state` or a URL (a test scans every reply, state change and log line of a full fake sign-in,
@@ -293,6 +300,10 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
 
 ## Chat, approvals, queue, keys
 
+- **Top bar:** at the right, before the session id, the session's model and reasoning level as plain
+  text ("gpt-6.2-sol · medium"), from the snapshot's `model` field. An older daemon sends none,
+  and the line stays empty. Choosing a model or level is the next slice; see `docs/DESIGN.md` §8 for
+  the default policy.
 - **Stream:** user messages, the assistant's streamed text, dim one-line tool lines, approval cards,
   production cards, and notices (why a turn ended, e.g. `model_error` with the sign-in line).
 - **Ordinary approval:** shows the raw command exactly. **Approve once `y`**, **Deny `n`**. There is
