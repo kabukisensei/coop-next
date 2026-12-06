@@ -8,14 +8,16 @@ import type { StreamFrame } from "../packages/daemon/src/index.ts";
 import { SIGN_IN_MESSAGE } from "../packages/runtime/src/index.ts";
 import type { AuthState, HostStatus } from "../apps/desktop/src/shared/bridge.ts";
 import { h, mount, type VNode } from "../apps/desktop/src/renderer/dom.ts";
-import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
+import { commandForKey, keyAuth, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
 import { initialViewState, isSignInEnd, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
 import { authWord, renderAuth, renderGate, renderStream } from "../apps/desktop/src/renderer/view.ts";
 import { MAX_RECENT, normalizeClientPath, RecentClients } from "../apps/desktop/src/main/recent.ts";
 import { openHost, type OpenHost } from "../apps/desktop/src/main/host.ts";
 import { validateDaemonRequest } from "../apps/desktop/src/main/ipc.ts";
-import { memoryCredentialStore } from "../apps/desktop/src/main/credential-store.ts";
-import { AUTH_PROVIDER_ID } from "../apps/desktop/src/main/auth.ts";
+import { memoryCredentialStore, SafeStorageCredentialStore, UNREADABLE_SIGN_IN, type SafeStorageLike } from "../apps/desktop/src/main/credential-store.ts";
+import { AUTH_PROVIDER_ID, AuthController, fakeLogin } from "../apps/desktop/src/main/auth.ts";
+import { AuthMirror } from "../apps/desktop/src/renderer/auth-sync.ts";
+import type { AuthUpdate } from "../apps/desktop/src/shared/bridge.ts";
 
 /** Polls `check` until it returns a value, or fails after `ms`. */
 async function waitFor<T>(label: string, check: () => T | undefined | false, ms = 20_000): Promise<T> {
@@ -273,5 +275,65 @@ test("desktop host: with --fake-auth, the fake model refuses until signed in, th
   } finally {
     await host?.close();
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------- a sign-in file that goes bad while the app runs
+
+test("desktop sign-in: a stored sign-in that becomes unreadable after startup leaves only Sign out, in the top bar, the chat and the keys, by revision", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-unreadable-later-"));
+  try {
+    const file = path.join(tmp, "sign-in.bin");
+    // Reversible stand-in for safeStorage: anything not written by it does not decrypt.
+    const safeStorage: SafeStorageLike = {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => "gnome_libsecret",
+      encryptString: (plain: string) => Buffer.from(`FAKE:${Buffer.from(plain).toString("base64")}`),
+      decryptString: (data: Buffer) => {
+        const text = data.toString();
+        if (!text.startsWith("FAKE:")) throw new Error("cannot decrypt");
+        return Buffer.from(text.slice(5), "base64").toString();
+      },
+    };
+    const store = new SafeStorageCredentialStore({ file, safeStorage });
+    let release!: () => void;
+    // The window's copy, fed by the host's pushes only (as Electron delivers them).
+    const seen: AuthUpdate[] = [];
+    const mirror = new AuthMirror((u) => seen.push(u));
+    const controller = new AuthController({
+      store,
+      login: fakeLogin({ release: () => new Promise<void>((r) => (release = r)) }),
+      openExternal: async () => undefined,
+      onChange: (state, revision) => mirror.accept({ revision, auth: structuredClone(state) }),
+    });
+    assert.deepEqual(await controller.init(), { state: "signedOut" }, "nothing stored at startup");
+    controller.signIn();
+    await waitFor("the fake flow to wait", () => typeof release === "function");
+    // While the person is in the browser, the file is replaced by one this machine cannot read.
+    await fs.writeFile(file, "another machine's sign-in");
+    release();
+    await controller.running;
+
+    const expected = { state: "signedOut", message: UNREADABLE_SIGN_IN, unreadable: true };
+    assert.deepEqual(controller.state, expected, "the host says unreadable, as at startup");
+    assert.equal(mirror.current?.revision, controller.revision, "the window holds the host's latest revision");
+    assert.deepEqual(mirror.current?.auth, expected);
+    const auth = mirror.current!.auth;
+    assert.deepEqual(actions(renderAuth(auth)), ["sign-out"], "top bar: Sign out only");
+    assert.deepEqual(actions(renderStream(ended("model_error", SIGN_IN_MESSAGE), auth)), ["sign-out"], "chat sign-in line: Sign out, no Sign in");
+    assert.ok(!/\^S/.test(textOf(renderStream(ended("model_error", SIGN_IN_MESSAGE), auth))), "no ^S hint");
+    assert.equal(keyAuth(auth), "unreadable");
+    assert.equal(commandForKey(key("s", { ctrlKey: true, repeat: false }), ctx({ auth: keyAuth(auth) })), null, "Ctrl+S does nothing");
+    assert.equal(await fs.readFile(file, "utf8"), "another machine's sign-in", "the unreadable file was not overwritten");
+
+    // Sign out removes it, and Sign in (button and Ctrl+S) comes back.
+    await controller.signOut();
+    await assert.rejects(fs.access(file));
+    assert.deepEqual(mirror.current?.auth, { state: "signedOut" });
+    assert.deepEqual(actions(renderStream(ended("model_error", SIGN_IN_MESSAGE), mirror.current!.auth)), ["sign-in"]);
+    assert.deepEqual(commandForKey(key("s", { ctrlKey: true, repeat: false }), ctx({ auth: keyAuth(mirror.current!.auth) })), { type: "sign-in" });
+    assert.deepEqual(seen.map((u) => u.revision), seen.map((_u, i) => i + 1), "every change reached the window, in revision order");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
   }
 });

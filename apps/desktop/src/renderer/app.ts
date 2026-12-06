@@ -1,7 +1,7 @@
 import type { AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { connectAuth } from "./auth-sync.ts";
 import { draw } from "./dom.ts";
-import type { Command, FocusZone } from "./keys.ts";
+import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { PageKeys } from "./page-keys.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
@@ -199,7 +199,7 @@ function focusZone(): FocusZone {
 document.addEventListener("keydown", (event) => {
   const cmd = keys.command(event, focusZone(), state, status.state !== "open", {
     recent: status.state === "open" ? 0 : (status.recent?.length ?? 0),
-    auth: auth.state,
+    auth: keyAuth(auth),
   });
   if (!cmd) return;
   event.preventDefault();

@@ -193,7 +193,13 @@ export class AuthController {
         }
       } catch (error) {
         if (!stored && this.flow === flow) {
-          this.set({ state: "signedOut", message: flow.why ?? (error instanceof CredentialStoreError ? error.message : AUTH_MESSAGES.failed) });
+          // The file went unreadable while the app ran: the same state as finding it so at startup.
+          const unreadable = flow.why === undefined && error instanceof CredentialStoreError && error.message === UNREADABLE_SIGN_IN;
+          this.set({
+            state: "signedOut",
+            message: flow.why ?? (error instanceof CredentialStoreError ? error.message : AUTH_MESSAGES.failed),
+            ...(unreadable ? { unreadable: true as const } : {}),
+          });
         }
       } finally {
         clearTimeout(timer);

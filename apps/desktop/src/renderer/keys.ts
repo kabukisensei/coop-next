@@ -1,3 +1,5 @@
+import type { AuthState } from "../shared/bridge.ts";
+
 export interface KeyInput {
   key: string;
   ctrlKey: boolean;
@@ -31,8 +33,16 @@ export interface KeyContext {
   canOpenClient: boolean;
   /** How many remembered client folders the first-run card offers (keys 1..n). */
   recent?: number;
-  /** The sign-in state's name: Ctrl+S signs in while signed out; Esc cancels a sign-in in progress. */
-  auth?: "signedOut" | "signingIn" | "signedIn" | "unavailable";
+  /**
+   * The sign-in state's name (`keyAuth`): Ctrl+S signs in while signed out; Esc cancels a sign-in in
+   * progress. `unreadable` is signed out with a stored sign-in that cannot be read: no Ctrl+S.
+   */
+  auth?: "signedOut" | "signingIn" | "signedIn" | "unavailable" | "unreadable";
+}
+
+/** The sign-in state as the keys see it: an unreadable stored sign-in is not "signed out". */
+export function keyAuth(auth: AuthState): NonNullable<KeyContext["auth"]> {
+  return auth.state === "signedOut" && auth.unreadable ? "unreadable" : auth.state;
 }
 
 export interface ShownCardRef {
