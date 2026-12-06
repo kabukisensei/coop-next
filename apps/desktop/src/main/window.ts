@@ -85,7 +85,8 @@ export interface PageWindow {
 /**
  * Whether an IPC call comes from `win`'s own page, in its main frame (`isOurPage` judges the frame's
  * URL). False, never a throw, for a window that is gone or closing: Electron throws "Object has been
- * destroyed" on a destroyed window's `webContents`, and a call may race the window's teardown.
+ * destroyed" on a destroyed window's `webContents`, and a call may race the window's teardown. A null
+ * sender frame or main frame refuses here, without asking `isOurPage`.
  */
 export function fromOurPage(
   win: PageWindow | undefined,
@@ -95,5 +96,7 @@ export function fromOurPage(
   if (win === undefined || win.isDestroyed()) return false;
   const contents = win.webContents;
   if (!contents || contents.isDestroyed()) return false;
+  // A frame that is gone (null on both sides during teardown) is not our page, whatever `isOurPage` says.
+  if (event.senderFrame == null || contents.mainFrame == null) return false;
   return event.sender === contents && event.senderFrame === contents.mainFrame && isOurPage(event.senderFrame?.url);
 }

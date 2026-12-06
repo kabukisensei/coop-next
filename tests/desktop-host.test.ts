@@ -997,3 +997,19 @@ test("desktop IPC sender check: a window that is gone or closing refuses the cal
   const closing = fakeWindow({ contents: "destroyed" });
   assert.equal(fromOurPage(closing.win, { sender: closing.contents, senderFrame: closing.mainFrame }, ours), false, "destroyed webContents");
 });
+
+test("desktop IPC sender check: a null sender frame and a null main frame refuse on their own, even with a predicate that accepts anything", () => {
+  const anything = () => true;
+  // A fake event and window in teardown: Electron gives null for both frames, so they compare equal.
+  const contents = { isDestroyed: () => false, mainFrame: null as unknown };
+  const win: PageWindow = { isDestroyed: () => false, webContents: contents };
+  assert.equal(fromOurPage(win, { sender: contents, senderFrame: null }, anything), false, "both frames null");
+  assert.equal(fromOurPage(win, { sender: contents, senderFrame: undefined }, anything), false, "sender frame undefined, main frame null");
+  const asked: (string | undefined)[] = [];
+  fromOurPage(win, { sender: contents, senderFrame: null }, (url) => (asked.push(url), true));
+  assert.deepEqual(asked, [], "the predicate is not consulted for a missing frame");
+  // The same window with a live main frame still passes its own page.
+  const frame = { url: "file:///app/static/index.html" };
+  const live = { isDestroyed: () => false, mainFrame: frame as unknown };
+  assert.equal(fromOurPage({ isDestroyed: () => false, webContents: live }, { sender: live, senderFrame: frame }, anything), true);
+});
