@@ -1,6 +1,6 @@
 import { runCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { cliArg, CoopToolArgsError, oneOf, optCliArg } from "./validate.ts";
+import { cliArg, CoopToolArgsError, oneOf, optLocalCliArg } from "./validate.ts";
 
 export const PBI_REPORT_READ_SUBCOMMANDS = ["doctor", "catalog", "validate", "preview-status"] as const;
 export const PBI_REPORT_MUTATE_SUBCOMMANDS = [
@@ -40,7 +40,8 @@ export function createPbiReportReadTool(): RegisteredCoopTool<
     },
     async execute(args, ctx) {
       const cliArgs: string[] = [oneOf(args.subcommand, PBI_REPORT_READ_SUBCOMMANDS, "subcommand")];
-      const reportPath = optCliArg(args.reportPath, "reportPath");
+      // A read runs without asking anyone: its file argument must be a local path before the CLI starts.
+      const reportPath = optLocalCliArg(args.reportPath, "reportPath");
       if (reportPath) cliArgs.push(reportPath);
       const { stdout } = await runCli(ctx.env, "powerbi-report-author", cliArgs, ctx.cwd);
       return { stdout };
