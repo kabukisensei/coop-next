@@ -275,6 +275,8 @@ export class AttachmentStore {
   private readonly newId: () => string;
   private readonly maxHeld: number;
   private readonly maxHeldBytes: number;
+  /** The intake in progress: one at a time, so the caps are checked against what is really held. */
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(opts: AttachmentStoreOptions = {}) {
     this.platform = opts.platform ?? process.platform;
@@ -301,17 +303,19 @@ export class AttachmentStore {
    */
   async addPaths(rawPaths: unknown, rawDraft: unknown): Promise<AttachmentView[]> {
     if (!Array.isArray(rawPaths)) throw new IpcRefusal("paths must be a list.");
-    const draft = this.draftOf(rawDraft);
-    const chips: AttachmentView[] = [];
-    for (const [index, p] of rawPaths.entries()) {
-      const name = typeof p === "string" && p !== "" ? (this.platform === "win32" ? path.win32.basename(p) : path.posix.basename(p)) : "";
-      if (index >= MAX_FILES_PER_CALL) {
-        chips.push(this.refused(name || "file", undefined, new Refusal("attachment_too_many", `At most ${MAX_FILES_PER_CALL} files at once.`)));
-        continue;
+    return this.oneAtATime(async () => {
+      const draft = this.draftOf(rawDraft);
+      const chips: AttachmentView[] = [];
+      for (const [index, p] of rawPaths.entries()) {
+        const name = typeof p === "string" && p !== "" ? (this.platform === "win32" ? path.win32.basename(p) : path.posix.basename(p)) : "";
+        if (index >= MAX_FILES_PER_CALL) {
+          chips.push(this.refused(name || "file", undefined, new Refusal("attachment_too_many", `At most ${MAX_FILES_PER_CALL} files at once.`)));
+          continue;
+        }
+        chips.push(await this.addPath(p, name, draft));
       }
-      chips.push(await this.addPath(p, name, draft));
-    }
-    return chips;
+      return chips;
+    });
   }
 
   /**
@@ -319,16 +323,32 @@ export class AttachmentStore {
    * one without `bytes` was too large to read, and is refused by its size.
    */
   async addImage(image: { name: string; size: number; bytes?: Buffer }, rawDraft: unknown): Promise<AttachmentView[]> {
-    const draft = this.draftOf(rawDraft);
-    const { mediaType, kind } = declaredType(image.name);
-    try {
-      await this.probe(image.name, mediaType);
-      this.limits(kind, image.size, draft);
-      if (!image.bytes) throw new Refusal("attachment_too_large", "This image is too large to attach.");
-      return [await this.accept(image.name, mediaType, kind, image.bytes, draft)];
-    } catch (error) {
-      return [this.refused(image.name, image.size, fromDaemon(error), kind)];
-    }
+    return this.oneAtATime(async () => {
+      const draft = this.draftOf(rawDraft);
+      const { mediaType, kind } = declaredType(image.name);
+      try {
+        await this.probe(image.name, mediaType);
+        this.limits(kind, image.size, draft);
+        if (!image.bytes) throw new Refusal("attachment_too_large", "This image is too large to attach.");
+        return [await this.accept(image.name, mediaType, kind, image.bytes, draft)];
+      } catch (error) {
+        return [this.refused(image.name, image.size, fromDaemon(error), kind)];
+      }
+    });
+  }
+
+  /**
+   * Runs one intake after the ones before it (a pick, a drop, a paste, from any number of calls at once):
+   * the caps are checked against what is held, not against a count that calls still reading will raise,
+   * and only one file's bytes are being read at a time.
+   */
+  private oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /** Forgets attachments (a chip removed, a queued message removed, a message sent). Unknown ids are ignored. */
@@ -482,6 +502,8 @@ export class AttachmentStore {
     this.limits(kind, bytes.length, draft);
     const data = bytes.toString("base64");
     await prepareAttachmentsAsync([{ name, mediaType, data }]);
+    // Again, with nothing awaited between this check and holding it.
+    this.limits(kind, bytes.length, draft);
     const id = this.newId();
     const held: Held = { id, name, mediaType, kind, size: bytes.length, data };
     this.held.set(id, held);

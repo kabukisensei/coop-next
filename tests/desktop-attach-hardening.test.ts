@@ -165,3 +165,57 @@ test("desktop attach: an image whose header declares a huge size is never handed
   assert.equal(read, 0, "a JPEG over 5 MB is not read");
   assert.equal(jpeg?.bytes, undefined);
 });
+
+// ---------------------------------------------------------------- Major 5: many attaches at once
+
+test("desktop attach: 20 attaches at once hold no more than the caps, read one file at a time, and hold nothing they refused", async () => {
+  const image = Buffer.concat([pngHeader(4, 3), Buffer.alloc(1000)]);
+  const accepted = (chips: AttachmentView[]) => chips.filter((c) => !c.refused);
+  const heldIds = (store: AttachmentStore, chips: AttachmentView[]) =>
+    chips.filter((c) => {
+      try {
+        store.resolve([c.id]);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+
+  // By count: 20 pastes at once, 3 may be held.
+  const byCount = new AttachmentStore({ maxHeld: 3 });
+  const counted = (await Promise.all(Array.from({ length: 20 }, (_, i) => byCount.addImage({ name: `shot-${i}.png`, size: image.length, bytes: image }, [])))).flat();
+  assert.equal(accepted(counted).length, 3);
+  assert.equal(byCount.count, 3);
+  assert.deepEqual(heldIds(byCount, counted).map((c) => c.id), accepted(counted).map((c) => c.id), "a refused one is not held");
+  assert.ok(counted.filter((c) => c.refused).every((c) => c.refused!.code === "attachment_too_many"));
+
+  // By bytes: 20 at once, 2 fit.
+  const byBytes = new AttachmentStore({ maxHeldBytes: 2 * image.length + 10 });
+  const sized = (await Promise.all(Array.from({ length: 20 }, (_, i) => byBytes.addImage({ name: `shot-${i}.png`, size: image.length, bytes: image }, [])))).flat();
+  assert.equal(accepted(sized).length, 2);
+  assert.ok(byBytes.bytes <= 2 * image.length + 10);
+
+  // By path: 20 drops of one file each; the files are read one at a time, never 20 at once.
+  let open = 0;
+  let most = 0;
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 20; i++) files[`/home/p/in/n${i}.md`] = `note ${i}\n`;
+  const base = fakeFs({ files });
+  const counting: IntakeFs = {
+    ...base.fs,
+    open: (async (p: string, ...rest: unknown[]) => {
+      open++;
+      most = Math.max(most, open);
+      const handle = await (base.fs.open as (...a: unknown[]) => Promise<{ close(): Promise<void> }>)(p, ...rest);
+      await new Promise((r) => setTimeout(r, 2));
+      const close = handle.close.bind(handle);
+      return { ...handle, close: async () => (open--, close()) };
+    }) as never,
+  };
+  const byPath = new AttachmentStore({ platform: "linux", fs: counting, maxHeld: 3 });
+  const dropped = (await Promise.all(Object.keys(files).map((p) => byPath.addPaths([p], [])))).flat();
+  assert.equal(accepted(dropped).length, 3);
+  assert.equal(byPath.count, 3);
+  assert.equal(most, 1, `${most} files were open at once`);
+  assert.equal(open, 0, "every file opened was closed");
+});
