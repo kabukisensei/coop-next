@@ -88,3 +88,80 @@ test("desktop attach: the name a path really has is judged too: a link notes.txt
   const cased = fakeFs({ files: { "C:\\work\\Notes.md": "# n\n" }, real: { "C:\\work\\notes.md": "C:\\work\\Notes.md" } });
   assert.deepEqual(codes(await new AttachmentStore({ platform: "win32", fs: cased.fs }).addPaths(["C:\\work\\notes.md"], [])), ["ok"]);
 });
+
+// ---------------------------------------------------------------- Major 4: image headers before any decode
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** A PNG's first bytes: magic and an IHDR declaring `width` x `height` (no pixel data: nothing to decode). */
+function pngHeader(width: number, height: number): Buffer {
+  const ihdr = Buffer.alloc(25);
+  ihdr.writeUInt32BE(13, 0);
+  ihdr.write("IHDR", 4, "latin1");
+  ihdr.writeUInt32BE(width, 8);
+  ihdr.writeUInt32BE(height, 12);
+  ihdr.set([8, 6, 0, 0, 0], 16);
+  return Buffer.concat([PNG_MAGIC, ihdr]);
+}
+
+/** A JPEG's first bytes: SOI, an APP0 and a DHT segment, then a SOF marker declaring `width` x `height`. */
+function jpegHeader(width: number, height: number, sof = 0xc0): Buffer {
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+  const dht = Buffer.from([0xff, 0xc4, 0x00, 0x04, 0x00, 0x00]);
+  const frame = Buffer.alloc(19);
+  frame.set([0xff, sof, 0x00, 0x11, 0x08], 0);
+  frame.writeUInt16BE(height, 5);
+  frame.writeUInt16BE(width, 7);
+  frame[9] = 3;
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, dht, Buffer.from([0xff]), frame]);
+}
+
+test("desktop attach: an image whose header declares a huge size is never handed to the decoder: no preview, no JPEG re-encode", async () => {
+  const { imageHeaderSize, clipboardJpeg, clipboardImage, MAX_DECODE_EDGE, MAX_DECODE_PIXELS } = await import("../apps/desktop/src/main/attach.ts");
+  assert.equal(MAX_DECODE_EDGE, 16384);
+  assert.equal(MAX_DECODE_PIXELS, 33_554_432);
+  assert.deepEqual(imageHeaderSize(pngHeader(50_000, 50_000)), { width: 50_000, height: 50_000 });
+  assert.deepEqual(imageHeaderSize(jpegHeader(640, 480)), { width: 640, height: 480 }, "APP0 and DHT segments are skipped; SOF0 read");
+  assert.deepEqual(imageHeaderSize(jpegHeader(60_000, 60_000, 0xc2)), { width: 60_000, height: 60_000 }, "progressive (SOF2)");
+  assert.deepEqual(imageHeaderSize(jpegHeader(100, 100, 0xcf)), { width: 100, height: 100 }, "SOF15");
+  assert.equal(imageHeaderSize(Buffer.from("GIF89a\x10\x00\x10\x00", "latin1")), undefined, "GIF: never decoded here");
+  assert.equal(imageHeaderSize(Buffer.from("RIFF\0\0\0\0WEBPVP8 ", "latin1")), undefined, "WebP: never decoded here");
+  assert.equal(imageHeaderSize(PNG_MAGIC), undefined, "a cut header");
+
+  // The store asks for a preview only for a header within the caps.
+  const asked: number[] = [];
+  const store = new AttachmentStore({ thumbnail: (b) => (asked.push(b.length), "data:image/png;base64,AAAA") });
+  const cases: Array<[string, Buffer, boolean]> = [
+    ["bomb.png", pngHeader(50_000, 50_000), false],
+    ["wide.png", pngHeader(MAX_DECODE_EDGE + 1, 1), false],
+    ["area.png", pngHeader(8192, 8192), false],
+    ["edge.png", pngHeader(MAX_DECODE_EDGE, MAX_DECODE_PIXELS / MAX_DECODE_EDGE), true],
+    ["bomb.jpg", jpegHeader(60_000, 60_000, 0xc2), false],
+    ["photo.jpg", jpegHeader(640, 480), true],
+    ["anim.gif", Buffer.from("GIF89a\x10\x00\x10\x00", "latin1"), false],
+  ];
+  for (const [name, bytes, previewed] of cases) {
+    asked.length = 0;
+    const [chip] = await store.addImage({ name, size: bytes.length, bytes }, []);
+    assert.equal(chip!.refused, undefined, `${name} is still attached`);
+    assert.equal(asked.length, previewed ? 1 : 0, `${name}: decoder asked ${asked.length} times`);
+    assert.equal(chip!.thumbnail !== undefined, previewed, name);
+  }
+
+  // A pasted PNG is re-encoded only if it is a PNG (magic) and its header is within the caps.
+  const decoded: number[] = [];
+  const decoder = (b: Buffer) => (decoded.push(b.length), { isEmpty: () => false, toJPEG: () => Buffer.alloc(10) });
+  assert.equal(clipboardJpeg(decoder, pngHeader(50_000, 50_000)), undefined);
+  assert.equal(clipboardJpeg(decoder, jpegHeader(100, 100)), undefined, "not PNG bytes");
+  assert.deepEqual(decoded, [], "nothing reached the decoder");
+  assert.equal(clipboardJpeg(decoder, pngHeader(3840, 2160))?.length, 10);
+  assert.deepEqual(decoded.length, 1);
+
+  // The clipboard reads a PNG up to the read cap (it may be re-encoded smaller); any other image only up
+  // to the daemon's image limit, since nothing makes it smaller.
+  let read = 0;
+  const item = (type: string, size: number) => ({ types: [type], getType: async () => ({ size, arrayBuffer: async () => (read++, new ArrayBuffer(size)) }) });
+  const jpeg = await clipboardImage([item("image/jpeg", 5 * 1024 * 1024 + 1)], () => assert.fail("no re-encode"));
+  assert.equal(read, 0, "a JPEG over 5 MB is not read");
+  assert.equal(jpeg?.bytes, undefined);
+});

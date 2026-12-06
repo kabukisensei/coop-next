@@ -135,7 +135,74 @@ export interface ImageLike {
   toDataURL(): string;
 }
 
-/** A preview made in the main process: decoded, scaled down, re-encoded as PNG, and capped. */
+/**
+ * Largest side, and largest area, of an image main hands to its decoder (a preview, a pasted PNG
+ * re-encoded as JPEG): 16384 px, and 32 Mpx (128 MiB as RGBA). A small file can declare a huge image
+ * (a decompression bomb); the header says so before anything is decoded.
+ */
+export const MAX_DECODE_EDGE = 16384;
+export const MAX_DECODE_PIXELS = 33_554_432;
+
+/** JPEG start-of-frame markers (SOF0-SOF3, SOF5-SOF7, SOF9-SOF11, SOF13-SOF15): DHT (C4), JPG (C8) and DAC (CC) are not frames. */
+const JPEG_SOF = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
+
+/**
+ * The size a PNG (IHDR) or JPEG (SOF) header declares, read in plain JS without decoding anything.
+ * Undefined for any other type (GIF and WebP are never decoded in main) or a header cut short or malformed.
+ */
+export function imageHeaderSize(bytes: Buffer): { width: number; height: number } | undefined {
+  if (bytes.length >= 24 && bytes.subarray(0, 8).equals(MAGIC["image/png"]!) && bytes.toString("latin1", 12, 16) === "IHDR") {
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  }
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+  let i = 2;
+  while (i + 4 <= bytes.length) {
+    if (bytes[i] !== 0xff) return undefined;
+    let marker = bytes[i + 1]!;
+    // Fill bytes: any number of 0xFF before a marker.
+    while (marker === 0xff && i + 2 < bytes.length) marker = bytes[++i + 1]!;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      i += 2; // markers without a length
+      continue;
+    }
+    if (marker === 0xd9 || marker === 0xda) return undefined; // the image ends, or its data starts, before any frame header
+    if (i + 4 > bytes.length) return undefined;
+    const length = bytes.readUInt16BE(i + 2);
+    if (length < 2) return undefined;
+    if (JPEG_SOF.has(marker)) {
+      if (i + 9 > bytes.length) return undefined;
+      return { width: bytes.readUInt16BE(i + 7), height: bytes.readUInt16BE(i + 5) };
+    }
+    i += 2 + length;
+  }
+  return undefined;
+}
+
+/** Whether main may hand these bytes to its image decoder: a PNG or JPEG whose header declares a size within the caps. */
+export function decodable(bytes: Buffer): boolean {
+  const size = imageHeaderSize(bytes);
+  if (!size || !(size.width > 0) || !(size.height > 0)) return false;
+  return size.width <= MAX_DECODE_EDGE && size.height <= MAX_DECODE_EDGE && size.width * size.height <= MAX_DECODE_PIXELS;
+}
+
+/** Electron's nativeImage, as `clipboardJpeg` uses it. */
+export interface JpegSource {
+  isEmpty(): boolean;
+  toJPEG(quality: number): Buffer;
+}
+
+/** A pasted PNG re-encoded as JPEG, only if the bytes are a PNG whose header is within the decode caps. */
+export function clipboardJpeg(createFromBuffer: (bytes: Buffer) => JpegSource, png: Buffer): Buffer | undefined {
+  if (!png.subarray(0, 8).equals(MAGIC["image/png"]!) || !decodable(png)) return undefined;
+  try {
+    const decoded = createFromBuffer(png);
+    return decoded.isEmpty() ? undefined : decoded.toJPEG(85);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A preview made in the main process: decoded, scaled down, re-encoded as PNG, and capped. The store calls it only for `decodable` bytes. */
 export function makeThumbnail(createFromBuffer: (bytes: Buffer) => ImageLike, bytes: Buffer): string | undefined {
   try {
     const image = createFromBuffer(bytes);
@@ -154,7 +221,10 @@ export interface ClipboardItemLike {
   getType(type: string): Promise<unknown>;
 }
 
-/** Largest clipboard image read at all. Between the image limit and this, a PNG is re-encoded as JPEG. */
+/**
+ * Largest clipboard PNG read at all. Between the image limit and this, a PNG is re-encoded as JPEG
+ * (`clipboardJpeg`, only for a header within the decode caps). Other types are read up to the image limit.
+ */
 export const MAX_CLIPBOARD_READ = 64 * 1024 * 1024;
 
 const CLIPBOARD_TYPES: ReadonlyArray<[string, string]> = [
@@ -184,7 +254,8 @@ export async function clipboardImage(
     const blob = (await item.getType(type)) as { size?: unknown; arrayBuffer?: () => Promise<ArrayBuffer> } | null;
     if (!blob || typeof blob.size !== "number" || typeof blob.arrayBuffer !== "function") continue;
     const name = `screenshot-${stamp}.${ext}`;
-    if (blob.size > MAX_CLIPBOARD_READ) return { name, size: blob.size };
+    // Only a PNG can be made smaller (re-encoded as JPEG): any other type is not read past the image limit.
+    if (blob.size > (type === "image/png" ? MAX_CLIPBOARD_READ : MAX_IMAGE_BYTES)) return { name, size: blob.size };
     const bytes = Buffer.from(await blob.arrayBuffer());
     if (bytes.length > MAX_IMAGE_BYTES && type === "image/png") {
       const jpeg = toJpeg(bytes);
@@ -415,7 +486,8 @@ export class AttachmentStore {
     const held: Held = { id, name, mediaType, kind, size: bytes.length, data };
     this.held.set(id, held);
     draft.push(held);
-    const thumbnail = kind === "image" ? checkedThumbnail(this.thumbnail?.(bytes)) : undefined;
+    // A preview only from a PNG or JPEG whose header is within the decode caps (never a GIF or WebP).
+    const thumbnail = kind === "image" && decodable(bytes) ? checkedThumbnail(this.thumbnail?.(bytes)) : undefined;
     return { id, name: shownName(name), kind, size: bytes.length, ...(thumbnail ? { thumbnail } : {}) };
   }
 }

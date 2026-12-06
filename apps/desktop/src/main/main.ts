@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
-import { AttachmentStore, clipboardImage, makeThumbnail, sendWithAttachments } from "./attach.ts";
+import { AttachmentStore, clipboardImage, clipboardJpeg, makeThumbnail, sendWithAttachments } from "./attach.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
@@ -215,10 +215,7 @@ function start(): void {
     handle(CHANNELS.attachDrop, (paths, draft) => (host ? attachments.addPaths(paths, draft) : []));
     handle(CHANNELS.attachPaste, async (draft) => {
       if (!host) return [];
-      const image = await clipboardImage(await clipboard.read(), (png) => {
-        const decoded = nativeImage.createFromBuffer(png);
-        return decoded.isEmpty() ? undefined : decoded.toJPEG(85);
-      });
+      const image = await clipboardImage(await clipboard.read(), (png) => clipboardJpeg((b) => nativeImage.createFromBuffer(b), png));
       if (!image) return [];
       return attachments.addImage(image, draft);
     });
