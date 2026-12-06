@@ -23,6 +23,7 @@ import {
   type CoopRuntimeOptions,
   type CoopRunOutcome,
   type CoopHarness,
+  type CoopInputContent,
   type CoopInputDisplay,
   type CoopTranscriptMessage,
   type CoopTurnEvent,
@@ -42,6 +43,7 @@ import type {
   SubmitTurnResponse,
   TranscriptMessage,
 } from "./protocol.ts";
+import { prepareAttachments } from "./attachments.ts";
 import { DaemonHttpError } from "./errors.ts";
 
 export { DaemonHttpError };
@@ -127,7 +129,7 @@ export const STEER_LIMITS = { max: 5, windowMs: 10_000, pending: 5 } as const;
 /** A steer accepted while an approval held the turn and no run was working: submitted after the decision. */
 interface HeldSteer {
   requestId: string;
-  text: string;
+  content: CoopInputContent;
   display: CoopInputDisplay;
 }
 
@@ -143,18 +145,20 @@ function withdrawnSteerMessage(reason: string): string {
     : `The steer did not reach the model (${reason}); it was not sent. Send it again as a new turn if it still matters.`;
 }
 
-/** A user input as the hub submits it. */
+/** A user input as the hub submits it: what the model reads (`content`) and what the transcript shows. */
 interface SessionInput {
   requestId: string;
   text: string;
+  content: CoopInputContent;
+  attachments: TranscriptMessage["attachments"] & {};
 }
 
 function publicSteer(steer: TrackedSteer): PendingSteer {
   const { announced: _a, placedEarly: _p, ...rest } = steer;
-  return rest;
+  return { ...rest, ...(rest.attachments ? { attachments: rest.attachments.map((a) => ({ ...a })) } : {}) };
 }
 
-/** A stored transcript message as the protocol shows it (steer marker included). */
+/** A stored transcript message as the protocol shows it (steer marker and attachment chips included). */
 function toTranscriptMessage(m: CoopTranscriptMessage): TranscriptMessage {
   return {
     id: m.id,
@@ -162,6 +166,7 @@ function toTranscriptMessage(m: CoopTranscriptMessage): TranscriptMessage {
     role: m.role,
     text: m.text,
     ...(m.steer ? { steer: true as const } : {}),
+    ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments.map((a) => ({ ...a })) } : {}),
   };
 }
 
@@ -516,6 +521,7 @@ export class SessionHub {
             requestId: queued.requestId ?? queued.messageId,
             messageId: queued.messageId,
             text: queued.text,
+            ...(queued.attachments.length > 0 ? { attachments: queued.attachments } : {}),
             acceptedAt: new Date().toISOString(),
             waiting: "boundary",
             announced: true,
@@ -657,7 +663,14 @@ export class SessionHub {
     if (mode !== "turn" && mode !== "steer") {
       throw new DaemonHttpError(400, 'mode must be "turn" or "steer" (default "turn").', "mode_invalid");
     }
-    const input: SessionInput = { requestId: req.requestId, text: req.text };
+    // Checked (and secrets refused) before anything is stored or locked.
+    const attached = prepareAttachments(req.attachments);
+    const input: SessionInput = {
+      requestId: req.requestId,
+      text: req.text,
+      content: attached.parts.length > 0 ? [{ type: "text", text: req.text }, ...attached.parts] : req.text,
+      attachments: attached.chips,
+    };
     const coop = s.coop;
     if (coop) {
       const result = await this.locked(s, () =>
@@ -682,15 +695,21 @@ export class SessionHub {
       ts: new Date().toISOString(),
       role: "user",
       text: req.text,
+      ...(attached.chips.length > 0 ? { attachments: attached.chips } : {}),
     };
     s.messages.push(message);
     this.emitDelta(s, { kind: "message_added", message });
     return { accepted: true, duplicate: false, messageId: message.id };
   }
 
-  /** How a user input is shown: as before, marked when it is a steer. */
-  private userDisplay(_input: SessionInput, messageId: string, steer: boolean): CoopInputDisplay {
-    return { role: "user", messageId, ...(steer ? { steer: true } : {}) };
+  /** How a user input is shown: plain (as before) without attachments; with chips and the typed text otherwise. */
+  private userDisplay(input: SessionInput, messageId: string, steer: boolean): CoopInputDisplay {
+    return {
+      role: "user",
+      messageId,
+      ...(steer ? { steer: true } : {}),
+      ...(input.attachments.length > 0 ? { attachments: input.attachments, text: input.text } : {}),
+    };
   }
 
   /** submitTurn on a harness session; runs under the session's lock. */
@@ -706,7 +725,7 @@ export class SessionHub {
     let submitted: Awaited<ReturnType<CoopHarness["submit"]>>;
     try {
       await this.beforeSubmit?.(s.runtime.sessionId, "turn");
-      submitted = await coop.submit(input.text, {
+      submitted = await coop.submit(input.content, {
         requestId: input.requestId,
         whenBusy: "reject",
         display: this.userDisplay(input, messageId, false),
@@ -758,6 +777,7 @@ export class SessionHub {
       requestId: input.requestId,
       messageId,
       text: input.text,
+      ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
       acceptedAt: new Date(now).toISOString(),
       waiting: behindApproval ? "approval" : "boundary",
       announced: false,
@@ -769,7 +789,7 @@ export class SessionHub {
     let submitted: Awaited<ReturnType<CoopHarness["submit"]>> | undefined;
     try {
       await this.beforeSubmit?.(s.runtime.sessionId, "steer");
-      submitted = await coop.submit(input.text, { requestId: input.requestId, whenBusy: "steer", whenIdle: "reject", display });
+      submitted = await coop.submit(input.content, { requestId: input.requestId, whenBusy: "steer", whenIdle: "reject", display });
     } catch (error) {
       if (!(error instanceof CoopConversationIdleError) || !behindApproval) {
         s.pendingSteers.delete(input.requestId);
@@ -778,7 +798,7 @@ export class SessionHub {
         throw error;
       }
       // No run to queue it in: the turn waits for a person. Held here until the decision starts a run.
-      s.heldSteers.push({ requestId: input.requestId, text: input.text, display });
+      s.heldSteers.push({ requestId: input.requestId, content: input.content, display });
     }
     if (submitted) this.trackSteer(s, turn, steer, submitted);
     s.steerTimes.push(now);
@@ -818,7 +838,7 @@ export class SessionHub {
         await this.beforeSubmit?.(s.runtime.sessionId, "steer");
         // Queued behind the decision's note: placed at that run's next boundary. Should the run already
         // have ended, the steer starts the turn's next run (still this turn: it is tracked like the note).
-        const submitted = await coop.submit(h.text, { requestId: h.requestId, whenBusy: "steer", display: h.display });
+        const submitted = await coop.submit(h.content, { requestId: h.requestId, whenBusy: "steer", display: h.display });
         this.trackSteer(s, turn, steer, submitted);
       } catch {
         this.steerWithdrawn(s, h.requestId, "submit_failed");

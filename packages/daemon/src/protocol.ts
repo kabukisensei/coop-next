@@ -8,6 +8,27 @@ export interface TranscriptMessage {
   text: string;
   /** A user message sent as a steer (`mode: "steer"`): show it marked as steered. Stored, so it survives a restart. */
   steer?: true;
+  /** The attachments the message carried, as chips (display only; the bytes stay in the session store). */
+  attachments?: AttachmentChip[];
+}
+
+/** An attachment as a client shows it. `name` is display text only, never a path. */
+export interface AttachmentChip {
+  name: string;
+  mediaType: string;
+  /** Decoded size in bytes. */
+  size: number;
+  kind: "image" | "text";
+}
+
+/** One attachment of a turn or steer request. */
+export interface AttachmentInput {
+  /** Display name, 1-128 characters, no path separator, control or bidi character. */
+  name: string;
+  /** Declared type, e.g. `image/png` or `text/markdown`. Images must match their bytes. */
+  mediaType: string;
+  /** The bytes, standard padded base64. */
+  data: string;
 }
 
 /**
@@ -20,6 +41,7 @@ export interface PendingSteer {
   requestId: string;
   messageId: string;
   text: string;
+  attachments?: AttachmentChip[];
   acceptedAt: string;
   waiting: "boundary" | "approval";
 }
@@ -128,6 +150,8 @@ export interface SubmitTurnRequest {
    * when no turn runs. Never implied: a request without `mode` is a turn.
    */
   mode?: "turn" | "steer";
+  /** Images and text documents sent with the message (see docs/DESIGN.md, steer and attachments). */
+  attachments?: AttachmentInput[];
 }
 
 export interface SubmitTurnResponse {

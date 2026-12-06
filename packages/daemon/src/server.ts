@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { MAX_ATTACHMENT_TOTAL_BYTES } from "./attachments.ts";
 import { DaemonHttpError, type SessionHub } from "./session-hub.ts";
 import type {
   ApprovalDecisionBody,
@@ -43,6 +44,12 @@ export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 /** Default time an SSE stream may stay above its buffer cap before it is closed. */
 export const DEFAULT_STREAM_DRAIN_TIMEOUT_MS = 30_000;
 
+/**
+ * Extra bytes a turn or steer body may carry for its attachments' base64 (4 bytes per 3, plus the
+ * names and types). Everything else in the body still has to fit `maxBodyBytes`, exactly as before.
+ */
+export const ATTACHMENT_BODY_ALLOWANCE = Math.ceil(MAX_ATTACHMENT_TOTAL_BYTES / 3) * 4 + 64 * 1024;
+
 /** Whether `host` is a loopback bind address: 127.0.0.0/8, ::1 or localhost. */
 function isLoopbackBind(host: string): boolean {
   return /^(?:localhost|::1|\[::1\]|127(?:\.\d{1,3}){3}|::ffff:127(?:\.\d{1,3}){3})$/i.test(host);
@@ -68,6 +75,11 @@ function segment(raw: string): string {
 }
 
 async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Promise<T> {
+  return (await readSizedJsonBody<T>(req, maxBytes)).value;
+}
+
+/** `readJsonBody`, with the body's size in bytes. */
+async function readSizedJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Promise<{ value: T; size: number }> {
   const chunks: Buffer[] = [];
   let size = 0;
   let tooLarge = Number(req.headers["content-length"]) > maxBytes;
@@ -85,10 +97,22 @@ async function readJsonBody<T>(req: http.IncomingMessage, maxBytes: number): Pro
   if (tooLarge) throw new DaemonHttpError(413, `Request body is larger than ${maxBytes} bytes.`);
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   try {
-    return (raw ? JSON.parse(raw) : {}) as T;
+    return { value: (raw ? JSON.parse(raw) : {}) as T, size };
   } catch {
     throw new DaemonHttpError(400, "Request body is not valid JSON.");
   }
+}
+
+/** Bytes of attachment data (base64) in a turn body, which the attachment allowance covers. */
+function attachmentDataBytes(body: unknown): number {
+  const list = (body as { attachments?: unknown } | null)?.attachments;
+  if (!Array.isArray(list)) return 0;
+  let bytes = 0;
+  for (const item of list) {
+    const data = (item as { data?: unknown } | null)?.data;
+    if (typeof data === "string") bytes += data.length; // base64 is ASCII: one byte per character
+  }
+  return bytes;
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
@@ -210,7 +234,11 @@ export class CoopDaemonServer {
         const turnMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/turns$/);
         if (req.method === "POST" && turnMatch) {
           const sessionId = segment(turnMatch[1]!);
-          const body = await readJsonBody<SubmitTurnRequest>(req, maxBody);
+          // Attachment data may add up to the allowance; the rest of the body (the text) keeps the usual cap.
+          const { value: body, size } = await readSizedJsonBody<SubmitTurnRequest>(req, maxBody + ATTACHMENT_BODY_ALLOWANCE);
+          if (size - attachmentDataBytes(body) > maxBody) {
+            throw new DaemonHttpError(413, `Request body is larger than ${maxBody} bytes.`);
+          }
           const result = await opts.hub.submitTurn(sessionId, body);
           return sendJson(res, 200, result);
         }

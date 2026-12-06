@@ -852,6 +852,21 @@ export class CoopConversationIdleError extends Error {
   }
 }
 
+/** One part of a user input as the model receives it: text, or an image (base64 bytes and its type). */
+export type CoopInputPart = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+
+/** User input: plain text, or parts (text first, then attachments). */
+export type CoopInputContent = string | readonly CoopInputPart[];
+
+/** How the transcript shows an attachment: display data only, never a path. */
+export interface CoopAttachmentChip {
+  name: string;
+  mediaType: string;
+  /** Decoded size in bytes. */
+  size: number;
+  kind: "image" | "text";
+}
+
 /** One completed transcript message, as hosts show it. Built only from stored entries. */
 export interface CoopTranscriptMessage {
   /** Stable across restarts: an input's host-given ID, or `a<entry>` for an answer attempt (`entry`: the entry stored just before it). */
@@ -863,6 +878,8 @@ export interface CoopTranscriptMessage {
   requestId?: string;
   /** A user input sent as a steer into a running turn (placed between its tool calls and its next model call). */
   steer?: true;
+  /** The attachments a user input carried, for display. */
+  attachments?: CoopAttachmentChip[];
 }
 
 /** What `CoopHarness.follow()` reports, in commit order. */
@@ -897,18 +914,21 @@ export interface CoopQueuedSteer {
   requestId?: string;
   messageId: string;
   text: string;
+  attachments: CoopAttachmentChip[];
   settled(): Promise<CoopRunOutcome>;
   withdraw(): Promise<boolean>;
 }
 
-/** How an input is shown in the transcript; the model always sees the submitted text as a user message. */
+/** How an input is shown in the transcript; the model always sees the submitted content as a user message. */
 export interface CoopInputDisplay {
   role: "user" | "system";
   messageId: string;
-  /** Shown instead of the submitted text (system notes). */
+  /** Shown instead of the submitted text (system notes; a user input with attachments shows the typed text only). */
   text?: string;
   /** User inputs: shown as a steer (the transcript keeps the marker across restarts). */
   steer?: boolean;
+  /** User inputs: attachment chips to show with the message. */
+  attachments?: readonly CoopAttachmentChip[];
 }
 
 export interface CoopHarness {
@@ -943,7 +963,7 @@ export interface CoopHarness {
    * true then; false when a run already placed it or it settled.
    */
   submit(
-    text: string,
+    content: CoopInputContent,
     options?: { requestId?: string; whenBusy?: "reject" | "steer"; whenIdle?: "reject"; display?: CoopInputDisplay },
   ): Promise<{ settled: Promise<CoopRunOutcome>; withdraw(): Promise<boolean> }>;
   /**
@@ -1224,9 +1244,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       );
       return submission.wait(context);
     },
-    async submit(text, options) {
+    async submit(content, options) {
       const conversation = await root();
       const display = options?.display;
+      const plain = typeof content === "string" ? content : textOfContent(content);
       const entry = display
         ? display.role === "user"
           ? {
@@ -1235,16 +1256,20 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
                 messageId: display.messageId,
                 ...(options?.requestId ? { requestId: options.requestId } : {}),
                 ...(display.steer ? { steer: true } : {}),
+                ...(display.attachments && display.attachments.length > 0
+                  ? { attachments: display.attachments.map((a) => ({ name: a.name, mediaType: a.mediaType, size: a.size, kind: a.kind })) }
+                  : {}),
+                ...(display.text !== undefined ? { text: display.text } : {}),
               },
             }
-          : { kind: NOTE_INPUT_KIND, data: { messageId: display.messageId, text: display.text ?? text } }
+          : { kind: NOTE_INPUT_KIND, data: { messageId: display.messageId, text: display.text ?? plain } }
         : undefined;
       let submission;
       try {
         submission = await conversation.submit(
           {
             type: "input",
-            content: text,
+            content: typeof content === "string" ? content : content.map((part) => ({ ...part })),
             ...(options?.requestId ? { requestId: options.requestId } : {}),
             ...(options?.whenBusy ? { whenBusy: options.whenBusy } : {}),
             ...(options?.whenIdle ? { whenIdle: options.whenIdle } : {}),
@@ -1293,7 +1318,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
         steers.push({
           ...(typeof data.requestId === "string" ? { requestId: data.requestId } : {}),
           messageId: typeof data.messageId === "string" ? data.messageId : `q${String(id)}`,
-          text: textOfContent(item.content),
+          text: typeof data.text === "string" ? data.text : textOfContent(item.content),
+          attachments: attachmentChips(data.attachments),
           settled: async () => {
             const handle = await harness.submission(id, context);
             return handle ? handle.wait(context).then(runOutcome) : { status: "unanswered", reason: "not_found", withdrawn: true };
@@ -1367,6 +1393,20 @@ function textOfContent(content: unknown): string {
     .join("");
 }
 
+/** The attachment chips stored with a user input; anything malformed is left out. */
+function attachmentChips(value: unknown): CoopAttachmentChip[] {
+  if (!Array.isArray(value)) return [];
+  const out: CoopAttachmentChip[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const { name, mediaType, size, kind } = item as Record<string, unknown>;
+    if (typeof name !== "string" || typeof mediaType !== "string" || typeof size !== "number") continue;
+    if (kind !== "image" && kind !== "text") continue;
+    out.push({ name, mediaType, size, kind });
+  }
+  return out;
+}
+
 function dataField(entry: EntryRecord, key: string): string | undefined {
   const data = entry.data;
   if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
@@ -1396,13 +1436,16 @@ export function entryToTranscriptMessage(entry: EntryRecord, previous?: EntryRec
     case USER_INPUT_KIND: {
       const requestId = dataField(entry, "requestId");
       const data = entry.data as Record<string, unknown> | undefined;
+      const attachments = attachmentChips(data?.attachments);
       return {
         id: dataField(entry, "messageId") ?? `u${String(entry.id)}`,
         ts,
         role: "user",
-        text: textOfContent(msg?.content),
+        // With attachments the content also holds their parts; the transcript shows the typed text.
+        text: dataField(entry, "text") ?? textOfContent(msg?.content),
         ...(requestId ? { requestId } : {}),
         ...(data?.steer === true ? { steer: true as const } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       };
     }
     case "pi.user":
