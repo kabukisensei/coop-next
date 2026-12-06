@@ -13,7 +13,8 @@ import { IpcRefusal, MAX_IPC_BODY_BYTES, validateDaemonRequest } from "../apps/d
 import { assertNoProductionScope, assertOpenedScope, inspectPackDocument, judgePack, judgePackDocument, namesProduction, NO_NONPROD_REFUSAL, PackRefusal, PRODUCTION_REFUSAL } from "../apps/desktop/src/main/pack-gate.ts";
 import { parseSse } from "../apps/desktop/src/main/events.ts";
 import { createMainWindow } from "../apps/desktop/src/main/window.ts";
-import { appMenuTemplate, fromOurPage, hardenEveryWebContents, type PageWindow } from "../apps/desktop/src/main/window.ts";
+import { appMenuTemplate, hardenEveryWebContents } from "../apps/desktop/src/main/window.ts";
+import { fromOurPage, type PageWindow } from "../apps/desktop/src/main/window.ts";
 import { oneAtATime } from "../apps/desktop/src/main/one-at-a-time.ts";
 import { loadProjectPack } from "../packages/config/src/index.ts";
 import { makeSmokeFixture } from "../apps/desktop/src/main/smoke.ts";
