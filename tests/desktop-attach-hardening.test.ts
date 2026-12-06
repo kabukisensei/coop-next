@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import nodeFs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import { AttachmentStore, type IntakeFs } from "../apps/desktop/src/main/attach.ts";
 import type { AttachmentView } from "../apps/desktop/src/shared/bridge.ts";
@@ -218,4 +223,93 @@ test("desktop attach: 20 attaches at once hold no more than the caps, read one f
   assert.equal(byPath.count, 3);
   assert.equal(most, 1, `${most} files were open at once`);
   assert.equal(open, 0, "every file opened was closed");
+});
+
+// ---------------------------------------------------------------- Minor 6: the read itself
+
+test("desktop attach: a FIFO swapped in after the check does not block the read, and is refused", { skip: process.platform === "win32" ? "FIFOs need POSIX" : false }, async () => {
+  const dir = await nodeFs.mkdtemp(path.join(os.tmpdir(), "coop-attach-fifo-"));
+  const pipe = path.join(dir, "notes.md");
+  execFileSync("mkfifo", [pipe]);
+  // The checks saw a regular file; by the time it is opened it is a FIFO with no writer.
+  const swapped: IntakeFs = { lstat: nodeFs.lstat, realpath: nodeFs.realpath, stat: (async (_p: string, opts?: { bigint?: boolean }) => fileStat(10, 1n, 2n, opts)) as never, open: nodeFs.open };
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const outcome = await Promise.race([
+      new AttachmentStore({ platform: "linux", fs: swapped }).addPaths([pipe], []),
+      new Promise<"blocked">((resolve) => (timer = setTimeout(() => resolve("blocked"), 3000))),
+    ]);
+    assert.notEqual(outcome, "blocked", "opening the FIFO blocked");
+    assert.equal((outcome as AttachmentView[])[0]!.refused?.code, "attachment_changed");
+  } finally {
+    clearTimeout(timer);
+    // Lets a blocked open (without the fix) go, so the test process can end.
+    await nodeFs.open(pipe, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK).then((h) => h.close(), () => undefined);
+    await nodeFs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("desktop attach: a link swapped in after the check is not followed, even to a file with the judged identity", { skip: process.platform === "win32" ? "symlinks need POSIX" : false }, async () => {
+  const dir = await nodeFs.mkdtemp(path.join(os.tmpdir(), "coop-attach-swap-"));
+  try {
+    const target = path.join(dir, "private.md");
+    const picked = path.join(dir, "notes.md");
+    await nodeFs.writeFile(target, "# not for the model\n");
+    await nodeFs.symlink(target, picked);
+    // lstat/realpath/stat ran before the swap: a plain file, with (as an attacker could arrange) the target's identity.
+    const real = await nodeFs.stat(target, { bigint: true });
+    const plain = (opts?: { bigint?: boolean }) => fileStat(Number(real.size), real.dev, real.ino, opts);
+    const swapped: IntakeFs = {
+      lstat: (async () => plain()) as never,
+      realpath: (async (p: string) => p) as never,
+      stat: (async (_p: string, opts?: { bigint?: boolean }) => plain(opts)) as never,
+      open: nodeFs.open,
+    };
+    const [chip] = await new AttachmentStore({ platform: "linux", fs: swapped }).addPaths([picked], []);
+    assert.equal(chip!.refused?.code, "attachment_changed");
+  } finally {
+    await nodeFs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("desktop attach: file identity is compared as 64-bit numbers (Windows file ids beyond 2^53)", async () => {
+  const judged = 2n ** 60n + 1n;
+  const other = 2n ** 60n + 2n;
+  assert.equal(Number(judged), Number(other), "as plain numbers the two ids are the same");
+  const content = Buffer.from("# notes\n");
+  const swapped: IntakeFs = {
+    lstat: (async () => fileStat(content.length, 7n, judged)) as never,
+    realpath: (async (p: string) => p) as never,
+    stat: (async (_p: string, opts?: { bigint?: boolean }) => fileStat(content.length, 7n, judged, opts)) as never,
+    open: (async () => fakeHandle(content, (opts) => fileStat(content.length, 7n, other, opts))) as never,
+  };
+  const [chip] = await new AttachmentStore({ platform: "win32", fs: swapped }).addPaths(["C:\\work\\notes.md"], []);
+  assert.equal(chip!.refused?.code, "attachment_changed");
+});
+
+test("desktop attach: a file that grows or shrinks between its open and its read is refused, never cut short; one over its limit at the open is not read at all", async () => {
+  const at = (content: Buffer, size: number) => {
+    let read = 0;
+    const fs: IntakeFs = {
+      lstat: (async () => fileStat(size)) as never,
+      realpath: (async (p: string) => p) as never,
+      stat: (async (_p: string, opts?: { bigint?: boolean }) => fileStat(size, 1n, 2n, opts)) as never,
+      open: (async () => fakeHandle(content, (opts) => fileStat(size, 1n, 2n, opts), (n) => (read += n))) as never,
+    };
+    return { fs, read: () => read };
+  };
+  const grew = at(Buffer.from("a".repeat(500)), 10);
+  const [grown] = await new AttachmentStore({ platform: "linux", fs: grew.fs }).addPaths(["/home/p/notes.md"], []);
+  assert.equal(grown!.refused?.code, "attachment_changed", "an 11-byte prefix of a 500-byte file was attached");
+  const shrank = at(Buffer.from("abc"), 10);
+  const [shrunk] = await new AttachmentStore({ platform: "linux", fs: shrank.fs }).addPaths(["/home/p/notes.md"], []);
+  assert.equal(shrunk!.refused?.code, "attachment_changed");
+  // The size check passed (the stat said 10), but the open handle says 300 KB: refused without a read.
+  const big = at(Buffer.alloc(300 * 1024, 0x61), 300 * 1024);
+  const bigFs: IntakeFs = { ...big.fs, stat: (async (_p: string, opts?: { bigint?: boolean }) => fileStat(10, 1n, 2n, opts)) as never };
+  const [tooBig] = await new AttachmentStore({ platform: "linux", fs: bigFs }).addPaths(["/home/p/notes.md"], []);
+  assert.equal(tooBig!.refused?.code, "attachment_too_large");
+  assert.equal(big.read(), 0, "nothing was read of a file over its limit");
+  const exact = at(Buffer.from("# exact\n"), 8);
+  assert.equal((await new AttachmentStore({ platform: "linux", fs: exact.fs }).addPaths(["/home/p/notes.md"], []))[0]!.refused, undefined);
 });

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import nodeFs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -78,6 +79,14 @@ function fromDaemon(error: unknown): Refusal {
   }
   return error instanceof Refusal ? error : new Refusal("attachment_unreadable", "This file could not be read.");
 }
+
+/**
+ * How a judged file is opened: read-only, without blocking on a FIFO swapped in since the check, and
+ * without following a link swapped in (POSIX; Windows has neither flag, and they are 0 there).
+ */
+const OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+
+const changed = () => new Refusal("attachment_changed", "This file changed while it was being attached. Attach it again.");
 
 const mb = (bytes: number) => `${Math.round((bytes / (1024 * 1024)) * 10) / 10} MB`;
 
@@ -432,11 +441,12 @@ export class AttachmentStore {
       // name behind a Windows 8.3 short name (MY_SEC~1.TXT -> my_secret.txt).
       const realName = lib.basename(real);
       if (!samePath(realName, name, this.platform)) await this.probe(realName, declaredType(realName).mediaType);
-      const stat = await this.fs.stat(real);
+      // 64-bit: a Windows file id can be beyond what a plain number holds exactly.
+      const stat = await this.fs.stat(real, { bigint: true });
       if (stat.isDirectory()) throw new Refusal("attachment_not_file", "This is a folder: attach the files in it one by one.");
       if (!stat.isFile()) throw new Refusal("attachment_not_file", "This item cannot be attached: it is not a regular file (a device, pipe or socket).");
-      size = stat.size;
-      this.limits(kind, stat.size, draft);
+      size = Number(stat.size);
+      this.limits(kind, size, draft);
       const bytes = await this.readCapped(real, stat, kind === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_DOCUMENT_BYTES);
       size = bytes.length;
       return await this.accept(name, mediaType, kind, bytes, draft);
@@ -475,22 +485,33 @@ export class AttachmentStore {
     return real;
   }
 
-  /** Reads at most `cap + 1` bytes from the file that was judged (same file, still a regular file, not grown past the cap). */
-  private async readCapped(real: string, judged: { dev: number; ino: number }, cap: number): Promise<Buffer> {
-    const handle = await this.fs.open(real, "r");
+  /**
+   * Reads the file that was judged: the same file (dev and ino, as 64-bit numbers), still a regular file,
+   * within the cap when opened, and exactly the size it had then. Never more than `cap + 1` bytes.
+   */
+  private async readCapped(real: string, judged: { dev: number | bigint; ino: number | bigint }, cap: number): Promise<Buffer> {
+    let handle: Awaited<ReturnType<IntakeFs["open"]>>;
     try {
-      const now = await handle.stat();
-      if (!now.isFile() || now.dev !== judged.dev || now.ino !== judged.ino) {
-        throw new Refusal("attachment_changed", "This file changed while it was being attached. Attach it again.");
-      }
-      const buffer = Buffer.alloc(Math.min(now.size, cap) + 1);
+      handle = await this.fs.open(real, OPEN_FLAGS);
+    } catch (error) {
+      // A link swapped in since the check (O_NOFOLLOW).
+      if ((error as NodeJS.ErrnoException).code === "ELOOP") throw changed();
+      throw error;
+    }
+    try {
+      const now = await handle.stat({ bigint: true });
+      if (!now.isFile() || BigInt(now.dev) !== BigInt(judged.dev) || BigInt(now.ino) !== BigInt(judged.ino)) throw changed();
+      const size = Number(now.size);
+      if (size > cap) throw new Refusal("attachment_too_large", `This file is larger than ${cap} bytes (${mb(cap)}).`);
+      const buffer = Buffer.alloc(size + 1);
       let read = 0;
       while (read < buffer.length) {
         const { bytesRead } = await handle.read(buffer, read, buffer.length - read, read);
         if (bytesRead === 0) break;
         read += bytesRead;
       }
-      if (read > cap) throw new Refusal("attachment_too_large", `This file is larger than ${cap} bytes (${mb(cap)}).`);
+      // Grew or shrank since it was opened: what was read is not the file, so nothing is attached.
+      if (read !== size) throw changed();
       return buffer.subarray(0, read);
     } finally {
       await handle.close();
