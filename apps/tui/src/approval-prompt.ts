@@ -1,4 +1,3 @@
-import readline from "node:readline/promises";
 import type { ApprovalDecisionBody, PendingApproval, QuestionAnswerBody } from "@coop/daemon";
 import type { UserDecisionRequest } from "@coop/tools-coop";
 import { escapeShown } from "./question-prompt.ts";
@@ -6,7 +5,7 @@ import { escapeShown } from "./question-prompt.ts";
 /** Renders a clear at-desk approval or production-permit prompt in the terminal. */
 export async function promptApproval(
   approval: PendingApproval,
-  rl: readline.Interface,
+  rl: { question(prompt: string): Promise<string> },
 ): Promise<ApprovalDecisionBody> {
   console.log("\n--- POLICY KERNEL APPROVAL REQUIRED ---");
   console.log(`Tool:       ${approval.toolName}`);
@@ -31,7 +30,7 @@ export async function promptApproval(
 /** Renders a structured ask_user decision prompt with numbered options + free-text fallback. */
 export async function promptUserQuestion(
   q: UserDecisionRequest,
-  rl: readline.Interface,
+  rl: { question(prompt: string): Promise<string> },
 ): Promise<QuestionAnswerBody> {
   // Model output (fix round 1): every hidden character written out, every context line indented.
   console.log(`\n--- DECISION NEEDED: ${escapeShown(q.question)} ---`);

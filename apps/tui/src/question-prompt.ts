@@ -8,8 +8,14 @@ import type { AnswerQuestionRequest, SessionQuestion, StreamFrame } from "@coop/
  * could not see is written out as `<U+XXXX>`, whatever the daemon already refused.
  */
 
+/**
+ * Characters written out, aligned with the window's request check (`apps/desktop/src/renderer/request.ts`):
+ * controls (line feed kept only where multiline), format characters, separators, surrogates, private
+ * use, every space but the ASCII space, default-ignorables (variation selectors including
+ * U+E0100-U+E01EF, the combining grapheme joiner, Hangul fillers) and the Braille blank.
+ */
 const HIDDEN =
-  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}   -   　͏ᅟᅠㅤﾠ⠀︀-️]/gu;
+  /(?! )[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Zs}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/gu;
 
 /** `text` with hidden characters written out (`<U+202E>`); line feeds stay only where `multiline`. */
 export function escapeShown(text: string, multiline = false): string {
@@ -20,8 +26,9 @@ export function escapeShown(text: string, multiline = false): string {
 
 /** The question as terminal lines: a header that is not approval wording, the text, numbered options. */
 export function formatQuestion(q: SessionQuestion): string {
-  const lines = [`--- QUESTION (${q.kind}) - not an approval; your answer is given to the agent as information ---`, escapeShown(q.text)];
-  if (q.context) lines.push(`Context: ${escapeShown(q.context, true)}`);
+  const lines = [`--- QUESTION (${escapeShown(q.kind)}) - not an approval; your answer is given to the agent as information ---`, escapeShown(q.text)];
+  // Every context line is indented, so model text can never start a line of its own (a fake header).
+  if (q.context) lines.push(`Context: ${escapeShown(q.context, true).replace(/\n/g, "\n         ")}`);
   q.options.forEach((o, i) => {
     lines.push(`  ${i + 1}. ${escapeShown(o.label)}${o.recommended ? "  (recommended, Enter)" : ""}`);
     if (o.detail) lines.push(`       ${escapeShown(o.detail, true).replace(/\n/g, "\n       ")}`);
@@ -58,15 +65,19 @@ export function parseQuestionAnswer(q: SessionQuestion, raw: string): ParsedAnsw
   return { ok: true, answer: { text: typed } };
 }
 
+/** Reads one typed line; `signal` aborts the prompt (the question was withdrawn, or the client closed). */
+export type AskLine = (prompt: string, signal?: AbortSignal) => Promise<string>;
+
 /** Asks until the typed answer is valid; returns the request body (a fresh `requestId`). */
 export async function promptCharterQuestion(
   q: SessionQuestion,
-  ask: (prompt: string) => Promise<string>,
+  ask: AskLine,
   print: (line: string) => void = console.log,
+  signal?: AbortSignal,
 ): Promise<AnswerQuestionRequest> {
   print(formatQuestion(q));
   for (;;) {
-    const parsed = parseQuestionAnswer(q, await ask("> "));
+    const parsed = parseQuestionAnswer(q, await ask("> ", signal));
     if (parsed.ok) return { questionId: q.questionId, requestId: `ans_${crypto.randomUUID()}`, ...parsed.answer };
     print(parsed.error);
   }
@@ -76,8 +87,11 @@ export interface QuestionClientOptions {
   daemonUrl: string;
   bearerToken: string;
   sessionId: string;
-  /** Reads one typed line (a terminal prompt, or a script in a headless run). */
-  ask: (prompt: string) => Promise<string>;
+  /**
+   * Reads one typed line (a terminal prompt, or a script in a headless run). The signal aborts it when
+   * the question is withdrawn or answered elsewhere, or the client closes.
+   */
+  ask: AskLine;
   print?: (line: string) => void;
 }
 
@@ -94,6 +108,8 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
   const print = opts.print ?? console.log;
   const queue: SessionQuestion[] = [];
   const closed = new Set<string>();
+  /** The question being prompted, and the controller that aborts its prompt. */
+  let current: { questionId: string; controller: AbortController } | undefined;
   let wake: (() => void) | undefined;
   const push = (q: SessionQuestion) => {
     if (closed.has(q.questionId) || queue.some((x) => x.questionId === q.questionId)) return;
@@ -106,6 +122,7 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
     if (frame.op.kind === "question") push(frame.op.question);
     if (frame.op.kind === "question_answered" || frame.op.kind === "question_withdrawn") {
       closed.add(frame.op.questionId);
+      if (current?.questionId === frame.op.questionId) current.controller.abort();
       if (frame.op.kind === "question_withdrawn") print(`Question withdrawn: ${escapeShown(frame.op.message)}`);
     }
   };
@@ -141,19 +158,71 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
         continue;
       }
       if (closed.has(q.questionId)) continue;
-      const body = await promptCharterQuestion(q, opts.ask, print);
-      if (closed.has(q.questionId) || stopped) continue;
-      const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body) });
-      if (!answer.ok) print(`The answer was not taken (${answer.status}): ${escapeShown(((await answer.json().catch(() => ({}))) as { error?: string }).error ?? "")}`);
+      const prompt = new AbortController();
+      current = { questionId: q.questionId, controller: prompt };
+      try {
+        const body = await promptCharterQuestion(q, opts.ask, print, prompt.signal);
+        if (closed.has(q.questionId) || stopped) continue;
+        const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body) });
+        if (!answer.ok) print(`The answer was not taken (${answer.status}): ${escapeShown(((await answer.json().catch(() => ({}))) as { error?: string }).error ?? "")}`);
+      } catch (error) {
+        // A withdrawn question or a closed client aborts its prompt: move on. Anything else is said once.
+        if (!prompt.signal.aborted && !stopped) print(`The question could not be answered here: ${escapeShown((error as Error).message ?? String(error))}`);
+      } finally {
+        current = undefined;
+      }
       closed.add(q.questionId);
     }
   })();
   return {
     close() {
       stopped = true;
+      current?.controller.abort();
       controller.abort();
       wake?.();
     },
     done,
   };
+}
+
+/** A terminal line reader: `readline/promises`' Interface, or a fake in tests. */
+export interface LineReader {
+  question(prompt: string, options?: { signal?: AbortSignal }): Promise<string>;
+}
+
+function abortError(): Error {
+  const error = new Error("The prompt was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+/**
+ * One prompt at a time on one terminal (fix round 1): approvals and questions queue here, so two
+ * prompts never read the same typed line. A prompt whose signal aborts while it waits in the queue is
+ * dropped without being shown; one already shown is aborted through the reader. `close()` aborts every
+ * prompt, shown or queued: `readline/promises` leaves a shown `question()` pending when the interface
+ * closes (Node 22), so without it Ctrl+D during an approval prompt would never let the client end.
+ */
+export function createPromptQueue(reader: LineReader): {
+  ask: AskLine;
+  question(prompt: string): Promise<string>;
+  close(): void;
+} {
+  const stop = new AbortController();
+  let tail: Promise<unknown> = Promise.resolve();
+  const ask: AskLine = (prompt, own) => {
+    const signal = own ? AbortSignal.any([own, stop.signal]) : stop.signal;
+    const asked = tail.then(() => {
+      if (signal.aborted) throw abortError();
+      return reader.question(prompt, { signal });
+    });
+    tail = asked.catch(() => undefined);
+    const aborted = new Promise<never>((_, reject) => {
+      if (signal.aborted) reject(abortError());
+      else signal.addEventListener("abort", () => reject(abortError()), { once: true });
+    });
+    aborted.catch(() => undefined);
+    return Promise.race([asked, aborted]);
+  };
+  return { ask, question: (prompt) => ask(prompt), close: () => stop.abort() };
 }

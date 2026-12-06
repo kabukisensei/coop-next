@@ -43,7 +43,8 @@ test("tui: a question renders as numbered options, the recommended one marked, n
     [
       "--- QUESTION (decision) - not an approval; your answer is given to the agent as information ---",
       "Deploy to Dev first?",
-      "Context: Two targets.\nProd needs a separate go-ahead.",
+      // Every context line indented (fix round 1): model text never starts a line of its own.
+      "Context: Two targets.\n         Prod needs a separate go-ahead.",
       "  1. Prod now  (recommended, Enter)",
       "       Needs a go-ahead.",
       "  2. Dev first",
