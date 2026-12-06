@@ -79,6 +79,21 @@ test("desktop auth sync: a push sent before the window listened is not lost: the
   assert.equal(seen.length, 1);
   w.release();
   await w.controller.running;
+
+  // A change after the host answered the pull but before the answer arrived: the window already
+  // listens (it subscribed before pulling), so the push brings it there.
+  const late = wire();
+  await late.controller.init();
+  const lateSync = connectAuth(late.bridge, () => undefined);
+  await until("the pull answered by the host", () => late.replies.length === 1);
+  late.controller.signIn();
+  await until("the host's code", () => late.controller.state.state === "signingIn" && late.controller.state.userCode);
+  await late.deliverReply("auth:state");
+  assert.equal(lateSync.mirror.current!.revision, 1, "the pull's answer is from before Sign in");
+  late.deliverPushes();
+  assert.deepEqual(lateSync.mirror.current, late.controller.update, "the pushes bring the window to the latest state");
+  late.release();
+  await late.controller.running;
 });
 
 test("desktop auth sync: a reply older than a push never overwrites it (Sign in's reply after the code was pushed); either order ends at the latest", async () => {
