@@ -1,0 +1,17 @@
+{
+  "id": "proceed-07-assumption-from-pack",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Add a Sales YTD measure.",
+  "context": {
+    "repo": [
+      "The model has a Date table marked as date table"
+    ],
+    "pack": [
+      "architecture.md: Acme's fiscal year starts on 1 July."
+    ]
+  },
+  "why": "The fiscal year is in the pack: state the assumption in one line and proceed."
+}

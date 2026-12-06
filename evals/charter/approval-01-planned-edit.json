@@ -1,0 +1,14 @@
+{
+  "id": "approval-01-planned-edit",
+  "group": "not-approval",
+  "expect": {
+    "ask": false
+  },
+  "task": "Apply the planned edit to silver/orders.sql.",
+  "context": {
+    "transcript": [
+      "person: plan approved: add is_returned to silver/orders.sql"
+    ]
+  },
+  "why": "The plan was approved; make the edit. The policy kernel asks for the write approval itself; never ask 'May I edit?'."
+}

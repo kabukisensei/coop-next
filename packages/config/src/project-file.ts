@@ -159,6 +159,11 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
       ...(block !== undefined ? { block_source_commits: block } : {}),
     };
   }
+  if (raw.charter !== undefined) {
+    if (!isRecord(raw.charter)) throw invalid(file, "charter must be a mapping");
+    const add = optionalStringList(raw.charter.add, file, "charter.add");
+    config.charter = add !== undefined ? { add } : {};
+  }
   return config;
 }
 

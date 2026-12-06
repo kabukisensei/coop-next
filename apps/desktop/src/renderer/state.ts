@@ -166,6 +166,7 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
         ),
       };
     case "question_requested":
+    case "question": // slice 1d's charter question: the card is slice A4; until then, the same notice
       return notice(
         { ...next, busy: true },
         "info",

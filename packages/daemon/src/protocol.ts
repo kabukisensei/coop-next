@@ -1,5 +1,5 @@
 import type { PolicyDecision, WorkflowState } from "@coop/policy";
-import type { UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
+import type { AskKind, AskOption, UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 
 export interface TranscriptMessage {
   id: string;
@@ -47,6 +47,55 @@ export interface PendingSteer {
   waiting: "boundary" | "approval";
 }
 
+/**
+ * A question the agent asked a person (`ask_user`, charter form; slice 1d). Not an approval: it has its
+ * own queue, frames and route, and answering it never grants, permits or changes an approval. All text
+ * (`text`, `context`, option labels and details) is model output: show it escaped.
+ */
+export interface SessionQuestion {
+  questionId: string;
+  kind: AskKind;
+  /** The question, one line. */
+  text: string;
+  context?: string;
+  /** 1-4 options, the recommended one first (`recommended: true`). */
+  options: AskOption[];
+  allowFreeText: boolean;
+  multi: boolean;
+  state: "open" | "answered" | "withdrawn";
+  createdAt: string;
+  /** When it is withdrawn if nobody answered (the session idle limit). */
+  expiresAt: string;
+}
+
+/** A question's answer, as the model receives it. `default`: the person let the recommended option stand. */
+export interface QuestionAnswer {
+  optionIds?: string[];
+  text?: string;
+  decidedBy: "person" | "default";
+}
+
+/**
+ * `POST /v1/sessions/:id/answers`. Exactly one of `optionIds` (ids of the stored question; one unless
+ * it is `multi`) and `text` (only if it allows free text), or `decidedBy: "default"` alone (the
+ * recommended option, as "Decide for me"). Idempotent by `requestId`.
+ */
+export interface AnswerQuestionRequest {
+  questionId: string;
+  requestId: string;
+  optionIds?: string[];
+  text?: string;
+  decidedBy?: "person" | "default";
+}
+
+export interface AnswerQuestionResponse {
+  accepted: true;
+  /** A retry of a `requestId` this session already took: the first answer, nothing sent again. */
+  duplicate: boolean;
+  questionId: string;
+  answer: QuestionAnswer;
+}
+
 export interface PendingApproval {
   approvalId: string;
   sessionId: string;
@@ -70,6 +119,8 @@ export interface SessionSnapshot {
   pendingQuestions: UserDecisionRequest[];
   /** Steers accepted and not yet placed or withdrawn (added in slice 1c; older daemons omit it). */
   pendingSteers?: PendingSteer[];
+  /** The open charter question, if any: at most one (added in slice 1d; older daemons omit it). */
+  questions?: SessionQuestion[];
 }
 
 /**
@@ -98,6 +149,12 @@ export interface SessionSnapshot {
  * `steer_withdrawn` (it never reached the model: Stop, a failed run, or the daemon closing; `reason`
  * says which and `message` says what to do) and `steer_refused` (a steer request was refused with 409:
  * no turn was running to take it; `code` as in the HTTP reply). None of them touches an approval.
+ *
+ * Question ops (added in slice 1d, additive): `question` (the agent asked a person; `state: "open"`; also
+ * in the snapshot's `questions`), `question_answered` (with the answer the model received) and
+ * `question_withdrawn` (`reason`: `aborted`, `timeout` or `daemon_closed`; `message`: one line). A
+ * question is not an approval: separate frames, answered only on `POST .../answers`. The first form's
+ * `question_requested` / `question_resolved` ops are unchanged.
  */
 export type StreamFrame =
   | { type: "hello"; protocolVersion: 1; sessionId: string; serverTime: string }
@@ -125,7 +182,10 @@ export type StreamFrame =
         | { kind: "steer_waiting"; requestId: string; messageId: string; reason: "approval_pending"; message: string }
         | { kind: "steer_placed"; requestId: string; messageId: string }
         | { kind: "steer_withdrawn"; requestId: string; messageId: string; reason: string; message: string }
-        | { kind: "steer_refused"; requestId: string; code: string; message: string };
+        | { kind: "steer_refused"; requestId: string; code: string; message: string }
+        | { kind: "question"; question: SessionQuestion }
+        | { kind: "question_answered"; questionId: string; answer: QuestionAnswer }
+        | { kind: "question_withdrawn"; questionId: string; reason: "aborted" | "timeout" | "daemon_closed"; message: string };
     };
 
 export interface CreateSessionRequest {

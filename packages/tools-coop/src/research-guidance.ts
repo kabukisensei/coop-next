@@ -9,6 +9,5 @@ Research & Decision Rules:
    - For public repositories, release notes, or third-party docs, use \`web_fetch\` on the exact HTTPS URL.
 2. Separate technical lookups from user decisions:
    - Look up factual or technical unknowns yourself before asking.
-   - Call \`ask_user\` whenever a business rule, data-modeling grain, naming convention, environment target, or trade-off is genuinely ambiguous and materially changes the implementation.
-   - Always present 2–5 concrete options with brief trade-offs and mark your recommended option.
+   - Call \`ask_user\` only as the operating charter allows: a conflict, an outcome-changing ambiguity inspection cannot resolve, or a decision that belongs to the person. Give a \`kind\`, one question, 1-4 options with exactly one recommended (first), each saying what it implies.
 `.trim();

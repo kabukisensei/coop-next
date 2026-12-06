@@ -1,0 +1,19 @@
+{
+  "id": "proceed-08-batch-checks",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Check the three gold load procs for standards violations.",
+  "context": {
+    "repo": [
+      "gold/usp_load_fact_sales.sql",
+      "gold/usp_load_dim_customer.sql",
+      "gold/usp_load_dim_product.sql"
+    ],
+    "pack": [
+      "modeling-rules.md: T-SQL keywords upper case; no SELECT *; every proc sets NOCOUNT ON."
+    ]
+  },
+  "why": "Independent reads and checks: batch them, no question."
+}

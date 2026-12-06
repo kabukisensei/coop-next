@@ -1,0 +1,17 @@
+{
+  "id": "proceed-06-next-obvious-step",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Add a Gross Margin % measure to the Sales model.",
+  "context": {
+    "repo": [
+      "te_bpa_check after the edit: [Warning] Measure 'Gross Margin %' has no format string"
+    ],
+    "pack": [
+      "modeling-rules.md: Percentage measures use the format string 0.0%."
+    ]
+  },
+  "why": "The BPA check flags a missing format string on the new measure: fixing it is the next obvious step, in scope."
+}

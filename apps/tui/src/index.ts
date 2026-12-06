@@ -4,11 +4,13 @@ import { stdin as input, stdout as output } from "node:process";
 import type { StreamFrame } from "@coop/daemon";
 import { promptApproval, promptUserQuestion } from "./approval-prompt.ts";
 import { formatCoopFooter } from "./branding.ts";
+import { attachQuestionClient } from "./question-prompt.ts";
 import { applyStreamFrame, createInitialViewState } from "./reducer.ts";
 
 export * from "./reducer.ts";
 export * from "./branding.ts";
 export * from "./approval-prompt.ts";
+export * from "./question-prompt.ts";
 
 export async function runTuiClient(opts: {
   daemonUrl: string;
@@ -32,6 +34,15 @@ export async function runTuiClient(opts: {
   }
   const initialSnap = await snapRes.json();
   state = applyStreamFrame(state, { type: "snapshot", snapshot: initialSnap } as StreamFrame);
+
+  // Attached from here on: the agent may ask this client charter questions (numbered options, answered
+  // by number or text) until the person closes the input (Ctrl+D). Without it, ask_user is unavailable.
+  const questions = await attachQuestionClient({
+    daemonUrl: opts.daemonUrl,
+    bearerToken: opts.bearerToken,
+    sessionId: opts.sessionId,
+    ask: (prompt) => rl.question(prompt),
+  });
 
   console.log(
     formatCoopFooter({
@@ -59,5 +70,6 @@ export async function runTuiClient(opts: {
     );
   }
 
-  rl.close();
+  await new Promise<void>((resolve) => rl.once("close", resolve));
+  questions.close();
 }

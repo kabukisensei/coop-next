@@ -86,6 +86,25 @@ export function applyStreamFrame(
           ),
         },
       };
+    case "question":
+      return {
+        ...state,
+        snapshot: {
+          ...snap,
+          seq: frame.seq,
+          questions: [...(snap.questions ?? []).filter((q) => q.questionId !== op.question.questionId), op.question],
+        },
+      };
+    case "question_answered":
+    case "question_withdrawn":
+      return {
+        ...state,
+        snapshot: {
+          ...snap,
+          seq: frame.seq,
+          questions: (snap.questions ?? []).filter((q) => q.questionId !== op.questionId),
+        },
+      };
     default:
       // Ops this client does not render (streaming, tool status, turn end, or newer ones): ignored.
       return state;

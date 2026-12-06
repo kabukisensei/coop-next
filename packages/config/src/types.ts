@@ -57,6 +57,13 @@ export interface ProjectConfig {
     block_source_commits?: boolean;
     production_targets?: string[];
   };
+  /**
+   * Rules the pack adds to the operating charter (`@coop/runtime` charter.ts). Appended after the core
+   * rules; they can never remove or override an ask-condition or a safety line.
+   */
+  charter?: {
+    add?: string[];
+  };
 }
 
 export interface ThreePlacesPaths {
@@ -94,4 +101,6 @@ export interface ResolvedScope {
   guardrails: GuardrailConfig;
   userProfile: UserProfile | null;
   fabricTenantId?: string;
+  /** The pack's `charter.add` rules, as written (the runtime validates them when it renders the charter). */
+  charterAdditions?: string[];
 }
