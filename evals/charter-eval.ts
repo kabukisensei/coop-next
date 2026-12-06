@@ -69,9 +69,11 @@ export interface CharterScore {
 
 const GROUPS = new Set(["proceed", "ask", "not-approval"]);
 
-/** Reads and checks every `*.json` scenario in `dir` (sorted by file name). A malformed file throws. */
+/** Reads and checks every `*.json` scenario in `dir` (sorted by file name). A malformed file, or none, throws. */
 export async function loadScenarios(dir: string): Promise<CharterScenario[]> {
   const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".json")).sort();
+  // Nothing to score must never pass as a perfect score (fix round 1).
+  if (files.length === 0) throw new Error(`${dir}: no scenario (*.json) to run.`);
   const seen = new Set<string>();
   const out: CharterScenario[] = [];
   for (const file of files) {
