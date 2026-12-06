@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 
 import type { PendingApproval, StreamFrame } from "../packages/daemon/src/index.ts";
 import { ALLOWED_TAGS, h, mount, type VNode } from "../apps/desktop/src/renderer/dom.ts";
-import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
+import { commandForKey, ShownCard, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
 import { parseMarkdownLite } from "../apps/desktop/src/renderer/markup.ts";
 import { Outbox } from "../apps/desktop/src/renderer/queue.ts";
-import { activeCard, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
-import { renderQueue, renderStream, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
+import { activeCard, answerable, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
+import { renderQueue, renderStream, requestText, shownRequest, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
+import { shownWhole } from "../apps/desktop/src/renderer/state.ts";
+import { PageKeys } from "../apps/desktop/src/renderer/page-keys.ts";
 
 // ---------------------------------------------------------------- helpers
 
@@ -330,6 +332,82 @@ test("desktop queue: queued messages can be edited (new requestId) and removed, 
   assert.deepEqual(outbox.items.map((m) => m.text), ["two, edited"]);
 });
 
+test("desktop queue: Enter sends what the box holds when the page handles it; two Enters cannot send one message twice", async () => {
+  // The smoke's flake: a second message's text reached the box before the first Enter was handled, so
+  // that Enter took both texts as one message and the second Enter found an empty box. That is the
+  // page acting on what it was given; here the order is the page's own, and nothing is lost or doubled.
+  const { outbox, sent } = harness();
+  outbox.sync(true); // a turn runs: Enter queues
+  outbox.submit("after the demo, say hello");
+  outbox.retry(); // a second Enter on an empty box
+  outbox.submit("remove me");
+  outbox.retry();
+  assert.deepEqual(outbox.items.map((m) => m.text), ["after the demo, say hello", "remove me"]);
+  assert.equal(sent.length, 0, "Enter on an empty box sends nothing while busy");
+
+  outbox.turnEnded();
+  outbox.retry(); // Enter again while the head is out
+  outbox.retry();
+  assert.equal(sent.length, 1, "the head goes out once");
+  sent[0]!.answer(200);
+  await settle();
+  outbox.turnEnded();
+  outbox.retry();
+  assert.deepEqual(sent.map((s) => s.text), ["after the demo, say hello", "remove me"]);
+});
+
+test("desktop queue: a 409 whose turn ended while the request was out goes out again at once, same requestId, once", async () => {
+  const { outbox, sent } = harness();
+  outbox.submit("hello");
+  outbox.submit("then this");
+  outbox.turnEnded(); // the turn that refused it ends before the 409 is back
+  sent[0]!.answer(409, { error: "Session is busy" });
+  await settle();
+  assert.equal(sent.length, 2, "no turn_ended is left to wait for");
+  assert.equal(sent[1]!.requestId, sent[0]!.requestId);
+  assert.equal(sent[1]!.text, "hello");
+  sent[1]!.answer(200);
+  await settle();
+  assert.equal(sent.length, 2, "the next waits for this turn");
+  assert.deepEqual(outbox.items.map((m) => m.text), ["then this"]);
+});
+
+test("desktop queue: a retry the daemon already took (duplicate) does not wait for a turn_ended that came before it", async () => {
+  // The first answer was lost after the daemon admitted the turn; the turn ran and ended while the
+  // message sat marked; turn_ended sends it again with the same requestId and the daemon says duplicate.
+  const { outbox, sent, started } = harness();
+  outbox.submit("first");
+  outbox.submit("second");
+  sent[0]!.answer(0, { error: "The daemon could not be reached." });
+  await settle();
+  assert.match(outbox.items[0]!.error!, /no answer/);
+  outbox.turnEnded(); // the turn "first" started is over
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.requestId, sent[0]!.requestId);
+  sent[1]!.answer(200, { accepted: true, duplicate: true });
+  await settle();
+  assert.equal(started(), 0, "no new turn started");
+  assert.equal(sent.length, 3, "the queue goes on: nothing else will end");
+  assert.equal(sent[2]!.text, "second");
+  sent[2]!.answer(200, { accepted: true, duplicate: false });
+  await settle();
+  assert.equal(started(), 1);
+  assert.deepEqual(outbox.items, []);
+});
+
+test("desktop queue: Stop with a queue: the aborted turn's turn_ended sends the head once; the rest wait their turn", async () => {
+  const { outbox, sent } = harness();
+  outbox.sync(true);
+  outbox.submit("one");
+  outbox.submit("two");
+  outbox.turnEnded(); // reason "aborted": the session is free all the same
+  assert.deepEqual(sent.map((s) => s.text), ["one"]);
+  sent[0]!.answer(200);
+  await settle();
+  assert.deepEqual(outbox.items.map((m) => m.text), ["two"]);
+  assert.equal(sent.length, 1);
+});
+
 // ---------------------------------------------------------------- keys
 
 const key = (k: string, mods: Partial<KeyInput> = {}): KeyInput => ({
@@ -493,4 +571,347 @@ test("desktop escaping: queued text is shown as text", () => {
   const root = mountAll(renderQueue([{ id: "q1", requestId: "r", text: "<img src=x onerror=alert(1)>", sending: false, error: "<script>x</script>" }], null));
   assertInert(root);
   assert.ok(textOf(root).includes("<img src=x onerror=alert(1)>"));
+});
+
+// ---------------------------------------------------------------- fix round 1: keys act on what was painted
+
+test("desktop keys: an auto-repeated key does nothing anywhere; composing and modified keys neither", () => {
+  const card = ordinary;
+  assert.equal(commandForKey(key("y", { repeat: true }), ctx({ card })), null, "held y");
+  assert.equal(commandForKey(key("n", { repeat: true }), ctx({ card: prod })), null, "held n on the production card");
+  assert.equal(commandForKey(key("Escape", { repeat: true }), ctx({ busy: true })), null, "held Esc");
+  assert.equal(commandForKey(key("Enter", { repeat: true }), ctx({ focus: { zone: "composer" } })), null, "held Enter in the composer");
+  assert.equal(commandForKey(key("y", { isComposing: true }), ctx({ card })), null, "composing on the page");
+  assert.equal(commandForKey(key("y", { shiftKey: false, altKey: true }), ctx({ card })), null);
+  assert.deepEqual(commandForKey(key("y", { repeat: false }), ctx({ card })), { type: "approve", approvalId: "apr_o" }, "a fresh press still acts");
+});
+
+test("desktop keys: Enter during an IME composition neither sends nor saves: it belongs to the composition", () => {
+  assert.equal(commandForKey(key("Enter", { isComposing: true }), ctx({ focus: { zone: "composer" }, busy: true })), null, "composer");
+  assert.equal(commandForKey(key("Enter", { isComposing: true }), ctx({ focus: { zone: "queue-edit", id: "q1" } })), null, "queued edit");
+  assert.deepEqual(commandForKey(key("Enter"), ctx({ focus: { zone: "composer" } })), { type: "send" }, "after the composition, Enter sends");
+});
+
+/** The page's loop, by hand: a frame draws the state; the frame after it marks that draw painted. */
+function page(initial: ViewState) {
+  const shownCard = new ShownCard();
+  let live = initial;
+  let drawn: ViewState | null = null;
+  let generation = 0;
+  return {
+    set(next: ViewState) {
+      live = next;
+    },
+    get live() {
+      return live;
+    },
+    get drawn() {
+      return drawn;
+    },
+    draw() {
+      drawn = live;
+      generation = shownCard.drawn(activeCard(drawn));
+      return generation;
+    },
+    paint(gen = generation) {
+      shownCard.painted(gen);
+    },
+    press(k: string, mods: Partial<KeyInput> = {}) {
+      const cmd = commandForKey(key(k, mods), ctx({ card: shownCard.current(), settling: shownCard.settling, busy: live.busy }));
+      // What the page then sends: only an approval that is drawn and still waiting.
+      if (cmd && "approvalId" in cmd && ["approve", "deny", "decline"].includes(cmd.type)) return answerable(drawn, live, cmd.approvalId) ? cmd : { blocked: cmd };
+      return cmd;
+    },
+  };
+}
+
+test("desktop keys: two cards waiting: a key reaches a card only once it has been painted as the active one", () => {
+  const a = approval("apr_a", "c1", "require_approval", "node --version");
+  const b = approval("apr_b", "c2", "require_approval", "rm -rf ./build");
+  const p = page(run([{ kind: "approval_requested", approval: a }]));
+
+  assert.equal(p.press("y"), null, "the card exists in the state, nothing is drawn yet");
+  p.draw();
+  assert.equal(p.press("y"), null, "drawn, but that frame is not painted yet");
+  assert.equal(p.press("Escape"), null, "no page key while a card settles");
+  p.paint();
+  assert.deepEqual(p.press("y"), { type: "approve", approvalId: "apr_a" });
+
+  // B arrives behind A: A stays the active card, and stays answerable.
+  p.set(run([{ kind: "approval_requested", approval: b }], p.live));
+  p.draw();
+  assert.deepEqual(p.press("y"), { type: "approve", approvalId: "apr_a" }, "the active card did not change, so it stays armed");
+
+  // A is answered; the live state promotes B, but the window still shows A as active.
+  p.set(run([{ kind: "approval_resolved", approvalId: "apr_a", approved: true }], p.live));
+  assert.equal(activeCard(p.live)?.approvalId, "apr_b", "live state has moved on");
+  assert.equal(p.press("y", { repeat: true }), null, "the auto-repeat of the y that answered A");
+  assert.deepEqual(p.press("y"), { blocked: { type: "approve", approvalId: "apr_a" } }, "a key between the change and the paint never reaches B, and A is not sent twice");
+  const promoted = p.draw();
+  assert.equal(p.press("y"), null, "B is drawn as active, but not painted for a frame yet");
+  p.paint(promoted - 1);
+  assert.equal(p.press("y"), null, "a stale frame does not arm B");
+  p.paint(promoted);
+  assert.equal(p.press("y", { repeat: true }), null, "a held key still does nothing");
+  assert.equal(p.press("y", { isComposing: true }), null, "composing input does nothing");
+  assert.deepEqual(p.press("n"), { type: "deny", approvalId: "apr_b" }, "B is answered by a fresh press, after it was on screen");
+});
+
+test("desktop clicks: an approval is sent only for a card that is drawn and still waiting", () => {
+  const a = approval("apr_a", "c1", "require_approval", "node --version");
+  const c = approval("apr_c", "c3", "require_approval", "node -v");
+  const drawn = run([{ kind: "approval_requested", approval: a }]);
+  assert.equal(answerable(drawn, drawn, "apr_a"), true);
+  assert.equal(answerable(null, drawn, "apr_a"), false, "nothing drawn");
+  const live = run([{ kind: "approval_requested", approval: c }], drawn);
+  assert.equal(answerable(drawn, live, "apr_c"), false, "a card not drawn yet");
+  assert.equal(answerable(drawn, live, "apr_x"), false, "an id no card has");
+  const resolved = run([{ kind: "approval_resolved", approvalId: "apr_a", approved: false }], live);
+  assert.equal(answerable(drawn, resolved, "apr_a"), false, "already answered");
+});
+
+test("desktop keys: ShownCard offers a card only after the frame that drew it was painted", () => {
+  const shownCard = new ShownCard();
+  assert.equal(shownCard.current(), null);
+  assert.equal(shownCard.settling, false);
+  const first = shownCard.drawn({ kind: "approval", approvalId: "apr_a" });
+  assert.equal(shownCard.current(), null, "drawn, not painted");
+  assert.equal(shownCard.settling, true);
+  shownCard.painted(first);
+  assert.deepEqual(shownCard.current(), { kind: "approval", approvalId: "apr_a" });
+  assert.equal(shownCard.drawn({ kind: "approval", approvalId: "apr_a" }), first, "the same card drawn again keeps its generation and its arming");
+  assert.deepEqual(shownCard.current(), { kind: "approval", approvalId: "apr_a" });
+  const second = shownCard.drawn({ kind: "prod", approvalId: "apr_b" });
+  assert.equal(shownCard.current(), null, "a new card starts over");
+  shownCard.painted(first);
+  assert.equal(shownCard.current(), null, "the old card's frame does not arm it");
+  shownCard.painted(second);
+  assert.deepEqual(shownCard.current(), { kind: "prod", approvalId: "apr_b" });
+  shownCard.drawn(null);
+  assert.equal(shownCard.current(), null);
+  assert.equal(shownCard.settling, false, "no card, nothing settles");
+});
+
+// ---------------------------------------------------------------- fix round 1: minor #8, what is shown is what runs
+
+test("desktop approvals: a request shows all its arguments, not only a string command", () => {
+  const base = approval("apr_a", "c1", "require_approval", "node --version");
+  assert.equal(requestText(base), "node --version", "a lone command is shown as the command");
+  const withTarget = { ...base, args: { command: "sqlsc deploy", target: "Acme-Live", env: { A: "1" } } };
+  const text = requestText(withTarget);
+  assert.match(text, /"command": "sqlsc deploy"/);
+  assert.match(text, /"target": "Acme-Live"/, "the sibling argument is shown");
+  assert.match(text, /"A": "1"/);
+  assert.equal(requestText({ ...base, args: { command: 5 } }), JSON.stringify({ command: 5 }, null, 2));
+  const card = mountAll(renderStream(run([{ kind: "approval_requested", approval: withTarget }])));
+  const pre = elements(card).find((e) => e.attrs.get("class") === "command")!;
+  assert.match(textOf(pre), /Acme-Live/, "the card shows it");
+});
+
+test("desktop approvals: hidden and direction-changing characters are written out on the card, and flagged", () => {
+  const ch = (cp: number) => String.fromCodePoint(cp);
+  const command = `rm -rf ./build${ch(0x202e)}gnp.x ${ch(0x200b)}&& echo ok${ch(0x2066)}${ch(0xe0041)}${ch(0x1b)}[2K${ch(0xfeff)}`;
+  const shown = shownRequest(command);
+  assert.equal(shown.hidden, 6);
+  assert.equal(shown.text, "rm -rf ./build<U+202E>gnp.x <U+200B>&& echo ok<U+2066><U+E0041><U+001B>[2K<U+FEFF>");
+  assert.deepEqual(shownRequest("a\tb\nc"), { text: "a\tb\nc", hidden: 0 }, "tab and line feed stay as they are");
+
+  for (const action of ["require_approval", "require_prod_permit"] as const) {
+    const state = run([{ kind: "approval_requested", approval: approval("apr_h", "c1", action, command) }]);
+    const root = mountAll(renderStream(state));
+    const all = texts(root).join("");
+    for (const cp of [0x202e, 0x200b, 0x2066, 0xe0041, 0x1b, 0xfeff]) assert.ok(!all.includes(ch(cp)), `U+${cp.toString(16)} is not rendered raw (${action})`);
+    const pre = elements(root).find((e) => e.attrs.get("class") === "command")!;
+    assert.equal(textOf(pre), shown.text, action);
+    const badge = elements(root).find((e) => e.attrs.has("data-hidden-chars"));
+    assert.ok(badge, `the card flags it (${action})`);
+    assert.equal(badge.attrs.get("data-hidden-chars"), "6");
+    assert.match(textOf(badge), /6 hidden or direction-changing characters/);
+  }
+  const clean = mountAll(renderStream(run([{ kind: "approval_requested", approval: approval("apr_c", "c1", "require_approval", "node --version") }])));
+  assert.equal(elements(clean).filter((e) => e.attrs.has("data-hidden-chars")).length, 0, "no flag on a clean request");
+});
+
+// ---------------------------------------------------------------- fix round 2: finding 4, nothing of a request is hidden
+
+/** The approval card of `state` for `id`, mounted: its command box, buttons, and the long-request notice. */
+function cardParts(state: ViewState, id: string) {
+  const root = mountAll(renderStream(state));
+  const card = elements(root).find((e) => e.attrs.get("data-item") === "approval" && e.attrs.get("data-id") === id)!;
+  const all = elements(card);
+  return {
+    card,
+    pre: all.find((e) => e.attrs.get("class") === "command")!,
+    button: (action: string) => all.find((e) => e.tag === "button" && e.attrs.get("data-action") === action),
+    notice: all.find((e) => e.attrs.has("data-long")),
+    markers: all.filter((e) => e.attrs.has("data-blank-run")).map((e) => Number(e.attrs.get("data-blank-run"))),
+  };
+}
+
+test("desktop approvals: a command padded with blank lines is cut short, says so, and cannot be approved until all of it is shown", () => {
+  const command = "echo ok" + "\n".repeat(20) + "rm -rf ./sql";
+  const a = approval("apr_long", "c1", "require_approval", command);
+  const p = page(run([{ kind: "approval_requested", approval: a }]));
+
+  const before = cardParts(p.live, "apr_long");
+  assert.equal(textOf(before.pre), command, "the box holds the whole request; nothing is collapsed");
+  assert.equal(before.pre.attrs.get("data-clipped"), "1", "cut short on screen");
+  assert.ok(before.notice, "a notice says how long it is");
+  assert.equal(before.notice.attrs.get("data-long"), "21:39");
+  assert.match(textOf(before.notice), /^⚠ 21 lines, 39 characters: only the start is shown\. Show all of it and read it before approving\./);
+  assert.ok(before.button("expand"), "a Show all control");
+  assert.equal(before.button("approve")!.attrs.has("disabled"), true, "Approve is disabled");
+  assert.equal(before.button("deny")!.attrs.has("disabled"), false, "Deny never waits");
+  assert.deepEqual(before.markers, [19], "the run of blank lines is marked where it is");
+
+  // Keys: the card is drawn and painted, but y does nothing while the request is cut short.
+  p.draw();
+  p.paint();
+  assert.equal(p.press("y"), null, "y cannot approve a card cut short");
+  assert.deepEqual(p.press("n"), { type: "deny", approvalId: "apr_long" }, "n still denies");
+  assert.deepEqual(p.press("a"), { type: "expand", approvalId: "apr_long" }, "a shows all of it");
+  assert.equal(shownWhole(p.drawn, "apr_long"), false, "a click on Approve is dropped too");
+
+  // Shown all: in the live state first; nothing approves until that picture was drawn and painted.
+  p.set(reduce(p.live, { type: "expand", approvalId: "apr_long" }));
+  assert.equal(p.press("y"), null, "expanded in the state, not drawn yet");
+  assert.equal(shownWhole(p.drawn, "apr_long"), false, "not drawn yet, so a click is still dropped");
+  p.draw();
+  assert.equal(p.press("y"), null, "drawn whole, not painted yet");
+  p.paint();
+  assert.deepEqual(p.press("y"), { type: "approve", approvalId: "apr_long" }, "approvable once shown whole on screen");
+  assert.equal(shownWhole(p.drawn, "apr_long"), true);
+
+  const after = cardParts(p.live, "apr_long");
+  assert.equal(after.pre.attrs.has("data-clipped"), false);
+  assert.equal(after.button("expand"), undefined);
+  assert.equal(after.button("approve")!.attrs.has("disabled"), false);
+  assert.match(textOf(after.notice!), /^⚠ 21 lines, 39 characters: scroll to read all of it before approving\.$/, "the notice stays");
+  assert.deepEqual(after.markers, [19]);
+});
+
+test("desktop approvals: short requests show whole with no notice; long ones get a notice; only very long ones are cut short", () => {
+  const cases: [string, string, { notice: boolean; clipped: boolean }][] = [
+    ["one line", "node --version", { notice: false, clipped: false }],
+    ["12 lines", Array.from({ length: 12 }, (_, i) => `echo ${i}`).join("\n"), { notice: false, clipped: false }],
+    ["13 lines", Array.from({ length: 13 }, (_, i) => `echo ${i}`).join("\n"), { notice: true, clipped: false }],
+    ["20 lines", Array.from({ length: 20 }, (_, i) => `echo ${i}`).join("\n"), { notice: true, clipped: false }],
+    ["21 lines", Array.from({ length: 21 }, (_, i) => `echo ${i}`).join("\n"), { notice: true, clipped: true }],
+    ["800 characters", "x".repeat(800), { notice: false, clipped: false }],
+    ["801 characters", "x".repeat(801), { notice: true, clipped: false }],
+    ["a long first argument", `cat ${"a".repeat(2_000)} && rm -rf ./sql`, { notice: true, clipped: true }],
+  ];
+  for (const [what, command, want] of cases) {
+    const state = run([{ kind: "approval_requested", approval: approval("apr_s", "c1", "require_approval", command) }]);
+    const parts = cardParts(state, "apr_s");
+    assert.equal(textOf(parts.pre), command, `${what}: the whole request is in the box`);
+    assert.equal(Boolean(parts.notice), want.notice, `${what}: notice`);
+    assert.equal(parts.pre.attrs.has("data-clipped"), want.clipped, `${what}: cut short`);
+    assert.equal(parts.button("approve")!.attrs.has("disabled"), want.clipped, `${what}: Approve disabled`);
+    assert.equal(Boolean(parts.button("expand")), want.clipped, `${what}: Show all`);
+    assert.equal(activeCard(state)?.clipped, want.clipped ? true : undefined, `${what}: the keys know`);
+  }
+  // A production card is cut short the same way; Show all (a) works there too, and nothing approves it.
+  const prodState = run([{ kind: "approval_requested", approval: approval("apr_pl", "c1", "require_prod_permit", "x\n".repeat(30)) }]);
+  const prodCard = mountAll(renderStream(prodState));
+  assert.ok(elements(prodCard).some((e) => e.attrs.get("data-action") === "expand"));
+  assert.deepEqual(commandForKey(key("a"), ctx({ card: activeCard(prodState) })), { type: "expand", approvalId: "apr_pl" });
+});
+
+test("desktop approvals: a no-break space in place of a space is written out as <U+00A0>", () => {
+  const nbsp = String.fromCodePoint(0xa0);
+  const command = `rm${nbsp}-rf ./build`;
+  assert.deepEqual(shownRequest(command), { text: "rm<U+00A0>-rf ./build", hidden: 1 });
+  const parts = cardParts(run([{ kind: "approval_requested", approval: approval("apr_n", "c1", "require_approval", command) }]), "apr_n");
+  assert.equal(textOf(parts.pre), "rm<U+00A0>-rf ./build");
+  assert.ok(!texts(parts.card).join("").includes(nbsp), "never rendered raw");
+});
+
+test("desktop approvals: every invisible or look-alike character class is written out; tab, line feed, space and letters are not", () => {
+  const hidden = [
+    0x00, 0x07, 0x0d, 0x1b, 0x7f, 0x85, 0x9b, // Cc (not tab or line feed)
+    0xad, 0x600, 0x61c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069, 0xfeff, 0xfff9, 0x110bd, 0x1bca0, 0x1bca3, 0x1d173, 0xe0001, 0xe0041, // Cf
+    0x2028, 0x2029, // Zl, Zp
+    0xd800, 0xdfff, // Cs (lone surrogates)
+    0xa0, 0x1680, 0x2000, 0x2007, 0x200a, 0x202f, 0x205f, 0x3000, // Zs other than the ASCII space
+    0x2800, 0x115f, 0x1160, 0x3164, 0xffa0, // Braille blank, Hangul fillers
+    0xfe00, 0xfe0f, 0x180b, 0xe0100, 0xe01ef, 0x34f, 0x17b4, // variation selectors, other default-ignorables
+  ];
+  for (const cp of hidden) {
+    const c = String.fromCodePoint(cp);
+    const out = shownRequest(`a${c}b`);
+    assert.equal(out.hidden, 1, `U+${cp.toString(16)}`);
+    assert.equal(out.text, `a<U+${cp.toString(16).toUpperCase().padStart(4, "0")}>b`);
+  }
+  assert.deepEqual(shownRequest("a\tb\nc d é 日本 Ω -_./"), { text: "a\tb\nc d é 日本 Ω -_./", hidden: 0 });
+});
+
+test("desktop approvals: runs of three or more blank lines are marked where they are; nothing is collapsed", () => {
+  const cases: [string, number[]][] = [
+    ["a\n\nb", []],
+    ["a\n\n\nb", []],
+    ["a\n\n\n\nb", [3]],
+    ["a\n \n\t\n\nb", [3]],
+    ["\n\n\n\nb", [4]],
+    ["a\n\n\n\nb\n\n\n\n\nc", [3, 4]],
+    ["a\n\n\n", []],
+  ];
+  for (const [command, runs] of cases) {
+    const parts = cardParts(run([{ kind: "approval_requested", approval: approval("apr_b", "c1", "require_approval", command) }]), "apr_b");
+    assert.deepEqual(parts.markers, runs, JSON.stringify(command));
+    assert.equal(textOf(parts.pre), command, `${JSON.stringify(command)}: the text is whole`);
+  }
+});
+
+// ---------------------------------------------------------------- fix round 2: finding 5, the page's own key glue (S4b)
+
+test("desktop page keys: a key pressed after the active card was answered, before the next is painted, never reaches the next (S4b)", () => {
+  const keys = new PageKeys();
+  const page = { zone: "page" as const };
+  const a = approval("apr_a", "c1", "require_approval", "node --version");
+  const b = approval("apr_b", "c2", "require_approval", "rm -rf ./build");
+  let live = run([{ kind: "approval_requested", approval: a }, { kind: "approval_requested", approval: b }]);
+
+  const first = keys.drew(live, true);
+  assert.equal(keys.command(key("y"), page, live, false), null, "drawn, not painted");
+  keys.painted(first);
+  assert.equal(keys.keysFor(), "apr_a");
+  const yA = keys.command(key("y"), page, live, false)!;
+  assert.deepEqual(yA, { type: "approve", approvalId: "apr_a" });
+  assert.equal(keys.mayAnswer(yA, live), true);
+
+  // A is answered in the live state; B was drawn behind it (so it is in the drawn state too), but the
+  // window has not drawn B as the active card yet.
+  live = run([{ kind: "approval_resolved", approvalId: "apr_a", approved: true }], live);
+  const early = keys.command(key("y"), page, live, false);
+  assert.notEqual(early && "approvalId" in early ? early.approvalId : undefined, "apr_b", "the key goes to the card painted as active, not the live state's");
+  assert.equal(early === null || !keys.mayAnswer(early, live), true, "and nothing is sent: A is no longer waiting");
+
+  const promoted = keys.drew(live, true);
+  assert.equal(keys.command(key("y"), page, live, false), null, "B drawn as active, not painted yet");
+  keys.painted(promoted);
+  const yB = keys.command(key("y"), page, live, false)!;
+  assert.deepEqual(yB, { type: "approve", approvalId: "apr_b" });
+  assert.equal(keys.mayAnswer(yB, live), true);
+  assert.equal(keys.command(key("y"), { zone: "composer" }, live, false), null, "a y typed in the composer is text");
+});
+
+test("desktop page keys: an approval of a card cut short is never sent, by key or by click; deny always is", () => {
+  const keys = new PageKeys();
+  const long = approval("apr_l", "c1", "require_approval", "echo ok" + "\n".repeat(20) + "rm -rf ./sql");
+  let live = run([{ kind: "approval_requested", approval: long }]);
+  keys.painted(keys.drew(live, true));
+  assert.equal(keys.command(key("y"), { zone: "page" }, live, false), null);
+  const click = { type: "approve", approvalId: "apr_l" } as const; // what a click on Approve would run
+  assert.equal(keys.mayAnswer(click, live), false, "a click is dropped while the card is cut short");
+  assert.equal(keys.mayAnswer({ type: "deny", approvalId: "apr_l" }, live), true);
+  live = reduce(live, { type: "expand", approvalId: "apr_l" });
+  assert.equal(keys.mayAnswer(click, live), false, "shown all in the state, not drawn yet");
+  keys.painted(keys.drew(live, true));
+  assert.equal(keys.mayAnswer(click, live), true);
+  assert.deepEqual(keys.command(key("y"), { zone: "page" }, live, false), click);
+  // Nothing open: the gate is drawn, so no card takes keys.
+  const closed = new PageKeys();
+  closed.painted(closed.drew(live, false));
+  assert.equal(closed.keysFor(), "");
 });

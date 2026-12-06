@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { VerifiedRoot } from "@coop/config";
+import { localPathProblem, type VerifiedRoot } from "@coop/config";
 import { insideWriteRoots, realPathOfNearestAncestor } from "@coop/policy";
 
 /**
@@ -33,11 +33,28 @@ export function optCliArg(value: unknown, field: string): string | undefined {
 }
 
 /**
+ * A path-like CLI argument: a `cliArg` that is also a plain local path by its text
+ * (`localPathProblem`). Read tools run without asking anyone, so this is checked before the
+ * subprocess starts: on Windows a CLI handed a UNC path opens an SMB connection.
+ */
+export function localCliArg(value: unknown, field: string): string {
+  const spelled = cliArg(value, field);
+  const problem = localPathProblem(spelled);
+  if (problem) throw new CoopToolArgsError(`${field} ${problem}; it must be a local path`);
+  return spelled;
+}
+
+export function optLocalCliArg(value: unknown, field: string): string | undefined {
+  return value === undefined ? undefined : localCliArg(value, field);
+}
+
+/**
  * Resolves `dir` against `cwd` and requires it inside the repository write jail, judged on real paths
  * like GuardedEnv: a symlinked directory inside the repository that points outside it is rejected,
  * and so is a path that cannot be resolved. `authority` (the scope's `writeAuthority`) is the one
  * verified root to compare with, which must still be the same directory; without it, the enclosing
- * roots of `roots`, resolved now.
+ * roots of `roots`, resolved now. First, before any filesystem call, `dir` must be a plain local path
+ * by its text (`localPathProblem`): on Windows, resolving a UNC path opens an SMB connection.
  */
 export async function dirWithinRoots(
   dir: unknown,
@@ -46,7 +63,8 @@ export async function dirWithinRoots(
   field: string,
   authority?: VerifiedRoot,
 ): Promise<string> {
-  const resolved = path.resolve(cwd, cliArg(dir, field));
+  const spelled = localCliArg(dir, field);
+  const resolved = path.resolve(cwd, spelled);
   let inside: boolean;
   try {
     const real = await realPathOfNearestAncestor(resolved);

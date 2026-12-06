@@ -1,6 +1,6 @@
 import { runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { cliArg } from "./validate.ts";
+import { cliArg, localCliArg } from "./validate.ts";
 
 export interface SchemaCompareArgs {
   source: string;
@@ -37,8 +37,9 @@ export function createSchemaCompareTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      const source = cliArg(args.source, "source");
-      const target = cliArg(args.target, "target");
+      // An environment name or a file (a .dacpac): either way a local path before the CLI starts.
+      const source = localCliArg(args.source, "source");
+      const target = localCliArg(args.target, "target");
       const cliArgs = ["compare", "--source", source, "--target", target, "--json"];
       if (args.schemas !== undefined) {
         if (!Array.isArray(args.schemas)) throw new TypeError("schemas must be an array of strings.");

@@ -3,7 +3,8 @@ import type { AuthState, HostStatus, RecentClient } from "../shared/bridge.ts";
 import { h, type VNode } from "./dom.ts";
 import { parseMarkdownLite } from "./markup.ts";
 import type { QueuedMessage } from "./queue.ts";
-import { activeCard, isProductionApproval, type ChatItem, type ViewState } from "./state.ts";
+import { markBlankRuns, requestSize, requestText, shownRequest } from "./request.ts";
+import { activeCard, isClipped, isProductionApproval, type ChatItem, type ViewState } from "./state.ts";
 
 /** Longest one-line tool summary shown; the rest is cut (approvals always show the request whole). */
 export const TOOL_LINE_MAX = 240;
@@ -13,15 +14,45 @@ function oneLine(text: string, max = TOOL_LINE_MAX): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-function button(action: string, label: string, key: string, cls: string, id?: string): VNode {
-  const attrs = { type: "button", class: `btn ${cls}`.trim(), "data-action": action, ...(id ? { "data-id": id } : {}) };
+function button(action: string, label: string, key: string, cls: string, id?: string, extra: Record<string, string> = {}): VNode {
+  const attrs = { type: "button", class: `btn ${cls}`.trim(), "data-action": action, ...(id ? { "data-id": id } : {}), ...extra };
   return key ? h("button", attrs, `${label} `, h("kbd", {}, key)) : h("button", attrs, label);
 }
 
-/** The request as it will run: a shell command verbatim, any other call as its exact arguments. */
-export function requestText(approval: PendingApproval): string {
-  const command = approval.args.command;
-  return typeof command === "string" ? command : JSON.stringify(approval.args, null, 2);
+export { requestText, shownRequest } from "./request.ts";
+
+/**
+ * The request block of a card: the request as it runs, hidden characters written out, a marker where
+ * three or more blank lines follow, and (above the buttons) how long it is when that is more than a
+ * glance shows. A request too long to show whole is cut short until the person asks for all of it.
+ */
+function requestBlock(item: Extract<ChatItem, { kind: "approval" }>): { block: VNode; clipped: boolean } {
+  const a = item.approval;
+  const text = requestText(a);
+  const size = requestSize(text);
+  const clipped = isClipped(item);
+  const shown = shownRequest(text);
+  const pieces = markBlankRuns(shown.text).map((p) => (typeof p === "number" ? h("span", { class: "blank-run", "data-blank-run": String(p) }) : p));
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const howLong = `${plural(size.lines, "line")}, ${plural(size.chars, "character")}`;
+  const block = h(
+    "div",
+    {},
+    h("pre", { class: "command", ...(clipped ? { "data-clipped": "1" } : {}) }, ...pieces),
+    shown.hidden > 0 &&
+      h("div", { class: "r", "data-hidden-chars": String(shown.hidden) }, `⚠ ${shown.hidden} hidden or direction-changing character${shown.hidden === 1 ? "" : "s"} in this request, written out as <U+…>.`),
+    size.long &&
+      h(
+        "div",
+        { class: "y long", "data-long": `${size.lines}:${size.chars}` },
+        clipped
+          ? `⚠ ${howLong}: only the start is shown. Show all of it and read it before approving.`
+          : `⚠ ${howLong}: scroll to read all of it before approving.`,
+        clipped && " ",
+        clipped && button("expand", `Show all ${plural(size.lines, "line")}`, "a", "", a.approvalId),
+      ),
+  );
+  return { block, clipped };
 }
 
 function assistantBody(text: string): VNode[] {
@@ -49,7 +80,7 @@ function toolLine(item: Extract<ChatItem, { kind: "tool" }>, waiting: PendingApp
     "● ",
     h("span", { class: "nm" }, oneLine(item.tool, 64)),
     " ",
-    waiting ? h("span", { class: "ar" }, oneLine(requestText(waiting))) : h("span", { class: "ar" }, oneLine(item.summary)),
+    waiting ? h("span", { class: "ar" }, oneLine(shownRequest(requestText(waiting)).text)) : h("span", { class: "ar" }, oneLine(item.summary)),
     " ",
     mark,
   );
@@ -66,7 +97,8 @@ function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boo
     "data-state": item.outcome,
     "data-id": id,
   };
-  const request = h("pre", { class: "command" }, requestText(a));
+  // What is shown is what runs: hidden characters are written out, and the card says they are there.
+  const { block: request, clipped } = requestBlock(item);
   const resolved = item.outcome === "approved" ? "approved once" : "declined";
   if (prod && item.dismissed && item.outcome === "pending") {
     return h(
@@ -112,7 +144,7 @@ function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boo
       h("div", { class: "dim" }, "exact command, as it will run"),
       request,
       item.outcome === "pending"
-        ? h("div", { class: "actions" }, button("approve", "Approve once", "y", "ok", id), button("deny", "Deny", "n", "dg", id))
+        ? h("div", { class: "actions" }, button("approve", "Approve once", "y", "ok", id, clipped ? { disabled: "", title: "Show all of the request first" } : {}), button("deny", "Deny", "n", "dg", id))
         : h("div", { class: "dim gap", "data-outcome": item.outcome }, resolved),
       h("div", { class: "dim small" }, "approvals are per call, never remembered"),
     ),
@@ -278,7 +310,7 @@ export function renderGate(status: HostStatus): VNode[] {
       h(
         "div",
         { class: "card prod", "data-item": "refusal" },
-        h("div", { class: "h" }, h("span", {}, status.reason === "no-nonprod" ? "NOT OPENED · no nonprod environment" : "NOT OPENED · production declared")),
+        h("div", { class: "h" }, h("span", {}, status.reason === "no-nonprod" ? "NOT OPENED · no nonprod environment" : "NOT OPENED · production gate")),
         h("div", { class: "b" }, h("div", {}, status.message), h("div", { class: "actions" }, button("open-client", "Open another client", "^O", "")), ...recentButtons(status.recent)),
       ),
     ];

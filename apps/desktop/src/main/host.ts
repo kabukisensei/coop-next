@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { loadProjectConfig, ProjectConfigError, ConfigSecurityError, verifyRepositoryRoot } from "@coop/config";
+import { loadProjectPack, ProjectConfigError, ConfigSecurityError, verifyRepositoryRoot, type ResolvedScope } from "@coop/config";
 import { CoopDaemonServer, DaemonHttpError, SessionHub, type SessionModelChoice, type StreamFrame } from "@coop/daemon";
 import { createConfiguredModels, type CoopCredentialStore } from "@coop/runtime";
 import type { DaemonRequest, DaemonResponse, EnvironmentLabel, HostStatus } from "../shared/bridge.ts";
 import { createFakeModel } from "./fake-model.ts";
-import { assertNonprodScope, assertNoProductionScope, judgePack, NO_NONPROD_REFUSAL, nonprodRefusal, PRODUCTION_REFUSAL } from "./pack-gate.ts";
+import { assertOpenedScope, judgePackDocument, judgeRepositoryPacks, PackRefusal, refusedStatus } from "./pack-gate.ts";
 import { openEventStream } from "./events.ts";
 
 export interface HostOptions {
@@ -43,30 +43,32 @@ function packProblem(error: unknown): string {
 }
 
 /**
- * Opens a client: reads its pack, refuses one that declares production, then starts the daemon
- * in-process on loopback with a random port and a per-run token, and opens one session.
+ * Opens a client: reads its pack and every declared repository's own pack, refuses unless all of them
+ * pass the production gate (`judgePackDocument`), then starts the daemon in-process on loopback with a
+ * random port and a per-run token, and opens one session.
  */
 export async function openHost(opts: HostOptions): Promise<OpenResult> {
   let realRoot: string;
-  let verdict: ReturnType<typeof judgePack>;
+  let verdict: ReturnType<typeof judgePackDocument>;
   try {
     realRoot = (await verifyRepositoryRoot(path.resolve(opts.repoRoot))).path;
-    verdict = judgePack(await loadProjectConfig(realRoot));
+    const { config, document } = await loadProjectPack(realRoot);
+    verdict = judgePackDocument(config, document);
+    if (verdict.refusal === undefined) {
+      const nested = await judgeRepositoryPacks(realRoot, config.repositories);
+      if (nested !== undefined) verdict = { ...verdict, refusal: nested };
+    }
   } catch (error) {
     return { kind: "closed", status: { state: "none", message: packProblem(error) } };
   }
   const environments: EnvironmentLabel[] = verdict.environments;
   if (verdict.refusal !== undefined) {
-    return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: verdict.refusal } };
-  }
-  const noNonprod = nonprodRefusal(verdict);
-  if (noNonprod !== undefined) {
-    return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: noNonprod, reason: "no-nonprod" } };
+    return { kind: "closed", status: refusedStatus(verdict.clientId, environments, verdict.refusal) };
   }
 
-  const modelFactory = ({ scope }: { scope: Parameters<typeof assertNoProductionScope>[0] }): SessionModelChoice => {
-    assertNoProductionScope(scope);
-    assertNonprodScope(scope);
+  // Again on what the daemon actually opened: its own read of the pack, and the repositories it lists.
+  const modelFactory = async ({ scope }: { scope: ResolvedScope }): Promise<SessionModelChoice> => {
+    await assertOpenedScope(realRoot, scope);
     const credentials = opts.credentials;
     if (opts.fakeModel) return createFakeModel(credentials ? { credentials } : {});
     return createConfiguredModels({}, credentials ? { credentials } : {});
@@ -88,11 +90,8 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
     sessionId = (await hub.openSession({ repoRoot: realRoot })).sessionId;
   } catch (error) {
     await close();
-    if (error instanceof Error && error.message === PRODUCTION_REFUSAL) {
-      return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: PRODUCTION_REFUSAL } };
-    }
-    if (error instanceof Error && error.message === NO_NONPROD_REFUSAL) {
-      return { kind: "closed", status: { state: "refused", clientId: verdict.clientId, environments, message: NO_NONPROD_REFUSAL, reason: "no-nonprod" } };
+    if (error instanceof PackRefusal) {
+      return { kind: "closed", status: refusedStatus(verdict.clientId, error.environments ?? environments, error.message) };
     }
     return { kind: "closed", status: { state: "none", message: packProblem(error) } };
   }

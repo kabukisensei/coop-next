@@ -2,7 +2,7 @@ import path from "node:path";
 import type { ExecutionEnv } from "@coop/policy";
 import { runCli, runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { cliArg, dirWithinRoots, oneOf, optCliArg } from "./validate.ts";
+import { dirWithinRoots, localCliArg, oneOf, optLocalCliArg } from "./validate.ts";
 
 /**
  * Subcommands the read-only `data_doc` tool runs. `build` writes the docs tree, so it is not one of
@@ -133,7 +133,8 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
     },
     async execute(args, ctx) {
       const cliArgs: string[] = [oneOf(args.subcommand, DATA_DOC_READ_SUBCOMMANDS, "subcommand")];
-      const target = optCliArg(args.target, "target");
+      // A read runs without asking anyone: a target must be a local path before the CLI starts.
+      const target = optLocalCliArg(args.target, "target");
       if (target) cliArgs.push(target);
       if (args.outputDir !== undefined) {
         cliArgs.push("--output", await dirWithinRoots(args.outputDir, ctx.cwd, ctx.scope.allowedWriteRoots, "outputDir", ctx.scope.writeAuthority));
@@ -160,7 +161,8 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      const object = cliArg(args.object, "object");
+      // The object may be a file (`sql/orders.sql`): a local path before any CLI starts.
+      const object = localCliArg(args.object, "object");
       const direction = args.direction === undefined ? "downstream" : oneOf(args.direction, LINEAGE_DIRECTIONS, "direction");
       const maxDepth = args.maxDepth ?? 6;
       if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 50) {
@@ -168,7 +170,8 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       }
       // Docs may be rebuilt into outputDir (autoRefresh), so it must be inside the repository.
       const outputDir = await dirWithinRoots(
-        args.outputDir ?? path.join(ctx.cwd, "docs", "data-doc"),
+        // The default is relative, so only a model-supplied directory is judged by its text.
+        args.outputDir ?? path.join("docs", "data-doc"),
         ctx.cwd,
         ctx.scope.allowedWriteRoots,
         "outputDir",

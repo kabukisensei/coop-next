@@ -104,7 +104,10 @@ export class Outbox {
     head.sending = false;
     // A turn that ended while this request was out: after a 200 it was this message's turn (it was
     // already over); after a 409 it was the turn that refused it. Either way the session is free.
-    const free = this.endedDuringSend;
+    // A duplicate: an earlier attempt whose answer was lost already started this message's turn, which
+    // may be over, its turn_ended already counted. Do not wait for it: if it still runs, the next send
+    // gets a 409 and waits for its turn_ended.
+    const free = this.endedDuringSend || (res.status === 200 && (res.body as { duplicate?: unknown } | null)?.duplicate === true);
     this.endedDuringSend = false;
     if (res.status === 200) {
       this.items = this.items.filter((m) => m !== head);

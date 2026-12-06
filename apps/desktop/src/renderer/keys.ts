@@ -6,6 +6,8 @@ export interface KeyInput {
   shiftKey: boolean;
   /** An IME composition is in progress: the key belongs to it. */
   isComposing: boolean;
+  /** The key is held down and this press is the OS's auto-repeat, not a new press. */
+  repeat: boolean;
 }
 
 /** Where the focus is, which decides which shortcuts may fire. */
@@ -17,8 +19,13 @@ export type FocusZone =
 
 export interface KeyContext {
   focus: FocusZone;
-  /** The oldest pending, undismissed approval card (`activeCard`), or none. */
-  card: { kind: "approval" | "prod"; approvalId: string } | null;
+  /**
+   * The active card as it is on screen (`ShownCard.current()`): the oldest pending, undismissed
+   * approval of the state last painted, once it has been painted for a full frame. Never the live state.
+   */
+  card: ShownCardRef | null;
+  /** A card was just drawn and has not been on screen for a full frame yet: no page key acts. */
+  settling?: boolean;
   busy: boolean;
   /** No client is open: the window offers Open client. */
   canOpenClient: boolean;
@@ -28,8 +35,15 @@ export interface KeyContext {
   auth?: "signedOut" | "signingIn" | "signedIn" | "unavailable";
 }
 
+export interface ShownCardRef {
+  kind: "approval" | "prod";
+  approvalId: string;
+  /** Its request is cut short on the card: `y` does nothing, `a` shows all of it. */
+  clipped?: true;
+}
+
 export type Command =
-  | { type: "approve" | "deny" | "copy" | "decline" | "dismiss"; approvalId: string }
+  | { type: "approve" | "deny" | "copy" | "decline" | "dismiss" | "expand"; approvalId: string }
   | { type: "stop" | "send" | "leave-composer" | "open-client" | "sign-in" | "cancel-sign-in" | "sign-out" }
   | { type: "open-recent"; index: number }
   | { type: "edit-queued" | "remove-queued" | "save-queued" | "cancel-edit"; id: string };
@@ -40,11 +54,14 @@ const modified = (k: KeyInput) => k.ctrlKey || k.altKey || k.metaKey;
  * The command a key press runs, or null to let it through. Typing is never taken: in the composer
  * only Enter (send or queue) and Esc (leave the composer) act. Card keys fire only outside the
  * composer, and only for the card they belong to: y/n for an ordinary approval, c/n/Esc for the
- * production card, and only when that card is the active one. Keys with Ctrl, Alt or Cmd are left
- * to the system (copy, paste, ...).
+ * production card, and only when that card is the active one on screen; `a` shows all of a request cut
+ * short, and `y` does nothing until it was. Keys with Ctrl, Alt or Cmd
+ * are left to the system (copy, paste, ...), except the app's own Ctrl/Cmd+O (open a client) and
+ * Ctrl/Cmd+S (sign in), which answer no card. An auto-repeated key does nothing: holding `y` must not
+ * also answer the card that comes up next.
  */
 export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
-  if (k.isComposing) return null;
+  if (k.repeat || k.isComposing) return null;
   // The two app shortcuts with a modifier (Ctrl, or Cmd on macOS), from any focus: they type nothing.
   if ((k.ctrlKey || k.metaKey) && !k.altKey && !k.shiftKey) {
     const key = k.key.toLowerCase();
@@ -68,8 +85,11 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     if (k.key === "Delete") return { type: "remove-queued", id: focus.id };
     return null;
   }
+  if (ctx.settling) return null;
+  if (card?.clipped && k.key === "a") return { type: "expand", approvalId: card.approvalId };
   if (card?.kind === "approval") {
-    if (k.key === "y") return { type: "approve", approvalId: card.approvalId };
+    // A request cut short on the card cannot be approved until all of it was shown.
+    if (k.key === "y") return card.clipped ? null : { type: "approve", approvalId: card.approvalId };
     if (k.key === "n") return { type: "deny", approvalId: card.approvalId };
   }
   if (card?.kind === "prod") {
@@ -82,4 +102,43 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
   if (k.key === "o" && ctx.canOpenClient) return { type: "open-client" };
   if (ctx.canOpenClient && /^[1-5]$/.test(k.key) && Number(k.key) <= (ctx.recent ?? 0)) return { type: "open-recent", index: Number(k.key) - 1 };
   return null;
+}
+
+/**
+ * Which card the keys may act on: the active card of the state last drawn, and only after the frame it
+ * was drawn in has been painted. The page calls `drawn()` each time it draws (inside the animation
+ * frame callback), and `painted(generation)` from the next frame's callback; a card that changed in
+ * between starts over. So a card that just arrived, or was just promoted when the one above it was
+ * answered, cannot be answered by a key pressed before a person could have seen it.
+ */
+export class ShownCard {
+  private card: ShownCardRef | null = null;
+  private armed = false;
+  private gen = 0;
+
+  /** The active card of the state just drawn. Returns the generation to pass to `painted`. */
+  drawn(card: ShownCardRef | null): number {
+    // A card shown whole after "Show all" is a new picture too: it waits a frame like a new card.
+    if (card?.approvalId !== this.card?.approvalId || card?.kind !== this.card?.kind || card?.clipped !== this.card?.clipped) {
+      this.card = card ? { kind: card.kind, approvalId: card.approvalId, ...(card.clipped ? { clipped: true as const } : {}) } : null;
+      this.armed = false;
+      this.gen++;
+    }
+    return this.gen;
+  }
+
+  /** The frame after a draw: what that draw showed is on screen now. */
+  painted(generation: number): void {
+    if (generation === this.gen) this.armed = true;
+  }
+
+  /** The card the keys may answer, or null (none shown, or not on screen for a full frame yet). */
+  current(): ShownCardRef | null {
+    return this.armed ? this.card : null;
+  }
+
+  /** A card is drawn but not yet on screen for a full frame. */
+  get settling(): boolean {
+    return this.card !== null && !this.armed;
+  }
 }

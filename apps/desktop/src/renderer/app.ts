@@ -1,10 +1,11 @@
 import type { AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
 import { connectAuth } from "./auth-sync.ts";
 import { draw } from "./dom.ts";
-import { commandForKey, type Command, type FocusZone } from "./keys.ts";
+import type { Command, FocusZone } from "./keys.ts";
+import { PageKeys } from "./page-keys.ts";
 import { Outbox } from "./queue.ts";
-import { activeCard, initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
-import { authWord, elapsedText, renderAuth, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText } from "./view.ts";
+import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
+import { authWord, elapsedText, renderAuth, renderGate, renderQueue, renderSide, renderStream, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
@@ -44,6 +45,8 @@ let drawnState: ViewState | null = null;
 let drawnStatus: HostStatus | null = null;
 let drawnAuth: AuthState | null = null;
 let queueDirty = true;
+// The card the keys may answer: taken from what was drawn, and only once it has been on screen a frame.
+const keys = new PageKeys();
 
 function redrawQueue(): void {
   queueDirty = true;
@@ -79,6 +82,15 @@ function render(): void {
     const working = $("working");
     working.hidden = !(status.state === "open" && state.busy);
     draw(document, working, working.hidden ? [] : renderWorking(state, Date.now() - busySince));
+  }
+  const generation = keys.drew(drawnState!, drawnStatus?.state === "open");
+  document.body.dataset.keysFor = keys.keysFor();
+  if (keys.settling) {
+    // The next frame's callback runs after this frame was painted.
+    requestAnimationFrame(() => {
+      keys.painted(generation);
+      document.body.dataset.keysFor = keys.keysFor();
+    });
   }
   if (queueDirty) {
     queueDirty = false;
@@ -116,14 +128,19 @@ async function run(cmd: Command): Promise<void> {
     case "approve":
     case "deny":
     case "decline":
+      // Keys and clicks alike: only a card that is drawn, and still waiting, is answered; Approve also
+      // needs the card, as drawn, to have shown the whole request.
+      if (!keys.mayAnswer(cmd, state)) return;
       return post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { approved: cmd.type === "approve" });
     case "copy": {
       const a = approvalById(cmd.approvalId);
-      if (a) await coop.copy(`coop-next production request\nclient: ${status.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${requestText(a)}`);
+      if (a) await coop.copy(`coop-next production request\nclient: ${status.state === "open" ? status.clientId : ""}\ntool: ${a.toolName}\nrequested: ${shownRequest(requestText(a)).text}`);
       return dispatch({ type: "notice", tone: "info", text: "Request copied. It still needs a person's go-ahead, given outside this session." });
     }
     case "dismiss":
       return dispatch({ type: "dismiss", approvalId: cmd.approvalId });
+    case "expand":
+      return dispatch({ type: "expand", approvalId: cmd.approvalId });
     case "stop":
       return post(sessionPath("/abort"), {});
     case "send": {
@@ -180,11 +197,7 @@ function focusZone(): FocusZone {
 }
 
 document.addEventListener("keydown", (event) => {
-  const cmd = commandForKey(event, {
-    focus: focusZone(),
-    card: status.state === "open" ? activeCard(state) : null,
-    busy: state.busy,
-    canOpenClient: status.state !== "open",
+  const cmd = keys.command(event, focusZone(), state, status.state !== "open", {
     recent: status.state === "open" ? 0 : (status.recent?.length ?? 0),
     auth: auth.state,
   });

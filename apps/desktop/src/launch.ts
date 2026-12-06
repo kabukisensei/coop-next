@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-// Starts the desktop app with the pinned Electron: `coop-desktop [--client <repoRoot>] [--fake-model]`,
-// or `coop-desktop --smoke [--screenshot <file.png>]` for the self-test. Never downloads anything:
+// Starts the desktop app with the pinned Electron: `coop-desktop [--client <repoRoot>] [--fake-model [--fake-auth]]`,
+// or `coop-desktop --smoke [--screenshot <file.png>] [--captures <dir>]` for the self-test. Never downloads anything:
 // the Electron binary is fetched once, explicitly (`pnpm --filter @coop/desktop fetch-electron`).
+// Only those flags are accepted (anything else exits 2), and Electron starts without NODE_* and
+// ELECTRON_* variables: the dev binary is not fused, so this is what keeps them out (docs/APP.md).
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { childEnv, planLaunch, retryWithoutSandbox } from "./launch-args.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -24,9 +27,7 @@ function electronBinary(): string {
 
 /** Runs Electron; resolves with its exit code and what it wrote to stderr. */
 function run(binary: string, args: string[]): Promise<{ code: number; stderr: string }> {
-  const env = { ...process.env };
-  delete env.ELECTRON_RUN_AS_NODE; // would start Electron as plain Node
-  const child = spawn(binary, [appDir, ...args], { env, stdio: ["ignore", "inherit", "pipe"] });
+  const child = spawn(binary, [appDir, ...args], { env: childEnv(process.env), stdio: ["ignore", "inherit", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => {
     stderr += chunk.toString("utf8");
@@ -57,7 +58,7 @@ async function smoke(binary: string, args: string[]): Promise<number> {
     // Chromium aborts when the OS cannot give it its sandbox (no user namespaces and no setuid
     // helper, as in some containers). Say so, and run the self-test without the OS-level sandbox; the
     // window's own settings (sandbox: true, contextIsolation, no Node) are still asserted.
-    if (result.code !== 0 && process.platform === "linux" && /sandbox/i.test(result.stderr) && /FATAL/.test(result.stderr)) {
+    if (retryWithoutSandbox("smoke", process.platform, result.code, result.stderr)) {
       console.error("smoke: Chromium's OS sandbox is not available on this machine; running again with --no-sandbox.");
       result = await run(binary, ["--no-sandbox", ...smokeArgs]);
     }
@@ -77,10 +78,14 @@ async function smoke(binary: string, args: string[]): Promise<number> {
   }
 }
 
-const args = process.argv.slice(2);
+const plan = planLaunch(process.argv.slice(2));
+if (!plan.ok) {
+  console.error(plan.message);
+  process.exit(2);
+}
 const binary = electronBinary();
-if (args.includes("--smoke")) {
-  process.exit(await smoke(binary, args));
+if (plan.mode === "smoke") {
+  process.exit(await smoke(binary, plan.forward));
 } else {
-  process.exit((await run(binary, args)).code);
+  process.exit((await run(binary, plan.forward)).code);
 }

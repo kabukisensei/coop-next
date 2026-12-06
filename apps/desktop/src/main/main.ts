@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { CHANNELS, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
@@ -11,10 +11,11 @@ import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-
 import { fakeFlagsRefusal, parseArgs } from "./flags.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
 import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
+import { oneAtATime } from "./one-at-a-time.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { claimSingleInstance } from "./single-instance.ts";
 import { makeSmokeFixture, runSmoke, smokeSecureStorage } from "./smoke.ts";
-import { createMainWindow } from "./window.ts";
+import { appMenuTemplate, createMainWindow, hardenEveryWebContents } from "./window.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const preload = path.join(appDir, "dist", "preload", "preload.cjs");
@@ -122,6 +123,10 @@ function start(): void {
       opening = true;
       try {
         const result = await openHost({ ...hostOptions, ...smokeDirs, repoRoot });
+        if (result.kind === "open" && host) {
+          await result.host.close(); // one client per run: never replace (and orphan) the open one
+          return;
+        }
         if (result.kind === "open") {
           host = result.host;
           status = host.status;
@@ -142,13 +147,18 @@ function start(): void {
       );
       return withRecent(status);
     });
-    handle(CHANNELS.openClient, async () => {
-      if (host || opening || !win) return withRecent(status); // one client per run
-      const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
-      const dir = picked.filePaths[0];
-      if (!picked.canceled && dir) await openClient(dir);
-      return withRecent(status);
-    });
+    /** The folder picker, then the open: one at a time, so a second Open while one runs is ignored. */
+    const pickAndOpen = oneAtATime(
+      async (): Promise<HostStatus> => {
+        if (host || opening || !win) return withRecent(status); // one client per run
+        const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
+        const dir = picked.filePaths[0];
+        if (!picked.canceled && dir) await openClient(dir);
+        return withRecent(status);
+      },
+      () => withRecent(status),
+    );
+    handle(CHANNELS.openClient, () => pickAndOpen());
     handle(CHANNELS.openRecent, async (index) => {
       if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= MAX_RECENT) throw new IpcRefusal("No such recent client.");
       const dir = recent.get(index);
@@ -179,14 +189,17 @@ function start(): void {
     } else if (args.client) {
       await openClient(args.client);
     }
-    win = createMainWindow({ BrowserWindow }, preload, true);
+    // No default menu (Reload, Toggle Developer Tools, Learn More): on macOS only the app and Edit menus.
+    const menu = appMenuTemplate(process.platform);
+    Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
+    win = createMainWindow({ BrowserWindow }, preload, true, !app.isPackaged);
     win.removeMenu();
     await win.loadFile(indexFile);
     if (!fixture) return;
 
     let code = 0;
     try {
-      await smokeSecureStorage(path.join(fixture.tmp, "secure-storage-check.bin"));
+      await smokeSecureStorage(path.join(fixture.tmp, "secure-storage-check.bin"), safeStorage);
       await runSmoke(win, {
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(args.captures ? { captures: args.captures } : {}),
@@ -225,6 +238,9 @@ function start(): void {
     host = undefined;
     await h?.close();
   }
+
+  // Every web contents, this window's and any later one, gets the same denials from the moment it exists.
+  hardenEveryWebContents(app);
 
   app.on("window-all-closed", () => {
     if (!args.smoke) void shutdown().finally(() => app.quit());

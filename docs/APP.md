@@ -54,8 +54,18 @@ The repository must be on a local drive (`C:\...`): the daemon refuses UNC and d
 **Linux**: needs a display (`xvfb-run -a` for headless). Chromium's sandbox needs unprivileged user
 namespaces. Ubuntu 23.10+ restricts these through AppArmor; allow them with
 `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or give Electron an AppArmor
-profile. `--no-sandbox` is passed through to Chromium, but it turns the OS sandbox off; use it only
-where nothing else works.
+profile. The launcher does not pass `--no-sandbox` (or any other Chromium switch) on.
+
+**What the launcher accepts.** Exactly `--client <folder>` (or `--client=<folder>`), `--fake-model`,
+`--fake-auth`, `--smoke` and, with `--smoke` only, `--screenshot <file>` and `--captures <dir>`.
+Anything else, such as `--inspect`,
+`--remote-debugging-port`, `--no-sandbox`, `--disable-web-security`, `--js-flags` or
+`--user-data-dir`, ends the launcher with exit code 2 and one line, and Electron is not started. A
+value may not start with `-`. Electron starts without any `NODE_*` or `ELECTRON_*` environment
+variable (`NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `ELECTRON_RUN_AS_NODE`, `ELECTRON_NO_ASAR`,
+`ELECTRON_ENABLE_LOGGING`, ...). The development binary has no fuses set (see Roadmap), so these two
+rules are what keep such switches out of the process that holds the daemon's token. The launcher
+only lets `--fake-auth` through; the app itself still refuses it without `--fake-model` (`flags.ts`).
 
 **macOS**: as above. The development binary is unsigned (see Packaging).
 
@@ -75,12 +85,14 @@ machine directories in a temp folder) and its own profile directory, and starts 
   and the window shows the refusal; a mouse click on the other opens the session;
 - signed out, a first turn ends with the sign-in line; a click on its **Sign in** shows the fake code;
   the flow is released and the window says signed in;
-- typing, and Enter; a mouse click on the Approve button; `n` to decline the production card;
+- typing, and Enter; a mouse click on the Approve button; an auto-repeated `n` that does nothing,
+  then `n` to decline the production card;
 - Esc to dismiss a card, then Esc to stop a turn;
+- a long request cut short: neither `y` nor a click approves it until `a` (Show all);
 - Sign out, then Ctrl+S and Esc to cancel a sign-in.
 
-It runs five turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
-production card), a message queued while the demo runs, and a stopped turn. It asserts the DOM after
+It runs six turns: the signed-out one, hostile text echoed back, the demo (an ordinary approval and a
+production card), a message queued while the demo runs, a stopped turn, and the long request. It asserts the DOM after
 each step. Before the window steps it round-trips a random credential through the real `safeStorage`
 store where the OS offers secure storage (Windows, macOS, a Linux desktop with a keyring) and says so
 where it does not. Then it shuts down, checks that the daemon no longer answers, and exits 0.
@@ -88,8 +100,9 @@ where it does not. Then it shuts down, checks that the daemon no longer answers,
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
-runs the smoke again with `--no-sandbox`. The window's own `sandbox: true` is unchanged, and it is
-asserted by the unit tests.
+runs the smoke again with `--no-sandbox`. Only the self-test does this; a normal launch never does,
+and the unit tests check both. The window's own `sandbox: true` is unchanged, and it is asserted by
+the unit tests. The self-test's throwaway `--user-data-dir` is the launcher's own, also smoke-only.
 
 ## How it fits together
 
@@ -176,9 +189,14 @@ The body checks:
 subframes), `sandbox: true` and `webviewTag: false`. `webSecurity` and the other web preferences stay
 at Electron's defaults. Electron 45 has no remote module.
 
-- `will-navigate`, `will-redirect` and `will-attach-webview` are prevented, and
-  `setWindowOpenHandler` denies every window.
-- Every permission request and permission check is denied.
+- `will-navigate`, `will-frame-navigate`, `will-redirect` and `will-attach-webview` are prevented,
+  and `setWindowOpenHandler` denies every window.
+- Every permission request, permission check and device permission is denied.
+- The same handlers are installed on every web contents the app creates (`web-contents-created`), not
+  only on the window's own.
+- DevTools are off unless the app runs unpackaged (a development run). There is no default menu: none
+  on Windows and Linux, and on macOS only the app menu (hide, quit) and Edit, so there is no Reload,
+  Toggle Developer Tools or Help item.
 - The page's CSP is
   `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; …`.
   No remote script, style, font or image loads, and the page itself opens no connection: all traffic
@@ -188,17 +206,42 @@ at Electron's defaults. Electron 45 has no remote module.
 with `createElement` and `createTextNode` only, from a short allowlist of tags and attributes (no
 `a`, `img` or `script`; no `href`, `src`, `style` or `on*`). Markdown-lite understands code spans and
 fenced blocks; every other character, including `<tags>` and `[links](javascript:…)`, stays text.
-Tool lines are cut to one line. Approval requests are always shown whole, exactly as they will run.
+Tool lines are cut to one line. An approval request is shown exactly as it will run, and never
+scrolls inside its box: see "Ordinary approval" below for long requests.
 
 **Production gate.** Open issues #3 and #4 (trust in production destinations) are not closed, so:
 
 - The host refuses to open a session for a pack that declares any production environment or
   production target. The window explains why, with a red environment pill.
-- Since A2 it also refuses a pack that declares **no** nonprod environment (fail closed): with nothing
-  declared, the host cannot tell a nonprod destination from an undeclared production one.
-- So only packs that declare at least one environment, all of them nonprod, are opened. Both checks
-  run again on the scope the daemon resolves when it opens the session, so a pack edited between the
-  two checks is refused too.
+- A pack is also refused if it declares **no** nonprod environment (fail closed): with nothing
+  declared, the host cannot tell a nonprod destination from an undeclared production one. The window
+  then names that reason (`NOT OPENED · no nonprod environment`) instead of the production gate.
+- A pack is opened only if it declares at least one nonprod environment, and none of its
+  environments marked nonprod has a key or workspace that says production (`prod`, `production` as a
+  word: `Acme-Prod`, `copy_of_prod`, `AcmeProd`, `01prod`, `v2prod`). Names are judged after folding
+  wide forms and accents, and with any invisible character both dropped and read as a separator; the
+  pill's colour comes from the same judgement.
+- Before that, the pack's raw document is searched: a key that names a destination (case variants of
+  `fabric`, `environments`, `guardrails`, `production_targets`, `tier`; and `servers`, `targets`,
+  `databases`, `workspaces`, `production`, `prod`, `productionTargets`, ... anywhere in the document)
+  is refused, naming the key, unless it is the schema's own key in its own place. The loader would
+  drop it silently. The document comes from the daemon's own strict read (no duplicate keys, no
+  aliases); `@coop/config`'s schema is unchanged. The starter pack's MCP switches `mcp.fabric` and
+  `mcp.fabric_sqlendpoint` pass (their contents are still searched). This can refuse a harmless key,
+  such as an `mcp.servers` block or a tool's `target_dir`: such a pack is refused until it is moved
+  out of the pack. A test opens every pack the repository ships, nonprod-only, through the host.
+- A key, environment name or string value that holds a control, format, direction-changing,
+  zero-width or other invisible character refuses the pack, naming the key with the character
+  written out as `<U+XXXX>` (tab, CR and LF are allowed in values). A pack nested deeper than 32
+  levels is refused; the search keeps memory in proportion to the document.
+- Every repository the pack declares is checked for its own `.coop/project.yml`, at the real
+  directory its path reaches (links followed). One that exists is loaded and judged the same way; one
+  refusal, or a pack that cannot be read, refuses the whole session. Repositories declared by a
+  nested pack are not followed further.
+- The same checks run again when the daemon opens the session, on the scope it resolved: no
+  production target, at least one nonprod environment and none named like production, the root pack's
+  raw document read again, and every listed repository's own pack. So a pack edited between the two
+  checks is refused too; the pills then show the read that refused.
 - A `tier` written as a sequence or a mapping is refused by the pack reader (the daemon answers 422
   with the same line); the window shows that line.
 - A production card has no approve button. The daemon answers 403 to approving it anyway, and a
@@ -216,6 +259,16 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
   production cards, and notices (why a turn ended, e.g. `model_error` with the sign-in line).
 - **Ordinary approval:** shows the raw command exactly. **Approve once `y`**, **Deny `n`**. There is
   no Edit command button, because the daemon cannot edit a blocked call yet.
+  - Hidden characters (controls other than tab and line feed, format and direction characters, line
+    and paragraph separators, lone surrogates, spaces other than the ASCII space, default-ignorables
+    such as variation selectors and Hangul fillers, the Braille blank) are written out as `<U+XXXX>`,
+    and the card counts them.
+  - Three or more blank lines in a row are marked where they are (`[19 blank lines]`); nothing is
+    collapsed.
+  - Over 12 lines or 800 characters, the card says how long the request is, above the buttons.
+  - Over 20 lines or 2000 characters, the card shows the start, with **Show all `a`**. Approve is
+    disabled, `y` does nothing and a click is dropped, until the whole request has been drawn and on
+    screen for a frame. Deny always works. A production card is cut short the same way.
 - **Production card:** **Copy request `c`**, **Decline `n`**, **Dismiss `esc`**. Dismiss folds the
   card to one line; it still holds the turn until Decline or Stop.
 - **Working strip:** what the turn is doing, elapsed time, and **Stop `esc`**, which calls the daemon's
@@ -232,12 +285,21 @@ clients, pack contents or the token. The host logs only smoke-test steps and fai
   - Every button shows its key.
   - In the composer only Enter (send or queue) and Esc (leave the box) act; typing is never taken.
   - Outside it, card keys act only on the active card (the oldest pending, undismissed one): `y`/`n`
-    for an ordinary approval, `c`/`n`/`esc` for a production card.
+    for an ordinary approval, `c`/`n`/`esc` for a production card, and `a` on a card cut short.
+  - The active card is the one on screen: taken from the state last drawn, and only after it has been
+    painted for a full frame. A card that just arrived, or was just promoted, takes no key before that.
+  - An auto-repeated key (a key held down) and a key that belongs to an IME composition do nothing.
+  - Keys and clicks send an answer only for a card that is drawn and still waiting (`PageKeys`, the
+    page's key glue, kept out of `app.ts` so tests drive it as the page does).
   - `e`/`del` act only on the queued row that has focus.
   - Keys held with Ctrl, Alt or Cmd are left to the system, except two app shortcuts that work from
     any focus: Ctrl+O (Cmd+O) opens a client while none is open, and Ctrl+S (Cmd+S) signs in while
     signed out. Esc cancels a sign-in in progress (after a card and a busy turn). On the first-run
     card, `1`-`5` open a recent folder.
+  - The sign-in keys follow the same rules: a card that arrives while signing in, or signed out,
+    takes no key (not even Esc) until it has been on screen a frame; then Esc acts on the card, not
+    the sign-in. A held-down Ctrl+S does nothing. A redraw for a sign-in change
+    neither arms a card early nor disarms one already on screen.
 
 The lineage, changes and runs tabs are shown, disabled, with a "soon" tooltip. They draw no data.
 
@@ -480,7 +542,16 @@ Report anything else: the step, what you saw, and the screenshot.
 - **Installers and signing.** Installers per OS (Windows first), with code signing (Authenticode;
   Apple Developer ID and notarisation) and a decided update channel. Electron fuses set for production:
   `RunAsNode` off, `EnableNodeOptionsEnvironmentVariable` off, `EnableNodeCliInspectArguments` off,
-  `OnlyLoadAppFromAsar` on, ASAR integrity on.
+  `GrantFileProtocolExtraPrivileges` off, `EnableCookieEncryption` on, and with an ASAR,
+  `OnlyLoadAppFromAsar` on and ASAR integrity on. Fuses are bits in the Electron binary itself. None
+  are set yet. The development run uses the shared binary in `node_modules`, and flipping fuses there
+  would rewrite the downloaded binary in place (on Apple Silicon that also voids its ad-hoc signature,
+  so it would not start until re-signed). Flipping them also needs `@electron/fuses`, a dependency
+  this repo does not take yet. Until then, in a development run the launcher's flag allowlist and
+  environment scrubbing are the enforcement. The portable build (A2) starts its renamed binary
+  directly, without the launcher, so neither applies there: an unfused packaged build still honours
+  `NODE_OPTIONS` and `ELECTRON_RUN_AS_NODE` from the environment it is started in. Setting fuses in
+  `scripts/package.ts` is part of this item.
 
 ## Electron version
 

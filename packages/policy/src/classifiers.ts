@@ -93,6 +93,127 @@ function isReadOnlyCommand(words: readonly string[]): boolean {
   return sub !== undefined && GIT_READ_SUBCOMMANDS.has(sub) && !rest.some(isUnsafeGitOption);
 }
 
+/** GNU grep's long options: whether each takes a value in the next word when written without `=`. */
+const GREP_LONG_OPTIONS: ReadonlyArray<readonly [string, boolean]> = [
+  ...["after-context", "before-context", "binary-files", "devices", "directories", "exclude", "exclude-dir", "exclude-from", "file", "group-separator", "include", "label", "max-count", "regexp"].map((o) => [o, true] as const),
+  // `--context` without `=` takes the next word on GNU grep but not on BSD grep (see recursiveGrepOperands).
+  ...["basic-regexp", "binary", "byte-offset", "color", "colour", "context", "count", "dereference-recursive", "extended-regexp", "files-with-matches", "files-without-match", "fixed-regexp", "fixed-strings", "help", "ignore-case", "initial-tab", "invert-match", "line-buffered", "line-number", "line-regexp", "no-filename", "no-group-separator", "no-ignore-case", "no-messages", "null", "null-data", "only-matching", "perl-regexp", "quiet", "recursive", "silent", "text", "unix-byte-offsets", "version", "with-filename", "word-regexp"].map((o) => [o, false] as const),
+];
+/** Short options of grep that take a value: the rest of the word, or else the next word. */
+const GREP_SHORT_WITH_VALUE = new Set(["A", "B", "C", "D", "d", "e", "f", "m", "X"]);
+/** `-d` / `--directories` value: grep accepts any unambiguous abbreviation, so only a sure `read` / `skip` does not recurse. */
+const recursesOn = (v: string | undefined): boolean =>
+  v === undefined || v === "" || "recurse".startsWith(v) || !("read".startsWith(v) || "skip".startsWith(v));
+
+/**
+ * The file operands of a grep invocation that recurses (`-r`, `-R`, bundles such as `-Hrn`, `--recursive`,
+ * `--dereference-recursive`, `-d recurse`, `--directories=recurse`, any unambiguous abbreviation, before
+ * or after the pattern), or undefined when no option recurses. grep permutes options, so every word up to
+ * `--` may be one. `"unsure"` when an option's parse differs between GNU and BSD grep or is unknown
+ * (an unknown or ambiguous long option, `--context` without `=`): then which word is the pattern, and
+ * whether any operand is left, cannot be told.
+ */
+function recursiveGrepOperands(args: readonly string[]): string[] | "unsure" | undefined {
+  let recursive = false;
+  let patternGiven = false;
+  let unsure = false;
+  const positional: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i]!;
+    if (w === "--") {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
+    if (w.startsWith("--")) {
+      const eq = w.indexOf("=");
+      const name = w.slice(2, eq < 0 ? undefined : eq);
+      const exact = GREP_LONG_OPTIONS.filter(([o]) => o === name);
+      const matches = exact.length ? exact : GREP_LONG_OPTIONS.filter(([o]) => name !== "" && o.startsWith(name));
+      // GNU grep refuses an ambiguous or unknown option, but BSD grep has others; one that may be a recursion counts as one.
+      if (matches.length !== 1) {
+        if (matches.some(([o]) => o === "recursive" || o === "dereference-recursive" || o === "directories")) recursive = true;
+        unsure = true;
+        continue;
+      }
+      const [option, takesValue] = matches[0]!;
+      if (option === "context" && eq < 0) unsure = true;
+      const value = eq >= 0 ? w.slice(eq + 1) : takesValue ? args[++i] : undefined;
+      if (option === "recursive" || option === "dereference-recursive" || (option === "directories" && recursesOn(value))) recursive = true;
+      if (option === "regexp" || option === "file") patternGiven = true;
+    } else if (w.startsWith("-") && w !== "-") {
+      for (let k = 1; k < w.length; k++) {
+        const c = w[k]!;
+        if (c === "r" || c === "R") recursive = true;
+        if (GREP_SHORT_WITH_VALUE.has(c)) {
+          const value = k + 1 < w.length ? w.slice(k + 1) : args[++i];
+          if (c === "d" && recursesOn(value)) recursive = true;
+          if (c === "e" || c === "f") patternGiven = true;
+          break;
+        }
+      }
+    } else {
+      positional.push(w);
+    }
+  }
+  if (!recursive) return undefined;
+  if (unsure) return "unsure";
+  return patternGiven ? positional : positional.slice(1);
+}
+
+/** Directories inside a checkout that hold private state: the agent's own (`.coop`) and git's (`.git/config` may hold a token). */
+const PRIVATE_DIR = /^\.(?:coop|git)$/i;
+
+/**
+ * Why a recursive grep's file operand is not provably a named subfolder or file inside the
+ * repository and clear of secrets, judged by its text alone, or undefined. Refused: no operand or an
+ * empty one, `-` (stdin), a glob or `~`, the root itself (`.`, `./`, an absolute path equal to it),
+ * any `..` component (it can climb back to the root or out, and on POSIX `link/..` follows the link
+ * first), an absolute path outside the repository root (`roots[0]`) or with no root known, a UNC or
+ * drive-relative spelling, a `:` (alternate stream), and a path that names or passes through a secret
+ * (`isSecretFile` on every leading part) or a `.coop` / `.git` directory. Symlinks are not followed.
+ */
+function recursiveGrepOperandProblem(operand: string, roots: readonly string[]): string | undefined {
+  if (operand === "" || operand === "-") return "has no explicit file or directory operand";
+  if (/[*?[\]~]/.test(operand)) return "has a glob or `~` operand the classifier cannot resolve";
+  if (operand.split(/[\\/]/).includes("..")) return "has a `..` operand that can climb back to the repository root or out of it";
+  let rel = operand;
+  const absolute = path.sep === "\\" ? /^[A-Za-z]:[\\/]/.test(operand) : operand.startsWith("/");
+  if (absolute) {
+    const root = roots[0];
+    if (root === undefined) return "has an absolute operand and no repository root is known";
+    rel = path.relative(path.resolve(root), path.resolve(operand));
+    if (path.isAbsolute(rel) || rel.split(/[\\/]/)[0] === "..") return "searches outside the repository";
+  } else if (/^[\\/]/.test(operand)) {
+    return "has a rooted operand that is not a plain absolute path";
+  }
+  const parts = rel.split(/[\\/]+/).filter((c) => c !== "" && c !== ".");
+  if (parts.length === 0) return "searches the repository root";
+  if (parts.some((c) => c.includes(":"))) return "has an operand with ':' (a drive-relative path or stream)";
+  for (let i = 1; i <= parts.length; i++) {
+    if (isSecretFile(parts.slice(0, i).join("/"))) return "names or passes through a secret path";
+  }
+  if (parts.some((c) => PRIVATE_DIR.test(path.sep === "\\" ? ntfsBasePath(c) : c))) return "searches a private .coop or .git directory";
+  return undefined;
+}
+
+/**
+ * For a simple `grep` command that recurses: why it is not a read, or undefined when every file
+ * operand is a named subfolder or file inside the repository (see recursiveGrepOperandProblem).
+ * A grep that does not recurse is not judged here.
+ */
+function recursiveGrepProblem(words: readonly string[], roots: readonly string[]): string | undefined {
+  if (words[0] !== "grep") return undefined;
+  const operands = recursiveGrepOperands(words.slice(1));
+  if (operands === undefined) return undefined;
+  if (operands === "unsure") return "has an option whose operands the classifier cannot tell for certain";
+  if (operands.length === 0) return "has no explicit file or directory operand, so it searches the repository root";
+  for (const operand of operands) {
+    const problem = recursiveGrepOperandProblem(operand, roots);
+    if (problem) return problem;
+  }
+  return undefined;
+}
+
 const isGitWord = (w: string | undefined): boolean => w !== undefined && /^(.*[\\/])?git(\.exe)?$/i.test(w);
 const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--attr-source"]);
 
@@ -208,8 +329,9 @@ export function decodeFileUrlPath(url: string): string | undefined {
 /**
  * The first word of a simple command that names a secret file, judged like the file tools' path
  * argument: as written, without a leading `@`, decoded from a `file:` URL, and also the value after
- * `=` (`--file=.env`), after short options (`-f.env`, `-Ff.env`) or after a `:` (`git show HEAD:.env`). Only literal names are seen: globs,
- * `grep -r`, and a symlink to a secret remain the known limits of an unsandboxed shell.
+ * `=` (`--file=.env`), after short options (`-f.env`, `-Ff.env`) or after a `:` (`git show HEAD:.env`). Only literal names are seen
+ * (a recursive grep is judged by recursiveGrepProblem): a secret under a named subfolder that a
+ * recursive grep searches, and a symlink to a secret, remain the known limits of an unsandboxed shell.
  */
 function secretWord(words: readonly string[]): string | undefined {
   return words.find((w) => {
@@ -405,7 +527,9 @@ export function classifyShellCommand(
     };
   }
 
-  if (words && !secret && isReadOnlyCommand(words)) {
+  // A recursive grep reads every file below its operands: a read only for named subfolders or files.
+  const recursion = words && !secret ? recursiveGrepProblem(words, scope.allowedWriteRoots) : undefined;
+  if (words && !secret && !recursion && isReadOnlyCommand(words)) {
     return {
       effectiveCapability: "read",
       reason: "Shell command classified as read-only.",
@@ -428,6 +552,8 @@ export function classifyShellCommand(
     environment: prodMatch ? "production" : "nonprod",
     reason: secret
       ? `Shell command names a secret file (${secret}); it needs approval as written: ${command}`
-      : `Shell command is not a simple allowlisted read; it needs approval as written: ${command}`,
+      : recursion
+        ? `Recursive grep ${recursion}; it needs approval as written: ${command}`
+        : `Shell command is not a simple allowlisted read; it needs approval as written: ${command}`,
   };
 }

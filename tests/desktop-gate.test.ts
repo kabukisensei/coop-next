@@ -9,16 +9,17 @@ import { DaemonHttpError, SessionHub } from "../packages/daemon/src/index.ts";
 import { openHost } from "../apps/desktop/src/main/host.ts";
 import { createFakeModel } from "../apps/desktop/src/main/fake-model.ts";
 import {
-  assertNonprodScope,
+  assertNoProductionScope,
   judgePack,
   NO_NONPROD_REFUSAL,
-  nonprodRefusal,
+  PackRefusal,
   PRODUCTION_REFUSAL,
 } from "../apps/desktop/src/main/pack-gate.ts";
 
 // The A2 gate: a pack must declare at least one nonprod environment (fail closed), on top of A1's
 // production refusal. Packs are written to disk and opened through the real host, so the refusal is
-// what a person sees in the window.
+// what a person sees in the window. Since the merge of A1's fix rounds, A1's gate does the nonprod
+// check itself (`judgePack`, `assertNoProductionScope`); these tests now drive that one implementation.
 
 function pack(environments: Record<string, { workspace: string; tier: "nonprod" | "production" }> | undefined): ProjectConfig {
   return { schema_version: 1, client_id: "acme", repositories: [], ...(environments ? { fabric: { environments } } : {}) };
@@ -39,10 +40,11 @@ async function client(prefix: string, packText: string[]) {
 }
 
 test("desktop pack gate: a pack with no nonprod environment is refused; one nonprod is enough", () => {
-  assert.equal(nonprodRefusal(judgePack(pack(undefined))), NO_NONPROD_REFUSAL, "no fabric section");
-  assert.equal(nonprodRefusal(judgePack(pack({}))), NO_NONPROD_REFUSAL, "an empty environments mapping");
-  assert.equal(nonprodRefusal(judgePack(pack({ prod: { workspace: "Acme-Prod", tier: "production" } }))), NO_NONPROD_REFUSAL);
-  assert.equal(nonprodRefusal(judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" } }))), undefined);
+  assert.equal(judgePack(pack(undefined)).refusal, NO_NONPROD_REFUSAL, "no fabric section");
+  assert.equal(judgePack(pack({})).refusal, NO_NONPROD_REFUSAL, "an empty environments mapping");
+  // Only production: refused either way; A1's gate names production first, as the window shows it.
+  assert.equal(judgePack(pack({ prod: { workspace: "Acme-Prod", tier: "production" } })).refusal, PRODUCTION_REFUSAL);
+  assert.equal(judgePack(pack({ dev: { workspace: "Acme-Dev", tier: "nonprod" } })).refusal, undefined);
   // The message is one line and names no workspace.
   assert.ok(!NO_NONPROD_REFUSAL.includes("\n"));
 });
@@ -50,9 +52,9 @@ test("desktop pack gate: a pack with no nonprod environment is refused; one nonp
 test("desktop pack gate: the scope the daemon resolves must still hold a nonprod environment", () => {
   const scope = (nonproductionTargets: string[] | undefined) =>
     ({ guardrails: { productionTargets: [], ...(nonproductionTargets ? { nonproductionTargets } : {}) } }) as unknown as ResolvedScope;
-  assert.throws(() => assertNonprodScope(scope(undefined)), (e: unknown) => e instanceof Error && e.message === NO_NONPROD_REFUSAL);
-  assert.throws(() => assertNonprodScope(scope([])), (e: unknown) => e instanceof Error && e.message === NO_NONPROD_REFUSAL);
-  assert.doesNotThrow(() => assertNonprodScope(scope(["dev", "Acme-Dev"])));
+  assert.throws(() => assertNoProductionScope(scope(undefined)), (e: unknown) => e instanceof PackRefusal && e.message === NO_NONPROD_REFUSAL);
+  assert.throws(() => assertNoProductionScope(scope([])), (e: unknown) => e instanceof PackRefusal && e.message === NO_NONPROD_REFUSAL);
+  assert.doesNotThrow(() => assertNoProductionScope(scope(["dev", "Acme-Dev"])));
 });
 
 test("desktop host: a pack that declares no environments is refused before any session or daemon exists", async () => {

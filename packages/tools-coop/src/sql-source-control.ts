@@ -1,7 +1,7 @@
 import { matchesProductionTarget } from "@coop/policy";
 import { runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { optCliArg, oneOf } from "./validate.ts";
+import { optCliArg, optLocalCliArg, oneOf } from "./validate.ts";
 
 export const SQLSC_READ_SUBCOMMANDS = ["status", "diff"] as const;
 export const SQLSC_MUTATE_SUBCOMMANDS = ["checkout", "checkin", "commit", "data-add", "deploy"] as const;
@@ -31,7 +31,8 @@ export function createSqlscReadTool(): RegisteredCoopTool<SqlscReadArgs, unknown
     },
     async execute(args, ctx) {
       const cliArgs: string[] = [oneOf(args.subcommand, SQLSC_READ_SUBCOMMANDS, "subcommand"), "--json"];
-      const target = optCliArg(args.target, "target");
+      // A read runs without asking anyone: a target (a file or folder to diff) must be a local path.
+      const target = optLocalCliArg(args.target, "target");
       if (target) cliArgs.push(target);
       return runJsonCli(ctx.env, "sqlsc", cliArgs, ctx.cwd);
     },
