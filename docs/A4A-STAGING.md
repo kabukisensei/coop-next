@@ -1,6 +1,11 @@
-# A4a-1 staging library
+# A4a-2 file staging and review
 
-The runtime can run the built-in file tools against an in-memory overlay.
+The daemon runs the model's built-in `edit` and `write` tools against an
+in-memory overlay during planning and execution. It holds one overlay for
+the conversation's current turn group, including approval follow-ups.
+Edits and file reads see staged bytes. Shell commands see disk. Staging
+uses the existing path and lineage gates and leaves the workspace and
+backup directories untouched.
 It records one hop per physical path in first-touch order, with SHA-256
 hashes, exact replay bytes, and text hunks with three lines of context.
 Text comparisons include raw line endings. Changed lines display the text
@@ -20,13 +25,22 @@ unsanitised, untrusted text: hunk line text, `before` and `after`,
 `display`, the physical `path`, and every `reason` and error message,
 since many of them include a raw path. It can hold bidirectional
 overrides, control and zero-width characters, and lines megabytes long.
-A4a-2 must sanitise (strip or escape bidirectional and control
-characters) and cap line and string lengths at the daemon and window
-boundary, before any of it reaches a model or a person.
+The daemon escapes invisible characters as `<U+XXXX>`. The frame carries
+hunk excerpts and display paths. Whole before and after text, physical paths
+and replay bytes stay in the daemon. The runtime also escapes overlay reads
+and staged tool errors before returning them to the model.
 
-Presentation groups hunks at about 200 changed lines and splits hunks at
-a hard cap of 400. Ending-only changes count like other changed lines, and
-a hop with only a format change costs one line toward the presentation limit.
+The protocol adds `approval_requested.approval.changeSet`, also present on
+the corresponding `pendingApprovals[]` item in a snapshot. The field is
+optional. It carries the set's SHA-256 hash, ordered hop summaries with IDs,
+display paths, kinds, counts and format changes, plus presentation parts
+with hunk line numbers and context. `CHANGE_PART_SOFT_LINES` is 200 changed
+lines and `CHANGE_PART_HARD_LINES` is 400. `MAX_CHANGE_FRAME_LINES` limits
+the whole frame to 400 hunk lines, including context. `omittedLines` counts
+lines left out by this limit and by the diff library. A hop's `omitted`
+counts only the library's omissions for that hop. `MAX_CHANGE_TEXT_CHARS`
+is 2,000 UTF-16 code units per wire text value. A capped value ends with
+`...` and carries `truncated: true`.
 
 Staging allows up to 2 MiB per file version, 10 MiB across base and replay
 bytes, and 100 hops. Line count is not a limit. The diff trims the common
@@ -82,6 +96,26 @@ truncate -s 128M img; mkfs.ext4 -q -O casefold -F img; mount -o loop img /_; rmd
 
 Unmount `/_` afterwards.
 
-A4a-2 will wire the staging session into the plan and approval flow, carry
-the proposal through the daemon, and call replay after approval for the exact
-set. The library functions currently have no production callers.
+## Decisions and replay
+
+Send `approved` and the current `changeSetHash` to the existing approval
+endpoint, with optional `rejectedHopIds` and `comment`. Rejecting selected
+hops closes that approval and opens a new approval for the remaining hash.
+The same request cannot approve the remainder. Rejecting all discards the
+overlay. The daemon gives the model the review result in a follow-up and
+refreshes the card if the model restages. The daemon returns the structured
+result to the caller and sends it on `approval_resolved.changeSetResult`.
+
+An unchanged set requires a separate one-shot grant for its hash. A target
+classified as production has no apply path through these approvals. A
+failed base check makes no file edits and puts the same set up for review
+with a new approval ID. The model can restage against current disk contents.
+A write failure reports the failed hop, the restored hops, and any rollback
+failures. There is a 100-entry cap on rollback failure details, with
+`omittedRollbackFailures` giving the remaining count.
+
+The overlay and its pending approval live in memory. Aborting the turn
+discards them. Restarting the daemon loses a pending set, even if earlier
+messages about it remain in the transcript. A decision for a cancelled,
+replaced or lost set returns 409. Restart-resume for pending proposals is
+tracked in issue #6.

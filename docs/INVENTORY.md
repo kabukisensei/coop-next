@@ -79,10 +79,15 @@ itself is unchanged by any of this.
 
 Source-commit blocking, destructive shell/SQL classification, production
 permits issued outside the session, out-of-repo backups, lineage gate before
-plan, plan-before-edit, standards resolved from the canonical repo, change
+plan, plan-before-edit for direct writes, standards resolved from the canonical repo, change
 history (shadow git), per-client instructions, diff review comments. Each needs
 its coop-agent test ported with it (about 44,000 lines of tests are the
 record of why each rule exists).
+
+The daemon stages built-in file edits in an overlay and asks for approval
+of the exact change-set hash before replay. It supports per-hop rejection,
+review comments, stale-base refusal, and rollback. The window and TUI
+review interfaces are A4b. [File staging and review](A4A-STAGING.md)
 
 ## How we measure "better"
 
