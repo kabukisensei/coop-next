@@ -1018,7 +1018,7 @@ Report anything else: the step, what you saw, and the screenshot.
 - **A3 (done): attachments and steer.** Mockup 5's `+`
   and Steer, on the daemon's slice 1c (`DESIGN.md` 4.7). Still to come: PDF and Office documents (the
   daemon refuses them as "not supported yet" until a vetted extractor exists).
-- **A4: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply.
+- **A4: review before apply.** The changes tab (mockup 2): proposed hunks, per-hunk approve, apply. The requirement is [`REVIEW-BEFORE-APPLY.md`](REVIEW-BEFORE-APPLY.md); how to build it, and the decisions that need an owner, is [`REVIEW-BEFORE-APPLY-PLAN.md`](REVIEW-BEFORE-APPLY-PLAN.md).
 - **A5: lineage.** The lineage tab (mockup 3), from `coop-data-doc`'s `lineage_impact`.
 - **Question card.** Answering the agent's `ask_user` questions in the window. Specified on a separate
   branch; it gets its slice number when that work merges.
