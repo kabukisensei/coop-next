@@ -259,6 +259,31 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
     minContentWidth,
     contentWidth,
     resize,
+    async checkResize() {
+      await resize(1300);
+      await frames();
+      try {
+        for (const width of [900, 1300]) {
+          const before = await js<number>("window.topBarSmoke.fitCount");
+          await resize(width);
+          await frames();
+          const fits = await js<number>("window.topBarSmoke.fitCount") - before;
+          if (fits < 1) throw new Error(`${width} px: resize alone did not fit the top bar`);
+          const scrolls = await js<boolean>(`(() => {
+            const top = document.querySelector(".top");
+            return top.scrollWidth > top.clientWidth;
+          })()`);
+          if (scrolls) throw new Error(`${width} px: the top bar scrolls after resizing`);
+          const { compact, tight } = await layout();
+          if ((compact || tight) !== (width === 900)) {
+            throw new Error(`${width} px: resize did not cross the top bar's shrink threshold`);
+          }
+        }
+      } finally {
+        await resize(contentWidth);
+        await frames();
+      }
+    },
     async checkShrinkGrow(phase: AuthPhase, selectTheme: (id: string) => Promise<void>) {
       const sessionText = (value: string) => js<string>(`(() => {
         const session = document.querySelector("#session");

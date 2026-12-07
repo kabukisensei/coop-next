@@ -531,6 +531,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("#status")).includes("signed out"), "the status bar says signed out");
   await capture("a2-signed-out");
   step(`top bar matrix passed ${await bar.sweep("signed-out")}`);
+  await bar.checkResize();
+  step("top bar refit on resize alone from 1300 to 900 to 1300 px");
   await bar.checkShrinkGrow("signed-out", selectTheme);
   step("top bar shrink then grow passed for signed-out in Tokyo Night and Light");
 
