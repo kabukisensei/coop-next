@@ -9,10 +9,12 @@ export class ToolContractError extends Error {
 
 const CAPABILITY_RANK: Record<CapabilityClass, number> = {
   read: 0,
-  write_local: 1,
-  write_external: 2,
-  destructive: 3,
-  prod_mutation: 4,
+  write_staged: 1,
+  write_local: 2,
+  apply_change_set: 3,
+  write_external: 4,
+  destructive: 5,
+  prod_mutation: 6,
 };
 
 export function maxCapability(a: CapabilityClass, b: CapabilityClass): CapabilityClass {
