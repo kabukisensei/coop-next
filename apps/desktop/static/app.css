@@ -47,6 +47,11 @@ button, textarea, input, kbd { font: inherit; }
 :root:not([data-theme]) .app { visibility: hidden; }
 .app { display: flex; flex-direction: column; height: 100%; }
 
+/* The theme, auth buttons and device sign-in text stay whole. Shrink the note
+   first (down to zero), the model next (12ch of text), and the account label
+   last (8 characters plus room for the ellipsis). Each has a full-text title.
+   Compact hides inactive tabs and the session at 1201px, just above the measured
+   1200.52px full signed-in bar including both paddings. */
 .top { display: flex; align-items: center; gap: 14px; height: 40px; flex: none; padding: 0 16px; background: var(--bg2); border-bottom: 1px solid var(--bd); }
 .brand { color: var(--blue); font-weight: 700; } .brand i { color: var(--mag); font-style: normal; }
 .chips { display: flex; gap: 14px; }
@@ -123,10 +128,9 @@ button, textarea, input, kbd { font: inherit; }
 #composer::before { content: "❯"; }
 #composer:disabled { opacity: .5; }
 .hint { color: var(--dim); font-size: 12px; margin-top: 6px; }
-.auth { display: flex; min-width: 0; align-items: center; gap: 10px; font-size: 12px; white-space: nowrap; }
-/* Leave room for the status glyph to extend just beyond its text box. */
-.auth > span { min-width: 0; overflow: clip; overflow-clip-margin: 1px; text-overflow: ellipsis; }
+.auth { display: flex; align-items: center; gap: 10px; font-size: 12px; white-space: nowrap; }
 .auth .am { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+.top .mwrap:has(> #theme), #theme, .auth .btn, .auth > :is(.y, :has(> [data-user-code])) { flex-shrink: 0; }
 .auth .btn { padding: 1px 10px; font-size: 12px; }
 .auth .code { color: var(--fg); font-weight: 700; letter-spacing: .08em; }
 .notice .na { display: block; margin-top: 6px; }
@@ -178,14 +182,45 @@ button, textarea, input, kbd { font: inherit; }
 .steerrow:focus-visible { outline: 1px solid var(--blue); }
 
 
-/* Leave room for sign-in and both pickers at the minimum window width. */
-@media (max-width: 1180px) {
+/* The renderer supplies the measured widths when the ordinary layout runs out of room.
+   Deduct exhausted tiers from the deficit before taking space from the next tier. */
+.top[data-tight] {
+  --model-floor: min(var(--model-width), 12ch + 20px);
+  --account-floor: min(var(--account-width), 9ch);
+  --after-note: max(0px, var(--deficit) - var(--note-width));
+  --after-model: max(0px, var(--after-note) - (var(--model-width) - var(--model-floor)));
+  --after-client: max(0px, var(--after-model) - var(--client-width));
+}
+.top[data-tight] > :is(.auth, .mwrap, .mnote, .chips, #session) { flex: none; }
+.top[data-tight] .mnote { max-width: max(0px, var(--note-width) - var(--deficit)); }
+.top[data-tight] #model {
+  max-width: max(var(--model-floor), var(--model-width) - var(--after-note));
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.top[data-tight] .auth > :is([data-signed-in], .am, [data-auth-unavailable], [data-auth-prompt]) {
+  max-width: max(var(--account-floor), var(--account-width) - var(--after-client));
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.top[data-tight] .chips {
+  /* Client and environment chips give up space before the account label does. */
+  font-size: 12px;
+  max-width: max(0px, var(--client-width) - var(--after-model));
+  gap: clamp(0px, var(--client-width) - var(--after-model) - 40px, 14px);
+  overflow: clip;
+}
+.top[data-tight] .chips .chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+@media (max-width: 1201px) {
   .top { position: relative; gap: 8px; }
   .top .tabs { margin-left: 0; }
-  .top .tab.off, #session { display: none; }
-  .top .chips, .mwrap:has(> #model) { min-width: 0; }
-  .top .chips .chip, #model { overflow: hidden; text-overflow: ellipsis; }
-  #model { max-width: 100%; }
+  .top .tab.off, #session, .mnote:empty { display: none; }
   .mwrap:has(> #model) { position: static; }
   #model-menu { right: 16px; top: 35px; }
+}
+
+@media (max-width: 800px) {
+  .top { gap: 4px; padding-inline: 8px; }
+  .top .tab { padding-inline: 8px; }
 }

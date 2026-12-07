@@ -295,7 +295,7 @@ function start(): void {
     // in any other focused window, such as the file picker's sheet, it is AppKit's ordinary paste).
     const menu = appMenuTemplate(process.platform, () => menuPaste(pasteGate, win, () => Menu.sendActionToFirstResponder("paste:")));
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
-    win = createMainWindow({ BrowserWindow }, preload, true, !packaged, background());
+    win = createMainWindow({ BrowserWindow }, preload, true, !packaged, background(), args.smoke);
     if (args.smoke && args.theme !== undefined) {
       const expected = background();
       const actual = win.getBackgroundColor().toLowerCase();

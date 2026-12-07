@@ -77,8 +77,11 @@ export function appMenuTemplate(platform: string, onPaste?: () => void): MenuIte
   ];
 }
 
-export function createMainWindow(deps: WindowDeps, preload: string, show: boolean, devTools = false, backgroundColor?: string): BrowserWindow {
-  const win = new deps.BrowserWindow(windowOptions(preload, show, devTools, backgroundColor));
+export function createMainWindow(deps: WindowDeps, preload: string, show: boolean, devTools = false, backgroundColor?: string, smoke = false): BrowserWindow {
+  const options = windowOptions(preload, show, devTools, backgroundColor);
+  // A small macOS runner display must not cap the widest smoke matrix cell.
+  if (smoke) options.enableLargerThanScreen = true;
+  const win = new deps.BrowserWindow(options);
   hardenWebContents(win.webContents);
   return win;
 }

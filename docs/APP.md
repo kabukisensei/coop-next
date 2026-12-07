@@ -148,10 +148,17 @@ the default and follows the OS, switching between Light and the neutral Dark pal
 main process saves the choice in `window-settings.json` in the app's user data directory. Client
 packs cannot style the window or change that choice.
 
-At widths of 1180 pixels or less, the top bar hides the inactive tabs and session label, lets long
-client and model text truncate, and aligns the model menu with the top bar’s right padding.
-The breakpoint leaves 37 pixels of margin above the measured 1143-pixel full bar and keeps the
-full layout at the default 1280 pixels. Long sign-in text can truncate at any width.
+The theme chip and its wrapper, the sign-in buttons, and both the device code and “signing in…”
+stay fully visible. When space runs out, the model note gives way first and can reach zero width.
+The model chip gives way next and keeps at least 12 characters' worth of space. The signed-in
+label gives way last and keeps eight characters plus room for an ellipsis. Each shortened label
+has an ellipsis and a title with its full text. Client and environment chips can also give up
+space before the signed-in label shortens.
+
+At 1201 pixels and below, the bar hides inactive tabs and the session label and aligns the model
+menu with the bar’s right padding. The breakpoint is rounded up from 1200.52 pixels, the full
+signed-in bar with the default model in Tokyo Night, including the right padding. The bar applies
+the same shrink order above the breakpoint when longer text or device sign-in needs more space.
 
 Foreground text meets 4.5:1 contrast on the window background and highlight in every palette.
 Light and Dark also meet 4.5:1 for accent colors and muted text on both backgrounds. Tokyo Night's

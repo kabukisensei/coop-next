@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { topBarSmoke } from "./top-bar-smoke.ts";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -521,6 +522,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("[data-sign-in='1']")).includes("sign-in"), "the notice carries the daemon's sign-in line");
   check((await text("#status")).includes("signed out"), "the status bar says signed out");
   await capture("a2-signed-out");
+  const bar = topBarSmoke(win, js, until);
+  step(`top bar matrix passed ${await bar.sweep("signed-out")} signed-out cells`);
 
   step("sign in: the fake flow shows a code; nothing opens a browser");
   const topBar = () => js<{ themeX: number; authWidth: number }>(`({
@@ -542,6 +545,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(beforeSignIn.themeX === duringSignIn.themeX,
     `The theme chip moved when auth resized: x=${beforeSignIn.themeX} to ${duringSignIn.themeX}.`);
   await capture("a2-signing-in");
+  step(`top bar matrix passed ${await bar.sweep("signing-in")} device sign-in cells`);
   opts.releaseSignIn();
   await authSettles("signed in", (a) => a.state === "signedIn");
   check((await js<string>("document.body.dataset.auth")) === "signedIn" && (await count("#auth [data-signed-in]")) === 1, `the window does not show signed in: ${await windowAuth()}`);
@@ -550,73 +554,30 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
   await capture("a2-signed-in");
 
-  step("the top bar and both pickers fit across the width sweep");
-  const [width] = win.getSize() as [number, number];
-  const [contentWidth, contentHeight] = win.getContentSize() as [number, number];
-  const [minWidth] = win.getMinimumSize() as [number, number];
-  const minContentWidth = minWidth - (width - contentWidth);
-  const compactBreakpoint = 1180;
-  const sweepWidths = [minContentWidth, 800, 900, 960, 961, 1000, 1100, 1142, 1143, compactBreakpoint, compactBreakpoint + 1, 1280];
-  const resize = async (width: number) => {
-    win.setContentSize(width, contentHeight);
-    await until(`the ${width} px layout`, `innerWidth === ${width}`);
-  };
-  const checkBar = async (id: string, width: number) => {
-    const bar = await js<{ scroll: number; client: number; themeRight: number; viewport: number; signInVisible: boolean }>(`(() => {
-      const top = document.querySelector(".top");
-      const label = top.querySelector("[data-signed-in]");
-      const range = document.createRange();
-      // Include letters after the status dot and leave enough room for them before an ellipsis.
-      range.setStart(label.firstChild, 0);
-      range.setEnd(label.firstChild, 4);
-      const text = range.getBoundingClientRect();
-      const clip = label.getBoundingClientRect();
-      return { scroll: top.scrollWidth, client: top.clientWidth,
-        themeRight: top.querySelector("#theme").getBoundingClientRect().right, viewport: innerWidth,
-        signInVisible: text.width > 0 && text.left >= 0 && text.right <= Math.min(clip.right, innerWidth) };
-    })()`);
-    check(bar.scroll <= bar.client, `${id} top bar overflows at ${width} px: ${bar.scroll} > ${bar.client}.`);
-    check(bar.themeRight <= bar.viewport, `${id} theme chip is clipped at ${width} px: ${bar.themeRight} > ${bar.viewport}.`);
-    return bar;
-  };
-  await js("document.fonts.ready.then(() => true)");
+  step(`top bar matrix passed ${await bar.sweep("signed-in")} signed-in cells`);
+
+  await bar.resize(bar.minContentWidth);
   for (const id of ["light", "system", "dark", "tokyo-night"]) {
     if (id !== "light") await selectTheme(id);
-    const widths = id === "light" || id === "tokyo-night" ? sweepWidths : [minContentWidth];
-    for (const [index, width] of widths.entries()) {
-      await resize(width);
-      if (index === 0) check(win.getSize()[0] === minWidth, `Theme ${id} did not reach the native minimum ${minWidth} px at ${width} px content.`);
-      const bar = await checkBar(`Theme ${id}`, width);
-      check(bar.signInVisible, `Theme ${id} sign-in text is clipped at ${width} px.`);
-      if (width === minContentWidth || width === 1280) {
-        await clickStable(themeChip);
-        await themeMenuOpen();
-        await checkMenuLayout("theme-menu");
-        key("Escape");
-        await themeMenuClosed(`Escape at ${width} px`);
-      }
-      if (width === minContentWidth) {
-        ctrl("M");
-        await menuOpen();
-        await checkMenuLayout("model-menu");
-        key("Escape");
-        await menuClosed();
-      }
-    }
-    step(`top bar fits in ${id} at ${widths.join(", ")} px`);
+    await clickStable(themeChip);
+    await themeMenuOpen();
+    await checkMenuLayout("theme-menu");
+    key("Escape");
+    await themeMenuClosed("Escape at the native minimum");
+    ctrl("M");
+    await menuOpen();
+    await checkMenuLayout("model-menu");
+    key("Escape");
+    await menuClosed();
   }
-
-  const signInLabel = "#auth [data-signed-in]";
-  const originalSignInLabel = await text(signInLabel);
-  await js(`document.querySelector("${signInLabel}").textContent += " as " + "Account".repeat(8) + "Name"`);
-  for (const width of [minContentWidth, 1000, 1280]) {
-    await resize(width);
-    await checkBar("Tokyo Night with a 60-character account name", width);
-  }
-  await js(`document.querySelector("${signInLabel}").textContent = ${JSON.stringify(originalSignInLabel)}`);
-  step(`a 60-character account name fits the top bar at ${minContentWidth}, 1000, and 1280 px`);
-  await resize(contentWidth);
+  await bar.resize(bar.contentWidth);
   await selectTheme("light");
+  await clickStable(themeChip);
+  await themeMenuOpen();
+  await checkMenuLayout("theme-menu");
+  key("Escape");
+  await themeMenuClosed("Escape at the default width");
+  step("both pickers fit at the native minimum and the theme picker fits at the default width");
 
   step("hostile text stays text");
   const title = await js<string>("document.title");

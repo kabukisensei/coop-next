@@ -376,8 +376,8 @@ export function renderTop(status: HostStatus): { client: VNode[]; session: strin
   const shown = prod.length > 0 ? prod : status.environments;
   const names = shown.map((e) => e.name.toUpperCase()).join(" · ") || "NO ENVIRONMENTS";
   const client = [
-    h("span", { class: "chip", "data-client": "" }, status.clientId),
-    h("span", { class: `chip ${prod.length > 0 ? "envp" : status.environments.length > 0 ? "env" : ""}`, "data-env": prod.length > 0 ? "production" : "nonprod" }, names),
+    h("span", { class: "chip", "data-client": "", title: status.clientId }, status.clientId),
+    h("span", { class: `chip ${prod.length > 0 ? "envp" : status.environments.length > 0 ? "env" : ""}`, "data-env": prod.length > 0 ? "production" : "nonprod", title: names }, names),
   ];
   return { client, session: status.state === "open" ? `session ${status.sessionId.replace(/^s_/, "").slice(0, 4)}` : "" };
 }
@@ -401,13 +401,13 @@ export function renderAuth(auth: AuthState): VNode[] {
     case "signingIn":
       return [
         h("span", { class: "y" }, "signing in…"),
-        auth.userCode ? h("span", { class: "dim" }, "code ", h("b", { class: "code", "data-user-code": "" }, auth.userCode)) : h("span", { class: "dim" }, "finish in your browser"),
+        auth.userCode ? h("span", { class: "dim" }, "code ", h("b", { class: "code", "data-user-code": "" }, auth.userCode)) : h("span", { class: "dim", "data-auth-prompt": "", title: "finish in your browser" }, "finish in your browser"),
         button("cancel-sign-in", "Cancel", "esc", "no"),
       ];
     case "signedIn":
-      return [h("span", { class: "g", "data-signed-in": "", ...(auth.accountLabel ? { title: auth.accountLabel } : {}) }, "● signed in"), button("sign-out", "Sign out", "", "no")];
+      return [h("span", { class: "g", "data-signed-in": "", title: auth.accountLabel ? `● signed in as ${auth.accountLabel}` : "● signed in" }, "● signed in"), button("sign-out", "Sign out", "", "no")];
     case "unavailable":
-      return [h("span", { class: "r", "data-auth-unavailable": "", title: auth.reason }, "no secure storage on this machine")];
+      return [h("span", { class: "r", "data-auth-unavailable": "", title: `no secure storage on this machine: ${auth.reason}` }, "no secure storage on this machine")];
   }
 }
 

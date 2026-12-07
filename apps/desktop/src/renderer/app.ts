@@ -15,6 +15,9 @@ import { authWord, elapsedText, renderAuth, renderDraft, renderMain, renderQueue
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
+const topBar = document.querySelector<HTMLElement>(".top")!;
+const modelNote = $("model-note");
+const modelChip = $("model");
 const stream = $("stream");
 const composer = $("composer") as HTMLTextAreaElement;
 const sendButton = $("send");
@@ -84,11 +87,41 @@ function redrawQueue(): void {
   schedule();
 }
 
+/** Read the intrinsic widths in the current breakpoint so CSS can allocate the shortfall. */
+function fitTopBar(): void {
+  delete topBar.dataset.tight;
+  const available = topBar.clientWidth;
+  if (topBar.scrollWidth <= available && $("theme").getBoundingClientRect().right <= available) return;
+
+  const width = (element: Element | null) => element?.getBoundingClientRect().width ?? 0;
+  const account = $("auth").querySelector("[data-signed-in], .am, [data-auth-unavailable], [data-auth-prompt]");
+  topBar.style.width = "max-content";
+  try {
+    topBar.style.setProperty("--deficit", `${width(topBar) - available}px`);
+    topBar.style.setProperty("--client-width", `${width($("client"))}px`);
+    topBar.style.setProperty("--model-width", `${width(modelChip)}px`);
+    topBar.style.setProperty("--note-width", `${width(modelNote)}px`);
+    topBar.style.setProperty("--account-width", `${width(account)}px`);
+  } finally {
+    topBar.style.removeProperty("width");
+  }
+  topBar.dataset.tight = "";
+}
+
+const topBarText = new MutationObserver(fitTopBar);
+for (const item of [$("client"), $("session"), $("auth"), $("theme"), modelChip, modelNote]) {
+  topBarText.observe(item, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["hidden"] });
+}
+new ResizeObserver(fitTopBar).observe(document.documentElement);
+void document.fonts.ready.then(fitTopBar);
+
 /** The top bar's model chip. Also drawn at once when a pick is sent, so "pending" shows before any answer. */
 function drawChip(): void {
   const open = host.current?.state === "open";
-  const chip = $("model");
-  chip.textContent = open ? modelChipText(state) : "";
+  const chip = modelChip;
+  const label = open ? modelChipText(state) : "";
+  if (chip.textContent !== label) chip.textContent = label;
+  chip.title = label;
   chip.hidden = !open || chip.textContent === "";
   chip.dataset.pending = state.pendingModel ? "1" : "0";
 }
@@ -107,10 +140,12 @@ function render(): void {
   const status = host.current;
   const top = status ? renderTop(status) : { client: [], session: "" };
   draw(document, $("client"), top.client);
-  $("session").textContent = top.session;
+  if ($("session").textContent !== top.session) $("session").textContent = top.session;
   const open = status?.state === "open";
   drawChip();
-  $("model-note").textContent = open ? modelNoteText(modelsInfo) : "";
+  const note = open ? modelNoteText(modelsInfo) : "";
+  if (modelNote.textContent !== note) modelNote.textContent = note;
+  modelNote.title = note;
   draw(document, $("side"), status ? [...renderSide(status, connection), ...(open ? renderModelSettings(modelsInfo, state) : [])] : []);
   draw(document, $("auth"), renderAuth(auth));
   document.body.dataset.auth = auth.state;
