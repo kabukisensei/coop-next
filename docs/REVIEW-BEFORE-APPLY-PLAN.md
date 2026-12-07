@@ -1,6 +1,6 @@
 # Review before apply: how to build it (slice A4 plan)
 
-Status: proposal, for the owner's decisions (section 7). Nothing here is built. This builds on two
+Status: decided (section 7). Nothing here is built. This builds on two
 documents that already decide the behaviour and are **not changed by this one**:
 [`REVIEW-BEFORE-APPLY.md`](REVIEW-BEFORE-APPLY.md) (what the person sees, the chunk rule, the
 proposal flow) and [`CHANGE-CHAIN.md`](CHANGE-CHAIN.md) (hops, ordering, layers). This file adds
@@ -124,8 +124,8 @@ Answered by the owner:
 
 1. **Granularity.** Approval is per hop, as `REVIEW-BEFORE-APPLY.md` says, with per-hunk accept as a later step.
 2. **Apply** is by replay of the recorded bytes, conditional on each file's hash. Confirmed.
-3. **Protocol.** Not answered; working assumption: an additive optional `changeSet`, no version bump.
-4. **Order.** Not answered clearly; working assumption: the daemon side (A4a) first.
+3. **Protocol.** An additive optional `changeSet`, no version bump (the planner's recommendation, taken by the owner).
+4. **Order.** The daemon side (A4a) first, then the window (the planner's recommendation, taken by the owner).
 5. **One click for a plan with N hops.** One approval covers the whole change set (every hop, in order).
    The person can still reject a hop before approving; the approval is bound to the hash of what
    remains. This reads "per hop" (decision 1) as the unit of display and of rejection, and "one click"
