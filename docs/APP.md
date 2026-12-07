@@ -134,6 +134,8 @@ store where the OS offers secure storage (Windows, macOS, a Linux desktop with a
 where it does not. Then it shuts down, checks that the daemon no longer answers, and exits 0.
 `--captures <dir>` saves the first-run, refusal, sign-in and model picker captures shown above, and
 A3's chips and steer captures. It also saves one chat screenshot per theme as `theme-<id>-chat.png`.
+With no arguments the smoke command runs twice, once with the default settings and once with a
+saved Dark theme to check the native background and first paint at startup.
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
