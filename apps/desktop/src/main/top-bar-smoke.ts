@@ -149,7 +149,7 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
             const hidden = style(el).display === "none";
             if (hidden && !el.textContent) continue;
             const clipped = hidden || el.scrollWidth > el.clientWidth || (client.contains(el) && rect(el).right > rect(client).right);
-            const hasFullTitle = el === label ? el.title.startsWith(el.textContent!) : el.title === el.textContent;
+            const hasFullTitle = (el === label || el === model) ? el.title.startsWith(el.textContent!) : el.title === el.textContent;
             if (clipped && (!el.title || !hasFullTitle)) {
               return result(`${cell}: clipped text has no full title (${el.textContent})`);
             }

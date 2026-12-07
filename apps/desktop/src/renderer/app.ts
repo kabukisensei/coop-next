@@ -152,7 +152,8 @@ function drawChip(): void {
   const chip = modelChip;
   const label = open ? modelChipText(state) : "";
   if (chip.textContent !== label) chip.textContent = label;
-  chip.title = label;
+  const hint = "model, reasoning for your next message (Ctrl+M)";
+  chip.title = label ? `${label} - ${hint}` : hint;
   const hidden = !open || label === "";
   if (chip.hidden !== hidden) chip.hidden = hidden;
   chip.dataset.pending = state.pendingModel ? "1" : "0";

@@ -487,6 +487,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await authSettles("signed out at first", (a) => a.state === "signedOut");
   check((await js<string>("document.body.dataset.auth")) === "signedOut", "signed out at first");
   check((await text("#auth [data-action=sign-in] kbd")) === "^S", "the Sign in button shows its key");
+  check(await js<boolean>(`document.querySelector("#model").title.includes("Ctrl+M")`), "The first-run model title lost its Ctrl+M hint.");
   await capture("a2-first-run");
   const bar = topBarSmoke(win, js, until);
   step(`top bar matrix passed ${await bar.sweep("first-run")}`);
@@ -561,6 +562,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
   const authFits = await fitCount() - beforeAuth;
   check(authFits === 1, `A real auth change fitted the top bar ${authFits} times (expected 1).`);
+  check(await js<boolean>(`document.querySelector("#model").title.includes("Ctrl+M")`), "The signed-in model title lost its Ctrl+M hint.");
   await capture("a2-signed-in");
 
   step(`top bar matrix passed ${await bar.sweep("signed-in")}`);
