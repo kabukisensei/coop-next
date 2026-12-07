@@ -591,8 +591,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   })()`), "The top bar retained tight layout properties after it grew.");
   step(`top bar render stability passed (200 identical renders, ${unchangedFits} fits; 1 client fit and 1 auth fit)`);
 
-  await bar.checkThemeSwitch(selectTheme);
-  step("top bar refit for live Light → Tokyo Night → Light at 1312 px");
+  await bar.checkThemeSwitch(selectTheme, step);
   await bar.checkHiddenChanges();
   step("top bar refit once per hidden attribute change on the model note and session");
   step(`top bar refit after a real late font load (${await bar.checkFontLoad()})`);

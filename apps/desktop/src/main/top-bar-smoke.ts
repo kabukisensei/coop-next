@@ -314,59 +314,67 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         await frames();
       }
     },
-    async checkThemeSwitch(selectTheme: (id: string) => Promise<void>) {
-      // The longer-account fixture measures about 1337 px in Light and 1381 px in Tokyo Night before the session can wrap.
+    async checkThemeSwitch(selectTheme: (id: string) => Promise<void>, step: (message: string) => void) {
       const width = 1312;
       await resize(width);
-      const { rule, savedAccount } = await js<{ rule: number; savedAccount: string }>(`(() => {
-        const chip = document.querySelector("#theme");
+      const savedAccount = await js<string>(`(() => {
         const account = document.querySelector("#auth [data-signed-in]");
         const savedAccount = account.textContent;
-        const sheet = document.styleSheets[0];
-        // The real menu still supplies both labels. Show them via CSS so the chip
-        // text observer cannot hide a missing root theme observer.
-        const rule = sheet.insertRule("#theme::after { content: attr(data-smoke-label); }");
-        chip.dataset.smokeLabel = chip.textContent;
-        chip.textContent = "";
-        Object.defineProperty(chip, "textContent", {
-          configurable: true,
-          get: () => chip.dataset.smokeLabel,
-          set: (label) => { chip.dataset.smokeLabel = label; },
-        });
         account.textContent = "● signed in as " + "Account".repeat(3);
-        return { rule, savedAccount };
+        return savedAccount;
       })()`);
-      const check = async (id: string, expectedTight: boolean) => {
+      const check = async (id: string, expectedTight: boolean, fit?: { before: number; afterMutation: number }) => {
         await frames();
-        const measured = await js<{ tight: boolean; scroll: number; client: number; themeRight: number }>(`(() => {
+        const measured = await js<{ tight: boolean; scroll: number; client: number; themeLeft: number; themeRight: number; fits: number }>(`(() => {
           const top = document.querySelector(".top");
+          const chip = document.querySelector("#theme").getBoundingClientRect();
           return {
             tight: top.hasAttribute("data-tight"),
             scroll: top.scrollWidth,
             client: top.clientWidth,
-            themeRight: document.querySelector("#theme").getBoundingClientRect().right,
+            themeLeft: chip.left,
+            themeRight: chip.right,
+            fits: window.topBarSmoke.fitCount,
           };
         })()`);
+        if (fit && (fit.afterMutation <= fit.before || measured.fits <= fit.before)) {
+          throw new Error(`${width} px / signed-in / ${id}: changing data-theme alone did not fit the top bar`);
+        }
         const { compact, custom } = await layout();
         if (compact || measured.tight !== expectedTight || (!expectedTight && custom.length) ||
-            measured.scroll > measured.client || measured.themeRight > width) {
-          throw new Error(`${width} px / signed-in / ${id}: live theme fit failed (${JSON.stringify(measured)})`);
+            measured.scroll > measured.client || measured.themeLeft < 0 || measured.themeRight > width) {
+          const trigger = fit ? "data-theme alone" : "theme menu";
+          throw new Error(`${width} px / signed-in / ${id}: ${trigger} fit failed (${JSON.stringify(measured)})`);
         }
       };
+      let widthRule: number | undefined;
       try {
         await check("light", false);
         await selectTheme("tokyo-night");
         await check("tokyo-night", true);
         await selectTheme("light");
         await check("light", false);
+        step(`top bar refit for live Light → Tokyo Night → Light at ${width} px`);
+
+        // With the Light label fixed, reserve the extra space the longer Tokyo Night label would need.
+        widthRule = await js<number>(`document.styleSheets[0].insertRule(
+          'html[data-theme="tokyo-night"] .top { padding-left: 60px; }'
+        )`);
+        for (const id of ["tokyo-night", "light"]) {
+          // Take a count at mutation delivery too, before a later resize or font event can mask a missing fit.
+          const fit = await js<{ before: number; afterMutation: number }>(`(async () => {
+            const before = window.topBarSmoke.fitCount;
+            document.documentElement.dataset.theme = ${JSON.stringify(id)};
+            await Promise.resolve();
+            return { before, afterMutation: window.topBarSmoke.fitCount };
+          })()`);
+          await check(id, id === "tokyo-night", fit);
+        }
+        step(`top bar refit for data-theme alone from Light → Tokyo Night → Light at ${width} px`);
       } finally {
+        if (widthRule !== undefined) await js(`document.styleSheets[0].deleteRule(${widthRule})`);
         await js(`(() => {
-          const chip = document.querySelector("#theme");
-          const label = chip.textContent;
-          delete chip.textContent;
-          chip.textContent = label;
-          delete chip.dataset.smokeLabel;
-          document.styleSheets[0].deleteRule(${rule});
+          if (document.documentElement.dataset.theme !== "light") document.documentElement.dataset.theme = "light";
           document.querySelector("#auth [data-signed-in]").textContent = ${JSON.stringify(savedAccount)};
         })()`);
         await resize(contentWidth);
