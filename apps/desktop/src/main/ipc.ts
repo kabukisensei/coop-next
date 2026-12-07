@@ -1,3 +1,4 @@
+import { MAX_IMAGES, MAX_TEXT_DOCUMENTS } from "@coop/daemon";
 import type { DaemonRequest } from "../shared/bridge.ts";
 
 /** Largest request body the renderer may send (serialized JSON). A turn's text is the only big one. */
@@ -12,6 +13,24 @@ export class IpcRefusal extends Error {
 }
 
 const ID = "[A-Za-z0-9_-]{1,64}";
+
+/** Most attachment ids one call names (the host never holds more unsent: attach.ts `MAX_HELD`). */
+export const MAX_ATTACHMENT_IDS = 30;
+
+/** Most attachment ids one turn or steer names: what one message may carry (5 images and 5 documents). */
+export const MAX_MESSAGE_ATTACHMENTS = MAX_IMAGES + MAX_TEXT_DOCUMENTS;
+
+/** An attachment id the window may name: what the host's `AttachmentStore` makes. */
+const ATTACHMENT_ID = /^att_[0-9a-f]{16}$/;
+
+/** A list of attachment ids from the window: at most `max`, each one the host could have made; duplicates dropped. */
+export function attachmentIdList(raw: unknown, max = MAX_ATTACHMENT_IDS): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > max || !raw.every((id) => typeof id === "string" && ATTACHMENT_ID.test(id))) {
+    throw new IpcRefusal("attachments must be a short list of attachment ids.");
+  }
+  return [...new Set(raw as string[])];
+}
 
 interface Route {
   method: "GET" | "POST";
@@ -38,7 +57,7 @@ const noBody = (body: unknown) => {
 
 /**
  * The daemon routes a window may use, for its own session only. Opening sessions, questions and
- * health stay with the host. An approval body is `{ approved }` alone: a typed permit never crosses.
+ * health stay with the host. The model picker reads `models` and posts `model` (`{ modelId, reasoning }`). An approval body is `{ approved }` alone: a typed permit never crosses.
  */
 function routes(sid: string): Route[] {
   return [
@@ -47,15 +66,36 @@ function routes(sid: string): Route[] {
       method: "POST",
       pattern: new RegExp(`^/v1/sessions/${sid}/turns$`),
       body: (raw) => {
-        const b = exactKeys(raw, ["requestId", "text"]);
+        const b = exactKeys(raw, ["requestId", "text", "mode", "attachments"]);
         if (typeof b.requestId !== "string" || !new RegExp(`^${ID}$`).test(b.requestId)) {
           throw new IpcRefusal("requestId must be 1-64 letters, digits, '_' or '-'.");
         }
         if (typeof b.text !== "string" || b.text.trim() === "") throw new IpcRefusal("text must be a non-empty string.");
-        return { requestId: b.requestId, text: b.text };
+        // A steer is never implied: only the exact word, and a turn says so or says nothing.
+        if (b.mode !== undefined && b.mode !== "turn" && b.mode !== "steer") throw new IpcRefusal('mode must be "turn" or "steer".');
+        // Attachments cross as ids of what the host holds (attach.ts); the host puts the bytes in.
+        const attachments = attachmentIdList(b.attachments, MAX_MESSAGE_ATTACHMENTS);
+        return {
+          requestId: b.requestId,
+          text: b.text,
+          ...(b.mode !== undefined ? { mode: b.mode } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+        };
       },
     },
     { method: "POST", pattern: new RegExp(`^/v1/sessions/${sid}/abort$`), body: () => ({}) },
+    // The model picker: read what may be picked, and pick for the next turn. Nothing else crosses.
+    { method: "GET", pattern: new RegExp(`^/v1/sessions/${sid}/models$`), body: noBody },
+    {
+      method: "POST",
+      pattern: new RegExp(`^/v1/sessions/${sid}/model$`),
+      body: (raw) => {
+        const b = exactKeys(raw, ["modelId", "reasoning"]);
+        if (typeof b.modelId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(b.modelId)) throw new IpcRefusal("modelId must be a model id.");
+        if (typeof b.reasoning !== "string" || !/^(?:off|minimal|low|medium|high|xhigh|max)$/.test(b.reasoning)) throw new IpcRefusal("reasoning must be a reasoning level.");
+        return { modelId: b.modelId, reasoning: b.reasoning };
+      },
+    },
     {
       method: "POST",
       pattern: new RegExp(`^/v1/sessions/${sid}/approvals/${ID}$`),

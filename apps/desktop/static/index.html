@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
 <title>coop·next</title>
 <link rel="stylesheet" href="./app.css">
 <script type="module" src="../dist/renderer/app.js"></script>
@@ -19,7 +19,11 @@
       <span class="tab off" title="soon" aria-disabled="true">runs</span>
     </nav>
     <span class="sp"></span>
-    <span id="model" class="dim" title="model · reasoning"></span>
+    <span id="model-note" class="y mnote" data-model-note-bar=""></span>
+    <span class="mwrap">
+      <button id="model" type="button" class="chip mchip" data-action="model-menu" title="model · reasoning for your next message (Ctrl+M)" aria-haspopup="listbox" hidden></button>
+      <div id="model-menu" class="menu" tabindex="-1" aria-label="model for your next message" hidden></div>
+    </span>
     <span id="session" class="dim"></span>
     <span id="auth" class="auth"></span>
   </header>
@@ -29,12 +33,17 @@
   </div>
   <section class="comp">
     <div id="working" class="run" hidden></div>
+    <div id="steers"></div>
     <div id="queue"></div>
+    <div id="chips" class="att" aria-label="Attachments"></div>
     <div class="field">
-      <textarea id="composer" rows="1" placeholder="Ask coop. Enter sends; while a turn runs, Enter queues." spellcheck="false" aria-label="Message"></textarea>
+      <button id="attach" type="button" class="btn ic" data-action="attach" title="Attach files: pick them, drop them here, or paste a screenshot">+ <kbd>^U</kbd></button>
+      <textarea id="composer" rows="1" placeholder="Ask coop. Enter sends; while a turn runs, Enter queues and Alt+Enter steers." spellcheck="false" aria-label="Message"></textarea>
       <button id="send" type="button" class="btn p" data-action="send">Send <kbd>↵</kbd></button>
+      <button id="steer" type="button" class="btn p" data-action="steer" hidden>Steer <kbd>Alt+↵</kbd></button>
     </div>
-    <div class="hint">Shift+Enter adds a line. Esc leaves the box; card keys (y, n, c, esc) work outside it, on the card that is waiting.</div>
+    <div id="attach-hint" class="hint">The secret check is a backstop, not a guarantee: images are not scanned (no OCR), and encoded, wrapped or split secrets are not caught.</div>
+    <div class="hint">Shift+Enter adds a line. Esc leaves the box; card keys (y, n, c, esc) work outside it, on the card that is waiting. Ctrl+M picks the model for your next message.</div>
   </section>
   <footer id="status" class="status"></footer>
 </div>

@@ -1,10 +1,12 @@
-import type { PendingApproval, SessionModel, StreamFrame } from "@coop/daemon";
+import type { AttachmentChip, PendingApproval, PendingSteer, SessionModel, StreamFrame, TranscriptMessage } from "@coop/daemon";
+import { displayText } from "./display-text.ts";
 import { requestClips } from "./request.ts";
 
 export type ApprovalOutcome = "pending" | "approved" | "declined";
 
 export type ChatItem =
-  | { kind: "message"; id: string; role: "user" | "assistant" | "system"; text: string; streaming: boolean }
+  /** `steer`: a user message sent as a steer and placed in the turn. `attachments`: its chips (display only). */
+  | { kind: "message"; id: string; role: "user" | "assistant" | "system"; text: string; streaming: boolean; steer?: true; attachments?: AttachmentChip[] }
   | { kind: "tool"; callId: string; tool: string; status: "running" | "done" | "error"; summary: string }
   /** `expanded`: the person asked to see all of a request too long to show whole (`requestClips`). */
   | { kind: "approval"; approval: PendingApproval; outcome: ApprovalOutcome; dismissed: boolean; expanded?: boolean }
@@ -20,8 +22,41 @@ export interface ViewState {
   items: ChatItem[];
   /** For notice ids. */
   notices: number;
+  /**
+   * Steers as the daemon reports them (snapshot `pendingSteers`, then `steer_*` deltas), by requestId.
+   * Never an approval: a steer answers, grants and withdraws no card.
+   */
+  steers: SteerState[];
   /** The session's model and reasoning level, from the last snapshot (absent: an older daemon, or none known). */
   model?: SessionModel;
+  /**
+   * A pick this window sent that the daemon has not confirmed yet: the top bar shows it as pending until
+   * the stream reports that model (`model_changed`, or a snapshot), the daemon refuses it, or the stream
+   * reaches the `seq` the daemon answered with (`seq`, once known): by then the stream holds the pick or a
+   * later change that superseded it, and either way it is no longer pending. `pickId` ties the daemon's
+   * answer to this pick, so an earlier pick's answer never settles it.
+   */
+  pendingModel?: PendingPick;
+}
+
+export interface PendingPick {
+  modelId: string;
+  reasoning: string;
+  pickId?: string;
+  /** The `seq` of the pick's `model_changed`, from the daemon's answer. */
+  seq?: number;
+}
+
+/** One steer's state, from the daemon: accepted (queued for a safe point), waiting behind an approval, placed, withdrawn or refused. */
+export interface SteerState {
+  requestId: string;
+  text: string;
+  attachments?: AttachmentChip[];
+  status: "accepted" | "waiting" | "placed" | "withdrawn" | "refused";
+  /** The daemon's line for the person (waiting, withdrawn, refused), verbatim. */
+  message?: string;
+  /** Refused: `steer_no_turn` or `steer_turn_ended`. Withdrawn: why (`aborted`, `run_failed`, ...). */
+  code?: string;
 }
 
 export type ViewAction =
@@ -32,10 +67,18 @@ export type ViewAction =
   /** Show all of a long request ("Show all"). */
   | { type: "expand"; approvalId: string }
   | { type: "notice"; tone: "info" | "error"; text: string }
+  /** The window made a model pick: shown as pending until the stream confirms (or supersedes) it. */
+  | { type: "model_pending"; modelId: string; reasoning: string; pickId?: string }
+  /** The daemon took the pick: its `model_changed` is at `seq` (absent from an older daemon). */
+  | { type: "model_accepted"; pickId: string; seq?: number }
+  /** The daemon refused a pick: that pick is no longer pending, and the refusal is a notice. */
+  | { type: "model_refused"; text: string; pickId?: string }
+  /** The person put a withdrawn or refused steer's row away. */
+  | { type: "forget_steer"; requestId: string }
   | { type: "disconnected" };
 
 export function initialViewState(): ViewState {
-  return { ready: false, sessionId: null, seq: 0, busy: false, items: [], notices: 0 };
+  return { ready: false, sessionId: null, seq: 0, busy: false, items: [], notices: 0, steers: [] };
 }
 
 /** The production card: the kernel wants a production go-ahead, which this app can never give. */
@@ -64,6 +107,35 @@ function turnEndLine(reason: string, message: string | undefined): { tone: "info
   if (reason === "answered") return message ? { tone: "info", text: message } : undefined;
   if (reason === "aborted") return { tone: "info", text: "Stopped. The turn was aborted; anything it was waiting on was withdrawn." };
   return { tone: "error", text: `The turn ended: ${reason}${message ? `. ${message}` : ""}` };
+}
+
+/** The stream's model is the pick this window is waiting on. */
+function confirms(model: SessionModel | undefined, pending: { modelId: string; reasoning: string }): boolean {
+  return model !== undefined && model.modelId === pending.modelId && model.reasoning === pending.reasoning;
+}
+
+function withoutPending(state: ViewState): ViewState {
+  const { pendingModel: _settled, ...rest } = state;
+  return rest;
+}
+
+/**
+ * Settles the pending pick against the stream: confirmed when a model frame (`modelFrame`) reports it;
+ * settled either way once the stream is at or past the pick's `seq`. Then the model in use is the pick or
+ * a later change by another client, which a notice says.
+ */
+function settlePick(state: ViewState, modelFrame: boolean): ViewState {
+  const p = state.pendingModel;
+  if (!p) return state;
+  const reached = p.seq !== undefined && state.ready && state.seq >= p.seq;
+  if ((modelFrame || reached) && confirms(state.model, p)) return withoutPending(state);
+  if (!reached) return state;
+  const now = state.model ? `${displayText(state.model.modelId, 130)} · ${displayText(state.model.reasoning, 24)}` : "another model";
+  return notice(
+    withoutPending(state),
+    "info",
+    `Your pick ${displayText(p.modelId, 130)} · ${displayText(p.reasoning, 24)} was replaced by a later change from another window or client: the next turn uses ${now}.`,
+  );
 }
 
 function upsert(items: ChatItem[], match: (item: ChatItem) => boolean, next: (prev: ChatItem | undefined) => ChatItem): ChatItem[] {
@@ -98,6 +170,20 @@ export function reduce(state: ViewState, action: ViewAction): ViewState {
       };
     case "notice":
       return notice(state, action.tone, action.text);
+    case "model_pending":
+      return { ...state, pendingModel: { modelId: action.modelId, reasoning: action.reasoning, ...(action.pickId !== undefined ? { pickId: action.pickId } : {}) } };
+    case "model_accepted": {
+      const p = state.pendingModel;
+      if (!p || p.pickId !== action.pickId || action.seq === undefined || !Number.isSafeInteger(action.seq)) return state;
+      return settlePick({ ...state, pendingModel: { ...p, seq: action.seq } }, false);
+    }
+    case "model_refused": {
+      // Only the refused pick stops being pending: a later pick waits for its own answer.
+      const mine = state.pendingModel !== undefined && state.pendingModel.pickId === action.pickId;
+      return notice(mine ? withoutPending(state) : state, "error", action.text);
+    }
+    case "forget_steer":
+      return { ...state, steers: state.steers.filter((s) => s.requestId !== action.requestId) };
     case "disconnected":
       return { ...state, ready: false };
     case "frame":
@@ -109,13 +195,23 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
   if (frame.type === "hello") return { ...state, sessionId: frame.sessionId };
   if (frame.type === "snapshot") {
     const snap = frame.snapshot;
-    const items: ChatItem[] = snap.messages.map((m) => ({ kind: "message", id: m.id, role: m.role, text: m.text, streaming: false }));
+    const items: ChatItem[] = snap.messages.map(messageItem);
     for (const approval of snap.pendingApprovals) items.push({ kind: "approval", approval, outcome: "pending", dismissed: false });
-    const fresh: ViewState = { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices, ...(snap.model ? { model: snap.model } : {}) };
+    // Older daemons send no pendingSteers. What the snapshot does not hold was placed (it is in the
+    // messages) or never reached the model.
+    const steers = (snap.pendingSteers ?? []).map(pendingSteer);
+    const pending = state.pendingModel ? { pendingModel: state.pendingModel } : {};
+    const replaced: ViewState = { ready: true, sessionId: snap.sessionId, seq: snap.seq, busy: snap.busy, items, notices: state.notices, steers, ...(snap.model ? { model: snap.model } : {}), ...pending };
+    const settled = settlePick(replaced, true);
     // (Re)connected while a question is open (fix round 1): say so, as when it was asked.
-    return (snap.questions?.length ?? 0) > 0 || snap.pendingQuestions.length > 0 ? notice(fresh, "info", QUESTION_NOTICE) : fresh;
+    return (snap.questions?.length ?? 0) > 0 || snap.pendingQuestions.length > 0 ? notice(settled, "info", QUESTION_NOTICE) : settled;
   }
   if (!state.ready || frame.seq <= state.seq) return state;
+  const applied = applyDelta(state, frame);
+  return settlePick(applied, frame.op.kind === "model_changed");
+}
+
+function applyDelta(state: ViewState, frame: Extract<StreamFrame, { type: "delta" }>): ViewState {
   const next = { ...state, seq: frame.seq };
   const op = frame.op;
   switch (op.kind) {
@@ -126,10 +222,26 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
         items: upsert(
           next.items,
           (item) => item.kind === "message" && item.id === m.id,
-          () => ({ kind: "message", id: m.id, role: m.role, text: m.text, streaming: false }),
+          () => messageItem(m),
         ),
       };
     }
+    case "steer_accepted":
+      return { ...next, steers: upsertSteer(next.steers, op.steer.requestId, (prev) => ({ ...pendingSteer(op.steer), ...(prev?.message && op.steer.waiting === "approval" ? { message: prev.message } : {}) })) };
+    case "steer_waiting":
+      return { ...next, steers: upsertSteer(next.steers, op.requestId, (prev) => ({ requestId: op.requestId, text: prev?.text ?? "", ...(prev?.attachments ? { attachments: prev.attachments } : {}), status: "waiting", message: op.message })) };
+    case "steer_placed":
+      return { ...next, steers: upsertSteer(next.steers, op.requestId, (prev) => ({ requestId: op.requestId, text: prev?.text ?? "", ...(prev?.attachments ? { attachments: prev.attachments } : {}), status: "placed" })) };
+    case "steer_withdrawn":
+      return {
+        ...next,
+        steers: upsertSteer(next.steers, op.requestId, (prev) => ({ requestId: op.requestId, text: prev?.text ?? "", ...(prev?.attachments ? { attachments: prev.attachments } : {}), status: "withdrawn", message: op.message, code: op.reason })),
+      };
+    case "steer_refused":
+      return {
+        ...next,
+        steers: upsertSteer(next.steers, op.requestId, (prev) => ({ requestId: op.requestId, text: prev?.text ?? "", status: "refused", message: op.message, code: op.code })),
+      };
     case "assistant_text":
       return {
         ...next,
@@ -188,10 +300,14 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
           ? "The question got no answer within the idle limit and was withdrawn; the agent was told to stop the work that depends on it."
           : "The question was withdrawn: the daemon stopped.",
       );
+    case "model_changed":
+      return { ...next, model: op.model };
     case "turn_ended": {
       const ended: ViewState = {
         ...next,
         busy: false,
+        // A placed steer is in the transcript now; withdrawn and refused ones stay until put away.
+        steers: next.steers.filter((s) => s.status === "withdrawn" || s.status === "refused"),
         items: next.items.map((item) => (item.kind === "message" && item.streaming ? { ...item, streaming: false } : item)),
       };
       const line = turnEndLine(op.reason, op.message);
@@ -201,6 +317,36 @@ function applyFrame(state: ViewState, frame: StreamFrame): ViewState {
       // workflow_updated, question_resolved, and ops added later: nothing to draw in A1.
       return next;
   }
+}
+
+/** A transcript message as a chat item: its text, and for a user message its steer mark and chips. */
+function messageItem(m: TranscriptMessage): ChatItem {
+  return {
+    kind: "message",
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    streaming: false,
+    ...(m.steer === true ? { steer: true as const } : {}),
+    ...(Array.isArray(m.attachments) && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+  };
+}
+
+function pendingSteer(p: PendingSteer): SteerState {
+  return {
+    requestId: p.requestId,
+    text: p.text,
+    ...(Array.isArray(p.attachments) && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
+    status: p.waiting === "approval" ? "waiting" : "accepted",
+  };
+}
+
+function upsertSteer(steers: SteerState[], requestId: string, next: (prev: SteerState | undefined) => SteerState): SteerState[] {
+  const index = steers.findIndex((s) => s.requestId === requestId);
+  if (index < 0) return [...steers, next(undefined)];
+  const copy = steers.slice();
+  copy[index] = next(steers[index]);
+  return copy;
 }
 
 /** A card whose request is too long to show whole, and that the person has not asked to see all of. */

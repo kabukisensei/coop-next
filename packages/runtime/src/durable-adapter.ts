@@ -1040,6 +1040,13 @@ export interface CoopHarness {
    * exists, those `root()` will create it with. Undefined when neither names a model. Reads only.
    */
   rootModel(): Promise<CoopModelInUse | undefined>;
+  /**
+   * Sets the root conversation's model and reasoning level for its next model calls (pi-durable's
+   * `configure`, stored with the conversation in its own commit, so a restart resumes with them).
+   * Creates the root if it does not exist yet. Hosts call it only while no run works: a run that is
+   * working could pick the change up at its next model call.
+   */
+  configureRoot(model: { provider: string; modelId: string }, reasoning: ModelThinkingLevel): Promise<void>;
   /** Submit user input to the root conversation and wait for it to settle. */
   prompt(text: string, options?: { requestId?: string }): Promise<SettledSubmissionRecord>;
   /**
@@ -1353,6 +1360,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
         return agent.model ? { provider: agent.model.provider, modelId: agent.model.modelId, reasoning: agent.thinkingLevel } : undefined;
       }
       return opts.model ? { provider: opts.model.provider, modelId: opts.model.modelId, reasoning: opts.reasoning ?? "off" } : undefined;
+    },
+    async configureRoot(model, reasoning) {
+      const conversation = await root();
+      await conversation.configure({ model: { provider: model.provider, modelId: model.modelId }, thinkingLevel: reasoning }, context);
     },
     async prompt(text, options) {
       const conversation = await root();

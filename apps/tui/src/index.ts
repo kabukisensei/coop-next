@@ -5,24 +5,30 @@ import type { StreamFrame } from "@coop/daemon";
 import { promptApproval, promptUserQuestion } from "./approval-prompt.ts";
 import { formatCoopFooter } from "./branding.ts";
 import { attachQuestionClient, createPromptQueue, type LineReader } from "./question-prompt.ts";
+import { runModelCommand, type TuiDaemon } from "./model-commands.ts";
 import { applyStreamFrame, createInitialViewState } from "./reducer.ts";
 
 export * from "./reducer.ts";
 export * from "./branding.ts";
 export * from "./approval-prompt.ts";
 export * from "./question-prompt.ts";
+export * from "./model-commands.ts";
 
 /** The terminal `runTuiClient` reads from: `readline/promises`' Interface, or a fake in tests. */
 export interface TuiTerminal extends LineReader {
   once(event: "close", listener: () => void): unknown;
   close(): void;
+  /** A line typed while no prompt waits (readline's "line" event): a command. Optional: a fake may lack it. */
+  on?(event: "line", listener: (line: string) => void): unknown;
+  off?(event: "line", listener: (line: string) => void): unknown;
 }
 
 /**
  * Connects to a session in the terminal. Every prompt (an approval, a first-form question, a charter
  * question) takes one exclusive turn on the terminal: its card, every retry and its post, so at most
  * one card is on screen and waiting, and two prompts never read the same typed line. A withdrawn
- * question's prompt is aborted. Ctrl+D (the terminal closing) ends the client cleanly.
+ * question's prompt is aborted. Ctrl+D (the terminal closing) ends the client cleanly. A line typed
+ * while no card waits is a command (/model, /reasoning, /exit; a blank line also ends the client).
  */
 export async function runTuiClient(opts: {
   daemonUrl: string;
@@ -107,9 +113,43 @@ export async function runTuiClient(opts: {
     if (!terminalClosed && (error as Error)?.name !== "AbortError") console.log(`Prompting stopped: ${(error as Error)?.message ?? String(error)}`);
   });
 
+  // Commands typed while no card waits: /model and /reasoning (the window's picker, in text) and /exit.
+  // A line typed while a card waits is that card's: readline hands it to the pending prompt and emits
+  // no "line", so a command never takes a card's line and a card never takes a command's. A command
+  // runs (and prints) in a turn of its own, so no card prints over its output. A terminal with no
+  // "line" events (a test fake) takes no commands.
+  const daemon: TuiDaemon = {
+    get: async (p) => {
+      const res = await fetch(`${opts.daemonUrl}${p}`, { headers });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    },
+    post: async (p, body) => {
+      const res = await fetch(`${opts.daemonUrl}${p}`, { method: "POST", headers, body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    },
+  };
+  const commands = new Set<Promise<unknown>>();
+  const onLine = (raw: string) => {
+    const line = raw.trim();
+    if (line === "" || line === "/exit") {
+      rl.close();
+      return;
+    }
+    const run = prompts
+      .exclusive(async () => {
+        const out = await runModelCommand(line, daemon, opts.sessionId).catch((error: unknown) => [`The daemon could not be reached: ${String(error)}`]);
+        console.log((out ?? ["This terminal client runs /model, /reasoning and /exit for now."]).join("\n"));
+      })
+      .catch(() => undefined) // Ctrl+D while it waits for its turn: dropped
+      .finally(() => commands.delete(run));
+    commands.add(run);
+  };
+  rl.on?.("line", onLine);
+
   await closed;
+  rl.off?.("line", onLine);
   prompts.close();
   questions.close();
   // Ctrl+D while a prompt waits rejects it: settled here, never an unhandled rejection.
-  await Promise.allSettled([questions.done, pending]);
+  await Promise.allSettled([questions.done, pending, ...commands]);
 }

@@ -36,9 +36,10 @@ export class PageKeys {
 
   /**
    * The command a key press runs. The card is the one painted as active, never the live state's.
-   * `more`: the remembered folders the first-run card offers, and the sign-in state's name.
+   * `more`: the remembered folders the first-run card offers, the sign-in state's name, whether a
+   * dialog is on top, and whether files may be attached.
    */
-  command(k: KeyInput, focus: FocusZone, live: ViewState, canOpenClient: boolean, more: Pick<KeyContext, "recent" | "auth"> = {}): Command | null {
+  command(k: KeyInput, focus: FocusZone, live: ViewState, canOpenClient: boolean, more: Pick<KeyContext, "recent" | "auth" | "modelMenu" | "dialog" | "canAttach"> = {}): Command | null {
     return commandForKey(k, { focus, card: this.shown.current(), settling: this.shown.settling, busy: live.busy, canOpenClient, ...more });
   }
 

@@ -195,7 +195,7 @@ Smaller limits from the last review, deferred:
 
 ### 4.7 Steer and attachments (Slice 1c)
 
-Daemon protocol only. The window's Steer button and `+` (attach) stay hidden until slice A5 (`docs/APP.md`).
+Daemon protocol. The window's Steer button and `+` (attach) use it since the app's slice A3 (`docs/APP.md`, "Composer: attachments and steer").
 
 #### Steer
 
@@ -270,7 +270,7 @@ Turns and steers take `attachments: [{ name, mediaType, data }]`, with `data` as
 - **A steer held behind an approval is memory-only**, like approvals and grants (§4.6). A daemon stop withdraws it (`daemon_closed`), but no client is connected to see that. After the restart, neither the snapshot nor the transcript holds it. A client should treat a steer missing from both as not sent. A steer queued in the runtime (any other accepted steer) survives (6d above).
 - **A steer sent while an approval is pending can reach the model before the person decides**, when a run is still working. It goes in at that run's next boundary. If the model then tries the blocked call again, it is blocked again (new card); the open card stays open.
 - **Recovery withdraws restored steers** together with other unsettled inputs once the root is idle (§4.6, "Recovery withdraws more than the daemon's own inputs"): a steer whose resumed run ends without a boundary is reported withdrawn, not placed.
-- **Deferred:** PDF/Office extraction, the window's steer and attachment UI, content scanning of images, a per-session attachment budget.
+- **Deferred:** PDF/Office extraction, content scanning of images, a per-session attachment budget. (The window's steer and attachment UI shipped in the app's slice A3.)
 
 ### 4.8 Operating charter and `ask_user` (Slice 1d)
 
@@ -440,8 +440,50 @@ Every model call goes to ChatGPT Business (`openai-codex`); nothing else is a ca
 - **Default model: `gpt-6.2-sol`** (`DEFAULT_CODEX_MODEL_ID` in `packages/runtime/src/model-router.ts`). When the live catalog lacks it, the router takes the first available of `gpt-6.1-sol` > `gpt-6-sol` > `gpt-5.6-sol` (`CODEX_DEFAULT_ORDER`), then any other Sol model, newest version first, then every other model, newest version first (ties by ID). The selection's `reason` says which fallback happened, e.g. "Default gpt-6.2-sol is not in the openai-codex catalog: fell back to gpt-6.1-sol, ...". `/router` (`formatRouterDiagnostics`) shows it per role.
 - **Default reasoning: `medium`** (`DEFAULT_REASONING_LEVEL`). `chooseReasoningLevel` checks it against the chosen model the way pi-ai does (`getSupportedThinkingLevels`: the model's `reasoning` flag and `thinkingLevelMap`, where `null` marks a level unsupported). If the model lacks it, the nearest supported level is used, the lower one on a tie, and the reason says so. A model that does not reason gets `off`.
 - **Where it applies.** `createConfiguredModels()` returns the model and `reasoning`. The daemon passes both to `openCoopHarness`, which stores them as the root conversation's `model` and `thinkingLevel` when the conversation is created. pi-durable sends the level as pi-ai's `reasoning` option of every model call (`off` sends none). A session keeps what it was created with: one created before this change runs, and shows, `off`.
-- **What the window sees.** The session snapshot has an additive `model: { provider, modelId, reasoning }` field (older daemons omit it), and the desktop top bar shows it as "gpt-6.2-sol · medium". A model and level picker is the next slice.
-- **Override.** `RouterConfig.explicitOverride` (`createConfiguredModels({ explicitOverride: { provider: "openai-codex", modelId } })`) wins over the default for the planner and coder roles. It must name `openai-codex`: an override naming any other provider is refused at run time, the default policy applies, and the reason says so. An override the catalog lacks also falls back to the default, with a note. No host reads `coop-model.json` yet; the picker will be the way to choose.
+- **What the window sees.** The session snapshot has an additive `model: { provider, modelId, reasoning }` field (older daemons omit it), and the desktop top bar shows it as "gpt-6.2-sol · medium" on a chip that opens the picker (below).
+- **Override.** `RouterConfig.explicitOverride` (`createConfiguredModels({ explicitOverride: { provider: "openai-codex", modelId } })`) wins over the default for the planner and coder roles. It must name `openai-codex`: an override naming any other provider is refused at run time, the default policy applies, and the reason says so. An override the catalog lacks also falls back to the default, with a note. No host reads `coop-model.json`; the pack's and the person's `models:` settings and the picker (below) are the way to choose.
+
+### Model settings, the picker, and roles
+
+Most of this is automatic: with nothing configured, a session starts on the default above. Teams adjust it per client pack, and people per client, without code changes; every value the window shows says where it came from.
+
+**Where the settings live.** The same `models:` section in two files:
+
+- the client pack, `.coop/project.yml` in the client repository: the team's limits;
+- the person's own `user-config.json` in the client directory (`~/.coop/clients/<client_id>/`, `%USERPROFILE%\.coop\clients\<client_id>\` on Windows): what this person prefers for this client. The picker writes only `default` and `reasoning_default` here, and `roles.main.model` / `roles.main.reasoning` when the person set them (they stand for the same two and come first, so a pick is never shadowed). Every other setting is kept as written. It never writes the pack.
+
+```yaml
+models:
+  allow: [gpt-6.2-sol, gpt-6.1-sol]   # empty or absent: every model of the live catalog
+  default: gpt-6.2-sol                 # must be in this file's own allow
+  reasoning_default: medium
+  reasoning_max: high                  # off < minimal < low < medium < high < xhigh < max
+  roles:                               # main, explorer, reviewer, light; each {model, reasoning, enabled}
+    explorer: { model: gpt-6.1-sol, reasoning: low, enabled: false }
+```
+
+**Validation fails closed.** An unknown key (in `models:`, in a role, or at the top of `user-config.json`), an unknown role name, a value of the wrong type, a malformed model id, a `default` or role model outside the same file's `allow`, a level above the same file's `reasoning_max`, and `roles.main.enabled: false` are errors. An invalid pack is not opened (as before); an invalid `user-config.json` refuses the session's open and every pick (422 `user_config_invalid`, naming the file and the key), and is never overwritten. A role has exactly `model`, `reasoning` and `enabled`: no key can grant a permission. Other unknown top-level keys of `.coop/project.yml` are still dropped, but one that looks like a misspelling of `models` (`Models:`, `model:`, `modles:`, any case, `_`/`-`/digits ignored, one edit away; real words such as `mode` and `modes` excepted) is an error, so a typo never silently lifts the team's limits.
+
+**Packs only restrict; a person only narrows the pack** (`resolveModelSettings` in `packages/runtime/src/model-settings.ts`):
+
+- `allow`: the pack's list, narrowed by the person's. Models the pack does not allow are dropped from the person's list, with a note; a person's list that leaves none is ignored, with a note.
+- `reasoning_max`: the lowest cap set wins. A level above the cap becomes the cap, and then shows the cap's source. A model with no supported level within the cap (pi-ai 1.8's `gpt-6.2-sol` has no `off`, so under `reasoning_max: off`) is never a default and is not offered; a note says "reasoning_max off leaves no level for gpt-6.2-sol". When the cap leaves no allowed model a level, the session still opens, `GET .../models` says why in `unavailable`, and a turn is refused (422 `model_none_usable`) until the settings change and a pick succeeds: nothing runs on a model and level the catalog or the settings rule out.
+- `default` (and `reasoning_default`): the person's, then the pack's, then the built-in one. `roles.main.model` / `roles.main.reasoning`, when set, stand for that layer's `default` / `reasoning_default`.
+- Fallback order when a default is not allowed, not in the live catalog, or has no level within the cap: the next layer's default, then the built-in default, then the built-in order (`CODEX_DEFAULT_ORDER`, then other Sol models, then the newest other model). The window says so in words in the top bar and the settings panel: "gpt-6.2-sol unavailable; using gpt-6.1-sol", or "... not allowed by the pack; using ...".
+- Every setting that was set and cannot apply is a note, shown in the panel and by the TUI's `/model`.
+
+**The live catalog.** Catalog text is untrusted: an entry whose id is not a model id (the pattern packs use: letters, digits, `.`, `_`, `:`, `-`, at most 128) is left out, and a note gives how many (never their text). Every client draws catalog and settings text on one line with hidden characters written out as `<U+XXXX>` (`displayText`, the approval card's character classes). What may be picked is pi-ai's `Models.getAvailable("openai-codex")`: the provider's models once a sign-in is stored, filtered by the provider's own per-account policy where it has one (pi-ai 1.8's openai-codex provider has none, so it is the whole 1.8 catalog). Signed out, nothing is offered and a pick is refused with the sign-in line. A new session's model is chosen from the last-known catalog (it must start before a sign-in). The menu shows only what the catalog says: the context window and the supported levels; never a price or an estimate.
+
+**Picking** (`POST /v1/sessions/:id/model`, §10). The choice applies to the session's next turn, never to one that runs: while a turn runs or waits for an approval the daemon refuses it (409 `model_change_busy`); nothing is queued. It is refused for a model outside the live catalog (422 `model_unavailable`) or the allow list (403 `model_not_allowed`), or a level the model lacks (422 `reasoning_unsupported`) or the cap forbids (403 `reasoning_above_max`). An accepted pick is stored with the conversation (pi-durable's `configure`, through `CoopHarness.configureRoot`; a restart resumes with it), reported as a `model_changed` delta in `seq` order (the snapshot's `model` says the same from then on), and saved to the person's `user-config.json`, so the next session of that client starts with it. A model choice touches no approval, grant or permit: production still needs a person's separate go-ahead, given outside this session, whatever model runs.
+
+**On open.** A new session starts on the effective default. A resumed session whose stored model the settings no longer allow (or that left the catalog, or whose level is above the cap) is moved to the effective default before any turn, and a note says what changed. With a turn left unfinished it is not changed (that would be mid-turn); the note says so. A session opened before sign-in starts on the last-known catalog; when the signed-in account's live catalog lacks its model, `GET .../models` says so ("gpt-6.2-sol is not in the live catalog for this account; your next message uses gpt-6.1-sol"), and the next turn, before it starts, moves to the settings' choice against the live catalog (a `model_changed` delta and a note).
+
+**Roles are configuration only today.** `main` is the session's conversation. `explorer`, `reviewer` and `light` are resolved and shown (with their sources; built-in: the main model, `low`/`high`/`low`, off), and nothing starts them: no subagent is spawned in this version. A person may turn a role off, never on where the pack turned it off. Their intended behaviour, not built:
+
+- **explorer**: a cheap model, read-only tools, for scanning a repository; returns a short finding.
+- **reviewer**: the main model at high reasoning in a fresh context, reviewing a change before a person sees it.
+- **light**: a cheap model, read-only, for small chores (titles, summaries).
+- None of them may write, approve anything, or touch production.
 
 **Subagent isolation:** Explorer subagents spawn as `pi-durable` child conversations with `tools` locked to `"read"` only and a capped token budget, returning only a distilled finding to the parent conversation so noisy file reads never pollute main context.
 
@@ -468,6 +510,8 @@ Adopt the local-daemon architecture demonstrated in [`disler/durable-pi`](https:
   - `POST /v1/sessions/:id/approvals/:approvalId` — approve, reject, or supply a typed production permit for a paused Policy Kernel task.
   - `POST /v1/sessions/:id/answers` — answer the open `ask_user` question (charter form; never an approval, §4.8).
   - `POST /v1/sessions/:id/questions/:questionId` — answer a legacy first-form question; only on a daemon opted into the first form (`legacyAskUser`, §4.8).
+  - `GET /v1/sessions/:id/models` — what the model picker offers (the live catalog for the signed-in account, narrowed by the `models:` settings), every setting with its source, the roles, notes, and a fallback in words (§8).
+  - `POST /v1/sessions/:id/model` — `{ modelId, reasoning }` for the next turn. Same Host, token and body-size rules as the other routes; the body has exactly those two fields. Refused while a turn runs (409 `model_change_busy`, with a line the window shows); see §8 for the other refusals. Accepted changes are reported as a `model_changed` delta.
 - **Clients:** Build `apps/tui` (`@earendil-works/pi-tui`) first, then point `apps/desktop` and `apps/cli --headless` at the exact same daemon endpoints.
 
 ## 11. Phased Implementation Plan & Acceptance Criteria

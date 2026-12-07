@@ -1,3 +1,5 @@
+import type { ModelsSettings } from "./models-config.ts";
+
 export type CommunicationPreset = "concise" | "balanced" | "teaching" | "custom";
 
 export interface UserProfile {
@@ -64,6 +66,8 @@ export interface ProjectConfig {
   charter?: {
     add?: string[];
   };
+  /** Model settings a team sets for this client: they may only narrow what a person can pick. */
+  models?: ModelsSettings;
 }
 
 export interface ThreePlacesPaths {
@@ -103,4 +107,6 @@ export interface ResolvedScope {
   fabricTenantId?: string;
   /** The pack's `charter.add` rules, as written (the runtime validates them when it renders the charter). */
   charterAdditions?: string[];
+  /** The pack's `models:` section, as validated (absent: the pack sets none). */
+  models?: ModelsSettings;
 }

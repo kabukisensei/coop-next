@@ -210,5 +210,6 @@ export function resolveScope(input: ResolveScopeInput): ResolvedScope {
     userProfile: input.userProfile ?? null,
     ...(project.fabric?.tenant_id ? { fabricTenantId: project.fabric.tenant_id } : {}),
     ...(project.charter?.add?.length ? { charterAdditions: [...project.charter.add] } : {}),
+    ...(project.models ? { models: project.models } : {}),
   };
 }

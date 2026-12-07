@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseDocument, type DocumentOptions, type ParseOptions, type SchemaOptions, type ToJSOptions } from "yaml";
 import { isInside } from "./inside.ts";
+import { validateModelsSection } from "./models-config.ts";
 import { shownValue } from "./shown.ts";
 import type { FabricEnvironment, ProjectConfig, RepoEntry } from "./types.ts";
 
@@ -75,6 +76,43 @@ function optionalBoolean(value: unknown, file: string, field: string): boolean |
 function optionalString(value: unknown, file: string, field: string): string | undefined {
   if (value !== undefined && typeof value !== "string") throw invalid(file, `${field} must be a string`);
   return value;
+}
+
+/** Real words one edit from `model(s)` that a pack may use for something else: never read as a misspelling. */
+const NOT_A_MODELS_TYPO = new Set(["mode", "modes", "modal", "modals", "motel", "motels", "modem", "modems", "yodel", "yodels"]);
+
+/**
+ * Whether a top-level key other than `models` is a near-miss of it: its letters, lower-cased (case,
+ * `_`, `-`, digits, spaces and invisible characters ignored), are `models` or `model`, or one edit
+ * (a letter added, dropped, changed, or two swapped) from either. An unknown top-level key is dropped,
+ * so `Models:` or `modles:` would silently lift the team's limits; such a key is refused instead.
+ * Unrelated keys, including real words near `models` (`modes`, `motels`, ...), stay allowed.
+ */
+function looksLikeModelsKey(key: string): boolean {
+  if (key === "models") return false;
+  const letters = key.toLowerCase().replace(/[^a-z]/g, "");
+  if (letters === "" || NOT_A_MODELS_TYPO.has(letters)) return false;
+  return withinOneEdit(letters, "models") || withinOneEdit(letters, "model");
+}
+
+/** `a` and `b` are equal, or one insertion, deletion, substitution, or swap of neighbours apart. */
+function withinOneEdit(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  if (a.length === b.length) {
+    const diff: number[] = [];
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff.push(i);
+    if (diff.length === 1) return true;
+    return diff.length === 2 && diff[1] === diff[0]! + 1 && a[diff[0]!] === b[diff[1]!] && a[diff[1]!] === b[diff[0]!];
+  }
+  const [long, short] = a.length > b.length ? [a, b] : [b, a];
+  for (let i = 0; i < long.length; i++) if (long.slice(0, i) + long.slice(i + 1) === short) return true;
+  return false;
+}
+
+/** A key with everything but printable ASCII written out as `<U+XXXX>`, for a message to name it. */
+function writtenOut(key: string): string {
+  return key.slice(0, 64).replace(/[^\x21-\x7e]/gu, (c) => `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
 /**
@@ -167,6 +205,15 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
     }
     const add = optionalStringList(raw.charter.add, file, "charter.add");
     config.charter = add !== undefined ? { add } : {};
+  }
+  for (const key of Object.keys(raw)) {
+    if (looksLikeModelsKey(key)) {
+      throw invalid(file, `the top-level key ${shownValue(writtenOut(key))} looks like a misspelling of models; its model limits would be ignored. Spell it models`);
+    }
+  }
+  if (raw.models !== undefined) {
+    // Fails closed: an unknown key or role name is an error, never dropped (unlike unknown top-level keys).
+    config.models = validateModelsSection(raw.models, "models", (detail) => invalid(file, detail));
   }
   return config;
 }

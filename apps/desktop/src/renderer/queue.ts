@@ -1,4 +1,4 @@
-import type { DaemonResponse } from "../shared/bridge.ts";
+import type { AttachmentView, DaemonResponse } from "../shared/bridge.ts";
 
 export interface QueuedMessage {
   id: string;
@@ -8,10 +8,15 @@ export interface QueuedMessage {
   sending: boolean;
   /** Why the last attempt failed (not a 409: that only means "wait"). */
   error?: string | undefined;
+  /** The attachments that go with it (chips; the host holds the bytes). They stay with it through an edit. */
+  attachments?: AttachmentView[] | undefined;
 }
 
 export interface OutboxDeps {
-  send(requestId: string, text: string): Promise<DaemonResponse>;
+  /** `attachments`: the ids of the message's attachments (none: an empty list). */
+  send(requestId: string, text: string, attachments: string[]): Promise<DaemonResponse>;
+  /** A message left the queue unsent (removed): the host may forget its attachments. */
+  release?(attachmentIds: string[]): void;
   newId(): string;
   /** The queue changed (draw it again). */
   onChange(): void;
@@ -41,8 +46,21 @@ export class Outbox {
     this.deps = deps;
   }
 
-  submit(text: string): void {
-    this.items.push({ id: this.deps.newId(), requestId: this.deps.newId(), text, sending: false });
+  /**
+   * Queues a message (sent at once when the session is free). `requestId`: keep one the daemon has not
+   * used (a refused steer sent again as a new message); `front`: send it before the rest of the queue.
+   */
+  submit(text: string, attachments: AttachmentView[] = [], opts: { requestId?: string; front?: boolean } = {}): void {
+    const item: QueuedMessage = {
+      id: this.deps.newId(),
+      requestId: opts.requestId ?? this.deps.newId(),
+      text,
+      sending: false,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    };
+    // Never in front of a message already going out.
+    if (opts.front) this.items.splice(this.items[0]?.sending ? 1 : 0, 0, item);
+    else this.items.push(item);
     this.deps.onChange();
     void this.pump();
   }
@@ -84,9 +102,11 @@ export class Outbox {
   }
 
   remove(id: string): void {
-    const before = this.items.length;
-    this.items = this.items.filter((m) => m.id !== id || m.sending);
-    if (this.items.length !== before) this.deps.onChange();
+    const gone = this.items.find((m) => m.id === id && !m.sending);
+    if (!gone) return;
+    this.items = this.items.filter((m) => m !== gone);
+    if (gone.attachments?.length) this.deps.release?.(gone.attachments.map((a) => a.id));
+    this.deps.onChange();
   }
 
   private async pump(): Promise<void> {
@@ -97,7 +117,7 @@ export class Outbox {
     this.deps.onChange();
     let res: DaemonResponse;
     try {
-      res = await this.deps.send(head.requestId, head.text);
+      res = await this.deps.send(head.requestId, head.text, (head.attachments ?? []).map((a) => a.id));
     } catch (error) {
       res = { status: 0, body: { error: error instanceof Error ? error.message : String(error) } };
     }
