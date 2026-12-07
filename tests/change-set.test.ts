@@ -136,6 +136,15 @@ test("approval hash binds every hop, its bytes and the hop order", () => {
   assert.equal(full, changeSetHash([{ ...a, display: "different label" }, b]));
 });
 
+test("approval hash binds the case of each path and the case-folding flag", () => {
+  const lower = { ...hop("ReadMe.md"), ignorePathCase: true as const };
+  const upper = { ...hop("README.md"), ignorePathCase: true as const };
+  assert.notEqual(changeSetHash([lower]), changeSetHash([upper]));
+  assert.equal(changeSetHash([lower]), changeSetHash([{ ...lower }]));
+  assert.equal(changeSetHash([lower]), changeSetHash([{ ...lower, path: lower.path.replace("ReadMe.md", "./ReadMe.md") }]));
+  assert.notEqual(changeSetHash([lower]), changeSetHash([hop("ReadMe.md")]));
+});
+
 const linesIn = (part: runtime.ChangeSetPart) => part.hunks.flatMap(({ hunk: value }) => value.lines);
 const changedIn = (part: runtime.ChangeSetPart) => linesIn(part).filter(({ op }) => op !== "ctx").length;
 

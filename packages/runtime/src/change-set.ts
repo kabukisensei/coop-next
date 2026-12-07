@@ -66,9 +66,10 @@ export function changePathKey(p: string, ignoreCase = process.platform === "win3
   return ignoreCase ? normalized.toLowerCase() : normalized;
 }
 
+/** Binds the case-preserved path: ReadMe.md and README.md are different approvals on any volume. */
 export function changeSetHash(hops: readonly Pick<Hop, "path" | "ignorePathCase" | "kind" | "baseHash" | "afterHash">[]): string {
   return hashBytes(JSON.stringify(hops.map(({ path: p, ignorePathCase, kind, baseHash, afterHash }) =>
-    [changePathKey(p, ignorePathCase), kind, baseHash, afterHash])));
+    [path.normalize(p), Boolean(ignorePathCase), kind, baseHash, afterHash])));
 }
 
 type Op = HunkLine["op"];
