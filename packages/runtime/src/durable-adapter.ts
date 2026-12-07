@@ -1677,10 +1677,12 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   const context = BACKGROUND_CONTEXT;
   const { scope } = opts;
   // Rendered once, before anything opens: a refused pack addition fails the open (fail closed).
-  const baseCharter = opts.charter ?? renderCharter(scope.charterAdditions ?? []);
-  const charterText = opts.stageFileEdits
-    ? baseCharter + "\nFile edits are staged and applied only after the person approves the change set."
-    : baseCharter;
+  const stagingRule = opts.stageFileEdits
+    ? "File edits are staged and applied only after the person approves the change set. If review is refused, stage smaller sets of text files."
+    : undefined;
+  const charterText = opts.charter === undefined
+    ? renderCharter(scope.charterAdditions, stagingRule)
+    : [stagingRule, opts.charter].filter((line) => line !== undefined).join("\n");
 
   // --- coop tool registry + kernel ---------------------------------------------------------
   const registry = new CoopToolRegistry();
@@ -1747,7 +1749,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               return {
                 isError: true,
                 output: result.output?.filter((block) => block.type === "text")
-                  .map((block) => ({ type: "text", ...sanitizeChangeText(block.text) })) ?? [],
+                  .map((block) => ({ type: "text", text: sanitizeChangeText(block.text).text })) ?? [],
               };
             }
             return { output: [{ type: "text", text: "File change staged in the review overlay." }] };

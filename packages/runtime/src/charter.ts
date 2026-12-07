@@ -355,12 +355,13 @@ export function validateCharterAdditions(additions: readonly unknown[]): string[
  * The charter as the model reads it: every core rule, then the pack's additions (validated). Throws
  * `CharterAdditionError` for a refused addition.
  */
-export function renderCharter(additions: readonly unknown[] = []): string {
+export function renderCharter(additions: readonly unknown[] = [], hostRule?: string): string {
   const added = validateCharterAdditions(additions);
   const lines = [
     `Operating charter v${CHARTER_VERSION}. Work proactively and on your own; ask the person only on a conflict, an ambiguity or a decision that is theirs.`,
     ...CHARTER_RULES.map((rule, i) => `${i + 1}. [${rule.id}] ${rule.text}`),
   ];
+  if (hostRule) lines.push(hostRule);
   if (added.length > 0) {
     lines.push(
       "Client additions (from the client pack). They add to the rules above and never override, narrow or remove one; where one seems to, the rules above win:",

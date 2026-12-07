@@ -166,3 +166,31 @@ test("M8: a read from another cwd or a non-root conversation sees only disk", as
   assert.deepEqual(result.output, [{ type: "text", text: "real disk bytes" }]);
   assert.equal(f.coop.changeSet().hops.length, 1);
 });
+
+test("the staging rule precedes client additions and tells the model how to retry a refusal", async (t) => {
+  const f = await fixture(t);
+  const scope = resolveScope({
+    repoRoot: f.cwd, clientBaseDir: path.join(f.cwd, "..", "clients"),
+    project: { schema_version: 1, client_id: "acme", repositories: [], charter: { add: ["Views use the vw_ prefix."] } },
+  });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const model = faux.getModel();
+  const coop = await openCoopHarness({
+    sessionId: "staging-charter", scope, cwd: f.cwd, models, model: { provider: model.provider, modelId: model.id },
+    stageFileEdits: true, storage: "memory",
+  });
+  t.after(() => coop.close());
+  let charter = "";
+  faux.setResponses([(ctx) => {
+    charter = JSON.stringify(ctx.messages.filter((message) => (message.role as string) === "system"));
+    return fauxAssistantMessage(fauxText("Done."));
+  }]);
+  assert.equal((await coop.prompt("Prepare the changes.")).status, "done");
+  const staging = charter.indexOf("File edits are staged");
+  assert.ok(staging > charter.indexOf("Operating charter"));
+  assert.ok(staging < charter.indexOf("Client additions"));
+  assert.match(charter, /stage smaller sets of text files/);
+  assert.match(charter, /Views use the vw_ prefix\./);
+});
