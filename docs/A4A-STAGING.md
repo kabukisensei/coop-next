@@ -1,7 +1,8 @@
 # A4a-2 file staging and review
 
-The daemon runs the model's built-in `edit` and `write` tools against an
-in-memory overlay during planning and execution. It holds one overlay for
+The daemon stages file edits by default. It runs the model's built-in
+`edit` and `write` tools against an in-memory overlay during planning and
+execution. The person sees a review before those changes reach disk. It holds one overlay for
 the conversation's current turn group, including approval follow-ups.
 Edits and file reads see staged bytes. Shell commands see disk. Staging
 uses the existing path and lineage gates and leaves the workspace and
@@ -25,25 +26,38 @@ unsanitised, untrusted text: hunk line text, `before` and `after`,
 `display`, the physical `path`, and every `reason` and error message,
 since many of them include a raw path. It can hold bidirectional
 overrides, control and zero-width characters, and lines megabytes long.
-The daemon escapes invisible characters as `<U+XXXX>`. The frame carries
-hunk excerpts and display paths. Whole before and after text, physical paths
-and replay bytes stay in the daemon. The runtime also escapes overlay reads
-and staged tool errors before returning them to the model.
+The daemon escapes invisible and control characters as `<U+XXXX>`. The
+approval frame carries complete hunks and display paths. Whole before and
+after text, physical paths and replay bytes stay in the daemon. A model
+reading a staged file sees invisible and control characters escaped as
+`<U+XXXX>`. The overlay holds the raw characters, and replay writes the
+raw characters to the file. The runtime also escapes staged tool errors.
 
 The protocol adds `approval_requested.approval.changeSet`, also present on
 the corresponding `pendingApprovals[]` item in a snapshot. The field is
 optional. It carries the set's SHA-256 hash, ordered hop summaries with IDs,
 display paths, kinds, counts and format changes, plus presentation parts
 with hunk line numbers and context. `CHANGE_PART_SOFT_LINES` is 200 changed
-lines and `CHANGE_PART_HARD_LINES` is 400. `MAX_CHANGE_FRAME_LINES` limits
-the whole frame to 400 hunk lines, including context. `omittedLines` counts
-lines left out by this limit and by the diff library. A hop's `omitted`
-counts only the library's omissions for that hop. `MAX_CHANGE_TEXT_CHARS`
-is 2,000 UTF-16 code units per wire text value. A capped value ends with
-`...` and carries `truncated: true`.
+lines and `CHANGE_PART_HARD_LINES` is 400. `MAX_CHANGE_FRAME_LINES` allows
+3,000 total hunk lines per approval, including context. This gives an
+ordinary multi-file change room for review while bounding serialization.
+A synthetic frame with all 3,000 lines and 100 display paths filled to the
+text cap with three-byte UTF-8 characters measured 19,291,475 bytes with
+SSE framing. `MAX_CHANGE_TEXT_CHARS` is 2,000 UTF-16 code units per wire
+text value after escaping. A capped value ends with `...` and carries
+`truncated: true`.
+
+`complete` is true when `omittedLines` is zero, every hunk has all its
+lines, and every line, path and format notice fits the text limit.
+`omittedLines` counts lines left out by the frame limit and by the diff
+library. A hop's `omitted` counts the library's omissions for that hop.
+An incomplete set is discarded without a card or a disk write. The
+daemon tells the model the limits and asks it to stage smaller sets. The
+decision endpoint returns 409 for any attempt to approve an incomplete
+card.
 
 Staging allows up to 2 MiB per file version, 10 MiB across base and replay
-bytes, and 100 hops. Line count is not a limit. The diff trims the common
+bytes, and 100 hops. The line limit applies when preparing the review. The diff trims the common
 prefix and suffix first and builds lines only for the hunks and their
 context. A changed middle of up to 20,000 lines (both sides together) runs a
 bounded Myers search. A longer middle, or one that reaches the search's work
