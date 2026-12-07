@@ -1815,6 +1815,7 @@ export class SessionHub {
     turn.inflight += 1;
     let replacement: ChangeSet | undefined;
     let overlayHash: string | undefined;
+    let staleFiles: string[] = [];
     if (rejected.size) {
       const filtered = { hops: remaining, hash: changeSetHash(remaining) };
       coop.retainChangeSet(filtered);
@@ -1824,21 +1825,26 @@ export class SessionHub {
         overlayHash = coop.changeSet().hash;
       }
     } else {
-      const applied = await coop.applyApprovedChangeSet(approvalId, set, body.changeSetHash).catch((error: unknown) => ({
-        ok: false as const, stage: "preflight" as const, failedHop: null,
-        reason: error instanceof Error ? error.message : String(error),
-      }));
-      coop.discardChangeSet();
+      const applied = await coop.applyApprovedChangeSet(approvalId, set, body.changeSetHash)
+        .catch((error: unknown): Awaited<ReturnType<CoopHarness["applyApprovedChangeSet"]>> => ({
+          ok: false, stage: "preflight", failedHop: null,
+          reason: error instanceof Error ? error.message : String(error),
+        }));
+      if (!applied.ok && applied.stage === "preflight" && applied.failedHop) {
+        const failed = [applied.failedHop, ...(applied.additionalFailedHops ?? [])];
+        staleFiles = failed.map((hop) => sanitizeChangeText(hop.display).text);
+        const stalePaths = new Set(failed.map((hop) => hop.path));
+        const kept = set.hops.filter((hop) => !stalePaths.has(hop.path));
+        coop.retainChangeSet({ hops: kept, hash: changeSetHash(kept) });
+      } else {
+        coop.discardChangeSet();
+      }
       if (applied.ok) {
         result.outcome = "applied";
       } else {
         result.outcome = applied.stage === "preflight" ? "preflight_failed" : "write_failed";
         result.reason = sanitizeChangeText(applied.reason);
         if (applied.failedHop) result.failedHopId = hopId(applied.failedHop);
-        if (applied.stage === "preflight" && applied.failedHop) {
-          replacement = set;
-          overlayHash = coop.changeSet().hash;
-        }
         if (applied.stage === "write") {
           result.restoredHopIds = set.hops.filter((hop) => applied.restored.includes(hop.path)).map(hopId);
           result.rollbackFailures = applied.rollbackFailures.slice(0, 100).map(({ path, reason }) => ({
@@ -1861,7 +1867,8 @@ export class SessionHub {
         preflight_failed: "Change set refused before writing. Review or restage the proposal.",
         write_failed: "Applying the change set failed.",
       }[result.outcome],
-      ...(failedPath !== undefined ? [`Failed file: ${failedPath}.`] : []),
+      ...(staleFiles.length ? [`Restage the files refused as stale: ${JSON.stringify(staleFiles)}.`] :
+        failedPath !== undefined ? [`Failed file: ${failedPath}.`] : []),
       ...(restoredPaths.length ? [`Restored: ${restoredPaths.join(", ")}.`] : []),
       ...(result.reason ? [result.reason.text] : []),
       ...(refusal ? [refusal] : []),

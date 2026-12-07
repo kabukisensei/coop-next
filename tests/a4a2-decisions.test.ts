@@ -91,7 +91,7 @@ test("selection changes the hash and fresh approval applies exact bytes; old and
   assert.deepEqual(await fs.readFile(f.file(1)), Buffer.from("after 1\r\n"));
 });
 
-test("a stale fourth hop in a five-hop set writes nothing and is re-proposed", async (t) => {
+test("a stale fourth hop is dropped and only the four retained hops are offered after feedback", async (t) => {
   const f = await fixture(t);
   await f.seed(5);
   const a = await f.stage(5);
@@ -100,14 +100,30 @@ test("a stale fourth hop in a five-hop set writes nothing and is re-proposed", a
   const writes = t.mock.method(GuardedDurableEnv.prototype, "writeFile", () => {
     throw new Error("Replay must finish preflight before writing");
   });
-  f.answer();
+  const coop = f.d.hub["requireSession"](f.sessionId).coop!;
+  const kept = a.changeSet!.hops.filter((_, index) => index !== 3);
+  let note = "";
+  let retained: string[] = [];
+  let cardsDuringFeedback: string[] = [];
+  f.fx.faux.setResponses([(ctx) => {
+    note = textOf(ctx.messages.at(-1)?.content);
+    retained = coop.changeSet().hops.map((hop) => hop.display.replaceAll("\\", "/"));
+    cardsDuringFeedback = f.d.hub.getSnapshot(f.sessionId)!.pendingApprovals.map((approval) => approval.approvalId);
+    return fauxAssistantMessage(fauxText("Acknowledged."));
+  }]);
   const res = await f.decide(a);
   assert.equal(res.json.result.outcome, "preflight_failed");
   assert.equal(res.json.result.failedHopId, a.changeSet!.hops[3]!.id);
   assert.equal(writes.mock.callCount(), 0);
   const b = await f.card(1);
   assert.notEqual(b.approvalId, a.approvalId);
-  assert.deepEqual(b.changeSet, a.changeSet);
+  assert.notEqual(b.changeSet!.hash, a.changeSet!.hash);
+  assert.deepEqual(b.changeSet!.hops, kept);
+  assert.deepEqual(cardsDuringFeedback, []);
+  assert.deepEqual(retained, ["docs/hop-1.txt", "docs/hop-2.txt", "docs/hop-3.txt", "docs/hop-5.txt"]);
+  assert.match(note, /restage the files refused as stale/i);
+  assert.match(note, /hop-4\.txt/);
+  assert.deepEqual(opsOf(f.stream, "approval_requested").map((op) => op.approval.approvalId), [a.approvalId, b.approvalId]);
   assert.equal((await f.decide(a)).status, 409);
   for (let i = 1; i <= 5; i++) {
     assert.deepEqual(await fs.readFile(f.file(i)), i === 4 ? changed : f.original(i));
@@ -267,4 +283,53 @@ test("abort clears the held review before awaiting the harness and queued decisi
   assert.equal((await deciding).status, 409);
   await f.idle();
   await assert.rejects(fs.stat(f.file(1)), { code: "ENOENT" });
+});
+
+test("restaging only the stale fourth hop produces a new five-hop review without writing old approval bytes", async (t) => {
+  const f = await fixture(t);
+  await f.seed(5);
+  const a = await f.stage(5);
+  const changed = Buffer.from("fresh base\r\n");
+  await fs.writeFile(f.file(4), changed);
+  let cardsDuringFeedback: PendingApproval[] | undefined;
+  f.fx.faux.setResponses([
+    () => {
+      cardsDuringFeedback = f.d.hub.getSnapshot(f.sessionId)!.pendingApprovals;
+      return fauxAssistantMessage(fauxToolCall("edit", {
+        path: "docs/hop-4.txt", edits: [{ oldText: "fresh base", newText: "restaged" }],
+      }), { stopReason: "toolUse" });
+    },
+    fauxAssistantMessage(fauxText("Updated the stale file.")),
+  ]);
+  assert.equal((await f.decide(a)).json.result.outcome, "preflight_failed");
+  const b = await f.card(1);
+  assert.deepEqual(cardsDuringFeedback, []);
+  assert.notEqual(b.approvalId, a.approvalId);
+  assert.notEqual(b.changeSet!.hash, a.changeSet!.hash);
+  assert.equal(b.changeSet!.hops.length, 5);
+  const newHops = b.changeSet!.hops;
+  assert.deepEqual(newHops.slice(0, 4), a.changeSet!.hops.filter((_, index) => index !== 3));
+  assert.equal(newHops[4]!.path, a.changeSet!.hops[3]!.path);
+  assert.notEqual(newHops[4]!.id, a.changeSet!.hops[3]!.id);
+  const lines = b.changeSet!.parts.flatMap((part) => part.hunks).find((hunk) => hunk.hopId === newHops[4]!.id)!.lines;
+  assert.deepEqual(lines.map((line) => line.text), ["fresh base", "restaged"]);
+  assert.equal((await f.decide(a)).status, 409);
+  for (let i = 1; i <= 5; i++) assert.deepEqual(await fs.readFile(f.file(i)), i === 4 ? changed : f.original(i));
+});
+
+test("a single preflight reports and drops two stale hops before offering the retained set", async (t) => {
+  const f = await fixture(t);
+  await f.seed(5);
+  const a = await f.stage(5);
+  for (const i of [2, 4]) await fs.writeFile(f.file(i), "stale");
+  let note = "";
+  f.fx.faux.setResponses([(ctx) => {
+    note = textOf(ctx.messages.at(-1)?.content);
+    return fauxAssistantMessage(fauxText("Acknowledged."));
+  }]);
+  assert.equal((await f.decide(a)).json.result.outcome, "preflight_failed");
+  const b = await f.card(1);
+  assert.deepEqual(b.changeSet!.hops, [a.changeSet!.hops[0], a.changeSet!.hops[2], a.changeSet!.hops[4]]);
+  assert.match(note, /hop-2\.txt/);
+  assert.match(note, /hop-4\.txt/);
 });

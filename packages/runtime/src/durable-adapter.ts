@@ -880,7 +880,7 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
 
 export type ApplyChangeSetResult =
   | { ok: true; hops: { path: string; afterHash: string }[] }
-  | { ok: false; stage: "preflight"; failedHop: Hop | null; reason: string }
+  | { ok: false; stage: "preflight"; failedHop: Hop | null; reason: string; additionalFailedHops?: Hop[] }
   | {
     ok: false; stage: "write"; failedHop: Hop; restored: string[];
     /** Each file or created directory rollback could not restore; also listed in `reason`. */
@@ -947,6 +947,7 @@ async function replayChangeSet(
   }
 
   const seen = new Set<string>();
+  const failures: { hop: Hop; reason: string }[] = [];
   let total = 0;
   for (const hop of set.hops) {
     try {
@@ -966,12 +967,21 @@ async function replayChangeSet(
       if ((current === undefined ? null : hashBytes(current)) !== hop.baseHash) {
         throw new Error("File no longer matches the base hash");
       }
-      total += (current?.byteLength ?? 0) + hop.afterBytes.byteLength;
-      if (total > MAX_CHANGE_SET_BYTES) throw new Error("Staging limit: 10 MiB per change set");
+      const size = (current?.byteLength ?? 0) + hop.afterBytes.byteLength;
+      if (total + size > MAX_CHANGE_SET_BYTES) throw new Error("Staging limit: 10 MiB per change set");
       await missingChangeDirs(env, target, context);
+      total += size;
     } catch (error) {
-      return { ok: false, stage: "preflight", failedHop: hop, reason: errorMessage(error) };
+      failures.push({ hop, reason: errorMessage(error) });
     }
+  }
+
+  const [firstFailure, ...otherFailures] = failures;
+  if (firstFailure) {
+    return {
+      ok: false, stage: "preflight", failedHop: firstFailure.hop, reason: firstFailure.reason,
+      ...(otherFailures.length ? { additionalFailedHops: otherFailures.map(({ hop }) => hop) } : {}),
+    };
   }
 
   const attempted: {
