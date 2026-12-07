@@ -65,7 +65,7 @@ import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema"
 import { localPathProblem, type ResolvedScope } from "@coop/config";
 import { renderCharter } from "./charter.ts";
 import {
-  changePathKey, changeSetHash, makeHop, MAX_CHANGE_SET_BYTES, MAX_CHANGE_SET_HOPS, MAX_FILE_BYTES,
+  changePathKey, changeSetHash, hashBytes, makeHop, MAX_CHANGE_SET_BYTES, MAX_CHANGE_SET_HOPS, MAX_FILE_BYTES,
   type ChangeSet, type Hop,
 } from "./change-set.ts";
 import {
@@ -362,9 +362,32 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   }
 
   // --- mutations: gated --------------------------------------------------------------------
-  async writeFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
+  async writeFile(
+    p: string,
+    content: string | Uint8Array,
+    c: Context,
+    beforeApply?: (backupPath: string | undefined) => Promise<void>,
+  ): Promise<Result<void, FileError>> {
+    if (beforeApply) {
+      const target = await this.resolveChangePath(p, c);
+      if (!await sameChangePath(p, target)) throw new Error("Apply path changed since preflight");
+      const { resolved, backupPath } = await this.guard.guardWrite(target);
+      await beforeApply(backupPath);
+      return this.inner.writeFile(resolved, content, c);
+    }
     const g = await this.gate(p, c);
     return g.ok ? this.inner.writeFile(g.value, content, c) : g;
+  }
+
+  async restoreChangeFile(p: string, original: Uint8Array, c: Context): Promise<void> {
+    if (!await sameChangePath(p, await this.resolveChangePath(p, c))) throw new Error("Restore path changed");
+    getOrThrow(await this.inner.writeFile(p, original, c));
+  }
+
+  async removeEmptyChangeDir(p: string, c: Context): Promise<void> {
+    if (await this.resolveChangePath(p, c) !== p) throw new Error("Rollback directory path changed");
+    // ExecutionEnv.remove uses rm(), which cannot remove a directory without recursion.
+    await fsp.rmdir(p);
   }
 
   async appendFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
@@ -782,8 +805,151 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
   };
 }
 
+export type ApplyChangeSetResult =
+  | { ok: true; hops: { path: string; afterHash: string }[] }
+  | { ok: false; stage: "preflight"; failedHop: Hop | null; reason: string }
+  | { ok: false; stage: "write"; failedHop: Hop; restored: string[]; reason: string };
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 async function changePathsIgnoreCase(target: string): Promise<boolean> {
   return process.platform === "win32" || namesIgnoreCase(await nearestExisting(path.dirname(target)));
+}
+
+async function sameChangePath(requested: string, target: string): Promise<boolean> {
+  if (requested === target) return true;
+  return changePathKey(requested, true) === changePathKey(target, true) && await changePathsIgnoreCase(target);
+}
+
+async function missingChangeDirs(env: GuardedDurableEnv, target: string, context: Context): Promise<string[]> {
+  const missing: string[] = [];
+  for (let dir = path.dirname(target); ; dir = path.dirname(dir)) {
+    const info = await env.fileInfo(dir, context);
+    if (info.ok) {
+      if (info.value.kind !== "directory") throw new Error(`Path is not a directory: ${dir}`);
+      return missing.reverse();
+    }
+    if (info.error.code !== "not_found" || dir === path.dirname(dir)) throw info.error;
+    if (await env.resolveChangePath(dir, context) !== dir) throw new Error(`Apply directory path changed: ${dir}`);
+    missing.push(dir);
+  }
+}
+
+let applyTail = Promise.resolve();
+
+/** Replay exactly the approved bytes, using the guarded env's out-of-repo backups. */
+export function applyChangeSet(
+  set: ChangeSet,
+  env: GuardedDurableEnv,
+  approvedHash: string,
+  context: Context = BACKGROUND_CONTEXT,
+): Promise<ApplyChangeSetResult> {
+  const snapshot = structuredClone(set);
+  const result = applyTail.then(() => replayChangeSet(snapshot, env, approvedHash, context));
+  applyTail = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+async function replayChangeSet(
+  set: ChangeSet,
+  env: GuardedDurableEnv,
+  approvedHash: string,
+  context: Context,
+): Promise<ApplyChangeSetResult> {
+  if (!set.hops.length || set.hops.length > MAX_CHANGE_SET_HOPS) {
+    return { ok: false, stage: "preflight", failedHop: null, reason: "Invalid change set hop count" };
+  }
+  if (set.hash !== approvedHash || changeSetHash(set.hops) !== approvedHash) {
+    return { ok: false, stage: "preflight", failedHop: null, reason: "Change set does not match the approval hash" };
+  }
+
+  const seen = new Set<string>();
+  let total = 0;
+  for (const hop of set.hops) {
+    try {
+      const target = await env.resolveChangePath(hop.path, context);
+      const ignoreCase = await changePathsIgnoreCase(target);
+      const key = changePathKey(target, ignoreCase);
+      if (key !== changePathKey(hop.path, ignoreCase) || !path.isAbsolute(hop.path) ||
+          Boolean(hop.ignorePathCase) !== ignoreCase || seen.has(key)) {
+        throw new Error("Change set has a noncanonical or duplicate path");
+      }
+      seen.add(key);
+      checkFileSize(hop.afterBytes.byteLength);
+      if (hop.baseHash === hop.afterHash || hashBytes(hop.afterBytes) !== hop.afterHash) {
+        throw new Error("Staged bytes do not match a changed after hash");
+      }
+      const current = await readChangeBase(env, target, context);
+      if ((current === undefined ? null : hashBytes(current)) !== hop.baseHash) {
+        throw new Error("File no longer matches the base hash");
+      }
+      total += (current?.byteLength ?? 0) + hop.afterBytes.byteLength;
+      if (total > MAX_CHANGE_SET_BYTES) throw new Error("Staging limit: 10 MiB per change set");
+      await missingChangeDirs(env, target, context);
+    } catch (error) {
+      return { ok: false, stage: "preflight", failedHop: hop, reason: errorMessage(error) };
+    }
+  }
+
+  const attempted: { hop: Hop; original: Uint8Array | undefined }[] = [];
+  const createdDirs: string[] = [];
+  for (const hop of set.hops) {
+    try {
+      for (const dir of await missingChangeDirs(env, hop.path, context)) {
+        getOrThrow(await env.createDir(dir, { recursive: false }, context));
+        createdDirs.push(dir);
+      }
+      getOrThrow(await env.writeFile(hop.path, hop.afterBytes, context, async (backupPath) => {
+        const original = backupPath === undefined ? undefined : await fsp.readFile(backupPath);
+        // The guarded backup is taken immediately before the write. Detect changes since preflight.
+        const current = await readChangeBase(env, hop.path, context);
+        if ((original === undefined ? null : hashBytes(original)) !== hop.baseHash ||
+            (current === undefined ? null : hashBytes(current)) !== hop.baseHash) {
+          throw new Error("File no longer matches the base hash");
+        }
+        // Include an attempted write that fails after landing some or all of its bytes.
+        attempted.push({ hop, original });
+      }));
+      const written = await readChangeBase(env, hop.path, context);
+      if (written === undefined || hashBytes(written) !== hop.afterHash) {
+        throw new Error("Could not verify the after hash");
+      }
+    } catch (error) {
+      const restored: string[] = [];
+      const failures: string[] = [];
+      for (const { hop: touched, original } of attempted.reverse()) {
+        try {
+          const rollback = BACKGROUND_CONTEXT;
+          const target = await env.resolveChangePath(touched.path, rollback);
+          if (!await sameChangePath(touched.path, target)) throw new Error("Restore path changed");
+          if (original === undefined) {
+            getOrThrow(await env.remove(touched.path, { force: true }, rollback));
+          } else {
+            await env.restoreChangeFile(touched.path, original, rollback);
+          }
+          const current = await readChangeBase(env, touched.path, rollback);
+          if ((current === undefined ? null : hashBytes(current)) !== touched.baseHash) {
+            throw new Error("Could not verify the restored base hash");
+          }
+          restored.push(touched.path);
+        } catch (failure) {
+          failures.push(`${touched.path}: ${errorMessage(failure)}`);
+        }
+      }
+      for (const dir of createdDirs.reverse()) {
+        try {
+          await env.removeEmptyChangeDir(dir, BACKGROUND_CONTEXT);
+        } catch (failure) {
+          failures.push(`${dir}: ${errorMessage(failure)}`);
+        }
+      }
+      const reason = [errorMessage(error), ...failures.map((failure) => `Rollback failed for ${failure}`)].join("\n");
+      return { ok: false, stage: "write", failedHop: hop, restored, reason };
+    }
+  }
+  return { ok: true, hops: set.hops.map(({ path: p, afterHash }) => ({ path: p, afterHash })) };
 }
 
 /** Temp name parts are joined onto the temp dir, so they must not hold separators or `..`. */

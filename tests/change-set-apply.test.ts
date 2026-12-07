@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import * as runtime from "../packages/runtime/src/index.ts";
+import { codingFixture, snapshot, tempTree, write } from "./staging-fixture.ts";
+
+const { openStaging, applyChangeSet, changeSetHash } = runtime;
+
+async function stageWrites(env: runtime.GuardedDurableEnv, files: Record<string, string>) {
+  const session = openStaging(env);
+  for (const [file, content] of Object.entries(files)) await session.run("write", write(file, content).args);
+  return session.changeSet();
+}
+
+function spyWrites(
+  env: runtime.GuardedDurableEnv,
+  onWrite: (file: string, write: () => ReturnType<runtime.GuardedDurableEnv["writeFile"]>) =>
+    ReturnType<runtime.GuardedDurableEnv["writeFile"]>,
+) {
+  return new Proxy(env, {
+    get(target, key) {
+      if (key === "writeFile") {
+        return (...args: Parameters<runtime.GuardedDurableEnv["writeFile"]>) =>
+          onWrite(args[0], () => target.writeFile(...args));
+      }
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+test("a stale fourth hop blocks all five before any write or backup", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const files = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`hop-${i + 1}.txt`, "after\n"]));
+  for (const file of Object.keys(files)) await fs.writeFile(path.join(cwd, file), "before\n");
+  const set = await stageWrites(env, files);
+  await fs.writeFile(path.join(cwd, "hop-4.txt"), "changed elsewhere\n");
+  const before = await snapshot(root);
+  const called: string[] = [];
+  const result = await applyChangeSet(set, spyWrites(env, (file, run) => {
+    called.push(file);
+    return run();
+  }), set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "preflight");
+  assert.equal(result.failedHop?.path, path.join(cwd, "hop-4.txt"));
+  assert.match(result.reason, /base hash/i);
+  assert.deepEqual(called, []);
+  assert.deepEqual(await snapshot(root), before);
+});
+
+test("third write failure restores bytes from backups and removes created files and dirs", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, backupDir } = await codingFixture(t, root);
+  const first = path.join(cwd, "first.txt");
+  const second = path.join(cwd, "second.txt");
+  const nested = path.join("created", "deep", "third.txt");
+  const firstBytes = Buffer.from("\uFEFFfirst\r\n");
+  const secondBytes = Buffer.from([0x00, 0xff, 0x0a]);
+  await fs.writeFile(first, firstBytes);
+  await fs.writeFile(second, secondBytes);
+  const set = await stageWrites(env, { "first.txt": "first new", "second.txt": "second new", [nested]: "third new" });
+  const touched: string[] = [];
+  const failing = spyWrites(env, async (file, run) => {
+    touched.push(file);
+    const result = await run();
+    assert.equal(result.ok, true);
+    if (file === path.join(cwd, nested)) throw new Error("injected third write failure after bytes landed");
+    return result;
+  });
+  const result = await applyChangeSet(set, failing, set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "write");
+  assert.equal(result.failedHop?.path, path.join(cwd, nested));
+  assert.match(result.reason, /injected third write failure/);
+  assert.deepEqual(new Set(result.restored), new Set([first, second, path.join(cwd, nested)]));
+  assert.deepEqual(touched, [first, second, path.join(cwd, nested)]);
+  assert.deepEqual(await fs.readFile(first), firstBytes);
+  assert.deepEqual(await fs.readFile(second), secondBytes);
+  assert.deepEqual((await fs.readdir(cwd)).sort(), ["first.txt", "second.txt"]);
+  const backups = await snapshot(backupDir);
+  assert.deepEqual(backups.find(({ path: p }) => p.endsWith("first.txt"))?.bytes, firstBytes);
+  assert.deepEqual(backups.find(({ path: p }) => p.endsWith("second.txt"))?.bytes, secondBytes);
+});
+
+test("successful replay reports each hop and refuses a repeated apply", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const nested = path.join("new", "sub", "binary.txt");
+  const set = await stageWrites(env, { [nested]: "\0binary", "note.txt": "note\r\n" });
+  const result = await applyChangeSet(set, env, set.hash);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.hops.map(({ path: p, afterHash }) => [p, afterHash]), set.hops.map(({ path: p, afterHash }) => [p, afterHash]));
+  assert.deepEqual(await fs.readFile(path.join(cwd, nested)), Buffer.from("\0binary"));
+  assert.deepEqual(await fs.readFile(path.join(cwd, "note.txt")), Buffer.from("note\r\n"));
+  const before = await snapshot(root);
+  const repeated = await applyChangeSet(set, env, set.hash);
+  assert.equal(repeated.ok, false);
+  if (repeated.ok) return;
+  assert.equal(repeated.stage, "preflight");
+  assert.deepEqual(await snapshot(root), before);
+});
+
+test("a path moved outside the guarded root is refused at preflight", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const nested = path.join("sub", "note.txt");
+  const set = await stageWrites(env, { [nested]: "note\n" });
+  const outside = path.join(root, "outside");
+  await fs.mkdir(outside);
+  try {
+    await fs.symlink(outside, path.join(cwd, "sub"), "junction");
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("filesystem does not allow junctions");
+      return;
+    }
+    throw error;
+  }
+  const result = await applyChangeSet(set, env, set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "preflight");
+  assert.equal(result.failedHop?.path, path.join(cwd, nested));
+  assert.match(result.reason, /outside declared repository boundaries/);
+  assert.deepEqual(await fs.readdir(outside), []);
+});
+
+test("approval for one set cannot apply a shortened or mutated set", async (t) => {
+  const root = await tempTree(t);
+  const { env } = await codingFixture(t, root);
+  const set = await stageWrites(env, { "first.txt": "first", "second.txt": "second" });
+  const subset = { hops: set.hops.slice(1), hash: changeSetHash(set.hops.slice(1)) };
+  const before = await snapshot(root);
+  const wrong = await applyChangeSet(subset, env, set.hash);
+  assert.equal(wrong.ok, false);
+  if (wrong.ok) return;
+  assert.equal(wrong.stage, "preflight");
+  assert.match(wrong.reason, /approval hash/i);
+  const changed = { ...set, hops: [{ ...set.hops[0]!, afterBytes: Buffer.from("other") }, set.hops[1]!] };
+  const corrupt = await applyChangeSet(changed, env, set.hash);
+  assert.equal(corrupt.ok, false);
+  if (corrupt.ok) return;
+  assert.equal(corrupt.stage, "preflight");
+  assert.match(corrupt.reason, /after hash/i);
+  assert.deepEqual(await snapshot(root), before);
+});
+
+test("post-write verification failure rolls back the failed hop too", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const file = path.join(cwd, "note.txt");
+  await fs.writeFile(file, "original\n");
+  const set = await stageWrites(env, { "note.txt": "after\n" });
+  const corrupting = spyWrites(env, async (target, run) => {
+    const result = await run();
+    if (result.ok) await fs.writeFile(target, "unverified bytes\n");
+    return result;
+  });
+  const result = await applyChangeSet(set, corrupting, set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "write");
+  assert.match(result.reason, /verify.*after hash/i);
+  assert.deepEqual(result.restored, [file]);
+  assert.equal(await fs.readFile(file, "utf8"), "original\n");
+});
+
+test("an apply rechecks the base between preflight and its write", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const first = path.join(cwd, "first.txt");
+  const second = path.join(cwd, "second.txt");
+  await fs.writeFile(first, "first before");
+  await fs.writeFile(second, "second before");
+  const set = await stageWrites(env, { "first.txt": "first after", "second.txt": "second after" });
+  const result = await applyChangeSet(set, spyWrites(env, async (file, run) => {
+    if (file === second) await fs.writeFile(second, "external change");
+    return run();
+  }), set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "write");
+  assert.match(result.reason, /base hash/);
+  assert.deepEqual(result.restored, [first]);
+  assert.equal(await fs.readFile(first, "utf8"), "first before");
+  assert.equal(await fs.readFile(second, "utf8"), "external change");
+});
+
+test("replay handles different casing of a shared new parent on case-insensitive volumes", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const first = path.join("New", "first.txt");
+  const second = path.join("new", "second.txt");
+  const set = await stageWrites(env, { [first]: "first", [second]: "second" });
+  const result = await applyChangeSet(set, env, set.hash);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(await fs.readFile(path.join(cwd, first), "utf8"), "first");
+  assert.equal(await fs.readFile(path.join(cwd, second), "utf8"), "second");
+});
+
+test("concurrent applies of the same set admit only one replay", async (t) => {
+  const root = await tempTree(t);
+  const { env } = await codingFixture(t, root);
+  const set = await stageWrites(env, { "note.txt": "new" });
+  const results = await Promise.all([
+    applyChangeSet(set, env, set.hash),
+    applyChangeSet(set, env, set.hash),
+  ]);
+  assert.equal(results.filter(({ ok }) => ok).length, 1);
+  assert.equal(results.filter((result) => !result.ok && result.stage === "preflight").length, 1);
+});
