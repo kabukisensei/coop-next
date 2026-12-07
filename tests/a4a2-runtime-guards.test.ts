@@ -74,3 +74,17 @@ test("a symlink swap after policy allows the target refuses the staged edit", as
   assert.equal(f.writes.mock.callCount(), 0);
   for (const dir of [first, second]) assert.equal(await fs.readFile(path.join(dir, "file.txt"), "utf8"), "base");
 });
+
+test("the root conversation cannot stage a write from a different working directory", async (t) => {
+  const f = await fixture(t);
+  const other = path.join(f.cwd, "other");
+  await fs.mkdir(other);
+  await (await f.coop.root()).configure({ cwd: other }, f.coop.context);
+  assert.equal(await f.coop.rootCwd(), other);
+  const result = await f.write("file.txt");
+  assert.match(result, /Staging is available only in the root conversation's working directory/);
+  assert.deepEqual(f.coop.changeSet().hops, []);
+  assert.equal(f.writes.mock.callCount(), 0);
+  await assert.rejects(fs.stat(path.join(other, "file.txt")), { code: "ENOENT" });
+  await assert.rejects(fs.stat(path.join(f.cwd, "file.txt")), { code: "ENOENT" });
+});
