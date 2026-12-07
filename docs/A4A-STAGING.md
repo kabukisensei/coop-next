@@ -55,9 +55,18 @@ hops that spell a new shared parent in different cases must create it once
 and roll it back completely. The tests simulate that behaviour on every
 platform; the check against a real case-insensitive volume needs Windows or
 macOS, because Linux reports a path in the case it was spelled. On Linux the
-suite can still run on a case-folding ext4 loop volume (`mkfs.ext4 -O
-casefold`, mount it, `chattr +F` on a directory, then `TMPDIR=<that
-directory>`), where the one-level casing test, otherwise skipped, becomes real.
+suite can still run on a case-folding ext4 loop volume, where the one-level
+casing test, otherwise skipped, becomes real. The volume must be mounted at a
+path with no letters and flagged at its root, because the case probe swaps
+the case of the whole temp path, so every ancestor must fold case or have no
+letters. As root, from the repository root (create the empty mount point
+`/_` first if it does not exist):
+
+```sh
+truncate -s 128M img; mkfs.ext4 -q -O casefold -F img; mount -o loop img /_; rmdir /_/lost+found; chattr +F /_; mkdir /_/t; TMPDIR=/_/t node --experimental-strip-types --test tests/change-set.test.ts tests/staging-env.test.ts tests/change-set-apply.test.ts
+```
+
+Unmount `/_` afterwards.
 
 A4a-2 will wire the staging session into the plan and approval flow, carry
 the proposal through the daemon, and call replay after approval for the exact

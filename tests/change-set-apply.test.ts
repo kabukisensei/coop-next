@@ -198,7 +198,8 @@ test("replay handles different casing of a shared new parent on case-insensitive
   if (!(process.platform === "win32" || await namesIgnoreCase(root))) {
     // On a case-sensitive disk New and new are two directories, so this would pass without testing
     // anything. The simulated Windows/macOS tests below carry the proof on every platform.
-    t.skip("the temp volume is case-sensitive; run with TMPDIR on a case-folding volume to make this real");
+    t.skip("the temp directory's path is case-sensitive; to make this real, set TMPDIR on a case-folding volume "
+      + "whose root and every ancestor directory are case-folding or have no letters in their names (docs/A4A-STAGING.md)");
     return;
   }
   const { cwd, env } = await codingFixture(t, root);
