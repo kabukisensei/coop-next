@@ -409,7 +409,10 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
     options: { recursive?: boolean; force?: boolean } | undefined,
     c: Context,
   ): Promise<Result<void, FileError>> {
-    const g = await this.gate(p, c);
+    // Replay's rollback of a file it created: the jail check only, so the aborted bytes are not backed up.
+    const created = c.value(REPLAY_REMOVE_CREATED);
+    const unbacked = created !== undefined && !options?.recursive && await sameChangePath(this, created, p);
+    const g = await this.gate(p, c, !unbacked);
     return g.ok ? this.inner.remove(g.value, options, c) : g;
   }
 
@@ -534,6 +537,8 @@ type ReplayWrite = (
   restore: (original: Uint8Array, c: Context) => Promise<void>,
 ) => Promise<void>;
 const REPLAY_WRITE = createContextKey<ReplayWrite>("coop.replayWrite");
+/** Rollback's removal of the file at this path, which the replay created: no backup of its bytes. */
+const REPLAY_REMOVE_CREATED = createContextKey<string>("coop.replayRemoveCreated");
 
 async function removeEmptyChangeDir(env: GuardedDurableEnv, p: string, c: Context): Promise<void> {
   const resolved = await env.resolveChangePath(p, c);
@@ -980,7 +985,8 @@ async function replayChangeSet(
           const target = await env.resolveChangePath(touched.path, rollback);
           if (!await sameChangePath(env, touched.path, target)) throw new Error("Restore path changed");
           if (original === undefined) {
-            getOrThrow(await env.remove(touched.path, { force: true }, rollback));
+            // The replay created this file: remove it without backing up the aborted payload.
+            getOrThrow(await env.remove(touched.path, { force: true }, withContextValue(REPLAY_REMOVE_CREATED, touched.path, rollback)));
           } else {
             await restore(original, rollback);
           }

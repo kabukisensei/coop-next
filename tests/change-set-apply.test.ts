@@ -548,3 +548,46 @@ test("replay preflight enforces the 10 MiB change-set limit on a set assembled f
   assert.deepEqual(called, []);
   assert.deepEqual(await fs.readdir(cwd), []);
 });
+
+test("rollback removes created files without backing up their aborted bytes and still restores a modified file (R2-2)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, backupDir } = await codingFixture(t, root);
+  const folding = caseFoldingEnv(env);
+  const files = [path.join("New", "a", "first.txt"), path.join("new", "b", "second.txt"), path.join("nEW", "c", "third.txt")];
+  const set = await stageWrites(folding, Object.fromEntries(files.map((file) => [file, `payload of ${file}`])));
+  const third = path.join(cwd, files[2]!);
+  const failing = Object.create(folding) as runtime.GuardedDurableEnv;
+  Object.defineProperty(failing, "writeFile", {
+    value: async function (this: runtime.GuardedDurableEnv, ...args: Parameters<runtime.GuardedDurableEnv["writeFile"]>) {
+      const result = await folding.writeFile.apply(this, args);
+      if (args[0] === third) throw new Error("injected third write failure");
+      return result;
+    },
+  });
+  const result = await applyChangeSet(set, failing, set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok || result.stage !== "write") return;
+  assert.equal(result.restored.length, 3);
+  assert.deepEqual(result.rollbackFailures, []);
+  assert.deepEqual(await fs.readdir(cwd), []);
+  // The repository started empty, so nothing had to be backed up.
+  await assert.rejects(fs.stat(backupDir), { code: "ENOENT" });
+
+  // A modified file is still restored from its backup, and only its original bytes are backed up.
+  const kept = path.join(cwd, "kept.txt");
+  const made = path.join(cwd, "made.txt");
+  const last = path.join(cwd, "last.txt");
+  await fs.writeFile(kept, "original\n");
+  const mixed = await stageWrites(env, { "kept.txt": "changed\n", "made.txt": "made\n", "last.txt": "last\n" });
+  const second = await applyChangeSet(mixed, spyWrites(env, async (file, run) => {
+    if (file === last) throw new Error("injected last write failure");
+    return run();
+  }), mixed.hash);
+  assert.equal(second.ok, false);
+  if (second.ok || second.stage !== "write") return;
+  assert.deepEqual(second.restored, [made, kept]);
+  assert.equal(await fs.readFile(kept, "utf8"), "original\n");
+  assert.deepEqual(await fs.readdir(cwd), ["kept.txt"]);
+  const backedUp = (await snapshot(backupDir)).filter(({ bytes }) => bytes !== undefined);
+  assert.deepEqual(backedUp.map(({ path: p, bytes }) => [path.basename(p), bytes!.toString()]), [["kept.txt", "original\n"]]);
+});
