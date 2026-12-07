@@ -251,6 +251,47 @@ test("staging a 2 MiB file of newlines stays exact and bounded in time and memor
   assert.deepEqual(hop!.hunks[0]!.lines.at(-1), { op: "add", newNo: 2 * 1024 * 1024, text: "", eol: "lf" });
 });
 
+test("a hostile 2 MiB file of newlines edited at both ends is listed within a fixed bound and never cloned (R2-1)", { timeout: 60_000 }, async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const MiB = 1024 * 1024;
+  const edge = runtime.APPROXIMATE_EDGE_LINES;
+  await fs.writeFile(path.join(cwd, "hostile.txt"), "\n".repeat(2 * MiB));
+  const content = "c\n" + "\n".repeat(2 * MiB - 4) + "d\n";
+  const session = openStaging(env);
+  const peakBefore = process.resourceUsage().maxRSS;
+  const started = performance.now();
+  await session.run("write", write("hostile.txt", content).args);
+  const set = session.changeSet();
+  const again = session.changeSet();
+  const applied = await runtime.applyChangeSet(set, env, set.hash);
+  const elapsed = performance.now() - started;
+  const grownKiB = process.resourceUsage().maxRSS - peakBefore;
+  assert.equal(applied.ok, true, JSON.stringify(applied));
+  assert.equal(await fs.readFile(path.join(cwd, "hostile.txt"), "utf8"), content);
+  // Deterministic bounds: a fixed number of listed lines, and the hunks are shared, not copied, per call.
+  const [hop] = set.hops;
+  assert.equal(hop!.hunks.length, 1);
+  const [hunk] = hop!.hunks;
+  assert.equal(hunk!.approximate, true);
+  assert.equal(hunk!.lines.length, 4 * edge);
+  assert.deepEqual(hunk!.omitted, [
+    { at: edge, op: "del", count: 2 * MiB - 2 * edge },
+    { at: 3 * edge, op: "add", count: 2 * MiB - 2 - 2 * edge },
+  ]);
+  assert.deepEqual([hunk!.oldStart, hunk!.oldLines, hunk!.newStart, hunk!.newLines], [1, 2 * MiB, 1, 2 * MiB - 2]);
+  assert.deepEqual([hop!.removed, hop!.added], [2 * MiB, 2 * MiB - 2]);
+  assert.deepEqual(hunk!.lines[edge], { op: "del", oldNo: 2 * MiB - edge + 1, text: "", eol: "lf" });
+  assert.deepEqual(hunk!.lines[2 * edge], { op: "add", newNo: 1, text: "c", eol: "lf" });
+  assert.deepEqual(hunk!.lines.at(-1), { op: "add", newNo: 2 * MiB - 2, text: "d", eol: "lf" });
+  assert.equal(again.hops[0]!.hunks, hop!.hunks);
+  assert.ok(Object.isFrozen(hop!.hunks) && Object.isFrozen(hunk) && Object.isFrozen(hunk!.lines[0]));
+  assert.notEqual(again.hops[0]!.afterBytes, hop!.afterBytes);
+  // 7ec40f1 took about 24 s for these steps and grew by 1.3-1.9 GiB; these bounds are five or more times tighter.
+  assert.ok(elapsed < 4_000, `took ${Math.round(elapsed)} ms`);
+  assert.ok(grownKiB < 384 * 1024, `peak resident memory grew ${Math.round(grownKiB / 1024)} MiB`);
+});
+
 const formatCorpus = [
   { name: "write LF over CRLF", before: "a\r\nb\r\n", after: "a\nb\n", del: ["crlf", "crlf"], add: ["lf", "lf"] },
   { name: "write CRLF over LF", before: "a\nb\n", after: "a\r\nb\r\n", del: ["lf", "lf"], add: ["crlf", "crlf"] },

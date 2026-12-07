@@ -456,3 +456,39 @@ test("only the stretch with no anchors is approximate; edits elsewhere stay exac
     { op: "add", newNo: 99_991, text: "edit-end", eol: "lf" },
   ]);
 });
+
+test("approximate lines past the per-hop listing limit are counted as gaps, and presentation keeps them (R2-1)", { timeout: 20_000 }, () => {
+  const edge = runtime.APPROXIMATE_EDGE_LINES;
+  assert.equal(runtime.MAX_APPROXIMATE_LINES, 250_000);
+  // Two stretches with no anchors, split at one shared unique line: 200,000 lines fit the limit, the next 60,000 do not.
+  const before = "keep\n" + "o\n".repeat(100_000) + "SEP\n" + "p\n".repeat(30_000) + "tail\n";
+  const after = "keep\n" + "n\n".repeat(100_000) + "SEP\n" + "q\n".repeat(30_000) + "tail\n";
+  const hop = textHop(before, after);
+  assert.deepEqual([hop.removed, hop.added], [130_000, 130_000]);
+  assert.equal(hop.hunks.length, 1);
+  const [hunk] = hop.hunks;
+  assert.deepEqual(shape(hop.hunks), [[1, 130_003, 1, 130_003, true]]);
+  assert.equal(hunk!.lines.length, 1 + 200_000 + 1 + 4 * edge + 1);
+  assert.deepEqual(hunk!.omitted, [
+    { at: 200_002 + edge, op: "del", count: 30_000 - 2 * edge },
+    { at: 200_002 + 3 * edge, op: "add", count: 30_000 - 2 * edge },
+  ]);
+  assert.deepEqual(hunk!.lines[200_001], { op: "ctx", oldNo: 100_002, newNo: 100_002, text: "SEP" });
+  assert.deepEqual(hunk!.lines[200_002 + edge - 1], { op: "del", oldNo: 100_002 + edge, text: "p", eol: "lf" });
+  assert.deepEqual(hunk!.lines[200_002 + edge], { op: "del", oldNo: 130_002 - edge + 1, text: "p", eol: "lf" });
+  assert.deepEqual(hunk!.lines[200_002 + 2 * edge], { op: "add", newNo: 100_003, text: "q", eol: "lf" });
+  assert.deepEqual(hunk!.lines[200_002 + 3 * edge], { op: "add", newNo: 130_002 - edge + 1, text: "q", eol: "lf" });
+  assert.deepEqual(hunk!.lines.at(-1), { op: "ctx", oldNo: 130_003, newNo: 130_003, text: "tail" });
+
+  const parts = partsOf({ hops: [hop], hash: "" });
+  assert.equal(parts.length, 501);
+  assert.ok(parts.every((part) => part.continued && changedIn(part) <= 400));
+  const pieces = parts.flatMap((part) => part.hunks.map(({ hunk: piece }) => piece));
+  assert.deepEqual(pieces.flatMap((piece) => piece.lines), hunk!.lines);
+  assert.ok(pieces.every((piece) => piece.approximate === true));
+  assert.deepEqual(pieces.map((piece) => [piece.oldLines, piece.newLines]).reduce(([o, n], [a, b]) => [o + a!, n + b!]), [130_003, 130_003]);
+  const last = pieces.at(-1)!;
+  assert.deepEqual(last.omitted, [{ at: edge, op: "del", count: 30_000 - 2 * edge }, { at: 3 * edge, op: "add", count: 30_000 - 2 * edge }]);
+  assert.deepEqual([last.oldStart, last.oldLines, last.newStart, last.newLines], [100_003, 30_001, 100_003, 30_001]);
+  assert.ok(pieces.slice(0, -1).every((piece) => piece.omitted === undefined));
+});

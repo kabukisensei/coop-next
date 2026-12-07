@@ -769,6 +769,23 @@ function stagingToolApi(env: StagingEnv): ToolExecutionApi {
   };
 }
 
+/**
+ * Freeze what a staged hop shows (hunks, lines, formats) once, so every change set can share it
+ * instead of cloning millions of lines per call. The replay bytes are copied per call instead.
+ */
+function freezeShown(hop: Hop): Hop {
+  for (const hunk of hop.hunks) {
+    for (const line of hunk.lines) Object.freeze(line);
+    Object.freeze(hunk.lines);
+    Object.freeze(hunk);
+  }
+  Object.freeze(hop.hunks);
+  Object.freeze(hop.formatChange);
+  if (hop.beforeFormat) Object.freeze(hop.beforeFormat);
+  if (hop.afterFormat) Object.freeze(hop.afterFormat);
+  return hop;
+}
+
 /** Run the real coding registrations over a private overlay. No registration is installed here. */
 export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUND_CONTEXT) {
   const tools = createCodingTools().tools ?? [];
@@ -804,16 +821,17 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
         if (!output.isError && overlay.pending) {
           // A file written back to its base is no change: it leaves the set and stops counting toward the limits.
           if (overlay.pending.hop.baseHash === overlay.pending.hop.afterHash) files.delete(key);
-          else files.set(key, overlay.pending);
+          else files.set(key, { base: overlay.pending.base, hop: freezeShown(overlay.pending.hop) });
         }
         return output;
       });
       tail = result.then(() => undefined, () => undefined);
       return result;
     },
+    /** Each call returns its own hops and bytes. Their hunks and formats are shared and frozen. */
     changeSet(): ChangeSet {
       const hops = [...files.values()].map(({ hop }) => hop)
-        .filter((hop) => hop.baseHash !== hop.afterHash).map((hop) => structuredClone(hop));
+        .filter((hop) => hop.baseHash !== hop.afterHash).map((hop) => ({ ...hop, afterBytes: Uint8Array.from(hop.afterBytes) }));
       return { hops, hash: changeSetHash(hops) };
     },
     discard() {
@@ -867,7 +885,12 @@ export function applyChangeSet(
   approvedHash: string,
   context: Context = BACKGROUND_CONTEXT,
 ): Promise<ApplyChangeSetResult> {
-  const snapshot = structuredClone(set);
+  // Snapshot what replay reads, with its own copy of the bytes. Hunks can hold millions of lines
+  // and replay never reads them, so they are not cloned.
+  const snapshot: ChangeSet = {
+    hash: set.hash,
+    hops: set.hops.map((hop) => ({ ...hop, afterBytes: Uint8Array.from(hop.afterBytes) })),
+  };
   const result = applyTail.then(() => replayChangeSet(snapshot, env, approvedHash, context));
   applyTail = result.then(() => undefined, () => undefined);
   return result;

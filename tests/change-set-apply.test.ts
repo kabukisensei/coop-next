@@ -333,6 +333,22 @@ test("mutating a queued set or its bytes does not change what is written (M10)",
   assert.equal(await fs.readFile(path.join(cwd, "second.txt"), "utf8"), "approved two");
 });
 
+test("apply snapshots only what replay reads and never copies the hunks (R2-1)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const set = await stageWrites(env, { "first.txt": "approved one", "second.txt": "approved two" });
+  // Hunks are presentation only and not bound by the hash. A deep copy of these would throw, and a
+  // deep copy of millions of real lines froze the event loop for seconds.
+  const shown = { hash: set.hash, hops: set.hops.map((hop) => ({ ...hop, hunks: [...hop.hunks, { render() {} } as never] })) };
+  const queued = applyChangeSet(shown, env, set.hash);
+  shown.hops[0]!.afterBytes.set(Buffer.from("tampered one"));
+  shown.hops.pop();
+  const result = await queued;
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(await fs.readFile(path.join(cwd, "first.txt"), "utf8"), "approved one");
+  assert.equal(await fs.readFile(path.join(cwd, "second.txt"), "utf8"), "approved two");
+});
+
 test("duplicate hop paths are refused at preflight, including a case-only duplicate (M11)", async (t) => {
   const root = await tempTree(t);
   const { env } = await codingFixture(t, root);

@@ -6,6 +6,10 @@ export const MAX_CHANGE_SET_BYTES = 10 * 1024 * 1024;
 export const MAX_CHANGE_SET_HOPS = 100;
 export const MAX_DIFF_LINES = 20_000;
 export const MAX_DIFF_WORK = 1_000_000;
+/** Lines of approximate stretches one hop lists in full; past it a stretch lists only its edges. */
+export const MAX_APPROXIMATE_LINES = 250_000;
+/** Lines listed at the start and at the end of each side of an approximate stretch past the limit. */
+export const APPROXIMATE_EDGE_LINES = 100;
 
 export interface ChangeSet {
   hops: Hop[];
@@ -46,6 +50,18 @@ export interface Hunk {
   newLines: number;
   approximate?: true;
   lines: HunkLine[];
+  /**
+   * Lines of an approximate stretch that are counted (in the line counts and line numbers) but not
+   * listed, once a hop has listed MAX_APPROXIMATE_LINES approximate lines. Each gap sits just before
+   * `lines[at]` and stands for `count` consecutive deleted or added lines. The bytes are in `afterBytes`.
+   */
+  omitted?: HunkGap[];
+}
+
+export interface HunkGap {
+  at: number;
+  op: "del" | "add";
+  count: number;
 }
 
 export interface HunkLine {
@@ -149,10 +165,28 @@ function middleOps(before: number[], after: number[], budget: { left: number }):
   return undefined;
 }
 
-function numberedLines(ops: Op[], before: string[], after: string[], oldSkipped: number, newSkipped: number): HunkLine[] {
+/** Lines for ops[start, end). Each skip is an op range of one kind that is counted but not listed. */
+function numberedLines(
+  ops: Op[], start: number, end: number, before: string[], after: string[],
+  oldSkipped: number, newSkipped: number, skips: readonly [number, number][],
+): { lines: HunkLine[]; omitted: HunkGap[] } {
   let oldNo = oldSkipped;
   let newNo = newSkipped;
-  return ops.map((op) => {
+  const lines: HunkLine[] = [];
+  const omitted: HunkGap[] = [];
+  let gap = 0;
+  for (let index = start; index < end; index++) {
+    const op = ops[index]!;
+    const skip = skips[gap];
+    if (skip && skip[0] === index) {
+      const count = skip[1] - skip[0];
+      if (op === "del") oldNo += count;
+      else newNo += count;
+      omitted.push({ at: lines.length, op: op === "del" ? "del" : "add", count });
+      index = skip[1] - 1;
+      gap++;
+      continue;
+    }
     const old = op === "add" ? undefined : ++oldNo;
     const next = op === "del" ? undefined : ++newNo;
     const token = old === undefined ? after[next! - 1]! : before[old - 1]!;
@@ -162,16 +196,23 @@ function numberedLines(ops: Op[], before: string[], after: string[], oldSkipped:
     const line: HunkLine = op === "ctx" ? { op, oldNo: old!, newNo: next!, text }
       : op === "del" ? { op, oldNo: old!, text, eol } : { op, newNo: next!, text, eol };
     if (eol === "none") line.noNewline = true;
-    return line;
-  });
+    lines.push(line);
+  }
+  return { lines, omitted };
 }
 
-function makeHunk(lines: HunkLine[], oldOffset: number, newOffset: number, approximate: boolean): Hunk {
+function makeHunk(
+  lines: HunkLine[], oldOffset: number, newOffset: number, approximate: boolean, omitted: readonly HunkGap[] = [],
+): Hunk {
   let oldLines = 0;
   let newLines = 0;
   for (const line of lines) {
     if (line.oldNo !== undefined) oldLines++;
     if (line.newNo !== undefined) newLines++;
+  }
+  for (const { op, count } of omitted) {
+    if (op === "del") oldLines += count;
+    else newLines += count;
   }
   return {
     oldStart: oldOffset + Number(oldLines > 0),
@@ -180,6 +221,7 @@ function makeHunk(lines: HunkLine[], oldOffset: number, newOffset: number, appro
     newLines,
     lines,
     ...(approximate ? { approximate: true } : {}),
+    ...(omitted.length ? { omitted: [...omitted] } : {}),
   };
 }
 
@@ -247,11 +289,13 @@ function stretchOps(
   next: number[],
   whole: Stretch,
   tokenCount: number,
-): { ops: Op[]; approximate: [number, number][] } {
+): { ops: Op[]; approximate: [number, number][]; omitted: [number, number][] } {
   const ops: Op[] = [];
   let oldAt: Int32Array | undefined;
   let newAt: Int32Array | undefined;
   const approximate: [number, number][] = [];
+  const omitted: [number, number][] = [];
+  let listable = MAX_APPROXIMATE_LINES;
   const budget = { left: MAX_DIFF_TOTAL_WORK };
   function repeat(op: Op, count: number) {
     for (let i = 0; i < count; i++) ops.push(op);
@@ -319,10 +363,18 @@ function stretchOps(
       continue;
     }
     approximate.push([ops.length, ops.length + oldLength + newLength]);
+    if (oldLength + newLength <= listable) {
+      listable -= oldLength + newLength;
+    } else {
+      // Past the listing limit, each side lists only its first and last lines; the rest is counted.
+      for (const [at, count] of [[ops.length, oldLength], [ops.length + oldLength, newLength]] as const) {
+        if (count > 2 * APPROXIMATE_EDGE_LINES) omitted.push([at + APPROXIMATE_EDGE_LINES, at + count - APPROXIMATE_EDGE_LINES]);
+      }
+    }
     repeat("del", oldLength);
     repeat("add", newLength);
   }
-  return { ops, approximate };
+  return { ops, approximate, omitted };
 }
 
 export function diffLines(before: string, after: string, context = 3): Hunk[] {
@@ -367,6 +419,7 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
   let newOffset = skipped;
   let index = 0;
   let rough = 0;
+  let gap = 0;
   return ranges.map(({ start, end }) => {
     for (; index < start; index++) {
       if (ops[index] !== "add") oldOffset++;
@@ -375,8 +428,13 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
     // A hunk is approximate when it holds any line of a stretch that had no anchors left.
     while (rough < middle.approximate.length && middle.approximate[rough]![1] + lead <= start) rough++;
     const approximate = rough < middle.approximate.length && middle.approximate[rough]![0] + lead < end;
-    const lines = numberedLines(ops.slice(start, end), old, next, oldOffset, newOffset);
-    const hunk = makeHunk(lines, oldOffset, newOffset, approximate);
+    // An omitted range lies inside one approximate stretch, so inside one hunk.
+    const skips: [number, number][] = [];
+    for (; gap < middle.omitted.length && middle.omitted[gap]![0] + lead < end; gap++) {
+      skips.push([middle.omitted[gap]![0] + lead, middle.omitted[gap]![1] + lead]);
+    }
+    const { lines, omitted } = numberedLines(ops, start, end, old, next, oldOffset, newOffset, skips);
+    const hunk = makeHunk(lines, oldOffset, newOffset, approximate, omitted);
     oldOffset += hunk.oldLines;
     newOffset += hunk.newLines;
     index = end;
@@ -427,6 +485,10 @@ export function makeHop(
     for (const { op } of hunk.lines) {
       if (op === "add") added++;
       if (op === "del") removed++;
+    }
+    for (const { op, count } of hunk.omitted ?? []) {
+      if (op === "add") added += count;
+      else removed += count;
     }
   }
   return {
@@ -492,7 +554,10 @@ export function partsOf(set: ChangeSet, soft = 200, hard = 400): ChangeSetPart[]
       let start = 0;
       let changed = 0;
       function emit(end: number) {
-        const piece = makeHunk(hunk.lines.slice(start, end), oldOffset, newOffset, hunk.approximate === true);
+        // A gap goes with the piece whose lines follow it.
+        const gaps = (hunk.omitted ?? []).filter(({ at }) => at >= start && (at < end || end === hunk.lines.length))
+          .map((gap) => ({ ...gap, at: gap.at - start }));
+        const piece = makeHunk(hunk.lines.slice(start, end), oldOffset, newOffset, hunk.approximate === true, gaps);
         parts.push({ hopIndexes: [hopIndex], hunks: [{ hopIndex, hunk: piece }], continued: true });
         oldOffset += piece.oldLines;
         newOffset += piece.newLines;
