@@ -392,11 +392,14 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     const fits = await js<boolean>(`(() => {
       const menu = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();
       const theme = document.querySelector("#theme").getBoundingClientRect();
-      return menu.left >= 0 && menu.right <= innerWidth && menu.top >= theme.bottom &&
+      const model = document.querySelector("#model").getBoundingClientRect();
+      const overlapsChip = [theme, model].some((chip) =>
+        menu.left < chip.right && chip.left < menu.right && menu.top < chip.bottom && chip.top < menu.bottom);
+      return !overlapsChip && menu.left >= 0 && menu.right <= innerWidth && menu.top >= theme.bottom &&
         menu.bottom <= innerHeight && theme.right <= innerWidth &&
         (${JSON.stringify(id)} !== "theme-menu" || Math.abs(menu.right - theme.right) < 1);
     })()`);
-    check(fits, `The ${id} is clipped or overlaps the theme chip.`);
+    check(fits, `The ${id} is clipped or overlaps a picker chip.`);
   };
   const hasTheme = (id: string) => `document.documentElement.dataset.theme === ${JSON.stringify(id)}`;
   const lightBackground = `getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() === "#fafafa"`;
@@ -547,22 +550,46 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
   await capture("a2-signed-in");
 
-  step("both pickers fit inside the minimum-width window");
-  const [width, height] = win.getContentSize() as [number, number];
-  win.setContentSize(760, height);
-  await until("the minimum-width layout", `innerWidth === 760`);
-  await clickStable(themeChip);
-  await themeMenuOpen();
-  await checkMenuLayout("theme-menu");
-  key("Escape");
-  await themeMenuClosed("Escape at minimum width");
-  ctrl("M");
-  await menuOpen();
-  await checkMenuLayout("model-menu");
-  key("Escape");
-  await menuClosed();
-  win.setContentSize(width, height);
-  await until("the original window width", `innerWidth === ${width}`);
+  step("the top bar and both pickers fit at the minimum width in every theme");
+  const [width, height] = win.getSize() as [number, number];
+  const [contentWidth] = win.getContentSize() as [number, number];
+  const [minWidth] = win.getMinimumSize() as [number, number];
+  const minContentWidth = minWidth - (width - contentWidth);
+  win.setSize(minWidth, height);
+  await until("the minimum-width layout", `innerWidth === ${minContentWidth}`);
+  check(win.getSize()[0] === minWidth, `The window did not resize to its minimum width of ${minWidth}.`);
+  await js("document.fonts.ready.then(() => true)");
+  for (const id of ["light", "system", "dark", "tokyo-night"]) {
+    if (id !== "light") await selectTheme(id);
+    const bar = await js<{ scroll: number; client: number; signInVisible: boolean }>(`(() => {
+      const top = document.querySelector(".top");
+      const label = top.querySelector("[data-signed-in]");
+      const range = document.createRange();
+      // Include letters after the status dot and leave enough room for them before an ellipsis.
+      range.setStart(label.firstChild, 0);
+      range.setEnd(label.firstChild, 4);
+      const text = range.getBoundingClientRect();
+      const clip = label.getBoundingClientRect();
+      return { scroll: top.scrollWidth, client: top.clientWidth,
+        signInVisible: text.width > 0 && text.left >= 0 && text.right <= Math.min(clip.right, innerWidth) };
+    })()`);
+    check(bar.scroll <= bar.client, `Theme ${id} top bar overflows at minimum width: ${bar.scroll} > ${bar.client}.`);
+    check(bar.signInVisible, `Theme ${id} sign-in text is clipped at minimum width.`);
+    await clickStable(themeChip);
+    await themeMenuOpen();
+    await checkMenuLayout("theme-menu");
+    key("Escape");
+    await themeMenuClosed("Escape at minimum width");
+    ctrl("M");
+    await menuOpen();
+    await checkMenuLayout("model-menu");
+    key("Escape");
+    await menuClosed();
+    step(`minimum width ${id}: window ${minWidth}, top bar ${bar.scroll}/${bar.client}, both pickers and sign-in text visible`);
+  }
+  win.setSize(width, height);
+  await until("the original window width", `innerWidth === ${contentWidth}`);
+  await selectTheme("light");
 
   step("hostile text stays text");
   const title = await js<string>("document.title");

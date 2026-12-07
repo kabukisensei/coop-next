@@ -148,6 +148,10 @@ the default and follows the OS, switching between Light and the neutral Dark pal
 main process saves the choice in `window-settings.json` in the app's user data directory. Client
 packs cannot style the window or change that choice.
 
+At widths of 960 pixels or less, the top bar hides the inactive tabs and session label and lets
+long client, model, and sign-in text truncate. The model menu opens below the top bar, aligned
+with its right padding.
+
 Foreground text meets 4.5:1 contrast on the window background and highlight in every palette.
 Light and Dark also meet 4.5:1 for accent colors and muted text on both backgrounds. Tokyo Night's
 accents meet 3:1 on both backgrounds. Its approved muted text stays at 3.86:1 on the background
