@@ -56,6 +56,8 @@ function fixture() {
 
   return {
     picker, reads, errors: () => errors,
+    clickHidden: () => items.dark.click(),
+    writeCount: () => writes.size,
     theme: () => doc.documentElement.dataset.theme,
     pick(theme: keyof typeof items) {
       chip.click();
@@ -109,4 +111,42 @@ test("theme menu reconciles a rejected save with the persisted selection", async
   const deadline = Date.now() + 1_000;
   while (menu.theme() !== "dark" && Date.now() < deadline) await delay(10);
   menu.assertTheme("dark");
+});
+
+test("theme menu ignores an earlier save rejection after a newer pick", async () => {
+  const menu = fixture();
+  const earlier = menu.pick("dark");
+  const later = menu.pick("tokyo-night");
+  later.resolve("tokyo-night");
+  await later.promise;
+  earlier.reject(new Error("stale failure"));
+  await assert.rejects(earlier.promise, /stale failure/);
+  assert.equal(menu.errors(), 0);
+  assert.equal(menu.reads.length, 0);
+  menu.assertTheme("tokyo-night");
+});
+
+test("theme menu ignores a reconcile reply after a newer pick", async () => {
+  const menu = fixture();
+  const earlier = menu.pick("dark");
+  earlier.reject(new Error("could not save"));
+  await assert.rejects(earlier.promise, /could not save/);
+  assert.equal(menu.reads.length, 1);
+
+  const later = menu.pick("tokyo-night");
+  later.resolve("tokyo-night");
+  await later.promise;
+  const read = menu.reads[0]!;
+  // Wait through the same rejection-handling chain that the menu awaits.
+  const reconciled = read.promise.catch(() => undefined);
+  read.resolve("light");
+  await reconciled;
+  menu.assertTheme("tokyo-night");
+});
+
+test("theme menu ignores clicks on an item while hidden", () => {
+  const menu = fixture();
+  menu.clickHidden();
+  assert.equal(menu.writeCount(), 0);
+  assert.equal(menu.theme(), undefined);
 });
