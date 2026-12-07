@@ -14,7 +14,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { JsonObject as ModelToolArguments, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import {
   ConversationBusy,
   ConversationIdle,
@@ -34,6 +35,7 @@ import {
   type LiveState,
   type Report,
   type SettledSubmissionRecord,
+  type ToolExecutionApi,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import {
@@ -58,16 +60,21 @@ import {
 } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { createCodingTools, type createEditTool, type createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { localPathProblem, type ResolvedScope } from "@coop/config";
 import { renderCharter } from "./charter.ts";
+import {
+  changePathKey, changeSetHash, makeHop, MAX_CHANGE_SET_BYTES, MAX_CHANGE_SET_HOPS, MAX_FILE_BYTES,
+  type ChangeSet, type Hop,
+} from "./change-set.ts";
 import {
   allowedCallers,
   appendAuditEntry,
   CoopToolRegistry,
   GuardedEnv,
   GuardedEnvError,
+  isSecretFile,
   namesIgnoreCase,
   PolicyKernel,
   realPathAsOpened,
@@ -340,6 +347,20 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
     }
   }
 
+  /** Resolve the path for preview without invoking the backup or mutation path. */
+  async resolveChangePath(p: string, c: Context): Promise<string> {
+    const problem = localPathProblem(p);
+    if (problem) throw new PathArgumentError(`path ${problem}; a file argument must be a local path`);
+    const absolute = getOrThrow(await this.inner.absolutePath(p, c));
+    const real = await realPathOfNearestAncestor(absolute);
+    const secret = [absolute, real].find((name) => isSecretFile(name));
+    if (secret) {
+      throw new Error(`Secret file access requires explicit approval: ${secret === absolute ? absolute : `${absolute} -> ${secret}`}`);
+    }
+    getOrThrow(await this.gate(absolute, c, false));
+    return real;
+  }
+
   // --- mutations: gated --------------------------------------------------------------------
   async writeFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
     const g = await this.gate(p, c);
@@ -485,6 +506,284 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   cleanup(c: Context): Promise<void> {
     return this.inner.cleanup(c);
   }
+}
+
+const stagingOnlyMessage = "staging supports edit and write only";
+const stagingRefusal = async (): Promise<Result<never, FileError>> =>
+  err(new FileError("not_supported", stagingOnlyMessage));
+
+interface StagedFile {
+  base: Uint8Array | undefined;
+  hop: Hop;
+}
+
+function checkFileSize(size: number): void {
+  if (size > MAX_FILE_BYTES) throw new Error("Staging limit: 2 MiB per file");
+}
+
+async function readChangeBase(
+  env: GuardedDurableEnv,
+  p: string,
+  context: Context,
+): Promise<Uint8Array | undefined> {
+  const info = await env.fileInfo(p, context);
+  if (!info.ok && info.error.code === "not_found") return undefined;
+  const stat = getOrThrow(info);
+  if (stat.kind !== "file") throw new FileError("is_directory", `Path is not a file: ${p}`, p);
+  checkFileSize(stat.size);
+  const bytes = getOrThrow(await env.readBinaryFile(p, context));
+  checkFileSize(bytes.byteLength);
+  return bytes;
+}
+
+/** One file tool invocation. The session publishes a pending write only after the tool succeeds. */
+class StagingEnv implements DurableExecutionEnv {
+  readonly cwd: string;
+  readonly id: string;
+  pending: StagedFile | undefined;
+  private readonly virtualDirs = new Set<string>();
+
+  private readonly real: GuardedDurableEnv;
+  private readonly files: ReadonlyMap<string, StagedFile>;
+  private readonly requested: string;
+  private readonly target: string;
+  private readonly ignoreCase: boolean;
+  private readonly base: Uint8Array | undefined;
+  private readonly tool: "edit" | "write";
+
+  constructor(
+    real: GuardedDurableEnv, files: ReadonlyMap<string, StagedFile>, requested: string,
+    target: string, ignoreCase: boolean, base: Uint8Array | undefined, tool: "edit" | "write",
+  ) {
+    this.real = real;
+    this.files = files;
+    this.requested = requested;
+    this.target = target;
+    this.ignoreCase = ignoreCase;
+    this.base = base;
+    this.tool = tool;
+    this.cwd = real.cwd;
+    this.id = `staging:${real.id}`;
+  }
+
+  private key(p: string): string {
+    return changePathKey(p, this.ignoreCase);
+  }
+
+  private isTarget(p: string): boolean {
+    return this.key(p) === this.key(this.requested) || this.key(p) === this.key(this.target);
+  }
+
+  private stagedBytes(p: string): Uint8Array | undefined {
+    if (this.isTarget(p)) return this.pending?.hop.afterBytes ?? this.files.get(this.key(this.target))?.hop.afterBytes ?? this.base;
+    return this.files.get(this.key(p))?.hop.afterBytes;
+  }
+
+  private isVirtualDir(p: string): boolean {
+    const key = this.key(p);
+    const prefix = key.endsWith(path.sep) ? key : key + path.sep;
+    return this.virtualDirs.has(key) || [...this.files.keys()].some((file) => file.startsWith(prefix));
+  }
+
+  async writeFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
+    if (!this.isTarget(p)) return stagingRefusal();
+    const key = this.key(this.target);
+    const prior = this.files.get(key);
+    const size = typeof content === "string" ? Buffer.byteLength(content) : content.byteLength;
+    checkFileSize(size);
+    if (!prior && this.files.size >= MAX_CHANGE_SET_HOPS) throw new Error("Staging limit: 100 hops");
+    let total = (this.base?.byteLength ?? 0) + size;
+    for (const [other, { hop }] of this.files) {
+      if (other !== key) total += hop.beforeSize + hop.afterSize;
+    }
+    if (total > MAX_CHANGE_SET_BYTES) throw new Error("Staging limit: 10 MiB per change set");
+
+    if (this.isVirtualDir(this.target)) return err(new FileError("is_directory", `Path is not a file: ${p}`, p));
+    const parent = await this.createDir(path.dirname(this.target), { recursive: true }, c);
+    if (!parent.ok) return parent;
+
+    const destination = prior?.hop.path ?? this.target;
+    const kind = this.base === undefined ? "create" : this.tool === "write" ? "overwrite" : "edit";
+    this.pending = {
+      base: this.base,
+      hop: makeHop(destination, path.relative(this.cwd, destination), this.ignoreCase, kind, this.base, Buffer.from(content)),
+    };
+    return ok(undefined);
+  }
+
+  async createDir(p: string, options: { recursive?: boolean } | undefined, c: Context): Promise<Result<void, FileError>> {
+    // Start with the guarded physical target's ancestors. A file staged earlier can obstruct a parent.
+    const dir = path.resolve(this.cwd, p);
+    const relative = path.relative(this.key(dir), this.key(this.target));
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return stagingRefusal();
+    }
+    for (let at = dir; ; at = path.dirname(at)) {
+      if (this.stagedBytes(at) !== undefined) return err(new FileError("not_directory", `Path is not a directory: ${at}`, at));
+      if (this.isVirtualDir(at)) break;
+      const info = await this.real.fileInfo(at, c);
+      if (info.ok) {
+        if (info.value.kind !== "directory") return err(new FileError("not_directory", `Path is not a directory: ${at}`, at));
+        if (at === dir && options?.recursive === false) return err(new FileError("invalid", `Directory already exists: ${at}`, at));
+        break;
+      }
+      if (info.error.code !== "not_found" || path.dirname(at) === at) return info;
+      if (at !== dir && options?.recursive === false) return info;
+      this.virtualDirs.add(this.key(at));
+    }
+    return ok(undefined);
+  }
+
+  async canonicalPath(p: string, c: Context): Promise<Result<string, FileError>> {
+    return this.isTarget(p) ? ok(this.target) : this.real.canonicalPath(p, c);
+  }
+
+  absolutePath(p: string, c: Context) { return this.real.absolutePath(p, c); }
+  joinPath(parts: string[], c: Context) { return this.real.joinPath(parts, c); }
+
+  async fileInfo(p: string, c: Context): Promise<Result<FileInfo, FileError>> {
+    const bytes = this.stagedBytes(p);
+    if (bytes !== undefined) return ok({ path: p, name: path.basename(p), kind: "file", size: bytes.byteLength, mtimeMs: 0 });
+    if (this.isVirtualDir(p)) return ok({ path: p, name: path.basename(p), kind: "directory", size: 0, mtimeMs: 0 });
+    return this.real.fileInfo(p, c);
+  }
+
+  async exists(p: string, c: Context): Promise<Result<boolean, FileError>> {
+    const info = await this.fileInfo(p, c);
+    if (info.ok) return ok(true);
+    return info.error.code === "not_found" ? ok(false) : info;
+  }
+
+  async readBinaryFile(p: string, c: Context): Promise<Result<Uint8Array, FileError>> {
+    const bytes = this.stagedBytes(p);
+    return bytes === undefined ? this.real.readBinaryFile(p, c) : ok(Buffer.from(bytes));
+  }
+
+  async readTextFile(p: string, c: Context): Promise<Result<string, FileError>> {
+    const bytes = this.stagedBytes(p);
+    return bytes === undefined ? this.real.readTextFile(p, c) : ok(Buffer.from(bytes).toString("utf8"));
+  }
+
+  async openTextLineReader(p: string, c: Context): Promise<Result<TextLineReader, FileError>> {
+    const bytes = this.stagedBytes(p);
+    if (bytes === undefined) return this.real.openTextLineReader(p, c);
+    const text = Buffer.from(bytes).toString("utf8").replace(/^\uFEFF/, "");
+    const lines = (text.match(/[^\n]*\n|[^\n]+/g) ?? [])[Symbol.iterator]();
+    return ok({
+      async readLine() {
+        const next = lines.next();
+        if (next.done) return ok(undefined);
+        const terminated = next.value.endsWith("\n");
+        return ok({ text: terminated ? next.value.replace(/\r?\n$/, "") : next.value, terminated });
+      },
+      async close() {},
+    });
+  }
+
+  async readTextLines(p: string, options: { maxLines?: number } | undefined, c: Context): Promise<Result<string[], FileError>> {
+    const reader = await this.openTextLineReader(p, c);
+    if (!reader.ok) return reader;
+    const lines: string[] = [];
+    try {
+      while (lines.length < (options?.maxLines ?? Infinity)) {
+        const line = await reader.value.readLine(c);
+        if (!line.ok) return line;
+        if (line.value === undefined) break;
+        lines.push(line.value.text);
+      }
+      return ok(lines);
+    } finally {
+      await reader.value.close(c);
+    }
+  }
+
+  appendFile = stagingRefusal;
+  truncateFile = stagingRefusal;
+  renameFile = stagingRefusal;
+  remove = stagingRefusal;
+  createTempDir = stagingRefusal;
+  createTempFile = stagingRefusal;
+  watch = stagingRefusal;
+  listFiles = stagingRefusal;
+  listDir = stagingRefusal;
+  openDirReader = stagingRefusal;
+  openBinaryReader = stagingRefusal;
+  async flushFile(): Promise<Result<void, FileError>> { return ok(undefined); }
+  async flushDir(): Promise<Result<void, FileError>> { return ok(undefined); }
+  async cleanup(): Promise<void> {}
+  async exec(): Promise<Result<ShellExecResult, ExecutionError>> {
+    return err(new ExecutionError("spawn_error", stagingOnlyMessage));
+  }
+}
+
+function stagingToolApi(env: StagingEnv): ToolExecutionApi {
+  const unavailable = (): never => { throw new Error("Staged tools only have access to the overlay"); };
+  return {
+    env, conversationId: ROOT_CONVERSATION_ID, callId: "staging",
+    wake: undefined, checkpoint: undefined, outputWindow: undefined,
+    get taskId() { return unavailable(); },
+    get registry() { return unavailable(); },
+    get models() { return unavailable(); },
+    agent: unavailable, now: unavailable, output: unavailable, retainedOutput: unavailable,
+    diagnostic: unavailable, details: unavailable, commit: unavailable, memo: unavailable,
+    readSignal: unavailable, createTask: unavailable, getTask: unavailable, waitForTask: unavailable,
+    conversation: unavailable, executeTool: unavailable,
+    watchDoc: unavailable, snapshot: unavailable, snapshotAsOf: unavailable,
+  };
+}
+
+/** Run the real coding registrations over a private overlay. No registration is installed here. */
+export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUND_CONTEXT) {
+  const tools = createCodingTools().tools ?? [];
+  const editTool = tools.find((tool): tool is ReturnType<typeof createEditTool> => tool.name === "edit");
+  const writeTool = tools.find((tool): tool is ReturnType<typeof createWriteTool> => tool.name === "write");
+  if (!editTool || !writeTool) throw new Error("Expected the edit and write coding registrations");
+  const files = new Map<string, StagedFile>();
+  let tail = Promise.resolve();
+  let generation = 0;
+  return {
+    run(name: string, args: ModelToolArguments) {
+      const started = generation;
+      const result = tail.then(async () => {
+        if (started !== generation) throw new Error("Staging session was discarded");
+        if (name !== "edit" && name !== "write") throw new Error(stagingOnlyMessage);
+        const tool = name === "edit" ? editTool : writeTool;
+        const call = { type: "toolCall" as const, name, id: "staging", arguments: tool.prepareArguments?.(args) ?? args };
+        const arguments_: JsonObject = validateToolArguments(tool, call);
+        const { args: resolved } = await resolvePathArgs(arguments_, env.cwd, PATH_ARG_KEYS);
+        const requested = String(resolved.path);
+        const target = await env.resolveChangePath(requested, context);
+        const ignoreCase = await changePathsIgnoreCase(target);
+        const key = changePathKey(target, ignoreCase);
+        const prior = files.get(key);
+        const base = prior ? prior.base : await readChangeBase(env, target, context);
+        const overlay = new StagingEnv(env, files, requested, target, ignoreCase, base, name);
+        const api = stagingToolApi(overlay);
+        const output = name === "edit"
+          ? await editTool.execute({ path: requested, edits: arguments_.edits as Parameters<typeof editTool.execute>[0]["edits"] }, api, context)
+          : await writeTool.execute({ path: requested, content: arguments_.content as string }, api, context);
+        if ("kind" in output) throw new Error("A staged file tool cannot park");
+        if (started !== generation) throw new Error("Staging session was discarded");
+        if (!output.isError && overlay.pending) files.set(key, overlay.pending);
+        return output;
+      });
+      tail = result.then(() => undefined, () => undefined);
+      return result;
+    },
+    changeSet(): ChangeSet {
+      const hops = [...files.values()].map(({ hop }) => hop)
+        .filter((hop) => hop.baseHash !== hop.afterHash).map((hop) => structuredClone(hop));
+      return { hops, hash: changeSetHash(hops) };
+    },
+    discard() {
+      generation++;
+      files.clear();
+    },
+  };
+}
+
+async function changePathsIgnoreCase(target: string): Promise<boolean> {
+  return process.platform === "win32" || namesIgnoreCase(await nearestExisting(path.dirname(target)));
 }
 
 /** Temp name parts are joined onto the temp dir, so they must not hold separators or `..`. */
