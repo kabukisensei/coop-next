@@ -148,9 +148,10 @@ the default and follows the OS, switching between Light and the neutral Dark pal
 main process saves the choice in `window-settings.json` in the app's user data directory. Client
 packs cannot style the window or change that choice.
 
-At widths of 960 pixels or less, the top bar hides the inactive tabs and session label and lets
-long client, model, and sign-in text truncate. The model menu opens below the top bar, aligned
-with its right padding.
+At widths of 1180 pixels or less, the top bar hides the inactive tabs and session label, lets long
+client and model text truncate, and aligns the model menu with the top bar’s right padding.
+The breakpoint leaves 37 pixels of margin above the measured 1143-pixel full bar and keeps the
+full layout at the default 1280 pixels. Long sign-in text can truncate at any width.
 
 Foreground text meets 4.5:1 contrast on the window background and highlight in every palette.
 Light and Dark also meet 4.5:1 for accent colors and muted text on both backgrounds. Tokyo Night's

@@ -123,7 +123,9 @@ button, textarea, input, kbd { font: inherit; }
 #composer::before { content: "❯"; }
 #composer:disabled { opacity: .5; }
 .hint { color: var(--dim); font-size: 12px; margin-top: 6px; }
-.auth { display: flex; align-items: center; gap: 10px; font-size: 12px; white-space: nowrap; }
+.auth { display: flex; min-width: 0; align-items: center; gap: 10px; font-size: 12px; white-space: nowrap; }
+/* Leave room for the status glyph to extend just beyond its text box. */
+.auth > span { min-width: 0; overflow: clip; overflow-clip-margin: 1px; text-overflow: ellipsis; }
 .auth .am { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
 .auth .btn { padding: 1px 10px; font-size: 12px; }
 .auth .code { color: var(--fg); font-weight: 700; letter-spacing: .08em; }
@@ -177,12 +179,12 @@ button, textarea, input, kbd { font: inherit; }
 
 
 /* Leave room for sign-in and both pickers at the minimum window width. */
-@media (max-width: 960px) {
+@media (max-width: 1180px) {
   .top { position: relative; gap: 8px; }
   .top .tabs { margin-left: 0; }
   .top .tab.off, #session { display: none; }
-  .top .chips, #auth, .mwrap:has(> #model) { min-width: 0; }
-  .top .chips .chip, #auth > span, #model { overflow: hidden; text-overflow: ellipsis; }
+  .top .chips, .mwrap:has(> #model) { min-width: 0; }
+  .top .chips .chip, #model { overflow: hidden; text-overflow: ellipsis; }
   #model { max-width: 100%; }
   .mwrap:has(> #model) { position: static; }
   #model-menu { right: 16px; top: 35px; }
