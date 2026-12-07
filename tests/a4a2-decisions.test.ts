@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { GuardedDurableEnv } from "../packages/runtime/dist/index.js";
+import type { PendingApproval } from "../packages/daemon/src/protocol.ts";
+import {
+  call, cleanup, createSession, makeFixture, openStream, opsOf, startDaemon, textOf, waitFor, waitForAsync,
+} from "./daemon-helpers.ts";
+
+async function fixture(t: import("node:test").TestContext) {
+  const fx = await makeFixture("coop-change-decision-", 100_000);
+  const d = await startDaemon(fx, { hub: { stageFileEdits: true } });
+  let stopped = false;
+  t.after(() => cleanup(stopped ? undefined : d, fx));
+  const stop = async () => {
+    await d.stop();
+    stopped = true;
+  };
+  const { sessionId } = await createSession(d, fx, "decisions");
+  const stream = await openStream(d, sessionId);
+  t.after(() => stream.close());
+  const route = `/v1/sessions/${sessionId}`;
+  let request = 0;
+  const file = (index: number) => path.join(fx.repoRoot, "docs", `hop-${index}.txt`);
+  const original = (index: number) => Buffer.from(`\uFEFForiginal ${index}\r\n`);
+  async function stage(count: number, content = "after", target = (i: number) => `docs/hop-${i}.txt`) {
+    const index = opsOf(stream, "approval_requested").length;
+    const calls = Array.from({ length: count }, (_, i) => fauxToolCall("write", { path: target(i + 1), content: `${content} ${i + 1}\r\n` }));
+    fx.faux.setResponses([
+      ...calls.map((toolCall) => fauxAssistantMessage(toolCall, { stopReason: "toolUse" })),
+      fauxAssistantMessage(fauxText("Proposed.")),
+    ]);
+    assert.equal((await call(d, "POST", `${route}/turns`, { requestId: `turn-${++request}`, text: "Prepare the edits." })).status, 200);
+    return card(index);
+  }
+  const card = (index: number) => waitFor("change-set approval", () => opsOf(stream, "approval_requested")[index]?.approval);
+  const decide = (approval: PendingApproval, updates: Record<string, unknown> = {}) =>
+    call(d, "POST", `${route}/approvals/${approval.approvalId}`, {
+      approved: true, changeSetHash: approval.changeSet!.hash, ...updates,
+    });
+  const idle = () => waitFor("turn ended", () => d.hub.getSnapshot(sessionId)?.busy === false);
+  const answer = () => fx.faux.setResponses([fauxAssistantMessage(fauxText("Acknowledged."))]);
+  const seed = (count: number) => Promise.all(Array.from({ length: count }, (_, i) => fs.writeFile(file(i + 1), original(i + 1))));
+  return { fx, d, stop, sessionId, stream, route, file, original, seed, stage, card, decide, idle, answer };
+}
+
+test("selection changes the hash and fresh approval applies exact bytes; old and cancelled decisions are refused", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(3);
+  await assert.rejects(fs.stat(f.file(1)), { code: "ENOENT" });
+  const rejected = a.changeSet!.hops[1]!.id;
+  let feedback = "";
+  f.fx.faux.setResponses([(ctx) => {
+    feedback = ctx.messages.map((m) => textOf(m.content)).at(-1) ?? "";
+    return fauxAssistantMessage(fauxText("Feedback received."));
+  }]);
+  const revised = await f.decide(a, { rejectedHopIds: [rejected], comment: "Please omit this\u202E\0" });
+  assert.equal(revised.json.result.outcome, "revised");
+  const b = await f.card(1);
+  assert.notEqual(b.changeSet!.hash, a.changeSet!.hash);
+  assert.notEqual(b.approvalId, a.approvalId);
+  assert.deepEqual(b.changeSet!.hops.map((hop) => hop.id), [a.changeSet!.hops[0]!.id, a.changeSet!.hops[2]!.id]);
+  await waitFor("sanitized feedback", () => feedback.length > 0);
+  assert.ok(feedback.includes(rejected));
+  assert.match(feedback, /Please omit this<U\+202E><U\+0000>/);
+  await assert.rejects(fs.stat(f.file(1)), { code: "ENOENT" });
+  assert.equal((await f.decide(a)).status, 409);
+  assert.equal((await f.decide(b, { changeSetHash: a.changeSet!.hash })).status, 409);
+  f.answer();
+  const applied = await waitForAsync("feedback to settle and the filtered set to apply", async () => {
+    const response = await f.decide(b);
+    return response.status === 409 && /processing review feedback/.test(response.json.error) ? false : response;
+  });
+  assert.equal(applied.status, 200);
+  assert.equal(applied.json.result.outcome, "applied");
+  assert.deepEqual(await fs.readFile(f.file(1)), Buffer.from("after 1\r\n"));
+  assert.deepEqual(await fs.readFile(f.file(3)), Buffer.from("after 3\r\n"));
+  await assert.rejects(fs.stat(f.file(2)), { code: "ENOENT" });
+  await f.idle();
+
+  const c = await f.stage(1, "later");
+  assert.equal((await call(f.d, "POST", `${f.route}/abort`, {})).status, 200);
+  assert.equal((await f.decide(c)).status, 409);
+  assert.deepEqual(await fs.readFile(f.file(1)), Buffer.from("after 1\r\n"));
+  const d = await f.stage(1, "declined");
+  f.answer();
+  assert.equal((await f.decide(d, { approved: false })).json.result.outcome, "rejected");
+  await f.idle();
+  assert.deepEqual(await fs.readFile(f.file(1)), Buffer.from("after 1\r\n"));
+});
+
+test("a stale fourth hop in a five-hop set writes nothing and is re-proposed", async (t) => {
+  const f = await fixture(t);
+  await f.seed(5);
+  const a = await f.stage(5);
+  const changed = Buffer.from("changed on disk");
+  await fs.writeFile(f.file(4), changed);
+  const writes = t.mock.method(GuardedDurableEnv.prototype, "writeFile", () => {
+    throw new Error("Replay must finish preflight before writing");
+  });
+  f.answer();
+  const res = await f.decide(a);
+  assert.equal(res.json.result.outcome, "preflight_failed");
+  assert.equal(res.json.result.failedHopId, a.changeSet!.hops[3]!.id);
+  assert.equal(writes.mock.callCount(), 0);
+  const b = await f.card(1);
+  assert.notEqual(b.approvalId, a.approvalId);
+  assert.deepEqual(b.changeSet, a.changeSet);
+  assert.equal((await f.decide(a)).status, 409);
+  for (let i = 1; i <= 5; i++) {
+    assert.deepEqual(await fs.readFile(f.file(i)), i === 4 ? changed : f.original(i));
+  }
+});
+
+test("a third-hop failure is reported through the daemon and restores the first two originals", async (t) => {
+  const f = await fixture(t);
+  await f.seed(3);
+  const a = await f.stage(3);
+  const write = GuardedDurableEnv.prototype.writeFile;
+  t.mock.method(GuardedDurableEnv.prototype, "writeFile", async function (this: GuardedDurableEnv, ...args: Parameters<typeof write>) {
+    const result = await write.apply(this, args);
+    if (args[0] === f.file(3)) throw new Error("Write failure\u202E\0\u001B");
+    return result;
+  });
+  f.answer();
+  const res = await f.decide(a);
+  assert.equal(res.json.result.outcome, "write_failed");
+  assert.equal(res.json.result.failedHopId, a.changeSet!.hops[2]!.id);
+  assert.deepEqual(res.json.result.restoredHopIds, a.changeSet!.hops.map((hop) => hop.id));
+  assert.match(res.json.result.reason.text, /Write failure<U\+202E><U\+0000><U\+001B>/);
+  assert.deepEqual(res.json.result.rollbackFailures, []);
+  const frame = await waitFor("apply result", () => opsOf(f.stream, "approval_resolved")[0]);
+  assert.deepEqual(frame.changeSetResult, res.json.result);
+  for (let i = 1; i <= 3; i++) assert.deepEqual(await fs.readFile(f.file(i)), f.original(i));
+  await f.idle();
+});
+
+test("production change sets have no ordinary approval path", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(1, "after", () => "docs/Acme-Prod/notes.txt");
+  assert.equal(a.decision.action, "require_prod_permit");
+  assert.equal((await f.decide(a)).status, 403);
+  await assert.rejects(fs.stat(path.join(f.fx.repoRoot, "docs", "Acme-Prod")), { code: "ENOENT" });
+});
+
+test("a daemon restart forgets a still-pending set and refuses its old decision", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(1);
+  f.stream.close();
+  await f.stop();
+  const restarted = await startDaemon(f.fx, { hub: { stageFileEdits: true } });
+  try {
+    const reopened = await createSession(restarted, f.fx, f.sessionId);
+    assert.equal(reopened.busy, false);
+    assert.deepEqual(reopened.pendingApprovals, []);
+    assert.equal((await call(restarted, "POST", `${f.route}/approvals/${a.approvalId}`, {
+      approved: true, changeSetHash: a.changeSet!.hash,
+    })).status, 409);
+    await assert.rejects(fs.stat(f.file(1)), { code: "ENOENT" });
+  } finally {
+    await restarted.stop();
+  }
+});
+
+test("the model can restage a rejected file and the daemon replaces the interim card", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(2);
+  f.fx.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("write", { path: "docs/hop-2.txt", content: "revised\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxText("Updated the proposal.")),
+  ]);
+  assert.equal((await f.decide(a, {
+    approved: false, rejectedHopIds: [a.changeSet!.hops[1]!.id], comment: "Try a shorter file.",
+  })).json.result.outcome, "revised");
+  const interim = await f.card(1);
+  const updated = await f.card(2);
+  assert.notEqual(interim.changeSet!.hash, updated.changeSet!.hash);
+  assert.equal(updated.changeSet!.hops.length, 2);
+  assert.equal(updated.changeSet!.parts.flatMap((part) => part.hunks).at(-1)?.lines[0]?.text, "revised");
+  assert.equal((await f.decide(interim)).status, 409);
+  await assert.rejects(fs.stat(f.file(2)), { code: "ENOENT" });
+});

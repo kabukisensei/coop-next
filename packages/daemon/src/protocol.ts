@@ -119,6 +119,21 @@ export interface ChangeSetPreview {
   }[];
 }
 
+export interface ChangeSetDecisionResult {
+  hash: string;
+  outcome: "applied" | "rejected" | "revised" | "preflight_failed" | "write_failed";
+  rejectedHopIds?: string[];
+  comment?: { text: string; truncated?: true };
+  failedHopId?: string;
+  reason?: { text: string; truncated?: true };
+  restoredHopIds?: string[];
+  rollbackFailures?: {
+    path: { text: string; truncated?: true };
+    reason: { text: string; truncated?: true };
+  }[];
+  omittedRollbackFailures?: number;
+}
+
 export interface PendingApproval {
   approvalId: string;
   sessionId: string;
@@ -207,7 +222,7 @@ export type StreamFrame =
         | { kind: "message_added"; message: TranscriptMessage }
         | { kind: "workflow_updated"; workflow: WorkflowState }
         | { kind: "approval_requested"; approval: PendingApproval }
-        | { kind: "approval_resolved"; approvalId: string; approved: boolean }
+        | { kind: "approval_resolved"; approvalId: string; approved: boolean; changeSetResult?: ChangeSetDecisionResult }
         | { kind: "question_requested"; question: UserDecisionRequest }
         | { kind: "question_resolved"; response: UserDecisionResponse }
         | { kind: "assistant_text"; messageId: string; text: string; final: boolean }
@@ -279,6 +294,10 @@ export interface SubmitTurnResponse {
 export interface ApprovalDecisionBody {
   approved: boolean;
   typedPermit?: string;
+  /** Required for a change-set decision. */
+  changeSetHash?: string;
+  rejectedHopIds?: string[];
+  comment?: string;
 }
 
 export interface QuestionAnswerBody {

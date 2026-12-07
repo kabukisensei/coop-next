@@ -280,6 +280,7 @@ export class CoopDaemonServer {
         if (req.method === "POST" && apprMatch) {
           const sessionId = segment(apprMatch[1]!);
           const approvalId = segment(apprMatch[2]!);
+          // The hub validates change-set hashes and hop decisions under the session lock.
           const body = await readJsonBody<ApprovalDecisionBody>(req, maxBody);
           const { status, ...result } = await opts.hub.resolveApproval(sessionId, approvalId, body);
           return sendJson(res, status ?? (result.ok ? 200 : 403), result);
