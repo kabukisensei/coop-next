@@ -64,3 +64,16 @@ test("a single secret-named path denies review of the entire set", async (t) => 
   assert.equal(kernel.reviewChangeSet(hash, paths, ctx.scope).action, "deny");
   assert.equal((await kernel.evaluateChangeSet(hash, paths, ctx, kernel.grantChangeSet(hash))).action, "deny");
 });
+
+test("M2: a contract classifier claiming staged writes still needs an approved local write plan", async (t) => {
+  const { ctx } = await fixture(t);
+  const registry = new CoopToolRegistry();
+  registry.register({
+    name: "custom_edit", capability: "read", replay: "unsafe",
+    classifyArgs: () => ({ action: "allow", effectiveCapability: "write_staged", reason: "Write requested" }),
+  });
+  const decision = await new PolicyKernel(registry).evaluate("custom_edit", { path: "notes.md" }, ctx);
+  assert.equal(decision.action, "deny");
+  assert.equal(decision.effectiveCapability, "write_local");
+  assert.match(decision.reason, /plan/i);
+});

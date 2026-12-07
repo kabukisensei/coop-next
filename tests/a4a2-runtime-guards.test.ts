@@ -8,7 +8,7 @@ import { resolveScope } from "../packages/config/src/index.ts";
 import { GuardedDurableEnv, openCoopHarness } from "../packages/runtime/src/index.ts";
 import { tempTree } from "./staging-fixture.ts";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, options: Partial<Parameters<typeof openCoopHarness>[0]> = {}) {
   const tmp = await tempTree(t);
   const cwd = path.join(tmp, "repo");
   await fs.mkdir(cwd);
@@ -27,6 +27,7 @@ async function fixture(t: TestContext) {
       get: () => ({ phase: "plan", isAtDeskSession: true, activeProdPermits: [], lineageCheckedTargets: [] }),
       recordLineage: () => {},
     },
+    ...options,
   });
   t.after(() => coop.close());
   const writes = t.mock.method(GuardedDurableEnv.prototype, "writeFile", GuardedDurableEnv.prototype.writeFile);
@@ -102,4 +103,66 @@ test("the harness refuses production apply even with the exact reviewed hash", a
   assert.match(result.reason, /targeting production cannot be applied/);
   assert.equal(f.writes.mock.callCount(), 0);
   await assert.rejects(fs.stat(path.join(f.cwd, relative)), { code: "ENOENT" });
+});
+
+test("M6: extra tools named edit or write execute their own registrations without a staged classification", async (t) => {
+  const names = ["edit", "write"];
+  const executed: string[] = [];
+  const f = await fixture(t, {
+    extraTools: names.map((name) => ({
+      contract: { name, capability: "read", replay: "safe" },
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      execute: async () => {
+        executed.push(name);
+        return `Extra ${name} executed`;
+      },
+    })),
+  });
+  const evaluate = t.mock.method(f.coop.kernel, "evaluate", f.coop.kernel.evaluate);
+  for (const name of names) {
+    assert.match(await f.write("file.txt", name, {}), new RegExp(`Extra ${name} executed`));
+    assert.equal(f.coop.registry.get(name)?.capability, "read");
+  }
+  assert.deepEqual(executed, names);
+  assert.deepEqual(evaluate.mock.calls.map(({ arguments: [name, , ctx] }) => [name, ctx.executionEnv]),
+    names.map((name) => [name, undefined]));
+  assert.deepEqual(f.coop.changeSet().hops, []);
+  assert.equal(f.writes.mock.callCount(), 0);
+});
+
+test("M7: a staged executor refuses a call ID with no authorized target", async (t) => {
+  const f = await fixture(t);
+  const root = await f.coop.root();
+  const tool = (await root.agent(f.coop.context)).tools.find((registration) => registration.name === "write");
+  assert.ok(tool);
+  // Invoke the registered executor without the policy hook's target recording.
+  const api = { callId: "unrecorded", conversationId: root.id, env: f.coop.env(f.cwd) };
+  const result = await tool.execute({ path: path.join(f.cwd, "file.txt"), content: "replacement" },
+    api as Parameters<typeof tool.execute>[1], f.coop.context);
+  assert.ok("isError" in result && result.isError);
+  assert.match(JSON.stringify(result), /No file target was authorized/);
+  assert.deepEqual(f.coop.changeSet().hops, []);
+  assert.equal(f.writes.mock.callCount(), 0);
+});
+
+test("M8: a read from another cwd or a non-root conversation sees only disk", async (t) => {
+  const f = await fixture(t);
+  const file = path.join(f.cwd, "file.txt");
+  await fs.writeFile(file, "real disk bytes");
+  assert.match(await f.write("file.txt"), /File change staged/);
+  assert.match(await f.write(file, "read", {}), /replacement/);
+
+  const root = await f.coop.root();
+  const other = path.join(f.cwd, "other");
+  await fs.mkdir(other);
+  await root.configure({ cwd: other }, f.coop.context);
+  assert.match(await f.write(file, "read", {}), /real disk bytes/);
+
+  const tool = (await root.agent(f.coop.context)).tools.find((registration) => registration.name === "read");
+  assert.ok(tool);
+  const api = { callId: "read-from-child", conversationId: root.id + 1, env: f.coop.env(f.cwd) };
+  const result = await tool.execute({ path: file }, api as Parameters<typeof tool.execute>[1], f.coop.context);
+  assert.ok("output" in result);
+  assert.deepEqual(result.output, [{ type: "text", text: "real disk bytes" }]);
+  assert.equal(f.coop.changeSet().hops.length, 1);
 });

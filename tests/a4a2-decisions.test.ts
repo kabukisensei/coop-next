@@ -370,3 +370,19 @@ test("rollback failure reports use review paths throughout the frame, HTTP resul
   withoutRepoRoot(JSON.stringify(res.json));
   withoutRepoRoot(note);
 });
+
+test("M10: duplicate and unknown rejected hop IDs return 400 and leave the same review and overlay", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(2);
+  const coop = f.d.hub["requireSession"](f.sessionId).coop!;
+  const before = coop.changeSet();
+  const id = a.changeSet!.hops[0]!.id;
+  for (const rejectedHopIds of [[id, id], ["a".repeat(64)]]) {
+    const result = await f.decide(a, { rejectedHopIds });
+    assert.equal(result.status, 400);
+    assert.deepEqual(f.d.hub.getSnapshot(f.sessionId)?.pendingApprovals, [a]);
+    assert.deepEqual(coop.changeSet(), before);
+    assert.deepEqual(opsOf(f.stream, "approval_resolved"), []);
+    for (const i of [1, 2]) await assert.rejects(fs.stat(f.file(i)), { code: "ENOENT" });
+  }
+});
