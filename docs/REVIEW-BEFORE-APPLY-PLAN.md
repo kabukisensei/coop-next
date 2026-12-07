@@ -14,16 +14,21 @@ cap 400) at structural boundaries, one part at a time; per-hop approval, per-hun
 comment; apply only on an explicit approve, then verify. Mutating `bash` cannot be previewed and stays a
 per-call approval. This plan does not reopen any of that.
 
-## 2. Today's code, as far as it was read
+## 2. Today's code
 
-- `beforeTool` (`durable-adapter.ts`) judges each call with the policy kernel. Approval is
-  **block, then grant, then retry**: the call is blocked, the person approves, a one-shot grant bound
-  to the exact arguments and real paths is recorded, and the model's retry of the same call consumes it.
-- Kernel step 4 denies any `write_local` call until a plan is approved (`approvedPlanId` or
-  `editModeEnabled`). *Not traced:* what steps 6 and 7 decide for an `edit` after the plan is approved
-  (still a per-call approval, or allowed). The first slice must trace this before anything is built on it.
-- The window's approval card shows the request as the model wrote it, with no diff and no check that the
-  file still matches. Backups are taken before any write.
+- **No edit can succeed in a live session today (traced 2026-12-07).** Kernel step 4 denies every
+  `write_local` call until `approvedPlanId` or `editModeEnabled` is set; step 8 then *allows* it with no
+  per-call approval ("Approved under active PLAN"). Nothing outside tests sets either: `approvePlan()` is
+  called only from tests, and `editModeEnabled` is never set. `daemon-turns.test.ts` pins the deny as
+  "not approvable". So the PLAN step in `DESIGN.md` (phase plan, awaiting_approval, execute, a structured
+  PLAN object) has no production code, and coop-next can read and analyse but cannot change a file.
+  **A4 is where editing first becomes possible**, not a better preview of something that already works.
+- `beforeTool` (`durable-adapter.ts`) judges each call with the policy kernel. For the calls that do ask
+  (destructive, external, production), approval is **block, then grant, then retry**: the call is blocked,
+  the person approves, a one-shot grant bound to the exact arguments and real paths is recorded, and the
+  model's retry consumes it. The window's approval card for those calls shows the request as the model
+  wrote it, with no diff.
+- Backups are taken before any write (`DESIGN.md`).
 - The coding tools run over an injectable env (`createCodingTools`, `GuardedDurableEnv` over a raw
   `NodeExecutionEnv`, with `opts.rawEnv` as the seam). `edit` takes `{ path, edits: [{ oldText, newText }] }`
   and returns `diff`, a unified `patch` and `firstChangedLine`; `write` returns none of these.
@@ -89,26 +94,33 @@ Each slice: one builder, a different reviewer, three-OS CI, tests only gain line
 
 ## 5. What changes in the kernel's meaning (the real risk)
 
-Today a write is judged when it is attempted. Under staging, an `edit` during the plan phase has no
-external effect, and the gated act becomes **apply**. Two requirements follow, and a reviewer should
-attack them first:
+Today there is no way through the plan gate. Under this design the **approval of a change set takes the
+place of the missing PLAN step**: the model stages edits against the overlay (no effect on disk), the
+person approves the resulting change set, and only then are the bytes applied. Three requirements follow,
+and a reviewer should attack them first:
 
-1. **A staged write must be unable to reach the disk or a database, provably.** `StagingEnv` overrides
-   only `writeFile` (and the other mutating methods: `appendFile`, `truncateFile`, `renameFile`,
-   `createDir`, `removeFile` if present); a test with a filesystem spy must show that a whole staged
-   session writes nothing outside the recorded overlay. A tool that bypasses the env (a shell command)
-   is not staged and keeps today's per-call approval.
-2. **Apply must be the single gated step.** The kernel decision that gates apply is `write_local`
-   as today, and production is never satisfiable by an approval. An approval is for a **specific change
-   set** (its hash), not for "whatever is staged now".
+1. **A staged write must be unable to reach the disk or a database, provably.** Staged `edit` and `write`
+   calls run against `StagingEnv`, which overrides every mutating method (`writeFile`, `appendFile`,
+   `truncateFile`, `renameFile`, `createDir`, and removal where present); a test with a filesystem spy
+   must show a whole staged session writes nothing outside the recorded overlay. Because staged writes
+   have no external effect, the kernel may let them through step 4 **without** an approved plan; this needs
+   a distinct, explicit decision in the kernel (a staged-write capability or equivalent), not a quiet
+   exception to `write_local`. A tool that bypasses the env (a shell command) is not staged and keeps
+   today's rules.
+2. **Apply is the single gated step.** A new capability for applying a change set always asks, is bound
+   to the **hash of that exact set**, and is never satisfied for a production target by any approval.
+   Approving the set records an approved plan id for that set and permits exactly that apply, nothing
+   else. One click covers the whole set (section 7, decision 5).
+3. **The existing `write_local` rules do not loosen.** Direct (unstaged) edits stay denied without a plan,
+   as today; the new path is additive and every existing kernel test keeps passing unchanged.
 
 Also stated plainly: a `bash` command reads the real disk, not the overlay, so a check that shells out
-(a SQL parser, a BPA run) sees the **unstaged** file. Verification that needs real files runs after apply,
-as the existing design already says; checks that can run on the overlay must go through the env.
+(a SQL parser, a BPA run) sees the **unstaged** file. Checks that can run on the overlay go through the
+env; verification that needs real files runs after apply, as the existing design already says.
 
 ## 6. Acceptance for A4a (first slice)
 
-- Trace the kernel (steps 6-7) for `edit` after plan approval; record the result in the slice report.
+- Add a live-session test, through the real daemon with the fake model, that today **fails**: the model asks to edit a file, the edit is staged, a change-set card appears with real hunks, nothing is on disk, approving writes exactly those bytes, and denying leaves the file untouched. Show it failing on `main` first.
 - A corpus of at least 30 cases (LF, CRLF, BOM, fuzzy, multi-edit, empty file, new file, write over an
   existing file, a very long line, binary, a path with spaces, a read after a staged edit) where the
   staged result equals a real apply on a copy.
