@@ -13,7 +13,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, createContextKey, withContextValue, type Context } from "@earendil-works/chord/context";
 import type { JsonObject as ModelToolArguments, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import {
@@ -367,33 +367,21 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   }
 
   // --- mutations: gated --------------------------------------------------------------------
-  async writeFile(
-    p: string,
-    content: string | Uint8Array,
-    c: Context,
-    beforeApply?: (backupPath: string | undefined) => Promise<void>,
-  ): Promise<Result<void, FileError>> {
-    if (beforeApply) {
+  async writeFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
+    const replay = c.value(REPLAY_WRITE);
+    if (replay) {
       const target = await this.resolveChangePath(p, c);
       if (!await sameChangePath(this, p, target)) throw new Error("Apply path changed since preflight");
       const { resolved, backupPath } = await this.guard.guardWrite(target);
-      await beforeApply(backupPath);
+      await replay(backupPath, async (original, rollback) => {
+        // Restores the backed-up bytes without taking another backup of the replayed ones.
+        if (!await sameChangePath(this, p, await this.resolveChangePath(p, rollback))) throw new Error("Restore path changed");
+        getOrThrow(await this.inner.writeFile(p, original, rollback));
+      });
       return this.inner.writeFile(resolved, content, c);
     }
     const g = await this.gate(p, c);
     return g.ok ? this.inner.writeFile(g.value, content, c) : g;
-  }
-
-  async restoreChangeFile(p: string, original: Uint8Array, c: Context): Promise<void> {
-    if (!await sameChangePath(this, p, await this.resolveChangePath(p, c))) throw new Error("Restore path changed");
-    getOrThrow(await this.inner.writeFile(p, original, c));
-  }
-
-  async removeEmptyChangeDir(p: string, c: Context): Promise<void> {
-    const resolved = await this.resolveChangePath(p, c);
-    if (!await sameChangePath(this, p, resolved)) throw new Error("Rollback directory path changed");
-    // ExecutionEnv.remove uses rm(), which cannot remove a directory without recursion.
-    await fsp.rmdir(resolved);
   }
 
   async appendFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
@@ -535,6 +523,23 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   cleanup(c: Context): Promise<void> {
     return this.inner.cleanup(c);
   }
+}
+
+/**
+ * Replay's hook for one write: it sees the backup path before the write and receives a restore for
+ * rollback. Only this module holds the key, so no caller outside it can reach either.
+ */
+type ReplayWrite = (
+  backupPath: string | undefined,
+  restore: (original: Uint8Array, c: Context) => Promise<void>,
+) => Promise<void>;
+const REPLAY_WRITE = createContextKey<ReplayWrite>("coop.replayWrite");
+
+async function removeEmptyChangeDir(env: GuardedDurableEnv, p: string, c: Context): Promise<void> {
+  const resolved = await env.resolveChangePath(p, c);
+  if (!await sameChangePath(env, p, resolved)) throw new Error("Rollback directory path changed");
+  // ExecutionEnv.remove uses rm(), which cannot remove a directory without recursion.
+  await fsp.rmdir(resolved);
 }
 
 const stagingOnlyMessage = "staging supports edit and write only";
@@ -796,7 +801,11 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
           : await writeTool.execute({ path: requested, content: arguments_.content as string }, api, context);
         if ("kind" in output) throw new Error("A staged file tool cannot park");
         if (started !== generation) throw new Error("Staging session was discarded");
-        if (!output.isError && overlay.pending) files.set(key, overlay.pending);
+        if (!output.isError && overlay.pending) {
+          // A file written back to its base is no change: it leaves the set and stops counting toward the limits.
+          if (overlay.pending.hop.baseHash === overlay.pending.hop.afterHash) files.delete(key);
+          else files.set(key, overlay.pending);
+        }
         return output;
       });
       tail = result.then(() => undefined, () => undefined);
@@ -905,7 +914,11 @@ async function replayChangeSet(
     }
   }
 
-  const attempted: { hop: Hop; original: Uint8Array | undefined }[] = [];
+  const attempted: {
+    hop: Hop;
+    original: Uint8Array | undefined;
+    restore: (original: Uint8Array, c: Context) => Promise<void>;
+  }[] = [];
   const createdDirs: string[] = [];
   for (const hop of set.hops) {
     try {
@@ -913,7 +926,7 @@ async function replayChangeSet(
         getOrThrow(await env.createDir(dir, { recursive: false }, context));
         createdDirs.push(dir);
       }
-      getOrThrow(await env.writeFile(hop.path, hop.afterBytes, context, async (backupPath) => {
+      getOrThrow(await env.writeFile(hop.path, hop.afterBytes, withContextValue(REPLAY_WRITE, async (backupPath, restore) => {
         const original = backupPath === undefined ? undefined : await fsp.readFile(backupPath);
         // The guarded backup is taken immediately before the write. Detect changes since preflight.
         const current = await readChangeBase(env, hop.path, context);
@@ -922,8 +935,8 @@ async function replayChangeSet(
           throw new Error("File no longer matches the base hash");
         }
         // Include an attempted write that fails after landing some or all of its bytes.
-        attempted.push({ hop, original });
-      }));
+        attempted.push({ hop, original, restore });
+      }, context)));
       const written = await readChangeBase(env, hop.path, context);
       if (written === undefined || hashBytes(written) !== hop.afterHash) {
         throw new Error("Could not verify the after hash");
@@ -931,7 +944,7 @@ async function replayChangeSet(
     } catch (error) {
       const restored: string[] = [];
       const rollbackFailures: { path: string; reason: string }[] = [];
-      for (const { hop: touched, original } of attempted.reverse()) {
+      for (const { hop: touched, original, restore } of attempted.reverse()) {
         try {
           const rollback = BACKGROUND_CONTEXT;
           if (touched !== hop) {
@@ -946,7 +959,7 @@ async function replayChangeSet(
           if (original === undefined) {
             getOrThrow(await env.remove(touched.path, { force: true }, rollback));
           } else {
-            await env.restoreChangeFile(touched.path, original, rollback);
+            await restore(original, rollback);
           }
           const current = await readChangeBase(env, touched.path, rollback);
           if ((current === undefined ? null : hashBytes(current)) !== touched.baseHash) {
@@ -959,7 +972,7 @@ async function replayChangeSet(
       }
       for (const dir of createdDirs.reverse()) {
         try {
-          await env.removeEmptyChangeDir(dir, BACKGROUND_CONTEXT);
+          await removeEmptyChangeDir(env, dir, BACKGROUND_CONTEXT);
         } catch (failure) {
           rollbackFailures.push({ path: dir, reason: errorMessage(failure) });
         }

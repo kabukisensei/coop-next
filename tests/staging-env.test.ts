@@ -379,3 +379,24 @@ test("every execution-env method is classified, and no staging mutator reaches t
   assert.equal(Buffer.from(staging.pending!.hop.afterBytes).toString(), "staged\n");
   assert.deepEqual(await snapshot(root), before);
 });
+
+test("a file written back to its base leaves the change set and stops counting toward the limits", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  await fs.writeFile(path.join(cwd, doc), "original\n");
+  const session = openStaging(env);
+  await session.run("write", write(doc, "changed\n").args);
+  assert.equal(session.changeSet().hops.length, 1);
+  await session.run("write", write(doc, "original\n").args);
+  assert.deepEqual(session.changeSet().hops, []);
+
+  for (let i = 0; i < 99; i++) await session.run("write", write(`small-${i}.txt`, "x").args);
+  await session.run("edit", edit(doc, "original", "edited").args);
+  assert.equal(session.changeSet().hops.length, 100);
+  await session.run("edit", edit(doc, "edited", "original").args);
+  assert.equal(session.changeSet().hops.length, 99);
+  // The reverted file no longer holds one of the 100 places.
+  await session.run("write", write("one-more.txt", "x").args);
+  assert.equal(session.changeSet().hops.length, 100);
+  assert.equal(await fs.readFile(path.join(cwd, doc), "utf8"), "original\n");
+});

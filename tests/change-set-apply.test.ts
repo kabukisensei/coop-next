@@ -438,3 +438,23 @@ test("write-stage failures list rollback failures as structured entries and as t
   assert.deepEqual(clean.rollbackFailures, []);
   assert.equal(clean.reason, "injected again");
 });
+
+test("replay-only restore and directory removal are not on the guarded env's public surface", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, context } = await codingFixture(t, root);
+  for (const name of ["restoreChangeFile", "removeEmptyChangeDir"]) {
+    assert.equal(name in runtime.GuardedDurableEnv.prototype, false, name);
+    assert.equal(name in env, false, name);
+    assert.equal(name in runtime, false, name);
+  }
+  assert.equal(runtime.GuardedDurableEnv.prototype.writeFile.length, 3);
+  // A caller that still passes a fourth hook argument gets an ordinary guarded write; the hook never runs.
+  let hookCalled = false;
+  const file = path.join(cwd, "plain.txt");
+  const result = await Reflect.apply(env.writeFile, env, [file, "plain", context, async () => {
+    hookCalled = true;
+  }]) as Awaited<ReturnType<runtime.GuardedDurableEnv["writeFile"]>>;
+  assert.equal(result.ok, true);
+  assert.equal(hookCalled, false);
+  assert.equal(await fs.readFile(file, "utf8"), "plain");
+});
