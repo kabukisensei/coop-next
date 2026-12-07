@@ -817,7 +817,12 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
 export type ApplyChangeSetResult =
   | { ok: true; hops: { path: string; afterHash: string }[] }
   | { ok: false; stage: "preflight"; failedHop: Hop | null; reason: string }
-  | { ok: false; stage: "write"; failedHop: Hop; restored: string[]; reason: string };
+  | {
+    ok: false; stage: "write"; failedHop: Hop; restored: string[];
+    /** Each file or created directory rollback could not restore; also listed in `reason`. */
+    rollbackFailures: { path: string; reason: string }[];
+    reason: string;
+  };
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -925,7 +930,7 @@ async function replayChangeSet(
       }
     } catch (error) {
       const restored: string[] = [];
-      const failures: string[] = [];
+      const rollbackFailures: { path: string; reason: string }[] = [];
       for (const { hop: touched, original } of attempted.reverse()) {
         try {
           const rollback = BACKGROUND_CONTEXT;
@@ -949,18 +954,19 @@ async function replayChangeSet(
           }
           restored.push(touched.path);
         } catch (failure) {
-          failures.push(`${touched.path}: ${errorMessage(failure)}`);
+          rollbackFailures.push({ path: touched.path, reason: errorMessage(failure) });
         }
       }
       for (const dir of createdDirs.reverse()) {
         try {
           await env.removeEmptyChangeDir(dir, BACKGROUND_CONTEXT);
         } catch (failure) {
-          failures.push(`${dir}: ${errorMessage(failure)}`);
+          rollbackFailures.push({ path: dir, reason: errorMessage(failure) });
         }
       }
-      const reason = [errorMessage(error), ...failures.map((failure) => `Rollback failed for ${failure}`)].join("\n");
-      return { ok: false, stage: "write", failedHop: hop, restored, reason };
+      const reason = [errorMessage(error), ...rollbackFailures.map((failure) =>
+        `Rollback failed for ${failure.path}: ${failure.reason}`)].join("\n");
+      return { ok: false, stage: "write", failedHop: hop, restored, rollbackFailures, reason };
     }
   }
   return { ok: true, hops: set.hops.map(({ path: p, afterHash }) => ({ path: p, afterHash })) };

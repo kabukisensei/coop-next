@@ -407,3 +407,34 @@ test("rollback verifies each restore against the base hash and reports one that 
   assert.match(result.reason, /Rollback failed for .*made\.txt: Could not verify the restored base hash/);
   assert.equal(await fs.readFile(made, "utf8"), "created");
 });
+
+test("write-stage failures list rollback failures as structured entries and as text", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const created = path.join(cwd, "created");
+  const one = path.join(created, "one.txt");
+  const second = path.join(cwd, "second.txt");
+  const set = await stageWrites(env, { [path.join("created", "one.txt")]: "one", "second.txt": "second" });
+  const result = await applyChangeSet(set, spyWrites(env, async (file, run) => {
+    if (file !== second) return run();
+    // Someone adds a file to the directory the apply created, so rollback cannot remove it.
+    await fs.writeFile(path.join(created, "stray.txt"), "stray");
+    throw new Error("injected second write failure");
+  }), set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok || result.stage !== "write") return;
+  assert.deepEqual(result.restored, [one]);
+  assert.equal(result.rollbackFailures.length, 1);
+  assert.equal(result.rollbackFailures[0]!.path, created);
+  assert.match(result.rollbackFailures[0]!.reason, /ENOTEMPTY|EEXIST|not empty/i);
+  assert.equal(result.reason, `injected second write failure\nRollback failed for ${created}: ${result.rollbackFailures[0]!.reason}`);
+
+  const clean = await applyChangeSet(set, spyWrites(env, async (file, run) => {
+    if (file === second) throw new Error("injected again");
+    return run();
+  }), set.hash);
+  assert.equal(clean.ok, false);
+  if (clean.ok || clean.stage !== "write") return;
+  assert.deepEqual(clean.rollbackFailures, []);
+  assert.equal(clean.reason, "injected again");
+});
