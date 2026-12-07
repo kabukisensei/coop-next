@@ -75,9 +75,7 @@ type Op = HunkLine["op"];
 
 function lineTokens(text: string): string[] {
   // Retain raw terminators so an ending-only edit changes the line token.
-  const tokens = text.replace(/^\uFEFF/, "").match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+/g) ?? [];
-  if (tokens.length > MAX_DIFF_LINES) throw new Error("Staging limit: 20,000 lines per diffed file");
-  return tokens;
+  return text.replace(/^\uFEFF/, "").match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+/g) ?? [];
 }
 
 /** Myers shortest edit script. Stop after a bounded number of frontier steps and token comparisons. */
@@ -142,23 +140,20 @@ function middleOps(before: number[], after: number[]): Op[] | undefined {
   return undefined;
 }
 
-function numberedLines(ops: Op[], before: string[], after: string[]): HunkLine[] {
-  let oldNo = 0;
-  let newNo = 0;
+function numberedLines(ops: Op[], before: string[], after: string[], skipped: number): HunkLine[] {
+  let oldNo = skipped;
+  let newNo = skipped;
   return ops.map((op) => {
     const old = op === "add" ? undefined : ++oldNo;
     const next = op === "del" ? undefined : ++newNo;
     const token = old === undefined ? after[next! - 1]! : before[old - 1]!;
     const eol = token.endsWith("\r\n") ? "crlf" : token.endsWith("\n") ? "lf" : token.endsWith("\r") ? "cr" : "none";
-    const endingLength = eol === "crlf" ? 2 : eol === "none" ? 0 : 1;
-    return {
-      op,
-      ...(old === undefined ? {} : { oldNo: old }),
-      ...(next === undefined ? {} : { newNo: next }),
-      text: token.slice(0, token.length - endingLength),
-      ...(op === "ctx" ? {} : { eol }),
-      ...(eol === "none" ? { noNewline: true } : {}),
-    };
+    const text = token.slice(0, token.length - (eol === "crlf" ? 2 : eol === "none" ? 0 : 1));
+    // Object literals with a fixed key order keep a large hunk compact.
+    const line: HunkLine = op === "ctx" ? { op, oldNo: old!, newNo: next!, text }
+      : op === "del" ? { op, oldNo: old!, text, eol } : { op, newNo: next!, text, eol };
+    if (eol === "none") line.noNewline = true;
+    return line;
   });
 }
 
@@ -192,6 +187,8 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
 
   const oldMiddle = old.slice(prefix, old.length - suffix);
   const newMiddle = next.slice(prefix, next.length - suffix);
+  // A middle that only adds or only deletes is exact at any length. Otherwise bound the search.
+  const tooLong = oldMiddle.length > 0 && newMiddle.length > 0 && oldMiddle.length + newMiddle.length > MAX_DIFF_LINES;
   // Intern lines once so the bounded frontier compares even very long lines in constant time.
   const tokens = new Map<string, number>();
   function token(line: string): number {
@@ -201,10 +198,13 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
     tokens.set(line, id);
     return id;
   }
-  const exact = middleOps(oldMiddle.map(token), newMiddle.map(token));
+  const exact = tooLong ? undefined : middleOps(oldMiddle.map(token), newMiddle.map(token));
   const middle = exact ?? [...Array<Op>(oldMiddle.length).fill("del"), ...Array<Op>(newMiddle.length).fill("add")];
-  const ops = [...Array<Op>(prefix).fill("ctx"), ...middle, ...Array<Op>(suffix).fill("ctx")];
-  const lines = numberedLines(ops, old, next);
+  // Materialise only the changed middle and the context around it, not the shared prefix and suffix.
+  const lead = Math.min(prefix, context);
+  const skipped = prefix - lead;
+  const ops = [...Array<Op>(lead).fill("ctx"), ...middle, ...Array<Op>(Math.min(suffix, context)).fill("ctx")];
+  const lines = numberedLines(ops, old, next, skipped);
   const ranges: { start: number; end: number }[] = [];
   for (const [index, op] of ops.entries()) {
     if (op === "ctx") continue;
@@ -214,8 +214,8 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
     if (last && start <= last.end) last.end = end;
     else ranges.push({ start, end });
   }
-  let oldOffset = 0;
-  let newOffset = 0;
+  let oldOffset = skipped;
+  let newOffset = skipped;
   let index = 0;
   return ranges.map(({ start, end }) => {
     while (index < start) {

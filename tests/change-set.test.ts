@@ -77,6 +77,36 @@ test("the diff work limit falls back to one approximate middle hunk", () => {
   assert.equal(hunks[0]!.oldLines, 2_006);
 });
 
+test("one edit in 100,000 lines gives one exact hunk with true line numbers", { timeout: 5_000 }, () => {
+  const before = Array.from({ length: 100_000 }, (_, i) => `line-${i}\n`).join("");
+  const hunks = diffLines(before, before.replace("line-50000\n", "replacement\n"));
+  assert.equal(hunks.length, 1);
+  const [hunk] = hunks;
+  assert.equal(hunk!.approximate, undefined);
+  assert.deepEqual([hunk!.oldStart, hunk!.oldLines, hunk!.newStart, hunk!.newLines], [49_998, 7, 49_998, 7]);
+  assert.deepEqual(hunk!.lines.filter(({ op }) => op !== "ctx"), [
+    { op: "del", oldNo: 50_001, text: "line-50000", eol: "lf" },
+    { op: "add", newNo: 50_001, text: "replacement", eol: "lf" },
+  ]);
+  assert.deepEqual(hunk!.lines[0], { op: "ctx", oldNo: 49_998, newNo: 49_998, text: "line-49997" });
+  assert.deepEqual(hunk!.lines.at(-1), { op: "ctx", oldNo: 50_004, newNo: 50_004, text: "line-50003" });
+});
+
+test("100,000 changed lines give one approximate hunk quickly", { timeout: 10_000 }, () => {
+  const before = Array.from({ length: 100_000 }, (_, i) => `line-${i}\n`).join("");
+  const started = performance.now();
+  const hunks = diffLines("keep\n" + before + "tail\n", "keep\n" + before.replaceAll("line-", "LINE-") + "tail\n");
+  assert.ok(performance.now() - started < 5_000, `took ${performance.now() - started} ms`);
+  assert.equal(hunks.length, 1);
+  const [hunk] = hunks;
+  assert.equal(hunk!.approximate, true);
+  assert.deepEqual([hunk!.oldStart, hunk!.oldLines, hunk!.newStart, hunk!.newLines], [1, 100_002, 1, 100_002]);
+  assert.equal(hunk!.lines.filter(({ op }) => op === "del").length, 100_000);
+  assert.equal(hunk!.lines.filter(({ op }) => op === "add").length, 100_000);
+  assert.deepEqual(hunk!.lines[1], { op: "del", oldNo: 2, text: "line-0", eol: "lf" });
+  assert.deepEqual(hunk!.lines[100_001], { op: "add", newNo: 2, text: "LINE-0", eol: "lf" });
+});
+
 function hop(name: string, hunks: runtime.Hunk[] = []): runtime.Hop {
   return {
     path: path.resolve(name), display: name, kind: "create", baseHash: null, afterHash: "a".repeat(64),

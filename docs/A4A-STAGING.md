@@ -16,8 +16,11 @@ a hard cap of 400. Ending-only changes count like other changed lines, and
 a hop with only a format change costs one line toward the presentation limit.
 
 Staging allows up to 2 MiB per file version, 10 MiB across base and replay
-bytes, 100 hops, and 20,000 lines per diffed version. A diff that reaches
-its work limit returns one approximate hunk around the changed region.
+bytes, and 100 hops. Line count is not a limit. The diff trims the common
+prefix and suffix first and builds lines only for the changed middle and
+its context. A middle that both deletes and adds more than 20,000 lines in
+total, or that reaches the diff's work limit, returns one approximate hunk
+around the changed region.
 
 Replay requires the approved change-set hash. It checks every base and path
 before writing, uses the guarded environment's out-of-repo backups, verifies

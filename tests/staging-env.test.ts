@@ -218,7 +218,10 @@ test("staging names each limit and retains the last valid change set", async (t)
   await assert.rejects(session.run("write", write(doc, size + "x").args), /2 MiB per file/);
   await fs.writeFile(path.join(cwd, doc), size + "x");
   await assert.rejects(session.run("edit", edit(doc, "x", "y").args), /2 MiB per file/);
-  await assert.rejects(session.run("write", write("lines.txt", "x\n".repeat(20_001)).args), /20,000 lines/);
+  // Decided change (A4a-1 round 3): line count is no longer a staging limit; only bytes are.
+  const many = openStaging(env);
+  assert.notEqual((await many.run("write", write("lines.txt", "x\n".repeat(20_001)).args)).isError, true);
+  assert.equal(many.changeSet().hops[0]!.added, 20_001);
   assert.deepEqual(session.changeSet().hops, []);
   for (let i = 0; i < 5; i++) await session.run("write", write(`large-${i}.txt`, size).args);
   const full = session.changeSet().hash;
@@ -228,6 +231,24 @@ test("staging names each limit and retains the last valid change set", async (t)
   for (let i = 0; i < 100; i++) await session.run("write", write(`small-${i}.txt`, "x").args);
   await assert.rejects(session.run("write", write("over.txt", "x").args), /100 hops/);
   assert.equal(session.changeSet().hops.length, 100);
+});
+
+test("staging a 2 MiB file of newlines stays exact and bounded in time and memory", { timeout: 60_000 }, async (t) => {
+  const root = await tempTree(t);
+  const { env } = await codingFixture(t, root);
+  const session = openStaging(env);
+  const peakBefore = process.resourceUsage().maxRSS;
+  const started = performance.now();
+  await session.run("write", write("newlines.txt", "\n".repeat(2 * 1024 * 1024)).args);
+  const [hop] = session.changeSet().hops;
+  const elapsed = performance.now() - started;
+  const grownKiB = process.resourceUsage().maxRSS - peakBefore;
+  assert.ok(elapsed < 20_000, `took ${Math.round(elapsed)} ms`);
+  assert.ok(grownKiB < 1.5 * 1024 * 1024, `peak resident memory grew ${Math.round(grownKiB / 1024)} MiB`);
+  assert.equal(hop!.hunks.length, 1);
+  assert.equal(hop!.hunks[0]!.approximate, undefined);
+  assert.equal(hop!.added, 2 * 1024 * 1024);
+  assert.deepEqual(hop!.hunks[0]!.lines.at(-1), { op: "add", newNo: 2 * 1024 * 1024, text: "", eol: "lf" });
 });
 
 const formatCorpus = [
