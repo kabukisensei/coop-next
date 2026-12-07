@@ -13,8 +13,8 @@ export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
   let omittedLines = 0;
   let hasGap = false;
   let truncatedText = false;
-  function wireText(value: string) {
-    const text = sanitizeChangeText(value);
+  function wireText(value: string, preserveTabs = false) {
+    const text = sanitizeChangeText(value, preserveTabs);
     if (text.truncated) truncatedText = true;
     return text;
   }
@@ -45,7 +45,7 @@ export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
       removed: hop.removed,
       approximate: hop.hunks.some((hunk) => hunk.approximate),
       omitted: hop.hunks.reduce((sum, hunk) => sum + (hunk.omitted ?? []).reduce((count, gap) => count + gap.count, 0), 0),
-      formatChange: hop.formatChange.map(wireText),
+      formatChange: hop.formatChange.map((value) => wireText(value)),
     };
   });
   const parts: ChangeSetPreview["parts"] = partsOf(bounded, CHANGE_PART_SOFT_LINES, CHANGE_PART_HARD_LINES).map((part) => ({
@@ -54,7 +54,7 @@ export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
     hunks: part.hunks.map(({ hopIndex, hunk }) => ({
       hopId: hopId(set.hops[hopIndex]!),
       ...hunk,
-      lines: hunk.lines.map((line) => ({ ...line, ...wireText(line.text) })),
+      lines: hunk.lines.map((line) => ({ ...line, ...wireText(line.text, true) })),
     })),
   }));
   return { hash: set.hash, omittedLines, complete: omittedLines === 0 && !hasGap && !truncatedText && set.hops.every((hop) => hop.kind !== "binary"), hops, parts };

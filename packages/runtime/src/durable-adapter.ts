@@ -43,6 +43,7 @@ import {
   ExecutionError,
   FileError,
   getOrThrow,
+  LineScanner,
   ok,
   type BinaryReader,
   type DirReader,
@@ -592,11 +593,11 @@ export class StagingEnv implements DurableExecutionEnv {
   private readonly target: string;
   private readonly ignoreCase: boolean;
   private readonly base: Uint8Array | undefined;
-  private readonly tool: "edit" | "write";
+  private readonly tool: "edit" | "write" | "read";
 
   constructor(
     real: GuardedDurableEnv, files: ReadonlyMap<string, StagedFile>, requested: string,
-    target: string, ignoreCase: boolean, base: Uint8Array | undefined, tool: "edit" | "write",
+    target: string, ignoreCase: boolean, base: Uint8Array | undefined, tool: "edit" | "write" | "read",
   ) {
     this.real = real;
     this.files = files;
@@ -629,7 +630,7 @@ export class StagingEnv implements DurableExecutionEnv {
   }
 
   async writeFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
-    if (!this.isTarget(p)) return stagingRefusal();
+    if (this.tool === "read" || !this.isTarget(p)) return stagingRefusal();
     const key = this.key(this.target);
     const prior = this.files.get(key);
     const size = typeof content === "string" ? Buffer.byteLength(content) : content.byteLength;
@@ -655,6 +656,7 @@ export class StagingEnv implements DurableExecutionEnv {
   }
 
   async createDir(p: string, options: { recursive?: boolean } | undefined, c: Context): Promise<Result<void, FileError>> {
+    if (this.tool === "read") return stagingRefusal();
     // Start with the guarded physical target's ancestors. A file staged earlier can obstruct a parent.
     const dir = path.resolve(this.cwd, p);
     const relative = path.relative(this.key(dir), this.key(this.target));
@@ -750,7 +752,21 @@ export class StagingEnv implements DurableExecutionEnv {
   listFiles = stagingRefusal;
   listDir = stagingRefusal;
   openDirReader = stagingRefusal;
-  openBinaryReader = stagingRefusal;
+  async openBinaryReader(p: string, _options: { noFollow?: boolean } | undefined, c: Context): Promise<Result<BinaryReader, FileError>> {
+    const bytes = this.stagedBytes(p);
+    if (this.tool !== "read" || bytes === undefined) return stagingRefusal();
+    const info = await this.fileInfo(p, c);
+    return ok({
+      async info() { return info; },
+      async read(offset, length) { return ok(Uint8Array.from(bytes.subarray(offset, offset + length))); },
+      async scanLines({ startLine, endLine }) {
+        const scanner = new LineScanner(startLine, endLine);
+        scanner.push(bytes);
+        return ok(scanner.finish());
+      },
+      async close() {},
+    });
+  }
   async flushFile(): Promise<Result<void, FileError>> { return ok(undefined); }
   async flushDir(): Promise<Result<void, FileError>> { return ok(undefined); }
   async cleanup(): Promise<void> {}
@@ -837,13 +853,13 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
       tail = result.then(() => undefined, () => undefined);
       return result;
     },
-    async readOverlay(p: string): Promise<string | undefined> {
+    async overlayForRead(p: string): Promise<StagingEnv | undefined> {
       await tail;
       if (!files.size) return undefined;
       const target = await env.resolveChangePath(p, context);
       const ignoreCase = await env.changePathsIgnoreCase(target);
       const prior = files.get(changePathKey(target, ignoreCase));
-      return prior && Buffer.from(prior.hop.afterBytes).toString("utf8").replace(/^\uFEFF/, "");
+      return prior && new StagingEnv(env, new Map(), p, target, ignoreCase, prior.hop.afterBytes, "read");
     },
     retain(set: ChangeSet) {
       const kept = new Set(set.hops.map((hop) => changePathKey(hop.path, hop.ignorePathCase)));
@@ -1733,26 +1749,13 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       if (staging && tool.name === "read") {
         const execute = registered.execute;
         registered.execute = async (args, api, ctx) => {
-          const { path: p, offset, limit } = args as JsonObject;
+          const { path: p } = args as JsonObject;
           if (typeof p !== "string" || api.conversationId !== ROOT_CONVERSATION_ID || api.env?.cwd !== opts.cwd) {
             return execute(args, api, ctx);
           }
-          const overlay = await staging.readOverlay(p).catch(() => undefined);
-          if (overlay === undefined) return execute(args, api, ctx);
-          const lines = overlay.split("\n");
-          const start = typeof offset === "number" ? Math.max(0, Math.trunc(offset) - 1) : 0;
-          if (start >= lines.length) {
-            return { isError: true, output: [{ type: "text", text: `Offset is past the staged file's ${lines.length} lines.` }] };
-          }
-          const end = start + (typeof limit === "number" ? Math.min(400, Math.max(0, Math.trunc(limit))) : 400);
-          const text = lines.slice(start, end).map((line) => sanitizeChangeText(line).text).join("\n");
-          return {
-            output: [{ type: "text", text }],
-            structuredOutput: text,
-            ...(end < lines.length ? {
-              diagnostics: [{ severity: "info" as const, message: `${lines.length - end} more staged lines. Use offset=${end + 1} to continue.` }],
-            } : {}),
-          };
+          const overlay = await staging.overlayForRead(p).catch(() => undefined);
+          const readApi: ToolExecutionApi = overlay ? Object.create(api, { env: { value: overlay } }) : api;
+          return execute(args, readApi, ctx);
         };
       }
       durableTools.push(registered);

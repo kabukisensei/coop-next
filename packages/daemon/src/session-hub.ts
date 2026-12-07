@@ -1014,7 +1014,7 @@ export class SessionHub {
           callId: event.callId,
           tool: event.tool,
           status: event.status,
-          summary: event.summary,
+          summary: this.stageFileEdits && event.tool === "read" ? sanitizeChangeText(event.summary).text : event.summary,
         });
         return;
     }

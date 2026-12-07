@@ -95,3 +95,32 @@ test("failed dry runs and protected names do not produce a change-set card", asy
   assert.equal(await fs.readFile(file, "utf8"), "base");
   await assert.rejects(fs.stat(path.join(fx.repoRoot, "docs", ".env")), { code: "ENOENT" });
 });
+
+test("a TMDL hunk preserves real tabs on the wire while invisible read summary text is escaped", async (t) => {
+  const fx = await makeFixture("coop-change-tab-preview-", 100_000);
+  const d = await startDaemon(fx, { hub: { stageFileEdits: true } });
+  t.after(() => cleanup(d, fx));
+  const { sessionId } = await createSession(d, fx, "tab-preview");
+  const stream = await openStream(d, sessionId);
+  t.after(() => stream.close());
+  const relative = "docs/table.tmdl";
+  const file = path.join(fx.repoRoot, relative);
+  d.hub["requireSession"](sessionId).coop!.workflow.recordLineage(file);
+  await fs.writeFile(file, "\tmeasure = 1\r\n");
+  fx.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("edit", { path: relative, edits: [{ oldText: "1", newText: "2\u200B" }] }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("read", { path: relative }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxText("Proposed.")),
+  ]);
+  assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "tabs", text: "Prepare an edit." })).status, 200);
+  const approval = await waitFor("TMDL approval or turn end", () =>
+    opsOf(stream, "approval_requested")[0]?.approval ?? (opsOf(stream, "turn_ended").length ? "ended" : undefined));
+  assert.ok(approval !== "ended", JSON.stringify(opsOf(stream, "tool_status")));
+  const lines = approval.changeSet!.parts[0]!.hunks[0]!.lines;
+  assert.deepEqual(lines.map((line) => [line.text, line.eol]), [
+    ["\tmeasure = 1", "crlf"],
+    ["\tmeasure = 2<U+200B>", "crlf"],
+  ]);
+  const read = opsOf(stream, "tool_status").find((op) => op.tool === "read" && op.status === "done");
+  assert.match(read?.summary ?? "", /<U\+200B>/);
+});
