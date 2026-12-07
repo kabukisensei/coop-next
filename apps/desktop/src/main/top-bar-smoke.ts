@@ -229,6 +229,8 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         }
       }
       await resize(contentWidth);
+      // Let the ResizeObserver finish before the caller counts fits caused by actual state changes.
+      await js("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
       return `${cells} ${phase} cells, 0 failures, ${((performance.now() - started) / 1000).toFixed(2)} s (${denseCells} dense cells in ${(denseMs / 1000).toFixed(2)} s)`;
     },
   };

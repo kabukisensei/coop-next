@@ -79,6 +79,8 @@ let drawnAuth: AuthState | null = null;
 let queueDirty = true;
 let draftDirty = true;
 let drawnSteers = "";
+let drawnClientKey = "";
+let drawnAuthKey = "";
 // The card the keys may answer: taken from what was drawn, and only once it has been on screen a frame.
 const keys = new PageKeys();
 
@@ -89,6 +91,7 @@ function redrawQueue(): void {
 
 /** Fit the full row first, then hide inactive views if its shrinkable labels cannot make room. */
 function fitTopBar(): void {
+  if (topBarSmoke) topBarSmoke.fitCount++;
   delete topBar.dataset.compact;
   delete topBar.dataset.tight;
   const themeChip = $("theme");
@@ -121,7 +124,18 @@ function fitTopBar(): void {
       if (!fits()) tighten();
     }
   }
+  if (topBar.dataset.tight === undefined && topBar.hasAttribute("style")) {
+    for (const name of Array.from(topBar.style)) {
+      if (name.startsWith("--")) topBar.style.removeProperty(name);
+    }
+  }
 }
+
+const smokeWindow = window as Window & {
+  coopSmoke?: true;
+  topBarSmoke?: { fitCount: number; render: () => void };
+};
+const topBarSmoke = smokeWindow.coopSmoke ? (smokeWindow.topBarSmoke = { fitCount: 0, render }) : undefined;
 
 const topBarText = new MutationObserver(fitTopBar);
 for (const item of [$("client"), $("session"), $("auth"), $("theme"), modelChip, modelNote]) {
@@ -139,7 +153,8 @@ function drawChip(): void {
   const label = open ? modelChipText(state) : "";
   if (chip.textContent !== label) chip.textContent = label;
   chip.title = label;
-  chip.hidden = !open || chip.textContent === "";
+  const hidden = !open || label === "";
+  if (chip.hidden !== hidden) chip.hidden = hidden;
   chip.dataset.pending = state.pendingModel ? "1" : "0";
 }
 
@@ -156,7 +171,11 @@ function schedule(): void {
 function render(): void {
   const status = host.current;
   const top = status ? renderTop(status) : { client: [], session: "" };
-  draw(document, $("client"), top.client);
+  const clientKey = JSON.stringify(top.client);
+  if (drawnClientKey !== clientKey) {
+    drawnClientKey = clientKey;
+    draw(document, $("client"), top.client);
+  }
   if ($("session").textContent !== top.session) $("session").textContent = top.session;
   const open = status?.state === "open";
   drawChip();
@@ -164,7 +183,12 @@ function render(): void {
   if (modelNote.textContent !== note) modelNote.textContent = note;
   modelNote.title = note;
   draw(document, $("side"), status ? [...renderSide(status, connection), ...(open ? renderModelSettings(modelsInfo, state) : [])] : []);
-  draw(document, $("auth"), renderAuth(auth));
+  const authNodes = renderAuth(auth);
+  const authKey = JSON.stringify(authNodes);
+  if (drawnAuthKey !== authKey) {
+    drawnAuthKey = authKey;
+    draw(document, $("auth"), authNodes);
+  }
   document.body.dataset.auth = auth.state;
   // The host's revision this drawing shows (the smoke waits on it).
   document.body.dataset.authRevision = String(authRevision);

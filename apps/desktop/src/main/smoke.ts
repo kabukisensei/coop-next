@@ -493,6 +493,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   const page = () => js<string>(`document.body.innerText`);
   check(!(await page()).includes(path.sep + "acme-repo") && !(await page()).includes(os.tmpdir()), "a folder path is shown in the window");
 
+  const fitCount = () => js<number>("window.topBarSmoke.fitCount");
+  const beforeClient = await fitCount();
   step("a remembered pack with no nonprod environment is refused, with its reason");
   await js(`document.getElementById("stream").focus()`);
   key("2");
@@ -500,6 +502,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("[data-item=refusal] .h")).includes("no nonprod environment"), "the refusal names its reason");
   check((await text("[data-item=refusal]")).includes("declares no nonprod environment"), "the refusal shows the gate's message");
   check((await text("[data-client]")) === "acme-bare", "the refused pack's client id");
+  const clientFits = await fitCount() - beforeClient;
+  check(clientFits === 1, `A real client chip change fitted the top bar ${clientFits} times (expected 1).`);
   await capture("a2-refused-no-nonprod");
   step(`top bar matrix passed ${await bar.sweep("refused")}`);
 
@@ -548,15 +552,34 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     `The theme chip moved when auth resized: x=${beforeSignIn.themeX} to ${duringSignIn.themeX}.`);
   await capture("a2-signing-in");
   step(`top bar matrix passed ${await bar.sweep("signing-in")}`);
+  const beforeAuth = await fitCount();
   opts.releaseSignIn();
   await authSettles("signed in", (a) => a.state === "signedIn");
   check((await js<string>("document.body.dataset.auth")) === "signedIn" && (await count("#auth [data-signed-in]")) === 1, `the window does not show signed in: ${await windowAuth()}`);
   check((await text("#status")).includes("signed in"), "the status bar says signed in");
   check(!/fake-refresh|eyJ|access/i.test(await page()), "something token-like is shown in the window");
   await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
+  const authFits = await fitCount() - beforeAuth;
+  check(authFits === 1, `A real auth change fitted the top bar ${authFits} times (expected 1).`);
   await capture("a2-signed-in");
 
   step(`top bar matrix passed ${await bar.sweep("signed-in")}`);
+
+  const unchangedFits = await js<number>(`(async () => {
+    const probe = window.topBarSmoke;
+    const before = probe.fitCount;
+    for (let i = 0; i < 200; i++) {
+      probe.render();
+      await Promise.resolve();
+    }
+    return probe.fitCount - before;
+  })()`);
+  check(unchangedFits <= 2, `200 identical renders fitted the top bar ${unchangedFits} times (expected at most 2).`);
+  check(await js<boolean>(`(() => {
+    const top = document.querySelector(".top");
+    return !top.hasAttribute("data-tight") && ![...top.style].some((key) => key.startsWith("--"));
+  })()`), "The top bar retained tight layout properties after it grew.");
+  step(`top bar render stability passed (200 identical renders, ${unchangedFits} fits; 1 client fit and 1 auth fit)`);
 
   await bar.resize(bar.minContentWidth);
   for (const id of ["light", "system", "dark", "tokyo-night"]) {

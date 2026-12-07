@@ -10,6 +10,7 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron") as typeof i
 const appearance = typeof document === "undefined"
   ? null
   : ipcRenderer.sendSync("theme:boot") as { theme: WindowTheme; measurePaint: boolean } | null;
+if (appearance?.measurePaint) contextBridge.exposeInMainWorld("coopSmoke", true);
 if (appearance) {
   const measureTheme = (root: HTMLElement) => {
     let frame = 0;
