@@ -52,6 +52,41 @@ export async function codingFixture(t: TestContext, root: string) {
   };
 }
 
+/**
+ * Models how Windows and macOS present a case-insensitive volume on a case-sensitive Linux disk:
+ * an existing name answers to any spelling of its case, and resolving a path reports the stored
+ * case of every ancestor that already exists. Everything else is the real guarded environment.
+ */
+export function caseFoldingEnv(env: GuardedDurableEnv): GuardedDurableEnv {
+  async function onDisk(p: string): Promise<string> {
+    const absolute = path.resolve(env.cwd, p);
+    const { root } = path.parse(absolute);
+    const parts = absolute.slice(root.length).split(path.sep).filter(Boolean);
+    let at = root;
+    for (const [i, part] of parts.entries()) {
+      const names = await fs.readdir(at).catch(() => [] as string[]);
+      const stored = names.includes(part) ? part : names.find((name) => name.toLowerCase() === part.toLowerCase());
+      if (stored === undefined) return path.join(at, ...parts.slice(i));
+      at = path.join(at, stored);
+    }
+    return at;
+  }
+  const folding = Object.create(env) as GuardedDurableEnv;
+  const mapped = ["fileInfo", "exists", "readBinaryFile", "readTextFile", "createDir", "remove"] as const;
+  for (const name of mapped) {
+    Object.defineProperty(folding, name, {
+      value: async (p: string, ...rest: unknown[]) =>
+        (env[name] as (...args: unknown[]) => unknown).call(folding, await onDisk(p), ...rest),
+    });
+  }
+  Object.defineProperty(folding, "resolveChangePath", {
+    value: async (p: string, c: unknown) => onDisk(await env.resolveChangePath(p, c as never)),
+  });
+  // On those volumes every name compares without case; the real probe would ask this Linux disk.
+  Object.defineProperty(folding, "changePathsIgnoreCase", { value: async () => true });
+  return folding;
+}
+
 export type FileCall = { name: "write" | "edit"; args: Parameters<typeof fauxToolCall>[1] };
 export const write = (file: string, content: string): FileCall => ({ name: "write", args: { path: file, content } });
 export const edit = (file: string, oldText: string, newText: string): FileCall => ({

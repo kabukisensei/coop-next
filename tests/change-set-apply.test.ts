@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import * as runtime from "../packages/runtime/src/index.ts";
-import { codingFixture, snapshot, tempTree, write } from "./staging-fixture.ts";
+import { namesIgnoreCase } from "../packages/policy/src/index.ts";
+import { caseFoldingEnv, codingFixture, snapshot, tempTree, write } from "./staging-fixture.ts";
 
 const { openStaging, applyChangeSet, changeSetHash } = runtime;
 
@@ -194,6 +195,12 @@ test("an apply rechecks the base between preflight and its write", async (t) => 
 
 test("replay handles different casing of a shared new parent on case-insensitive volumes", async (t) => {
   const root = await tempTree(t);
+  if (!(process.platform === "win32" || await namesIgnoreCase(root))) {
+    // On a case-sensitive disk New and new are two directories, so this would pass without testing
+    // anything. The simulated Windows/macOS tests below carry the proof on every platform.
+    t.skip("the temp volume is case-sensitive; run with TMPDIR on a case-folding volume to make this real");
+    return;
+  }
   const { cwd, env } = await codingFixture(t, root);
   const first = path.join("New", "first.txt");
   const second = path.join("new", "second.txt");
@@ -214,4 +221,44 @@ test("concurrent applies of the same set admit only one replay", async (t) => {
   ]);
   assert.equal(results.filter(({ ok }) => ok).length, 1);
   assert.equal(results.filter((result) => !result.ok && result.stage === "preflight").length, 1);
+});
+
+test("replay creates a nested shared parent once when hops spell it in different cases (simulated Windows/macOS)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const folding = caseFoldingEnv(env);
+  const first = path.join("New", "a", "first.txt");
+  const second = path.join("new", "b", "second.txt");
+  const set = await stageWrites(folding, { [first]: "first", [second]: "second" });
+  const result = await applyChangeSet(set, folding, set.hash);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(await fs.readdir(cwd), ["New"]);
+  assert.deepEqual((await fs.readdir(path.join(cwd, "New"))).sort(), ["a", "b"]);
+  assert.equal(await fs.readFile(path.join(cwd, "New", "a", "first.txt"), "utf8"), "first");
+  assert.equal(await fs.readFile(path.join(cwd, "New", "b", "second.txt"), "utf8"), "second");
+});
+
+test("rollback removes every directory created under a differently cased shared parent (simulated Windows/macOS)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const folding = caseFoldingEnv(env);
+  const files = [path.join("New", "a", "first.txt"), path.join("new", "b", "second.txt"), path.join("nEW", "c", "third.txt")];
+  const set = await stageWrites(folding, Object.fromEntries(files.map((file) => [file, file])));
+  const third = path.join(cwd, files[2]!);
+  const failing = Object.create(folding) as runtime.GuardedDurableEnv;
+  Object.defineProperty(failing, "writeFile", {
+    value: async function (this: runtime.GuardedDurableEnv, ...args: Parameters<runtime.GuardedDurableEnv["writeFile"]>) {
+      const result = await folding.writeFile.apply(this, args);
+      if (args[0] === third) throw new Error("injected third write failure after the shared parent exists");
+      return result;
+    },
+  });
+  const result = await applyChangeSet(set, failing, set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "write");
+  assert.equal(result.failedHop.path, third);
+  assert.equal(result.reason, "injected third write failure after the shared parent exists");
+  assert.equal(result.restored.length, 3);
+  assert.deepEqual(await fs.readdir(cwd), [], "no file or directory may leak, in any casing");
 });

@@ -361,6 +361,11 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
     return real;
   }
 
+  /** Whether names next to the target compare without case: Windows, or a case-folding volume. */
+  async changePathsIgnoreCase(target: string): Promise<boolean> {
+    return process.platform === "win32" || namesIgnoreCase(await nearestExisting(path.dirname(target)));
+  }
+
   // --- mutations: gated --------------------------------------------------------------------
   async writeFile(
     p: string,
@@ -370,7 +375,7 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   ): Promise<Result<void, FileError>> {
     if (beforeApply) {
       const target = await this.resolveChangePath(p, c);
-      if (!await sameChangePath(p, target)) throw new Error("Apply path changed since preflight");
+      if (!await sameChangePath(this, p, target)) throw new Error("Apply path changed since preflight");
       const { resolved, backupPath } = await this.guard.guardWrite(target);
       await beforeApply(backupPath);
       return this.inner.writeFile(resolved, content, c);
@@ -380,14 +385,15 @@ export class GuardedDurableEnv implements DurableExecutionEnv {
   }
 
   async restoreChangeFile(p: string, original: Uint8Array, c: Context): Promise<void> {
-    if (!await sameChangePath(p, await this.resolveChangePath(p, c))) throw new Error("Restore path changed");
+    if (!await sameChangePath(this, p, await this.resolveChangePath(p, c))) throw new Error("Restore path changed");
     getOrThrow(await this.inner.writeFile(p, original, c));
   }
 
   async removeEmptyChangeDir(p: string, c: Context): Promise<void> {
-    if (await this.resolveChangePath(p, c) !== p) throw new Error("Rollback directory path changed");
+    const resolved = await this.resolveChangePath(p, c);
+    if (!await sameChangePath(this, p, resolved)) throw new Error("Rollback directory path changed");
     // ExecutionEnv.remove uses rm(), which cannot remove a directory without recursion.
-    await fsp.rmdir(p);
+    await fsp.rmdir(resolved);
   }
 
   async appendFile(p: string, content: string | Uint8Array, c: Context): Promise<Result<void, FileError>> {
@@ -776,7 +782,7 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
         const { args: resolved } = await resolvePathArgs(arguments_, env.cwd, PATH_ARG_KEYS);
         const requested = String(resolved.path);
         const target = await env.resolveChangePath(requested, context);
-        const ignoreCase = await changePathsIgnoreCase(target);
+        const ignoreCase = await env.changePathsIgnoreCase(target);
         const key = changePathKey(target, ignoreCase);
         const prior = files.get(key);
         const base = prior ? prior.base : await readChangeBase(env, target, context);
@@ -814,13 +820,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function changePathsIgnoreCase(target: string): Promise<boolean> {
-  return process.platform === "win32" || namesIgnoreCase(await nearestExisting(path.dirname(target)));
-}
-
-async function sameChangePath(requested: string, target: string): Promise<boolean> {
+async function sameChangePath(env: GuardedDurableEnv, requested: string, target: string): Promise<boolean> {
   if (requested === target) return true;
-  return changePathKey(requested, true) === changePathKey(target, true) && await changePathsIgnoreCase(target);
+  return changePathKey(requested, true) === changePathKey(target, true) && await env.changePathsIgnoreCase(target);
 }
 
 async function missingChangeDirs(env: GuardedDurableEnv, target: string, context: Context): Promise<string[]> {
@@ -832,8 +834,10 @@ async function missingChangeDirs(env: GuardedDurableEnv, target: string, context
       return missing.reverse();
     }
     if (info.error.code !== "not_found" || dir === path.dirname(dir)) throw info.error;
-    if (await env.resolveChangePath(dir, context) !== dir) throw new Error(`Apply directory path changed: ${dir}`);
-    missing.push(dir);
+    // Windows and macOS report the stored case of an existing ancestor: keep the name the disk will hold.
+    const resolved = await env.resolveChangePath(dir, context);
+    if (!await sameChangePath(env, dir, resolved)) throw new Error(`Apply directory path changed: ${dir}`);
+    missing.push(resolved);
   }
 }
 
@@ -870,7 +874,7 @@ async function replayChangeSet(
   for (const hop of set.hops) {
     try {
       const target = await env.resolveChangePath(hop.path, context);
-      const ignoreCase = await changePathsIgnoreCase(target);
+      const ignoreCase = await env.changePathsIgnoreCase(target);
       const key = changePathKey(target, ignoreCase);
       if (key !== changePathKey(hop.path, ignoreCase) || !path.isAbsolute(hop.path) ||
           Boolean(hop.ignorePathCase) !== ignoreCase || seen.has(key)) {
@@ -923,7 +927,7 @@ async function replayChangeSet(
         try {
           const rollback = BACKGROUND_CONTEXT;
           const target = await env.resolveChangePath(touched.path, rollback);
-          if (!await sameChangePath(touched.path, target)) throw new Error("Restore path changed");
+          if (!await sameChangePath(env, touched.path, target)) throw new Error("Restore path changed");
           if (original === undefined) {
             getOrThrow(await env.remove(touched.path, { force: true }, rollback));
           } else {

@@ -24,6 +24,15 @@ before writing, uses the guarded environment's out-of-repo backups, verifies
 the written bytes, and attempts rollback on failure. The result identifies
 the failing hop, the paths restored, and any rollback failures.
 
+Windows and macOS report the stored case of an existing directory, so two
+hops that spell a new shared parent in different cases must create it once
+and roll it back completely. The tests simulate that behaviour on every
+platform; the check against a real case-insensitive volume needs Windows or
+macOS, because Linux reports a path in the case it was spelled. On Linux the
+suite can still run on a case-folding ext4 loop volume (`mkfs.ext4 -O
+casefold`, mount it, `chattr +F` on a directory, then `TMPDIR=<that
+directory>`), where the one-level casing test, otherwise skipped, becomes real.
+
 A4a-2 will wire the staging session into the plan and approval flow, carry
 the proposal through the daemon, and call replay after approval for the exact
 set. The library functions currently have no production callers.
