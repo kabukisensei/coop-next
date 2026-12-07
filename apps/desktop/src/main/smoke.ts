@@ -593,6 +593,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
 
   await bar.checkThemeSwitch(selectTheme);
   step("top bar refit for live Light → Tokyo Night → Light at 1312 px");
+  await bar.checkHiddenChanges();
+  step("top bar refit once per hidden attribute change on the model note and session");
   await bar.checkThemeEdge();
   await bar.resize(bar.minContentWidth);
   for (const id of ["light", "system", "dark", "tokyo-night"]) {

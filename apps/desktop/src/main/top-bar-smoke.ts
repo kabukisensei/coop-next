@@ -373,6 +373,21 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         await frames();
       }
     },
+    async checkHiddenChanges() {
+      for (const id of ["model-note", "session"]) {
+        for (const hidden of [true, false]) {
+          const fits = await js<number>(`(async () => {
+            const el = document.getElementById(${JSON.stringify(id)});
+            if (el.hidden === ${hidden}) throw new Error("Expected the hidden attribute to change");
+            const before = window.topBarSmoke.fitCount;
+            el.hidden = ${hidden};
+            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            return window.topBarSmoke.fitCount - before;
+          })()`);
+          if (fits !== 1) throw new Error(`#${id} hidden=${hidden}: fitted the top bar ${fits} times (expected 1)`);
+        }
+      }
+    },
     async checkThemeEdge() {
       const failure = await js<string | null>(`(async () => {
         const top = document.querySelector(".top");
