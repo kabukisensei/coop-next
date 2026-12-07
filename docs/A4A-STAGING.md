@@ -43,7 +43,21 @@ line numbers. Only a stretch that is still too long and has no anchors left
 lines) becomes an approximate hunk: its old lines deleted and its new lines
 added, flagged `approximate`. Hunks elsewhere in the file stay exact. A work
 budget for the whole diff (ten times the per-search limit) bounds the time;
-a stretch reached after it is spent is approximate too.
+a stretch reached after it is spent is approximate too. "Exact" (no
+`approximate` flag) means the lines are byte-exact and the edit is minimal
+between consecutive anchors, not that it is the smallest edit for the whole
+file: when a unique line moves across many repeated lines, the anchor locks
+onto it and the hunk deletes and re-adds the repeated lines in between.
+
+A hop lists at most 250,000 lines of approximate stretches in full
+(`MAX_APPROXIMATE_LINES`). Past that, an approximate stretch lists only the
+first and last 100 lines of each side (`APPROXIMATE_EDGE_LINES`), and the
+hunk's `omitted` array records each unlisted run: where it sits in `lines`,
+whether its lines are deleted or added, and how many there are. Line counts,
+line numbers, and `added` and `removed` still count every line, and the
+exact bytes are always in `afterBytes`. Exact hunks are always listed in
+full. Each change set has its own copy of the replay bytes, while the hunks
+are frozen and shared, so a change set costs no copy of its lines.
 
 Replay requires the approved change-set hash. It checks every base and path
 before writing, uses the guarded environment's out-of-repo backups, verifies
