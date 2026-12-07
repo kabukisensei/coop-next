@@ -126,3 +126,43 @@ test("tui idle lines: CRLF split across chunks produces one line", async (t) => 
   f.input.write("\n");
   assert.deepEqual(f.rawLines, ["hello"], "split CRLF produced an extra line");
 });
+
+test("tui question POST: withdrawal aborts the request and suppresses a late refusal", async (t) => {
+  const f = await fixture(t);
+  let postStarted = false;
+  let postSignal: AbortSignal | null | undefined;
+  const refusal = Promise.withResolvers<Response>();
+  t.after(() => refusal.resolve(new Response(null, { status: 409 })));
+  const fetchDaemon = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url: string | URL | Request, init?: RequestInit) => {
+    if (!postStarted && String(url).endsWith("/answers")) {
+      postStarted = true;
+      postSignal = init?.signal;
+      // Let the refusal arrive even if the request was aborted, to cover the response race.
+      return refusal.promise;
+    }
+    return fetchDaemon(url, init);
+  });
+  f.start();
+  await f.attached();
+  const observer = await f.observe();
+  await f.ask("withdrawn", "Which target should we use first?");
+  await waitFor("the first prompt", () => f.shown() === "> ");
+  f.input.write("1\n");
+  await waitFor("the answer POST to start", () => postStarted);
+
+  await f.d.hub.abortTurn(sid);
+  await waitFor("the withdrawn turn to end", () => opsOf(observer, "turn_ended")[0]);
+  await f.ask("next", "Which target should we use next?");
+  await waitFor("the second card", () => f.shown() === "> > ");
+  const firstLogAfterSecond = f.log.length;
+
+  refusal.resolve(Response.json({ error: "Fake stale refusal" }, { status: 409 }));
+  f.input.write("2\n");
+  await waitFor("the second answer", () => opsOf(observer, "question_answered")[0]);
+  assert.deepEqual(
+    { postAborted: postSignal?.aborted ?? false, lateMessages: f.log.slice(firstLogAfterSecond) },
+    { postAborted: true, lateMessages: [] },
+    "withdrawing the first question must abort its POST and keep late errors off the second card",
+  );
+});

@@ -186,11 +186,13 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
           for (;;) {
             const body = await promptCharterQuestion(q, ask, print, prompt.signal);
             if (closed.has(q.questionId) || stopped) return;
-            const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body) });
-            if (answer.ok) return;
-            print(`The answer was not taken (${answer.status}): ${escapeShown(((await answer.json().catch(() => ({}))) as { error?: string }).error ?? "")}`);
+            const answer = await fetch(`${base}/answers`, { method: "POST", headers, body: JSON.stringify(body), signal: prompt.signal });
+            if (answer.ok || closed.has(q.questionId) || stopped) return;
+            const refusal = (await answer.json().catch(() => ({}))) as { error?: string };
+            if (closed.has(q.questionId) || stopped) return;
+            print(`The answer was not taken (${answer.status}): ${escapeShown(refusal.error ?? "")}`);
             // Refused but still open (fix round 2): ask again rather than drop a question that blocks the turn.
-            if (!ASKED_AGAIN.has(answer.status) || closed.has(q.questionId) || stopped) return;
+            if (!ASKED_AGAIN.has(answer.status)) return;
           }
         }, prompt.signal);
       } catch (error) {
