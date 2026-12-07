@@ -830,8 +830,8 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
     },
     /** Each call returns its own hops and bytes. Their hunks and formats are shared and frozen. */
     changeSet(): ChangeSet {
-      const hops = [...files.values()].map(({ hop }) => hop)
-        .filter((hop) => hop.baseHash !== hop.afterHash).map((hop) => ({ ...hop, afterBytes: Uint8Array.from(hop.afterBytes) }));
+      // A file written back to its base was already removed from `files` when it was staged.
+      const hops = [...files.values()].map(({ hop }) => ({ ...hop, afterBytes: Uint8Array.from(hop.afterBytes) }));
       return { hops, hash: changeSetHash(hops) };
     },
     discard() {

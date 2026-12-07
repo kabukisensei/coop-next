@@ -243,8 +243,9 @@ test("staging a 2 MiB file of newlines stays exact and bounded in time and memor
   const [hop] = session.changeSet().hops;
   const elapsed = performance.now() - started;
   const grownKiB = process.resourceUsage().maxRSS - peakBefore;
-  assert.ok(elapsed < 20_000, `took ${Math.round(elapsed)} ms`);
-  assert.ok(grownKiB < 1.5 * 1024 * 1024, `peak resident memory grew ${Math.round(grownKiB / 1024)} MiB`);
+  // Before R2-1 a deep copy per changeSet() made this 3.3 s and 627 MiB here; now about 0.8 s and 260-290 MiB.
+  assert.ok(elapsed < 3_000, `took ${Math.round(elapsed)} ms`);
+  assert.ok(grownKiB < 448 * 1024, `peak resident memory grew ${Math.round(grownKiB / 1024)} MiB`);
   assert.equal(hop!.hunks.length, 1);
   assert.equal(hop!.hunks[0]!.approximate, undefined);
   assert.equal(hop!.added, 2 * 1024 * 1024);
@@ -440,4 +441,41 @@ test("a file written back to its base leaves the change set and stops counting t
   await session.run("write", write("one-more.txt", "x").args);
   assert.equal(session.changeSet().hops.length, 100);
   assert.equal(await fs.readFile(path.join(cwd, doc), "utf8"), "original\n");
+});
+
+test("discard cancels a run that is already executing and the runs queued behind it (N7)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  await fs.writeFile(path.join(cwd, doc), "old\n");
+  let entered!: () => void;
+  const reached = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  // Hold the running edit inside its base read, past the session's first discard check.
+  const slow = new Proxy(env, {
+    get(target, key) {
+      if (key === "readBinaryFile") {
+        return async (...args: Parameters<typeof env.readBinaryFile>) => {
+          entered();
+          await gate;
+          return target.readBinaryFile(...args);
+        };
+      }
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const session = openStaging(slow);
+  const running = session.run("edit", edit(doc, "old", "new").args);
+  const queued = session.run("write", write("queued.txt", "queued\n").args);
+  await reached;
+  session.discard();
+  release();
+  await assert.rejects(running, { message: "Staging session was discarded" });
+  await assert.rejects(queued, { message: "Staging session was discarded" });
+  assert.deepEqual(session.changeSet().hops, []);
+  // The session stays usable after a discard.
+  await session.run("write", write("after.txt", "after\n").args);
+  assert.deepEqual(session.changeSet().hops.map(({ path: p }) => p), [path.join(cwd, "after.txt")]);
+  assert.equal(await fs.readFile(path.join(cwd, doc), "utf8"), "old\n");
 });

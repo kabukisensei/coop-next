@@ -475,3 +475,76 @@ test("replay-only restore and directory removal are not on the guarded env's pub
   assert.equal(hookCalled, false);
   assert.equal(await fs.readFile(file, "utf8"), "plain");
 });
+
+test("rollback checks a created file's path before removing it and leaves a file behind a swapped link (N3)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  await fs.mkdir(path.join(cwd, "sub"));
+  await fs.mkdir(path.join(cwd, "other"));
+  // Someone else's file, with the same bytes the apply creates, in the directory the link will point to.
+  await fs.writeFile(path.join(cwd, "other", "new.txt"), "created\n");
+  const created = path.join(cwd, "sub", "new.txt");
+  const second = path.join(cwd, "second.txt");
+  const set = await stageWrites(env, { [path.join("sub", "new.txt")]: "created\n", "second.txt": "second" });
+  let linked = true;
+  const result = await applyChangeSet(set, spyWrites(env, async (file, run) => {
+    if (file !== second) return run();
+    await fs.rename(path.join(cwd, "sub"), path.join(cwd, "sub-moved"));
+    try {
+      await fs.symlink(path.join(cwd, "other"), path.join(cwd, "sub"), "junction");
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      linked = false;
+    }
+    throw new Error("injected second write failure");
+  }), set.hash);
+  if (!linked) {
+    t.skip("filesystem does not allow junctions");
+    return;
+  }
+  assert.equal(result.ok, false);
+  if (result.ok || result.stage !== "write") return;
+  assert.deepEqual(result.restored, []);
+  assert.deepEqual(result.rollbackFailures, [{ path: created, reason: "Restore path changed" }]);
+  assert.equal(await fs.readFile(path.join(cwd, "other", "new.txt"), "utf8"), "created\n");
+  assert.equal(await fs.readFile(path.join(cwd, "sub-moved", "new.txt"), "utf8"), "created\n");
+});
+
+test("preflight refuses a hop whose case-folding flag disagrees with the volume, even under a matching hash (N4)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const set = await stageWrites(env, { "note.txt": "note\n" });
+  const { ignorePathCase, ...rest } = set.hops[0]!;
+  const flipped: runtime.Hop = ignorePathCase ? rest : { ...rest, ignorePathCase: true };
+  const hops = [flipped];
+  const before = await snapshot(root);
+  const result = await applyChangeSet({ hops, hash: changeSetHash(hops) }, env, changeSetHash(hops));
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "preflight");
+  assert.equal(result.failedHop?.path, path.join(cwd, "note.txt"));
+  assert.match(result.reason, /noncanonical or duplicate path/);
+  assert.deepEqual(await snapshot(root), before);
+});
+
+test("replay preflight enforces the 10 MiB change-set limit on a set assembled from two sessions (N5)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const full = "x".repeat(2 * 1024 * 1024);
+  // Each session stays within 10 MiB; together the six 2 MiB files make 12 MiB.
+  const one = await stageWrites(env, { "a1.txt": full, "a2.txt": full, "a3.txt": full });
+  const two = await stageWrites(env, { "b1.txt": full, "b2.txt": full, "b3.txt": full });
+  const hops = [...one.hops, ...two.hops];
+  const called: string[] = [];
+  const result = await applyChangeSet({ hops, hash: changeSetHash(hops) }, spyWrites(env, (file, run) => {
+    called.push(file);
+    return run();
+  }), changeSetHash(hops));
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "preflight");
+  assert.equal(result.failedHop?.path, path.join(cwd, "b3.txt"));
+  assert.equal(result.reason, "Staging limit: 10 MiB per change set");
+  assert.deepEqual(called, []);
+  assert.deepEqual(await fs.readdir(cwd), []);
+});

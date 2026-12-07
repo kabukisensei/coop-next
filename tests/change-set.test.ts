@@ -492,3 +492,41 @@ test("approximate lines past the per-hop listing limit are counted as gaps, and 
   assert.deepEqual([last.oldStart, last.oldLines, last.newStart, last.newLines], [100_003, 30_001, 100_003, 30_001]);
   assert.ok(pieces.slice(0, -1).every((piece) => piece.omitted === undefined));
 });
+
+test("presentation keeps the approximate flag on every piece of a split approximate hunk (N2)", () => {
+  const surround = (middle: string) => "start\n".repeat(20) + middle.repeat(2_000) + "end\n".repeat(20);
+  const hunks = diffLines(surround("old\n"), surround("new\n"));
+  assert.equal(hunks.length, 1);
+  assert.equal(hunks[0]!.approximate, true);
+  const parts = partsOf({ hops: [hop("a.txt", hunks)], hash: "" });
+  assert.equal(parts.length, 10);
+  assert.ok(parts.every((part) => part.continued && part.hunks.every(({ hunk: piece }) => piece.approximate === true)));
+  assert.deepEqual(parts.flatMap(linesIn), hunks[0]!.lines);
+});
+
+test("hunks whose context ranges just touch are merged; one more shared line keeps them apart (N10)", () => {
+  const lines = Array.from({ length: 16 }, (_, i) => `L${i + 1}`);
+  const edited = (at: number[]) => joined(lines.map((line, i) => at.includes(i + 1) ? `X${i + 1}` : line));
+  // Six shared lines between the edits: the two three-line contexts meet exactly.
+  assert.deepEqual(shape(diffLines(joined(lines), edited([2, 9]))), [[1, 12, 1, 12, false]]);
+  // Seven shared lines: one line separates the contexts, so the hunks stay apart.
+  assert.deepEqual(shape(diffLines(joined(lines), edited([2, 10]))), [[1, 5, 1, 5, false], [7, 7, 7, 7, false]]);
+});
+
+test("the whole-diff work budget stops a cascade of one-anchor splits from taking quadratic time", { timeout: 120_000 }, () => {
+  // Each stretch has one anchor near its start (old = x1 a0 x2 x1 x3 x2 …, new = y1 a0 y2 x1 y3 x2 …), so each
+  // split leaves almost the whole stretch to split again. Charging each stretch's length bounds the cascade:
+  // without that charge this input took about 24 s here (the reviewer measured 85 s), over ten times the bound.
+  const pairs = 60_000;
+  const old = ["x1", "a0"];
+  const next = ["y1", "a0"];
+  for (let k = 2; k <= pairs; k++) {
+    old.push(`x${k}`, `x${k - 1}`);
+    next.push(`y${k}`, `x${k - 1}`);
+  }
+  const started = performance.now();
+  diffLines(joined(old), joined(next));
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 2_000, `took ${Math.round(elapsed)} ms`);
+  assert.deepEqual(shape(bigDiff(joined(old), joined(next), "staircase")), [[1, 2 * pairs, 1, 2 * pairs, true]]);
+});
