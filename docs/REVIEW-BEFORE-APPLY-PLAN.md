@@ -118,16 +118,34 @@ as the existing design already says; checks that can run on the overlay must go 
 - Windows and macOS CI green, and the first slice's Windows check on the dev VM (CRLF file, a long path,
   an OneDrive folder) before the window slice starts.
 
-## 7. Decisions for the owner
+## 7. Decisions (recorded 2026-12-07)
 
-1. **Granularity of approval.** `REVIEW-BEFORE-APPLY.md` says hops approve or reject individually and
-   hunks can be accepted, rejected or commented. Today a grant is per call. The plan above follows your
-   document (per hop), and treats per-hunk accept inside a hop as a later step (apply only the accepted
-   hunks means writing something the model did not ask for as one change, and telling it). Confirm.
-2. **Apply by replay, with a hash condition** (above) rather than by re-running the tool. Recommended:
-   it makes "what you approved is what is written" a property of the code. Confirm.
-3. **Protocol.** Additive optional `changeSet` (no version bump) or a version bump as the document says.
-4. **Order.** A4a (daemon) before A4b (window), as above, or a thin vertical slice first (one hop, one
-   file, in the window) to see the card sooner at the cost of rework.
-5. Your two open questions from `REVIEW-BEFORE-APPLY.md` stand: one click for a plan with N hops or one
-   per hop, and whether verification should run against the overlay first where it can.
+Answered by the owner:
+
+1. **Granularity.** Approval is per hop, as `REVIEW-BEFORE-APPLY.md` says, with per-hunk accept as a later step.
+2. **Apply** is by replay of the recorded bytes, conditional on each file's hash. Confirmed.
+3. **Protocol.** Not answered; working assumption: an additive optional `changeSet`, no version bump.
+4. **Order.** Not answered clearly; working assumption: the daemon side (A4a) first.
+5. **One click for a plan with N hops.** One approval covers the whole change set (every hop, in order).
+   The person can still reject a hop before approving; the approval is bound to the hash of what
+   remains. This reads "per hop" (decision 1) as the unit of display and of rejection, and "one click"
+   as the unit of approval. Flagged in the final report if the owner meant otherwise.
+6. **Verification against the overlay first**, wherever a check can run through the env; checks that
+   need real files (a SQL parser, a BPA run that shells out) run after apply, as `REVIEW-BEFORE-APPLY.md`
+   already says. Taken as the planner's recommendation by the owner.
+
+What one click for N hops adds to A4a's acceptance:
+
+- **Apply is all or nothing as far as a file system allows.** Before the first write, apply checks every
+  hop's `baseHash` against the file now; if any differs, nothing is written and the whole change set is
+  re-proposed. Then it writes in order, backup first. If a write fails part-way, the files already
+  written are restored from their backups and the report says exactly what was restored.
+- **The approval names the change set by hash.** Rejecting a hop changes the set and its hash; the
+  approval card is shown again for the remaining set rather than reused.
+- **Tests:** a change set of five hops where the fourth file changed after staging writes nothing;
+  a write failure injected at the third hop restores the first two byte for byte; an approval for set A
+  does not apply set B; rejecting hop 2 yields a new hash and a new card.
+- **Production:** unchanged. A change set that touches a production target is never satisfied by an
+  approval, one click or many.
+
+Still open, and not blocking A4a: how the checks are declared per pack (A4c), and the critique pass (A4d).
