@@ -437,8 +437,9 @@ export function renderSide(status: HostStatus, connection: string): VNode[] {
  * so the first-run card always comes with the remembered folders.
  */
 export function renderMain(status: HostStatus | undefined, state: ViewState, auth: AuthState): VNode[] {
-  if (status === undefined) return [];
-  return status.state === "open" ? renderStream(state, auth) : renderGate(status);
+  if (status?.state === "open") return renderStream(state, auth);
+  const notices = state.items.flatMap((item) => item.kind === "notice" ? [noticeLine(item, auth)] : []);
+  return status ? [...notices, ...renderGate(status)] : notices;
 }
 
 export function renderGate(status: HostStatus): VNode[] {
