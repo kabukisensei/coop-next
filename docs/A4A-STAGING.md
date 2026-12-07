@@ -4,7 +4,10 @@ The daemon stages file edits by default. It runs the model's built-in
 `edit` and `write` tools against an in-memory overlay during planning and
 execution. The person sees a review before those changes reach disk. It holds one overlay for
 the conversation's current turn group, including approval follow-ups.
-Edits and file reads see staged bytes. Shell commands see disk. Staging
+The root conversation's file reads and edits see staged bytes in its
+original working directory. Staged reads use the built-in read tool and
+match disk reads for the same bytes, including line endings, tabs, BOM
+handling, offset, limit, and truncation. Shell commands see disk. Staging
 uses the existing path and lineage gates and leaves the workspace and
 backup directories untouched.
 It records one hop per physical path in first-touch order, with SHA-256
@@ -26,12 +29,12 @@ unsanitised, untrusted text: hunk line text, `before` and `after`,
 `display`, the physical `path`, and every `reason` and error message,
 since many of them include a raw path. It can hold bidirectional
 overrides, control and zero-width characters, and lines megabytes long.
-The daemon escapes invisible and control characters as `<U+XXXX>`. The
+The daemon escapes invisible and control characters as `<U+XXXX>` in
+reviews and read summaries. Hunk lines preserve tabs for indentation. The
 approval frame carries complete hunks and display paths. Whole before and
-after text, physical paths and replay bytes stay in the daemon. A model
-reading a staged file sees invisible and control characters escaped as
-`<U+XXXX>`. The overlay holds the raw characters, and replay writes the
-raw characters to the file. The runtime also escapes staged tool errors.
+after text, physical paths and replay bytes stay in the daemon. The
+runtime also escapes staged tool errors. Follow-up notes put file paths,
+failure reasons and comments inside JSON.
 
 The protocol adds `approval_requested.approval.changeSet`, also present on
 the corresponding `pendingApprovals[]` item in a snapshot. The field is
@@ -40,21 +43,28 @@ display paths, kinds, counts and format changes, plus presentation parts
 with hunk line numbers and context. `CHANGE_PART_SOFT_LINES` is 200 changed
 lines and `CHANGE_PART_HARD_LINES` is 400. `MAX_CHANGE_FRAME_LINES` allows
 3,000 total hunk lines per approval, including context. This gives an
-ordinary multi-file change room for review while bounding serialization.
-A synthetic frame with all 3,000 lines and 100 display paths filled to the
-text cap with three-byte UTF-8 characters measured 19,291,475 bytes with
-SSE framing. `MAX_CHANGE_TEXT_CHARS` is 2,000 UTF-16 code units per wire
-text value after escaping. A capped value ends with `...` and carries
+ordinary multi-file change room for review. `MAX_CHANGE_FRAME_BYTES`
+caps a complete preview at 1,500,000 UTF-8 bytes after JSON serialization.
+A boundary test measured a 1,499,997-byte preview in a 1,500,492-byte approval
+frame and a 1,500,963-byte reconnect snapshot, including SSE framing.
+The daemon stream buffer cap is 4,194,304 bytes. Before the byte limit, a
+synthetic packed frame measured 19,291,475 bytes with SSE framing.
+`MAX_CHANGE_TEXT_CHARS` is 2,000 UTF-16 code units per wire text value after escaping. A capped value ends with `...` and carries
 `truncated: true`.
 
-`complete` is true when `omittedLines` is zero, every hunk has all its
-lines, and every line, path and format notice fits the text limit.
+`complete` requires a preview within the byte limit, zero `omittedLines`,
+gap-free hunks, and every line, path and format notice within the text limit.
+Any binary hop makes the entire set incomplete, including when either side
+contains NUL or invalid UTF-8. A text-only BOM or line-ending change can
+still be reviewed.
 `omittedLines` counts lines left out by the frame limit and by the diff
 library. A hop's `omitted` counts the library's omissions for that hop.
 An incomplete set is discarded without a card or a disk write. The
-daemon tells the model the limits and asks it to stage smaller sets. The
-decision endpoint returns 409 for any attempt to approve an incomplete
-card.
+daemon explains that it cleared all staged hops and asks the model to
+stage smaller sets of text files. For binary or non-UTF-8 changes, it
+names the affected files and instructs the model to keep them out of the
+file tools. The decision endpoint returns 409 for any attempt to approve
+an incomplete card.
 
 Staging allows up to 2 MiB per file version, 10 MiB across base and replay
 bytes, and 100 hops. The line limit applies when preparing the review. The diff trims the common
@@ -122,10 +132,13 @@ result to the caller and sends it on `approval_resolved.changeSetResult`.
 
 An unchanged set requires a separate one-shot grant for its hash. A target
 classified as production has no apply path through these approvals. A
-failed base check makes no file edits and puts the same set up for review
-with a new approval ID. The model can restage against current disk contents.
+failed base check makes no file edits, closes that approval, and removes
+only the failed hops from the overlay. The daemon tells the model which
+files to restage against the current disk contents. After the follow-up
+run, the daemon offers a fresh hash and approval ID for the retained hops
+and any restaged hops. A decision for the old ID returns 409.
 A write failure reports the failed hop, the restored hops, and any rollback
-failures. There is a 100-entry cap on rollback failure details, with
+failures using review paths. There is a 100-entry cap on rollback failure details, with
 `omittedRollbackFailures` giving the remaining count.
 
 The overlay and its pending approval live in memory. Aborting the turn
@@ -133,3 +146,7 @@ discards them. Restarting the daemon loses a pending set, even if earlier
 messages about it remain in the transcript. A decision for a cancelled,
 replaced or lost set returns 409. Restart-resume for pending proposals is
 tracked in issue #6.
+
+Until slice A4b adds change-set cards to the window, the desktop and TUI
+cannot decide a change set. For a nonproduction review, an `approved`
+request without `changeSetHash` returns 409. The person must stop the turn.
