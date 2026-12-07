@@ -283,6 +283,37 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     wc.sendInputEvent({ type: "mouseUp", x: at!.x, y: at!.y, button: "left", clickCount: 1 });
   };
   /**
+   * Click an element once it has stopped moving and is what sits under its centre. The top bar lays out again
+   * when the host's answers arrive (the sign-in area fills in to the right of the theme chip), so a position read
+   * a few milliseconds before the mouse events can be stale; a click there lands on nothing and the wait that
+   * follows never ends. Two measurements one frame pair apart must agree, and the element must be hit.
+   */
+  const clickStable = async (selector: string) => {
+    const measure = () => js<{ x: number; y: number; hit: boolean } | null>(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: "center" });
+      const r = el.getBoundingClientRect();
+      const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
+      const top = document.elementFromPoint(x, y);
+      return { x, y, hit: Boolean(top && el.contains(top)) };
+    })()`);
+    const frames = () => js<boolean>(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`);
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const first = await measure();
+      await frames();
+      const second = await measure();
+      if (first && second && first.x === second.x && first.y === second.y && second.hit) {
+        wc.sendInputEvent({ type: "mouseDown", x: second.x, y: second.y, button: "left", clickCount: 1 });
+        wc.sendInputEvent({ type: "mouseUp", x: second.x, y: second.y, button: "left", clickCount: 1 });
+        return;
+      }
+      if (Date.now() > deadline) throw new Error(`${selector} did not hold still under the pointer: ${JSON.stringify({ first, second })}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  /**
    * Sign-in steps wait on state, not on time: first for the host to reach the state, then for the
    * window to have drawn that revision (or a later one). The caller then checks what the window shows.
    */
@@ -340,9 +371,9 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   const themeMenuClosed = (after: string) => until(`the theme menu to close after ${after}`, `document.querySelector("#theme-menu").hidden`);
   const selectTheme = async (id: string) => {
     check(await count(themeChip) === 1, "The window has no theme menu.");
-    await click(themeChip);
+    await clickStable(themeChip);
     await themeMenuOpen();
-    await click(`[data-pick-theme="${id}"]`);
+    await clickStable(`[data-pick-theme="${id}"]`);
     await until(`theme ${id} to apply`, hasTheme(id));
     check(await js<boolean>(`document.activeElement?.id === "theme"`), "A theme selection did not return focus to the chip.");
     await themeMenuClosed("choosing a theme");
@@ -353,18 +384,20 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   });
 
   step("theme menu: focus, Escape, click outside, and selecting Light");
+  // The top bar re-lays out when the host's first answers arrive: wait for them before the first click.
+  await authSettles("signed out before the theme step", (a) => a.state === "signedOut");
   await until("the selected theme at boot", hasTheme(opts.initialTheme));
-  await click(themeChip);
+  await clickStable(themeChip);
   await themeMenuOpen();
   check((await js<string>(`[...document.querySelectorAll("#theme-menu [role=menuitemradio]")].map((item) => item.textContent).join("|")`)) === "System|Light|Dark|Tokyo Night", "The theme menu has unexpected labels.");
   key("Escape");
   await themeMenuClosed("Escape");
   check(await js<boolean>(`document.activeElement?.id === "theme"`), "Escape did not return focus to the theme chip.");
-  await click(themeChip);
+  await clickStable(themeChip);
   await themeMenuOpen();
-  await click("#stream");
+  await clickStable("#stream");
   await themeMenuClosed("clicking outside");
-  await click(themeChip);
+  await clickStable(themeChip);
   await themeMenuOpen();
   key("Home");
   await until("focus on System", `document.activeElement?.dataset.pickTheme === "system"`);
