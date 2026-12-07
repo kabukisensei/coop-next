@@ -1,4 +1,5 @@
 import test from "node:test";
+import { registerHooks } from "node:module";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -147,6 +148,66 @@ test("desktop window: the options handed to BrowserWindow isolate and sandbox th
   for (const name of ["webSecurity", "allowRunningInsecureContent", "experimentalFeatures", "enableBlinkFeatures", "enableRemoteModule", "javascript"]) {
     assert.ok(!(name in prefs), `${name} must stay at Electron's default`);
   }
+});
+
+test("desktop window: createMainWindow forwards the supplied native background", () => {
+  const fake = fakeElectron();
+  createMainWindow({ BrowserWindow: fake.BrowserWindow as never }, "/p.cjs", false, false, "#1a1b26");
+  assert.equal(fake.record.options?.backgroundColor, "#1a1b26");
+});
+
+test("desktop startup passes the saved Tokyo Night background to BrowserWindow", { timeout: 5_000 }, async (t) => {
+  const profile = await fs.mkdtemp(path.join(os.tmpdir(), "coop-desktop-boot-test-"));
+  t.after(() => fs.rm(profile, { recursive: true, force: true }));
+  await fs.writeFile(path.join(profile, "window-settings.json"), '{"theme":"tokyo-night"}');
+
+  const { BrowserWindow, record } = fakeElectron();
+  const loaded = Promise.withResolvers<void>();
+  const noop = () => {};
+  const electron = {
+    app: {
+      getAppPath: () => profile,
+      getPath: () => profile,
+      isPackaged: false,
+      on: noop,
+      requestSingleInstanceLock: () => true,
+      whenReady: async () => {},
+      exit: (code: number) => loaded.reject(new Error(`Desktop exited with code ${code}`)),
+    },
+    BrowserWindow: class extends BrowserWindow {
+      on = noop;
+      removeMenu = noop;
+      async loadFile() { loaded.resolve(); }
+    },
+    clipboard: {},
+    ClipboardItem: undefined,
+    dialog: {},
+    ipcMain: { on: noop, handle: noop },
+    Menu: { setApplicationMenu: noop, buildFromTemplate: noop },
+    nativeImage: {},
+    nativeTheme: { shouldUseDarkColors: false, on: noop },
+    safeStorage: {},
+    shell: {},
+  };
+  const key = Symbol.for("coop-desktop-boot-test-electron");
+  const globals = globalThis as typeof globalThis & Record<symbol, unknown>;
+  globals[key] = electron;
+  t.after(() => { delete globals[key]; });
+  const exports = Object.keys(electron).join(", ");
+  const fakeModule = `data:text/javascript,${encodeURIComponent(
+    `export const { ${exports} } = globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(key))})];`,
+  )}`;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "electron") return { url: fakeModule, shortCircuit: true };
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+
+  await import("../apps/desktop/src/main/main.ts");
+  await loaded.promise;
+  assert.equal(record.options?.backgroundColor, "#1a1b26");
 });
 
 test("desktop window: navigation, redirects, new windows, webviews and every permission are denied", () => {

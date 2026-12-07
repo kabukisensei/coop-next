@@ -296,6 +296,12 @@ function start(): void {
     const menu = appMenuTemplate(process.platform, () => menuPaste(pasteGate, win, () => Menu.sendActionToFirstResponder("paste:")));
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
     win = createMainWindow({ BrowserWindow }, preload, true, !packaged, background());
+    if (args.smoke && args.theme !== undefined) {
+      const expected = background();
+      const actual = win.getBackgroundColor().toLowerCase();
+      if (actual !== expected) throw new Error(`Smoke boot background for ${theme}: expected ${expected}, got ${actual}.`);
+      console.log(`smoke: boot background ${theme}: ${actual}`);
+    }
     pasteGate.watch(win);
     win.removeMenu();
     await win.loadFile(indexFile);
