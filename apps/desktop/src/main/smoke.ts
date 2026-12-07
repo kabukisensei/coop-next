@@ -551,9 +551,12 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await capture("a2-signed-in");
 
   step("the top bar and both pickers fit across the width sweep");
+  const [width] = win.getSize() as [number, number];
   const [contentWidth, contentHeight] = win.getContentSize() as [number, number];
+  const [minWidth] = win.getMinimumSize() as [number, number];
+  const minContentWidth = minWidth - (width - contentWidth);
   const compactBreakpoint = 1180;
-  const sweepWidths = [760, 800, 900, 960, 961, 1000, 1100, 1142, 1143, compactBreakpoint, compactBreakpoint + 1, 1280];
+  const sweepWidths = [minContentWidth, 800, 900, 960, 961, 1000, 1100, 1142, 1143, compactBreakpoint, compactBreakpoint + 1, 1280];
   const resize = async (width: number) => {
     win.setContentSize(width, contentHeight);
     await until(`the ${width} px layout`, `innerWidth === ${width}`);
@@ -579,19 +582,20 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await js("document.fonts.ready.then(() => true)");
   for (const id of ["light", "system", "dark", "tokyo-night"]) {
     if (id !== "light") await selectTheme(id);
-    const widths = id === "light" || id === "tokyo-night" ? sweepWidths : [760];
-    for (const width of widths) {
+    const widths = id === "light" || id === "tokyo-night" ? sweepWidths : [minContentWidth];
+    for (const [index, width] of widths.entries()) {
       await resize(width);
+      if (index === 0) check(win.getSize()[0] === minWidth, `Theme ${id} did not reach the native minimum ${minWidth} px at ${width} px content.`);
       const bar = await checkBar(`Theme ${id}`, width);
-      if (width === 760) check(bar.signInVisible, `Theme ${id} sign-in text is clipped at ${width} px.`);
-      if (width === 760 || width === 1280) {
+      check(bar.signInVisible, `Theme ${id} sign-in text is clipped at ${width} px.`);
+      if (width === minContentWidth || width === 1280) {
         await clickStable(themeChip);
         await themeMenuOpen();
         await checkMenuLayout("theme-menu");
         key("Escape");
         await themeMenuClosed(`Escape at ${width} px`);
       }
-      if (width === 760) {
+      if (width === minContentWidth) {
         ctrl("M");
         await menuOpen();
         await checkMenuLayout("model-menu");
@@ -605,12 +609,12 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   const signInLabel = "#auth [data-signed-in]";
   const originalSignInLabel = await text(signInLabel);
   await js(`document.querySelector("${signInLabel}").textContent += " as " + "Account".repeat(8) + "Name"`);
-  for (const width of [760, 1000, 1280]) {
+  for (const width of [minContentWidth, 1000, 1280]) {
     await resize(width);
     await checkBar("Tokyo Night with a 60-character account name", width);
   }
   await js(`document.querySelector("${signInLabel}").textContent = ${JSON.stringify(originalSignInLabel)}`);
-  step("a 60-character account name fits the top bar at 760, 1000, and 1280 px");
+  step(`a 60-character account name fits the top bar at ${minContentWidth}, 1000, and 1280 px`);
   await resize(contentWidth);
   await selectTheme("light");
 
