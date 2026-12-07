@@ -99,6 +99,8 @@ export interface AnswerQuestionResponse {
 
 export interface ChangeSetPreview {
   hash: string;
+  /** Every hunk line is present and every wire text value is intact. */
+  complete: boolean;
   /** Total hunk lines left out, including gaps the diff library already omitted. */
   omittedLines: number;
   hops: {

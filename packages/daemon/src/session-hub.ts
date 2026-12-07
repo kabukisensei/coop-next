@@ -24,6 +24,7 @@ import { namesIgnoreCase, type ExecutionEnv } from "@coop/policy";
 import {
   CharterAdditionError,
   changeSetHash,
+  MAX_CHANGE_TEXT_CHARS,
   sanitizeChangeText,
   accountCatalog,
   checkModelChoice,
@@ -52,7 +53,7 @@ import {
   type ReasoningLevel,
 } from "@coop/runtime";
 import { normaliseAskText, type AskQuestion, type AskResult, type UserDecisionRequest, type UserDecisionResponse } from "@coop/tools-coop";
-import { hopId, previewChangeSet } from "./change-set-preview.ts";
+import { hopId, MAX_CHANGE_FRAME_LINES, previewChangeSet } from "./change-set-preview.ts";
 import { displayText, NOTE_TEXT_MAX } from "./display-text.ts";
 import type {
   AnswerQuestionRequest,
@@ -1471,9 +1472,16 @@ export class SessionHub {
     void done.finally(() => turn.settling.delete(done));
   }
 
-  private proposeChanges(s: ManagedSession, turn: ActiveTurn, coop: CoopHarness, set: ChangeSet, overlayHash = set.hash): void {
+  private proposeChanges(s: ManagedSession, turn: ActiveTurn, coop: CoopHarness, set: ChangeSet, overlayHash = set.hash): string | undefined {
     const decision = coop.reviewChangeSet(set);
     if (decision.action === "deny") return;
+    const preview = previewChangeSet(set);
+    if (!preview.complete) {
+      coop.discardChangeSet();
+      return "The change set was too large for the person to review in full, or had a line or other text longer " +
+        `than the ${MAX_CHANGE_TEXT_CHARS.toLocaleString("en-US")}-character display limit. A review can include up to ` +
+        `${MAX_CHANGE_FRAME_LINES.toLocaleString("en-US")} hunk lines, including context. Stage the work in smaller sets with shorter lines.`;
+    }
     const approval: PendingApproval = {
       approvalId: `set_${crypto.randomUUID()}`,
       sessionId: s.runtime.sessionId,
@@ -1482,11 +1490,24 @@ export class SessionHub {
       args: {},
       decision,
       createdAt: new Date().toISOString(),
-      changeSet: previewChangeSet(set),
+      changeSet: preview,
     };
     turn.changeReview = { approvalId: approval.approvalId, set, overlayHash };
     s.pendingApprovals.set(approval.approvalId, approval);
     this.emitDelta(s, { kind: "approval_requested", approval });
+    return undefined;
+  }
+
+  private explainUnreviewableChanges(s: ManagedSession, turn: ActiveTurn, coop: CoopHarness, display: string): void {
+    turn.inflight += 1;
+    void this.locked(s, async () => {
+      if (turn.aborted) {
+        turn.inflight -= 1;
+        this.maybeEndTurn(s, turn);
+        return;
+      }
+      await this.submitApprovalNote(s, coop, turn, { model: `[coop] Change-set tool result. ${display}`, display });
+    }).catch(() => undefined); // A refused submission or a closing session has its own cleanup.
   }
 
   private maybeEndTurn(s: ManagedSession, turn: ActiveTurn): void {
@@ -1496,14 +1517,22 @@ export class SessionHub {
       const set = s.coop.changeSet();
       if (set.hash !== review.overlayHash) {
         this.closeChangeReview(s, turn, review.approvalId, false);
-        if (set.hops.length) this.proposeChanges(s, turn, s.coop, set);
+        const refusal = set.hops.length ? this.proposeChanges(s, turn, s.coop, set) : undefined;
+        if (refusal) {
+          this.explainUnreviewableChanges(s, turn, s.coop, refusal);
+          return;
+        }
       }
     }
     if (s.pendingApprovals.size > 0) return;
     if (!turn.aborted && turn.last?.status === "done" && s.coop) {
       const set = s.coop.changeSet();
       if (set.hops.length) {
-        this.proposeChanges(s, turn, s.coop, set);
+        const refusal = this.proposeChanges(s, turn, s.coop, set);
+        if (refusal) {
+          this.explainUnreviewableChanges(s, turn, s.coop, refusal);
+          return;
+        }
         if (turn.changeReview) return;
       }
     }
@@ -1756,6 +1785,9 @@ export class SessionHub {
     if (turn.inflight > 0) {
       return { ok: false, status: 409, error: "The agent is processing review feedback. Wait for it to finish before deciding." };
     }
+    if (body.approved === true && s.pendingApprovals.get(approvalId)?.changeSet?.complete !== true) {
+      return { ok: false, status: 409, error: "The full change set was unavailable for review. Nothing was written." };
+    }
     const { set } = review;
     const requested = body.rejectedHopIds ?? [];
     if (typeof body.approved !== "boolean" || (body.comment !== undefined && typeof body.comment !== "string") ||
@@ -1812,7 +1844,7 @@ export class SessionHub {
       }
     }
     this.closeChangeReview(s, turn, approvalId, result.outcome === "applied", result);
-    if (replacement) this.proposeChanges(s, turn, coop, replacement, overlayHash);
+    const refusal = replacement ? this.proposeChanges(s, turn, coop, replacement, overlayHash) : undefined;
     const failedPath = result.failedHopId === undefined ? undefined :
       set.hops.find((hop) => hopId(hop) === result.failedHopId)?.display;
     const restoredPaths = result.restoredHopIds?.map((id) => set.hops[ids.indexOf(id)]!.display) ?? [];
@@ -1827,6 +1859,7 @@ export class SessionHub {
       ...(failedPath !== undefined ? [`Failed file: ${failedPath}.`] : []),
       ...(restoredPaths.length ? [`Restored: ${restoredPaths.join(", ")}.`] : []),
       ...(result.reason ? [result.reason.text] : []),
+      ...(refusal ? [refusal] : []),
     ].join(" ")).text;
     if (!s.closing) {
       await this.submitApprovalNote(s, coop, turn, {

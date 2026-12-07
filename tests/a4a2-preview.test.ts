@@ -28,7 +28,8 @@ test("the wire preview bounds hostile text and hunk lines while keeping all 100 
   const lines = wire.parts.flatMap((part) => part.hunks.flatMap((hunk) => hunk.lines));
   assert.ok(wire.parts.length > 1);
   assert.ok(wire.parts.every((part) => part.hunks.flatMap((hunk) => hunk.lines).filter((line) => line.op !== "ctx").length <= 400));
-  assert.equal(lines.length, 400);
+  assert.equal(lines.length, 499);
+  assert.equal(wire.complete, false);
   assert.equal(wire.omittedLines, 2 * MAX_FILE_BYTES + 99 - lines.length);
   assert.equal(lines[0]?.newNo, 1);
   assert.equal(lines[0]?.truncated, true);
