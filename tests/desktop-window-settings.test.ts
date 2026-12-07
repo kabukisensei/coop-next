@@ -153,7 +153,6 @@ test("theme saves retry a transient Windows rename and clean up after persistent
   Object.defineProperty(process, "platform", { value: "win32" });
   t.after(() => Object.defineProperty(process, "platform", { value: platform }));
 
-  const renameSync = fs.renameSync;
   const rename = fs.promises.rename;
   const rm = fs.promises.rm;
   let attempts = 0;
@@ -163,10 +162,6 @@ test("theme saves retry a transient Windows rename and clean up after persistent
     attempts++;
     if (blocked || attempts < 3) throw Object.assign(new Error("rename EPERM"), { code: "EPERM" });
   }
-  t.mock.method(fs, "renameSync", (from: string, to: string) => {
-    checkRename();
-    renameSync(from, to);
-  });
   t.mock.method(fs.promises, "rename", async (from: string, to: string) => {
     checkRename();
     await rename(from, to);
@@ -187,3 +182,53 @@ test("theme saves retry a transient Windows rename and clean up after persistent
   assert.equal(fs.readFileSync(file, "utf8"), '{"theme":"dark"}');
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
 });
+
+test("saving a theme syncs its temporary file before closing it", async (t) => {
+  const file = profile(t);
+  const { saveTheme } = await settings();
+  const open = fs.promises.open;
+  const calls: string[] = [];
+  const opened = t.mock.method(fs.promises, "open", async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    const sync = handle.sync.bind(handle);
+    const close = handle.close.bind(handle);
+    t.mock.method(handle, "sync", async () => {
+      await sync();
+      calls.push("synced");
+    });
+    t.mock.method(handle, "close", async () => {
+      calls.push("close");
+      await close();
+    });
+    return handle;
+  });
+  assert.equal(await saveTheme(file, "dark"), "dark");
+  assert.equal(opened.mock.callCount(), 1);
+  assert.deepEqual(calls, ["synced", "close"]);
+});
+
+for (const { platform, code, attempts } of [
+  { platform: "win32", code: "EBUSY", attempts: 2 },
+  { platform: "win32", code: "EACCES", attempts: 2 },
+  { platform: "linux", code: "EPERM", attempts: 1 },
+]) {
+  test(`theme save cleanup makes ${attempts} removal attempt(s) on ${platform} ${code}`, async (t) => {
+    const file = profile(t);
+    const { saveTheme } = await settings();
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: platform });
+    t.after(() => Object.defineProperty(process, "platform", originalPlatform));
+
+    const renameError = new Error("rename failed");
+    t.mock.method(fs.promises, "rename", async () => { throw renameError; });
+    const rm = fs.promises.rm;
+    let removals = 0;
+    const remove = t.mock.method(fs.promises, "rm", async (...args: Parameters<typeof rm>) => {
+      if (++removals === 1) throw Object.assign(new Error(`cleanup ${code}`), { code });
+      await rm(...args);
+    });
+    await assert.rejects(() => saveTheme(file, "dark"), { message: "Could not save the window theme.", cause: renameError });
+    assert.equal(remove.mock.callCount(), attempts);
+    if (attempts === 2) assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
+  });
+}
