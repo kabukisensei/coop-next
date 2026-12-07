@@ -10,6 +10,7 @@ import { PageKeys } from "./page-keys.ts";
 import { menuBlocked, menuKey, modelChipText, modelNoteText, openMenu, pickLevel, reconcileMenu, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
+import { ThemeMenu } from "./theme-menu.ts";
 import { authWord, elapsedText, renderAuth, renderDraft, renderMain, renderQueue, renderSide, renderSteers, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
@@ -26,6 +27,11 @@ const steers = new SteerBook();
 // A picker (file or folder) is on top of the window: no key acts on the page behind it. Only while
 // the dialog is open, not while the files picked in it are read afterwards.
 const dialogs = new Dialogs();
+const themes = new ThemeMenu(document, coop, () => {
+  if (dialogs.open) return false;
+  closeMenu(false);
+  return true;
+}, () => dispatch({ type: "notice", tone: "error", text: "Could not save the window theme." }));
 
 // The host's status, undefined until its first answer: nothing is drawn from a status it did not send.
 const host = new HostStatusCopy();
@@ -439,6 +445,7 @@ function focusZone(): FocusZone {
 }
 
 document.addEventListener("keydown", (event) => {
+  if (themes.key(event)) return;
   const status = host.current;
   const cmd = keys.command(event, focusZone(), state, status?.state !== "open", {
     recent: status?.state === "open" ? 0 : (status?.recent?.length ?? 0),
@@ -461,6 +468,8 @@ document.addEventListener("click", (event) => {
   const id = btn.getAttribute("data-id") ?? "";
   void run({ type: action, approvalId: id, id, index: Number(id) } as Command);
 });
+
+await themes.load();
 
 coop.onEvent((event: HostEvent) => {
   if (event.kind === "connection") {

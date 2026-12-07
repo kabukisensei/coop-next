@@ -8,6 +8,8 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron") as typeof i
 const ids = (list: unknown): string[] => (Array.isArray(list) ? list.slice(0, 64).map((id) => String(id)) : []);
 
 const bridge: CoopBridge = {
+  themeGet: () => ipcRenderer.invoke("theme:get"),
+  themeSet: (theme) => ipcRenderer.invoke("theme:set", theme),
   start: () => ipcRenderer.invoke("app:start"),
   openClient: () => ipcRenderer.invoke("app:open-client"),
   copy: (text: string) => ipcRenderer.invoke("app:copy", String(text)),

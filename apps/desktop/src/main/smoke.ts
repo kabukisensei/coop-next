@@ -79,6 +79,8 @@ export async function makeSmokeFixture(): Promise<{
     [
       "schema_version: 1",
       "client_id: acme-dw",
+      "theme: tokyo-night",
+      "stylesheet: ./window.css",
       "repositories:",
       "  - name: docs",
       "    path: ./docs",
@@ -90,6 +92,7 @@ export async function makeSmokeFixture(): Promise<{
     ].join("\n"),
     "utf8",
   );
+  await fs.writeFile(path.join(repoRoot, "window.css"), ":root { --bg: #ff00ff; }");
   // Files to attach, outside the client folder (as a person's Downloads would be).
   const attachDir = path.join(tmp, "to-attach");
   await fs.mkdir(attachDir, { recursive: true });
@@ -148,6 +151,8 @@ export interface SmokeOptions {
   screenshot?: string;
   /** A directory for captures of the first-run card and each sign-in state. */
   captures?: string;
+  themeFile: string;
+  initialTheme: string;
   /** Lets the fake sign-in finish (it waits, so the window can be checked mid-flow). */
   releaseSignIn(): void;
   /** The host's sign-in state and its revision. */
@@ -173,8 +178,8 @@ export interface SmokeOptions {
     daemonBusy(): Promise<boolean>;
     /** How many attachments the host holds unsent. */
     held(): number;
-    /** A file in a place the app keeps to itself (its profile): picking it is refused. */
-    denied: string;
+    /** Files in the app profile: picking them is refused. */
+    denied: string[];
     /** Keeps the next pick's stand-in open, as a picker on top of the window (true), or lets it answer (false). */
     holdPick(on: boolean): void;
     /** Puts a small PNG on the system clipboard (and nothing else). */
@@ -314,19 +319,79 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(csp.includes("default-src 'none'") && csp.includes("connect-src 'none'"), "the CSP is missing or weak");
   check(await js<boolean>(`window.open("https://example.invalid/") === null`), "window.open was allowed");
   const bridge =
-    "attachClipboard,attachDropped,attachPick,attachPicked,auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,releaseAttachments,request,signIn,signOut,start";
-  check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes more than its fifteen calls");
+    "attachClipboard,attachDropped,attachPick,attachPicked,auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,releaseAttachments,request,signIn,signOut,start,themeGet,themeSet";
+  check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes an unexpected set of calls");
   const refused = await js<{ status: number }>(`window.coop.request({ method: "GET", path: "/v1/health" })`);
   check(refused.status === 0, "the window reached a daemon route outside its allowlist");
 
   const capture = async (name: string) => {
     if (!opts.captures) return;
     await js(`document.activeElement?.blur()`);
-    await new Promise((r) => setTimeout(r, 150));
+    await js(`document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))`);
     await fs.mkdir(opts.captures, { recursive: true });
     await fs.writeFile(path.join(opts.captures, `${name}.png`), (await wc.capturePage()).toPNG());
     step(`captured ${name}`);
   };
+
+  const themeChip = "#theme";
+  const hasTheme = (id: string) => `document.documentElement.dataset.theme === ${JSON.stringify(id)}`;
+  const lightBackground = `getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() === "#fafafa"`;
+  const themeMenuOpen = () => until("the theme menu and item focus", `document.activeElement?.matches("#theme-menu [role=menuitemradio]")`);
+  const themeMenuClosed = (after: string) => until(`the theme menu to close after ${after}`, `document.querySelector("#theme-menu").hidden`);
+  const selectTheme = async (id: string) => {
+    check(await count(themeChip) === 1, "The window has no theme menu.");
+    await click(themeChip);
+    await themeMenuOpen();
+    await click(`[data-pick-theme="${id}"]`);
+    await until(`theme ${id} to apply`, hasTheme(id));
+    check(await js<boolean>(`document.activeElement?.id === "theme"`), "A theme selection did not return focus to the chip.");
+    await themeMenuClosed("choosing a theme");
+  };
+  const readThemeFile = () => fs.readFile(opts.themeFile, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+
+  step("theme menu: focus, Escape, click outside, and selecting Light");
+  await until("the selected theme at boot", hasTheme(opts.initialTheme));
+  await click(themeChip);
+  await themeMenuOpen();
+  check((await js<string>(`[...document.querySelectorAll("#theme-menu [role=menuitemradio]")].map((item) => item.textContent).join("|")`)) === "System|Light|Dark|Tokyo Night", "The theme menu has unexpected labels.");
+  key("Escape");
+  await themeMenuClosed("Escape");
+  check(await js<boolean>(`document.activeElement?.id === "theme"`), "Escape did not return focus to the theme chip.");
+  await click(themeChip);
+  await themeMenuOpen();
+  await click("#stream");
+  await themeMenuClosed("clicking outside");
+  await click(themeChip);
+  await themeMenuOpen();
+  key("Home");
+  await until("focus on System", `document.activeElement?.dataset.pickTheme === "system"`);
+  key("Down");
+  await until("focus moves to Light", `document.activeElement?.dataset.pickTheme === "light"`);
+  key("Enter");
+  await themeMenuClosed("Enter");
+  await until("Light to apply from the keyboard", hasTheme("light"));
+  check(await js<boolean>(lightBackground), "Selecting Light did not apply the Light background.");
+
+  step("Light survives reloading the window");
+  await win.loadURL(wc.getURL());
+  await until("Light at boot after reload", `${hasTheme("light")} && ${lightBackground}`);
+  check(await js<string>("window.coop.themeGet()") === "light", "theme:get did not return the saved theme after reload.");
+
+  step("the theme bridge refuses invalid values and the settings file holds just the enum");
+  const invalidThemeRefused = () => js<boolean>(`(async () => {
+    if (typeof window.coop.themeSet !== "function") return false;
+    for (const value of ["purple", { theme: "dark", stylesheet: ":root { --bg: #ff00ff; }" }, 1, null, ["dark"], undefined]) {
+      const message = await window.coop.themeSet(value).then(() => "", (error) => error.message);
+      if (!message.endsWith("Invalid window theme.")) return false;
+    }
+    return true;
+  })()`);
+  check(await invalidThemeRefused(), "The window bridge did not refuse invalid theme values with the validation error.");
+  check(await readThemeFile() === '{"theme":"light"}', "The settings file does not hold exactly the selected enum.");
+  check(await js<string>("window.coop.themeGet()") === "light", "An invalid bridge call changed the selection.");
 
   step("first run: the open-a-client card, with the remembered folders");
   await until("the first-run card", `document.querySelector("[data-item=no-client]")`);
@@ -363,6 +428,10 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   // From the snapshot's model field: the fake model does not reason, so its level is off.
   check((await text("#model")) === "faux-1 · off", "the top bar shows the session's model and reasoning level");
   check((await count(".tab.off[title='soon']")) === 3, "the three later tabs are disabled with a 'soon' tooltip");
+
+  step("pack theme and stylesheet fields cannot style the window or change its settings");
+  check(await js<boolean>(`${hasTheme("light")} && ${lightBackground}`), "The Light palette is not isolated from the pack stylesheet.");
+  check(await readThemeFile() === '{"theme":"light"}', "The pack changed the settings file.");
 
   step("signed out: the first turn ends with the sign-in line, and Sign in right there");
   await typeAndSend("hello before signing in");
@@ -454,6 +523,31 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("[data-kind=approval] .command")) === DEMO_COMMAND, "the approval does not show the exact command");
   check((await text("[data-kind=prod] .command")) === DEMO_PROD_COMMAND, "the production card does not show the exact request");
 
+  const keysStayInThemeMenu = async (card: string, keys: string[]) => {
+    await armed("the card beside the theme menu", card);
+    check(await count(themeChip) === 1, "The window has no theme menu to keep card keys isolated.");
+    await click(themeChip);
+    await themeMenuOpen();
+    for (const key of keys) {
+      check(await js<boolean>(`!document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
+        key: ${JSON.stringify(key)}, bubbles: true, cancelable: true,
+      }))`), `Theme menu did not consume ${key} with a card waiting.`);
+    }
+    await themeMenuClosed("the card keys");
+    check(await js<boolean>(`document.body.dataset.keysFor === document.querySelector(${JSON.stringify(card)})?.dataset.id`), "The menu keys changed the waiting card.");
+  };
+  step("theme menu keys cannot copy, decline, or dismiss the waiting production card");
+  await keysStayInThemeMenu("[data-kind=prod][data-state=pending]", ["y", "n", "c", "Escape"]);
+  check(!(await js<boolean>(`document.querySelector("[data-kind=prod][data-dismissed='1']") || document.querySelector("#stream").textContent.includes("Request copied.")`)), "Theme menu keys acted on the production card.");
+
+  if (opts.captures) {
+    for (const id of ["system", "light", "dark", "tokyo-night"]) {
+      await selectTheme(id);
+      await capture(`theme-${id}-chat`);
+    }
+    await selectTheme("light");
+  }
+
   step("queue while busy; edit and remove queued rows by keyboard");
   await typeAndSend("after the demo, say hello");
   await typeAndSend("remove me");
@@ -544,6 +638,9 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(await js<boolean>(`(() => { const pre = document.querySelector("${longCard} .command"); return pre.scrollHeight <= pre.clientHeight + 1; })()`), "the whole request still scrolls inside its box");
   check(!(await js<boolean>(`document.querySelector("${longCard} [data-action=approve]").disabled`)), "Approve stays disabled after Show all");
   await armed("the long approval, shown whole", longCard);
+  step("theme menu keys cannot approve, deny, or stop the waiting approval");
+  await keysStayInThemeMenu(longCard, ["y", "n", "c", "Escape"]);
+  await js(`document.getElementById("stream").focus()`);
   key("y");
   await until("the long approval resolved", `document.querySelector('[data-id="${longId}"][data-state=approved]')`);
   await until("the long run", `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes("Ran the long check once"))`);
@@ -806,14 +903,16 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     check(A.held() === 2, `the host still holds the removed paste (${A.held()})`);
 
     step("a file in a place the app keeps to itself (its profile) is refused with one plain reason");
-    A.pickNext([A.denied]);
-    await click("#attach");
-    await until("the refused pick", `document.querySelector("#chips [data-refused=attachment_unavailable]")`);
-    check((await text("#chips [data-refused=attachment_unavailable] [data-why]")).includes("This file cannot be attached."), "the refusal says more than one plain line");
-    check(A.held() === 2, "the host holds a file from the app's own profile");
-    await js(`document.querySelector("#chips [data-refused=attachment_unavailable]").focus()`);
-    key("Delete");
-    await until("the refused chip removed", `!document.querySelector("#chips [data-refused=attachment_unavailable]")`);
+    for (const file of A.denied) {
+      A.pickNext([file]);
+      await click("#attach");
+      await until("the refused pick", `document.querySelector("#chips [data-refused=attachment_unavailable]")`);
+      check((await text("#chips [data-refused=attachment_unavailable] [data-why]")).includes("This file cannot be attached."), "the refusal says more than one plain line");
+      check(A.held() === 2, "the host holds a file from the app's own profile");
+      await js(`document.querySelector("#chips [data-refused=attachment_unavailable]").focus()`);
+      key("Delete");
+      await until("the refused chip removed", `!document.querySelector("#chips [data-refused=attachment_unavailable]")`);
+    }
 
     step("send: the message carries its two attachments; the refused files never leave");
     await typeAndSend("what is in these?");

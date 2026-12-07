@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Starts the desktop app with the pinned Electron: `coop-desktop [--client <repoRoot>] [--fake-model [--fake-auth]]`,
-// or `coop-desktop --smoke [--screenshot <file.png>] [--captures <dir>]` for the self-test. Never downloads anything:
+// or `coop-desktop --smoke [--screenshot <file.png>] [--captures <dir>] [--theme <id>]` for the self-test. Never downloads anything:
 // the Electron binary is fetched once, explicitly (`pnpm --filter @coop/desktop fetch-electron`).
 // Only those flags are accepted (anything else exits 2), and Electron starts without NODE_* and
 // ELECTRON_* variables: the dev binary is not fused, so this is what keeps them out (docs/APP.md).

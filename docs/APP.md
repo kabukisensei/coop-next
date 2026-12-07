@@ -63,6 +63,7 @@ profile. The launcher does not pass `--no-sandbox` (or any other Chromium switch
 
 **What the launcher accepts.** Exactly `--client <folder>` (or `--client=<folder>`), `--fake-model`,
 `--fake-auth`, `--smoke` and, with `--smoke` only, `--screenshot <file>` and `--captures <dir>`.
+Development smoke runs also accept `--theme <id>` to seed their temporary profile.
 Anything else, such as `--inspect`,
 `--remote-debugging-port`, `--no-sandbox`, `--disable-web-security`, `--js-flags` or
 `--user-data-dir`, ends the launcher with exit code 2 and one line, and Electron is not started. A
@@ -131,13 +132,25 @@ each step. Before the window steps it round-trips a random credential through th
 store where the OS offers secure storage (Windows, macOS, a Linux desktop with a keyring) and says so
 where it does not. Then it shuts down, checks that the daemon no longer answers, and exits 0.
 `--captures <dir>` saves the first-run, refusal, sign-in and model picker captures shown above, and
-A3's chips and steer captures.
+A3's chips and steer captures. It also saves one chat screenshot per theme as `theme-<id>-chat.png`.
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
 runs the smoke again with `--no-sandbox`. Only the self-test does this; a normal launch never does,
 and the unit tests check both. The window's own `sandbox: true` is unchanged, and it is asserted by
 the unit tests. The self-test's throwaway `--user-data-dir` is the launcher's own, also smoke-only.
+
+## Themes
+
+Use the theme chip next to the model chip to choose System, Light, Dark, or Tokyo Night. System is
+the default and follows the OS, switching between Light and the neutral Dark palette. The desktop
+main process saves the choice in `window-settings.json` in the app's user data directory. Client
+packs cannot style the window or change that choice.
+
+Foreground text meets 4.5:1 contrast on the window background and highlight in every palette.
+Light and Dark also meet 4.5:1 for accent colors and muted text on both backgrounds. Tokyo Night's
+accents meet 3:1 on both backgrounds. Its approved muted text stays at 3.86:1 on the background
+and 3.03:1 on the highlight.
 
 ## How it fits together
 

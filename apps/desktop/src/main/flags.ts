@@ -1,3 +1,5 @@
+import { isWindowTheme } from "../shared/bridge.ts";
+
 /** The app's own command-line flags. They come from the process's argv only, read once at startup. */
 export interface Args {
   client?: string | undefined;
@@ -7,6 +9,7 @@ export interface Args {
   screenshot?: string | undefined;
   /** Smoke only: a directory for captures of the first-run card and each sign-in state. */
   captures?: string | undefined;
+  theme?: string | undefined;
 }
 
 /** Our flags, wherever they are among Electron's and Chromium's own. */
@@ -19,6 +22,7 @@ export function parseArgs(argv: string[]): Args {
     if (flag === "--client") args.client = value();
     else if (flag === "--screenshot") args.screenshot = value();
     else if (flag === "--captures") args.captures = value();
+    else if (flag === "--theme") args.theme = value() ?? "";
     else if (arg === "--fake-model") args.fakeModel = true;
     else if (arg === "--fake-auth") args.fakeAuth = true;
     else if (arg === "--smoke") args.smoke = true;
@@ -39,5 +43,16 @@ export function fakeFlagsRefusal(args: Args, ctx: { isPackaged: boolean; env: Re
   if (ctx.isPackaged && (args.fakeModel || args.fakeAuth || args.smoke) && ctx.env[ALLOW_FAKES_ENV] !== "1") {
     return `--fake-model, --fake-auth and --smoke are for tests: this packaged build refuses them unless ${ALLOW_FAKES_ENV}=1 is set.`;
   }
+  return undefined;
+}
+
+/**
+ * `--theme` seeds the window's theme for development smoke runs only. `packaged` is `packagedBuild(app)`'s
+ * answer (the one source for "is this a packaged build"), handed in by the main process.
+ */
+export function themeFlagRefusal(args: Args, packaged: boolean): string | undefined {
+  if (args.theme === undefined) return undefined;
+  if (packaged || !args.smoke) return "--theme is for development smoke runs only.";
+  if (!isWindowTheme(args.theme)) return "Invalid window theme.";
   return undefined;
 }

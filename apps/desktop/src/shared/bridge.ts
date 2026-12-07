@@ -6,6 +6,8 @@ import type { StreamFrame } from "@coop/daemon";
  * host decides whether to forward it (`validateDaemonRequest`).
  */
 export const CHANNELS = {
+  themeGet: "theme:get",
+  themeSet: "theme:set",
   /** invoke: host status; (re)starts the event stream for this window. */
   start: "app:start",
   /** invoke: pick a client folder (only while no client is open). */
@@ -39,6 +41,12 @@ export const CHANNELS = {
   /** invoke: forget attachments the window no longer holds (a removed chip or queued message). */
   attachRelease: "attach:release",
 } as const;
+
+export type WindowTheme = "system" | "light" | "dark" | "tokyo-night";
+
+export function isWindowTheme(value: unknown): value is WindowTheme {
+  return value === "system" || value === "light" || value === "dark" || value === "tokyo-night";
+}
 
 /**
  * An attachment as the window sees it: never its bytes or its path. The host holds the bytes under
@@ -110,6 +118,8 @@ export type HostEvent =
 
 /** What the preload exposes as `window.coop`. */
 export interface CoopBridge {
+  themeGet(): Promise<WindowTheme>;
+  themeSet(theme: WindowTheme): Promise<WindowTheme>;
   start(): Promise<HostStatus>;
   openClient(): Promise<HostStatus>;
   copy(text: string): Promise<void>;
