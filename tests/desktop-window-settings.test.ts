@@ -183,33 +183,40 @@ test("theme saves retry a transient Windows rename and clean up after persistent
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
 });
 
-test("saving a theme syncs its temporary file before closing it", async (t) => {
+test("saving a theme writes, syncs, then closes its temporary file", async (t) => {
   const file = profile(t);
   const { saveTheme } = await settings();
   const open = fs.promises.open;
-  const calls: string[] = [];
+  const order: string[] = [];
   const opened = t.mock.method(fs.promises, "open", async (...args: Parameters<typeof open>) => {
     const handle = await open(...args);
+    const write = handle.writeFile.bind(handle);
+    t.mock.method(handle, "writeFile", async (...args: Parameters<typeof write>) => {
+      await write(...args);
+      order.push("write");
+    });
     const sync = handle.sync.bind(handle);
     const close = handle.close.bind(handle);
     t.mock.method(handle, "sync", async () => {
       await sync();
-      calls.push("synced");
+      order.push("sync");
     });
     t.mock.method(handle, "close", async () => {
-      calls.push("close");
+      order.push("close");
       await close();
     });
     return handle;
   });
   assert.equal(await saveTheme(file, "dark"), "dark");
   assert.equal(opened.mock.callCount(), 1);
-  assert.deepEqual(calls, ["synced", "close"]);
+  assert.deepEqual(order, ["write", "sync", "close"]);
 });
 
 for (const { platform, code, attempts } of [
   { platform: "win32", code: "EBUSY", attempts: 2 },
   { platform: "win32", code: "EACCES", attempts: 2 },
+  { platform: "win32", code: "EINVAL", attempts: 1 },
+  { platform: "win32", code: "EPERM", attempts: 6 },
   { platform: "linux", code: "EPERM", attempts: 1 },
 ]) {
   test(`theme save cleanup makes ${attempts} removal attempt(s) on ${platform} ${code}`, async (t) => {
@@ -224,6 +231,7 @@ for (const { platform, code, attempts } of [
     const rm = fs.promises.rm;
     let removals = 0;
     const remove = t.mock.method(fs.promises, "rm", async (...args: Parameters<typeof rm>) => {
+      if (attempts === 6) throw Object.assign(new Error(`cleanup ${code}`), { code });
       if (++removals === 1) throw Object.assign(new Error(`cleanup ${code}`), { code });
       await rm(...args);
     });
