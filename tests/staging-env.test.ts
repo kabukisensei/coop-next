@@ -297,3 +297,85 @@ for (const example of formatCorpus) {
     assert.deepEqual(await fs.readFile(stagedPath), realBytes);
   });
 }
+
+test("staging refuses a repository link that points at a secret file or outside the roots (M3)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  await fs.writeFile(path.join(cwd, ".env"), "fixture\n");
+  await fs.writeFile(path.join(root, "outside.txt"), "outside\n");
+  try {
+    await fs.symlink(path.join(cwd, ".env"), path.join(cwd, "settings.txt"));
+    await fs.symlink(path.join(root, "outside.txt"), path.join(cwd, "elsewhere.txt"));
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("filesystem does not allow file symlinks");
+      return;
+    }
+    throw error;
+  }
+  const before = await snapshot(root);
+  const session = openStaging(env);
+  await assert.rejects(session.run("write", write("settings.txt", "x\n").args),
+    /Secret file access requires explicit approval: .*settings\.txt -> .*\.env/);
+  await assert.rejects(session.run("edit", edit("settings.txt", "fixture", "x").args), /Secret file access requires explicit approval/);
+  await assert.rejects(session.run("write", write("elsewhere.txt", "x\n").args), /outside declared repository boundaries/);
+  assert.deepEqual(session.changeSet().hops, []);
+  assert.deepEqual(await snapshot(root), before);
+});
+
+test("every execution-env method is classified, and no staging mutator reaches the disk (M12)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, context } = await codingFixture(t, root);
+  const keep = path.join(cwd, "keep.txt");
+  const target = path.join(cwd, "target.txt");
+  await fs.writeFile(keep, "keep\n");
+  // The method list comes from the real environment the guarded env wraps, read at test time.
+  const raw = Reflect.get(env, "inner") as object;
+  assert.equal(raw.constructor.name, "NodeExecutionEnv");
+  const names = new Set<string>();
+  for (let proto = Object.getPrototypeOf(raw); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      if (name !== "constructor" && typeof Object.getOwnPropertyDescriptor(proto, name)!.value === "function") names.add(name);
+    }
+  }
+  const readOnly = new Set([
+    "absolutePath", "joinPath", "canonicalPath", "exists", "fileInfo", "readTextFile", "readTextLines", "readBinaryFile",
+    "openTextLineReader", "openBinaryReader", "listDir", "listFiles", "openDirReader",
+  ]);
+  // Each mutator is called the way a tool would call it, against an existing file in the repository.
+  const mutators: Record<string, { args: unknown[]; noOp?: true }> = {
+    writeFile: { args: [keep, "changed\n"] },
+    appendFile: { args: [keep, "more\n"] },
+    truncateFile: { args: [keep, 0] },
+    renameFile: { args: [keep, path.join(cwd, "moved.txt")] },
+    remove: { args: [keep, { recursive: true, force: true }] },
+    createDir: { args: [path.join(cwd, "made"), { recursive: true }] },
+    createTempDir: { args: ["staging"] },
+    createTempFile: { args: [{ prefix: "staging" }] },
+    watch: { args: [[{ path: cwd }], () => {}] },
+    exec: { args: [["node", "-e", "require('fs').writeFileSync('exec.txt', 'x')"], { cwd }] },
+    flushFile: { args: [keep], noOp: true },
+    flushDir: { args: [cwd], noOp: true },
+    cleanup: { args: [], noOp: true },
+  };
+  const unclassified = [...names].filter((name) => !readOnly.has(name) && !(name in mutators));
+  assert.deepEqual(unclassified, [], "classify each new execution-env method as read-only or as a mutator staging must refuse");
+  assert.ok(names.has("remove") && names.has("writeFile"), "the enumeration found the real methods");
+
+  const staging = new runtime.StagingEnv(env, new Map(), target, target, false, undefined, "write");
+  const before = await snapshot(root);
+  for (const name of names) {
+    if (readOnly.has(name)) continue;
+    const { args, noOp } = mutators[name]!;
+    const method = Reflect.get(staging, name) as ((...args: unknown[]) => Promise<{ ok: boolean } | undefined>) | undefined;
+    assert.equal(typeof method, "function", `staging env lacks ${name}`);
+    const result = await method!.apply(staging, [...args, context]);
+    if (noOp) assert.ok(result === undefined || result.ok, `${name} must be a no-op`);
+    else assert.equal(result?.ok, false, `${name} must be refused`);
+  }
+  assert.equal(staging.pending, undefined);
+  // The call's own target is staged in memory only.
+  assert.equal((await staging.writeFile(target, "staged\n", context)).ok, true);
+  assert.equal(Buffer.from(staging.pending!.hop.afterBytes).toString(), "staged\n");
+  assert.deepEqual(await snapshot(root), before);
+});

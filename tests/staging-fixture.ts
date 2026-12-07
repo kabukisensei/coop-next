@@ -36,6 +36,7 @@ export async function codingFixture(t: TestContext, root: string) {
     cwd,
     backupDir: scope.paths.backupsDir,
     env: harness.env() as GuardedDurableEnv,
+    context: harness.context,
     async runReal(call: FileCall) {
       let result: ToolResultMessage | undefined;
       faux.setResponses([
@@ -72,18 +73,16 @@ export function caseFoldingEnv(env: GuardedDurableEnv): GuardedDurableEnv {
     return at;
   }
   const folding = Object.create(env) as GuardedDurableEnv;
+  // Configurable, so a test can still wrap the result in a Proxy.
+  const define = (name: string, value: unknown) => Object.defineProperty(folding, name, { value, writable: true, configurable: true });
   const mapped = ["fileInfo", "exists", "readBinaryFile", "readTextFile", "createDir", "remove"] as const;
   for (const name of mapped) {
-    Object.defineProperty(folding, name, {
-      value: async (p: string, ...rest: unknown[]) =>
-        (env[name] as (...args: unknown[]) => unknown).call(folding, await onDisk(p), ...rest),
-    });
+    define(name, async (p: string, ...rest: unknown[]) =>
+      (env[name] as (...args: unknown[]) => unknown).call(folding, await onDisk(p), ...rest));
   }
-  Object.defineProperty(folding, "resolveChangePath", {
-    value: async (p: string, c: unknown) => onDisk(await env.resolveChangePath(p, c as never)),
-  });
+  define("resolveChangePath", async (p: string, c: unknown) => onDisk(await env.resolveChangePath(p, c as never)));
   // On those volumes every name compares without case; the real probe would ask this Linux disk.
-  Object.defineProperty(folding, "changePathsIgnoreCase", { value: async () => true });
+  define("changePathsIgnoreCase", async () => true);
   return folding;
 }
 

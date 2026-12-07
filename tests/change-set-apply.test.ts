@@ -262,3 +262,148 @@ test("rollback removes every directory created under a differently cased shared 
   assert.equal(result.restored.length, 3);
   assert.deepEqual(await fs.readdir(cwd), [], "no file or directory may leak, in any casing");
 });
+
+test("a forged set.hash cannot carry altered hops past the approval (M1)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const set = await stageWrites(env, { "first.txt": "first", "second.txt": "second" });
+  const before = await snapshot(root);
+  // The caller claims the approved hash for a set that drops a hop: apply must hash the hops itself.
+  const forged = { hops: set.hops.slice(1), hash: set.hash };
+  const result = await applyChangeSet(forged, env, set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "preflight");
+  assert.match(result.reason, /approval hash/i);
+  assert.deepEqual(await snapshot(root), before);
+  await assert.rejects(fs.stat(path.join(cwd, "second.txt")), { code: "ENOENT" });
+});
+
+test("a directory swapped for a link between preflight and the write is refused at write time (M2)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  await fs.mkdir(path.join(cwd, "sub"));
+  await fs.mkdir(path.join(cwd, "other"));
+  const target = path.join(cwd, "sub", "note.txt");
+  const set = await stageWrites(env, { [path.join("sub", "note.txt")]: "note\n" });
+  let linked = true;
+  const swapping = spyWrites(env, async (file, run) => {
+    if (file === target) {
+      // Both directories are inside the repository, so only the write-time path check can notice.
+      await fs.rename(path.join(cwd, "sub"), path.join(cwd, "sub-moved"));
+      try {
+        await fs.symlink(path.join(cwd, "other"), path.join(cwd, "sub"), "junction");
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+        linked = false;
+      }
+    }
+    return run();
+  });
+  const result = await applyChangeSet(set, swapping, set.hash);
+  if (!linked) {
+    t.skip("filesystem does not allow junctions");
+    return;
+  }
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "write");
+  assert.equal(result.failedHop.path, target);
+  assert.match(result.reason, /Apply path changed since preflight/);
+  assert.deepEqual(await fs.readdir(path.join(cwd, "other")), []);
+  assert.deepEqual(await fs.readdir(path.join(cwd, "sub-moved")), []);
+});
+
+test("mutating a queued set or its bytes does not change what is written (M10)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const ahead = await stageWrites(env, { "ahead.txt": "ahead" });
+  const set = await stageWrites(env, { "first.txt": "approved one", "second.txt": "approved two" });
+  const running = applyChangeSet(ahead, env, ahead.hash);
+  const queued = applyChangeSet(set, env, set.hash);
+  // The caller still holds the set it handed over and changes it while the apply waits its turn.
+  set.hops[0]!.afterBytes.set(Buffer.from("tampered one"));
+  set.hops.pop();
+  set.hash = "0".repeat(64);
+  assert.equal((await running).ok, true);
+  const result = await queued;
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(await fs.readFile(path.join(cwd, "first.txt"), "utf8"), "approved one");
+  assert.equal(await fs.readFile(path.join(cwd, "second.txt"), "utf8"), "approved two");
+});
+
+test("duplicate hop paths are refused at preflight, including a case-only duplicate (M11)", async (t) => {
+  const root = await tempTree(t);
+  const { env } = await codingFixture(t, root);
+  async function duplicateSet(on: runtime.GuardedDurableEnv, names: [string, string]) {
+    const one = await stageWrites(on, { [names[0]]: "one" });
+    const two = await stageWrites(on, { [names[1]]: "two" });
+    const hops = [...one.hops, ...two.hops];
+    return { hops, hash: changeSetHash(hops) };
+  }
+  const folding = caseFoldingEnv(env);
+  for (const [on, names] of [[env, ["dup.txt", "dup.txt"]], [folding, ["Dup.txt", "dup.txt"]]] as const) {
+    const set = await duplicateSet(on, [...names]);
+    const before = await snapshot(root);
+    const called: string[] = [];
+    const result = await applyChangeSet(set, spyWrites(on, (file, run) => {
+      called.push(file);
+      return run();
+    }), set.hash);
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.stage, "preflight", names.join(" + "));
+    assert.equal(result.failedHop?.path, set.hops[1]!.path, result.reason);
+    assert.match(result.reason, /duplicate path/);
+    assert.deepEqual(called, []);
+    assert.deepEqual(await snapshot(root), before);
+  }
+});
+
+test("rollback leaves a file someone else changed during the apply and reports it (M13)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const first = path.join(cwd, "first.txt");
+  const second = path.join(cwd, "second.txt");
+  await fs.writeFile(first, "first before");
+  await fs.writeFile(second, "second before");
+  const set = await stageWrites(env, { "first.txt": "first after", "second.txt": "second after" });
+  const result = await applyChangeSet(set, spyWrites(env, async (file, run) => {
+    if (file !== second) return run();
+    await fs.writeFile(first, "someone else's edit");
+    throw new Error("injected second write failure");
+  }), set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "write");
+  assert.deepEqual(result.restored, []);
+  assert.match(result.reason, /^injected second write failure\nRollback failed for .*first\.txt: File changed during apply; left as found$/);
+  assert.equal(await fs.readFile(first, "utf8"), "someone else's edit");
+  assert.equal(await fs.readFile(second, "utf8"), "second before");
+});
+
+test("rollback verifies each restore against the base hash and reports one that did not take (M13)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env } = await codingFixture(t, root);
+  const made = path.join(cwd, "made.txt");
+  const second = path.join(cwd, "second.txt");
+  const set = await stageWrites(env, { "made.txt": "created", "second.txt": "second" });
+  const failing = spyWrites(env, async (file, run) => {
+    if (file === second) throw new Error("injected second write failure");
+    return run();
+  });
+  // A removal that reports success without removing anything, as a locked file can on some systems.
+  const silent = new Proxy(failing, {
+    get(target, key) {
+      if (key === "remove") return async () => ({ ok: true, value: undefined });
+      return Reflect.get(target, key, target);
+    },
+  });
+  const result = await applyChangeSet(set, silent, set.hash);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.stage, "write");
+  assert.deepEqual(result.restored, []);
+  assert.match(result.reason, /Rollback failed for .*made\.txt: Could not verify the restored base hash/);
+  assert.equal(await fs.readFile(made, "utf8"), "created");
+});

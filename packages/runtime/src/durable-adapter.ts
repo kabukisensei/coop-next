@@ -541,7 +541,7 @@ const stagingOnlyMessage = "staging supports edit and write only";
 const stagingRefusal = async (): Promise<Result<never, FileError>> =>
   err(new FileError("not_supported", stagingOnlyMessage));
 
-interface StagedFile {
+export interface StagedFile {
   base: Uint8Array | undefined;
   hop: Hop;
 }
@@ -565,8 +565,11 @@ async function readChangeBase(
   return bytes;
 }
 
-/** One file tool invocation. The session publishes a pending write only after the tool succeeds. */
-class StagingEnv implements DurableExecutionEnv {
+/**
+ * One file tool invocation. The session publishes a pending write only after the tool succeeds.
+ * Exported so tests can call every method directly; it reads through the guarded env and never writes.
+ */
+export class StagingEnv implements DurableExecutionEnv {
   readonly cwd: string;
   readonly id: string;
   pending: StagedFile | undefined;
@@ -926,6 +929,13 @@ async function replayChangeSet(
       for (const { hop: touched, original } of attempted.reverse()) {
         try {
           const rollback = BACKGROUND_CONTEXT;
+          if (touched !== hop) {
+            // A completed hop still holds the approved bytes unless someone changed it since: keep theirs.
+            const now = await readChangeBase(env, touched.path, rollback);
+            if ((now === undefined ? null : hashBytes(now)) !== touched.afterHash) {
+              throw new Error("File changed during apply; left as found");
+            }
+          }
           const target = await env.resolveChangePath(touched.path, rollback);
           if (!await sameChangePath(env, touched.path, target)) throw new Error("Restore path changed");
           if (original === undefined) {
