@@ -600,6 +600,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   });
   step(`top bar render stability passed (200 identical renders, ${unchangedFits} fits; 1 client fit and 1 auth fit)`);
 
+  await bar.checkMeasurementFailure();
+  step("top bar cleared its inline width after a throwing measurement and fit again");
   await bar.checkThemeSwitch(selectTheme, step);
   await bar.checkHiddenChanges();
   step("top bar refit once per hidden attribute change on the model note and session");

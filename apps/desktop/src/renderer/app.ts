@@ -15,7 +15,6 @@ import { authWord, elapsedText, renderAuth, renderDraft, renderMain, renderQueue
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
-const topBar = document.querySelector<HTMLElement>(".top")!;
 const modelNote = $("model-note");
 const modelChip = $("model");
 const stream = $("stream");
@@ -91,10 +90,12 @@ function redrawQueue(): void {
 
 /** Fit the full row first, then hide inactive views if its shrinkable labels cannot make room. */
 function fitTopBar(): void {
+  const topBar = document.querySelector<HTMLElement>(".top");
+  const themeChip = document.getElementById("theme");
+  if (!topBar || !themeChip) return;
   if (topBarSmoke) topBarSmoke.fitCount++;
   delete topBar.dataset.compact;
   delete topBar.dataset.tight;
-  const themeChip = $("theme");
   const available = topBar.clientWidth;
   const rightEdge = available - parseFloat(getComputedStyle(topBar).paddingRight);
   const fits = () => topBar.scrollWidth <= available && themeChip.getBoundingClientRect().right <= rightEdge + 1 / 64;
@@ -102,15 +103,17 @@ function fitTopBar(): void {
   const account = $("auth").querySelector("[data-signed-in], .am, [data-auth-unavailable], [data-auth-prompt]");
   const measure = () => {
     topBar.style.width = "max-content";
-    const widths = {
-      "--deficit": width(topBar) - available,
-      "--client-width": width($("client")),
-      "--model-width": width(modelChip),
-      "--note-width": width(modelNote),
-      "--account-width": width(account),
-    };
-    topBar.style.removeProperty("width");
-    return widths;
+    try {
+      return {
+        "--deficit": width(topBar) - available,
+        "--client-width": width($("client")),
+        "--model-width": width(modelChip),
+        "--note-width": width(modelNote),
+        "--account-width": width(account),
+      };
+    } finally {
+      topBar.style.removeProperty("width");
+    }
   };
   const tighten = () => {
     for (const [name, value] of Object.entries(measure())) topBar.style.setProperty(name, `${value}px`);

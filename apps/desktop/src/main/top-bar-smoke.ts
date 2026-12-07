@@ -400,6 +400,55 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         await frames();
       }
     },
+    async checkMeasurementFailure() {
+      await atWidth(900, async () => {
+        const measurement = await js<{ threw: boolean; inlineWidth: string; recovered: boolean }>(`(async () => {
+          const top = document.querySelector(".top");
+          const session = document.getElementById("session");
+          const probe = window.topBarSmoke;
+          const failure = new Error("top bar smoke measurement failure");
+          let threw = false;
+          const onError = (event) => {
+            if (event.error !== failure) return;
+            threw = true;
+            event.preventDefault();
+          };
+          const render = () => {
+            // Force render to restore this observed label and trigger a fit.
+            session.textContent += " smoke";
+            probe.render();
+          };
+          const compact = top.hasAttribute("data-compact");
+          const tight = top.hasAttribute("data-tight");
+          window.addEventListener("error", onError);
+          top.getBoundingClientRect = () => {
+            delete top.getBoundingClientRect;
+            throw failure;
+          };
+          try {
+            render();
+            await Promise.resolve();
+            const inlineWidth = top.style.width;
+            const before = probe.fitCount;
+            render();
+            await Promise.resolve();
+            return {
+              threw,
+              inlineWidth,
+              recovered: probe.fitCount > before && top.style.width === "" &&
+                top.hasAttribute("data-compact") === compact && top.hasAttribute("data-tight") === tight &&
+                top.scrollWidth <= top.clientWidth,
+            };
+          } finally {
+            delete top.getBoundingClientRect;
+            window.removeEventListener("error", onError);
+          }
+        })()`);
+        if (!measurement.threw) throw new Error("The measurement fixture did not throw during a fit.");
+        if (measurement.inlineWidth) throw new Error(`The throwing measurement left inline width ${measurement.inlineWidth}.`);
+        if (!measurement.recovered) throw new Error("The top bar did not fit after the throwing measurement.");
+      });
+    },
     async checkHiddenChanges() {
       const ids = ["model-note", "session"];
       const saved = await js<boolean[]>(`${JSON.stringify(ids)}.map((id) => document.getElementById(id).hidden)`);
