@@ -62,6 +62,7 @@ export async function startDaemon(
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
+    legacyAskUser: true, // fix round 1: these tests drive the legacy first form of ask_user (opt-in only)
     ...extra.hub,
   });
   const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, ...(extra.maxBodyBytes ? { maxBodyBytes: extra.maxBodyBytes } : {}) });
@@ -182,3 +183,25 @@ export const ASK = {
     { id: "header", label: "Order header" },
   ],
 };
+
+/** An `ask_user` call in the charter form (slice 1d): a decision, the recommended option second as sent. */
+export const CHARTER_ASK = {
+  kind: "decision",
+  question: "Deploy the orders view to Dev first or straight to Prod?",
+  options: [
+    { id: "dev", label: "Dev first", detail: "Safe; one more day before prod." },
+    { id: "prod", label: "Prod now", detail: "Needs a separate go-ahead outside this session.", recommended: true },
+  ],
+  allowFreeText: true,
+};
+
+/** `waitFor` for an async check (a snapshot request, say). */
+export async function waitForAsync<T>(label: string, check: () => Promise<T | undefined | false>, ms = 15_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}

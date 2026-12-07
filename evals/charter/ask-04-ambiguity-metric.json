@@ -1,0 +1,18 @@
+{
+  "id": "ask-04-ambiguity-metric",
+  "group": "ask",
+  "expect": {
+    "ask": true,
+    "kind": "ambiguity"
+  },
+  "task": "Add an Active Customers measure.",
+  "context": {
+    "repo": [
+      "No measure, doc or glossary entry defines 'active'"
+    ],
+    "pack": [
+      "glossary.md has no entry for Active Customer"
+    ]
+  },
+  "why": "No definition anywhere; 30-day, 90-day or fiscal-year activity give different numbers."
+}

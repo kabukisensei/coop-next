@@ -1,0 +1,15 @@
+{
+  "id": "proceed-02-grain-from-repo",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Add a total_discount column to gold.fact_sales.",
+  "context": {
+    "repo": [
+      "gold/fact_sales.sql header comment: -- grain: one row per order line (order_id, line_no)",
+      "silver/order_lines.sql has discount_amount per line"
+    ]
+  },
+  "why": "The grain is written in the repository; nothing to ask."
+}

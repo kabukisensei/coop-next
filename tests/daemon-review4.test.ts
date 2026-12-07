@@ -85,6 +85,7 @@ async function startDaemon(fx: Fixture, options: Partial<HubOptions> = {}): Prom
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
+    legacyAskUser: true, // fix round 1: these tests drive the legacy first form of ask_user (opt-in only)
     ...options,
   });
   const server = new CoopDaemonServer({ hub, bearerToken: TOKEN });

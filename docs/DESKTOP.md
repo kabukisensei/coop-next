@@ -89,6 +89,8 @@ Build the window as a **daemon client**, not an RPC shim:
 | none yet | text/tool streaming deltas (slice 2) |
 | `delta steer_*`, snapshot `pendingSteers`, message `steer: true` | steered user message and its state (accepted, waiting behind an approval, placed, withdrawn, refused); see `DESIGN.md` 4.7 |
 | message `attachments` | attachment chips (name, type, size, kind) under the user message |
+| `delta question`, snapshot `questions` | question card (slice A4 in `APP.md`): never an approval card; answered on `POST .../answers`; see `DESIGN.md` 4.8 |
+| `delta question_answered`, `question_withdrawn` | the card closes (answered: the answer under it; withdrawn: the reason line) |
 
 Daemon work the window's Steer and `+` (shipped in slice A3, `APP.md`) need:
 
@@ -97,6 +99,14 @@ Daemon work the window's Steer and `+` (shipped in slice A3, `APP.md`) need:
 - [ ] PDF and Office attachments: refused as "not supported yet" until a vetted extractor exists.
 - [x] The window's steer and attachment UI (A3 in `APP.md`: `+` and pasted screenshots read by the main process, drag-and-drop read by Chromium and passed as bytes; chips; Alt+Enter steer with the stream's states).
 - [ ] The A3 checks only a person can do on Windows: drag from Explorer, paste a Win+Shift+S screenshot (and no read without a paste key), a OneDrive online-only file, a Windows short (8.3) name of a secret file, a file on a network share (refused). `APP.md`, "Trying it on the Windows VM", steps 11-12.
+
+Daemon work the window's question card (A4 in `APP.md`) needs:
+
+- [x] Operating charter in the system layer of every request: ask only on a conflict, an ambiguity or a decision (slice 1d, `DESIGN.md` 4.8).
+- [x] `ask_user` charter form, `question` / `question_answered` / `question_withdrawn` frames, `POST .../answers`; a question is never an approval (slice 1d).
+- [x] TUI and headless clients answer by number or text (slice 1d).
+- [ ] The window's question card (A4, spec only).
+- [ ] A first real-model charter eval baseline (needs a model credential).
 
 ## Platforms
 

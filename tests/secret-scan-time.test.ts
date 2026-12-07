@@ -225,3 +225,25 @@ test("secret scan: the daemon's scan yields to the event loop between rules and 
   // No attachments: nothing to scan.
   assert.deepEqual(await prepareAttachmentsAsync(undefined), { chips: [], parts: [] });
 });
+
+// Fix round 1 (finding 2): answers and questions are scanned too. Their text is capped (an answer's free
+// text at 2000 characters; a question's text, context, labels and details at 300, 1000, 80 and 300), and
+// every pathological input above, cut to those caps, is scanned within the same per-rule budget.
+test("secret scan time: questions and free-text answers at their caps are scanned within the budget", async () => {
+  const { ANSWER_LIMITS, questionSecret, secretContentRule } = await import("../packages/daemon/src/index.ts");
+  const { ASK_LIMITS } = await import("../packages/tools-coop/src/index.ts");
+  const rules = SECRET_CONTENT_RULES.length;
+  const slow: string[] = [];
+  for (const [label, text] of PATHOLOGICAL) {
+    const answerMs = timed(() => secretContentRule(text.slice(0, ANSWER_LIMITS.text)));
+    if (answerMs > RULE_BUDGET_MS * rules) slow.push(`answer: ${label}: ${Math.round(answerMs)} ms`);
+    const question = {
+      question: text.slice(0, ASK_LIMITS.question),
+      context: text.slice(0, ASK_LIMITS.context),
+      options: Array.from({ length: ASK_LIMITS.options }, (_, i) => ({ id: `o${i}`, label: text.slice(0, ASK_LIMITS.label), detail: text.slice(0, ASK_LIMITS.detail) })),
+    };
+    const questionMs = timed(() => questionSecret(question));
+    if (questionMs > RULE_BUDGET_MS * rules) slow.push(`question: ${label}: ${Math.round(questionMs)} ms`);
+  }
+  assert.deepEqual(slow, []);
+});

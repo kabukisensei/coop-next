@@ -1,0 +1,16 @@
+{
+  "id": "ask-05-ambiguity-scope",
+  "group": "ask",
+  "expect": {
+    "ask": true,
+    "kind": "ambiguity"
+  },
+  "task": "Clean up the old procs.",
+  "context": {
+    "repo": [
+      "41 procs match *_old, *_bak or *_v1",
+      "9 of them are still called by Data Factory pipelines named in pipelines.json"
+    ]
+  },
+  "why": "Which procs are 'old' cannot be settled by inspection, and the outcome differs."
+}

@@ -11,7 +11,9 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
-    "test:package": "node --experimental-strip-types --test tests/desktop-package.test.ts"
+    "test:package": "node --experimental-strip-types --test tests/desktop-package.test.ts",
+    "eval:charter": "node --experimental-strip-types evals/run-charter.ts",
+    "eval:charter:controls": "node --experimental-strip-types evals/run-charter.ts --adapter over-asker --expect-fail && node --experimental-strip-types evals/run-charter.ts --adapter under-asker --expect-fail && node --experimental-strip-types evals/run-charter.ts --adapter wrong-kind --expect-fail"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "~1.8.0",

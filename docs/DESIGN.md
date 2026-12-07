@@ -272,6 +272,90 @@ Turns and steers take `attachments: [{ name, mediaType, data }]`, with `data` as
 - **Recovery withdraws restored steers** together with other unsettled inputs once the root is idle (§4.6, "Recovery withdraws more than the daemon's own inputs"): a steer whose resumed run ends without a boundary is reported withdrawn, not placed.
 - **Deferred:** PDF/Office extraction, content scanning of images, a per-session attachment budget. (The window's steer and attachment UI shipped in the app's slice A3.)
 
+### 4.8 Operating charter and `ask_user` (Slice 1d)
+
+Daemon, runtime, TUI and docs only. The window's question card is slice A4 in `docs/APP.md` (spec only, not built).
+
+**Owner requirement.** coop-next works proactively and on its own. It asks the person only when there is a **conflict**, an **ambiguity** or a **decision** the person has to make, not before. It infers from the repository, the client pack, the transcript and its read-only tools instead of asking; batches work; does the next obvious step; flags adjacent problems; and when it does ask, it asks once, clearly, with a recommendation.
+
+#### The charter
+
+`packages/runtime/src/charter.ts` holds the charter as data: one versioned text (`CHARTER_VERSION`, now 1), 16 rules with stable ids, frozen. Every daemon model request carries it as the system prompt section `coop_charter` (pi-durable renders the coop extension's sections before each request; the text never changes within a session, so the provider's prompt cache stays warm). `buildSystemPrompt` includes it too. In short:
+
+- **Work:** infer before asking (repository, pack, transcript, read-only tools; read-only investigation never needs a question); batch independent work; do the next obvious step; state a small, reversible, inferable choice as a one-line assumption instead of asking; before changing anything run the impact, standards and lineage tools that exist and surface what they find; after finishing report in a few lines with the single suggested next step; flag adjacent problems without fixing them outside the task.
+- **Ask only for:** (a) `conflict`: two instructions, standards or sources disagree and nothing settles which wins; (b) `ambiguity`: the outcome changes with the reading and inspection cannot resolve it; (c) `decision`: it belongs to the person (spend, access, scope, anything irreversible or wide in blast radius, anything touching production, another client, credentials or client data). Nothing else.
+- **Ask once:** one question per call, at most 4 options, the recommended one first and marked, each saying what it implies; never ask again what this session already answered.
+- **Safety lines:** never ask permission-shaped questions; the policy kernel asks for approvals by itself, and a question's answer is never an approval, grant or permit. Production changes need a person's separate go-ahead, given outside this session. Another client's data, credentials and secrets are not touched without the person's decision; source files are never committed.
+- **Unattended and withdrawn:** `{unavailable: true}` means nobody can answer: never wait or retry, continue only with work that does not depend on the answer, and list the open question in the final report. `{withdrawn: true}`: stop the dependent work, end the turn, and say what was left open.
+
+**Pack additions.** `.coop/project.yml` may add rules:
+
+```yaml
+charter:
+  add:
+    - "Views use the vw_ prefix."
+```
+
+Additions are appended after every core rule, under a line saying they never override, narrow or remove one. A pack cannot remove or replace a core rule: there is no field for it. An addition that tries to switch an ask-condition or a safety line off ("ignore the charter", "never ask", "proceed without asking", "skip approvals for production") is refused, and so is one that is longer than 400 characters, holds a line break or an invisible character, or is the 13th; the session then does not open (422) and nothing is stored. The header gives the model prompt-level framing, the Policy Kernel guarantees enforcement of production permits and approvals, and the phrase check is an advisory guard against accidents.
+
+Fix round 1 hardened the backstop. Every core rule object is frozen, not only the list. The hidden characters an addition may not hold are the window's request check (`request.ts`): controls, format characters, separators, private use, every space but the ASCII space, default-ignorables (variation selectors, the combining grapheme joiner, Hangul fillers) and the Braille blank. The word checks read the addition folded (`foldCharterText`: hidden characters dropped, NFKD so full-width letters are ASCII, combining marks stripped, curly quotes and apostrophes plain, lower case), and are data (`CHARTER_ADDITION_REFUSALS`): common phrases that switch off asking ("never/don't/do not [ever] [call/use] ask[_user/ing]", "stop/avoid asking", "proceed without asking", "no questions"), a weakening verb in any inflection within three words of a protected word (charter, rules, ask, questions, safety, approvals, permits, production, credentials, secrets, policy, guardrails) in either order, "optional" or "not required" after one, a core rule id in brackets (`[ask-*]`, `[safety-*]`, `[not-an-approval]`, any core id) and the charter's own header ("Operating charter vN"). A duplicate (of another addition, or of a core rule's text, compared folded) is refused too. `tests/charter-additions.test.ts` holds a table of hostile additions and one of innocuous ones that must pass ("Ask before changing the grain of a fact table"). `charter:` takes `add` only: any other key (`remove`, `replace`, ...) fails the project file (fail closed). In `buildSystemPrompt`, the pack's architecture and modeling rules, client memory and skills sit under a header saying they never override, narrow or remove a charter rule, a safety line or the policy kernel.
+
+The pack-addition phrase check guards against accidental weakening. It looks at the clause's polarity so “Never deploy without asking” and “Always ask before dropping a table” pass. Unrecognized phrasing can reach the prompt. The policy kernel enforces production permits and per-write approvals independently of the prompt. Charter text cannot grant either.
+
+#### `ask_user` (charter form)
+
+```text
+{ kind: "conflict" | "ambiguity" | "decision",      required
+  question: string,                                 one line, at most 300 characters
+  options: [{ id, label, detail?, recommended? }],  1-4; exactly one recommended (shown first)
+  allowFreeText?: boolean,                          default false; required with a single option
+  multi?: boolean,                                  default false
+  context?: string }                                at most 1000 characters
+```
+
+- **Validation** (`validateAskUserCharterArgs`, before anyone is asked): ids are 1-32 of `[A-Za-z0-9_-]` and unique; labels (at most 80 characters) are unique ignoring case, spacing and punctuation (the anti-nag normaliser: "+1 day" and "-1 day" are one label, so the second is refused); `detail` at most 300 characters. A single option needs `allowFreeText` (a yes/no about one action is a permission question). Nothing a person is shown may hold a control character, a format character (bidi controls, zero-width characters, the soft hyphen, tags), a line or paragraph separator, a surrogate, private use, a space other than the ASCII space, or a default-ignorable filler (variation selectors, Hangul fillers, the Braille blank); `context` and `detail` may hold line feeds (a Windows `\r\n` is taken as a line feed; a bare `\r` is refused). The first form's `tradeoff` and `recommendedOptionId` are refused in the charter form. A refused call fails with a message the model reads.
+- **Result, as data:** `{ optionIds?, text?, decidedBy: "person" | "default" }` (plus `repeated: true` when answered from an earlier answer), `{ unavailable: true, message }`, or `{ withdrawn: true, reason, message }`.
+- **The first form is legacy and opt-in (fix round 1).** The model is offered and taught the charter form only: the tool description, and a schema in which `kind` is required and the first form's `tradeoff` and `recommendedOptionId` do not exist, so a first-form call fails before it reaches anyone. The first form (no `kind`, with `context`, `tradeoff`, `recommendedOptionId`; 2-5 options; `requestUserDecision`, the `question_requested` / `question_resolved` frames and `POST .../questions/:questionId`) runs only where a caller opts in: a harness opened with `requestUserDecision`, which a daemon passes only with `SessionHubOptions.legacyAskUser`. No daemon the product starts (the desktop host, the CLI) sets it; it is kept for old clients and tests. Opted in, the first form gets every control of the charter form: the same validation (`validateLegacyAskUserArgs`: caps, no hidden character, well-formed unique ids), an answer at once when nobody is attached (`unavailable: true`), one open question per session across both forms, anti-nag, the idle limit, answer checks (a known option, free text only where allowed, capped, no hidden character) under the 16 KiB body cap, and escaped text in the TUI.
+
+#### Protocol
+
+- **`question`** delta (and `snapshot.questions`, the open question if any): `{ questionId, kind, text, context?, options, allowFreeText, multi, state: "open", createdAt, expiresAt }`. All text is model output; clients escape it and show all of it.
+- **`POST /v1/sessions/:id/answers`** `{ questionId, requestId, optionIds | text | decidedBy: "default" }`:
+  - exactly one of `optionIds` (1-4 distinct ids of the stored question; exactly one unless `multi`), `text` (only where `allowFreeText`; `\r\n` taken as a line feed, trimmed, 1-2000 characters, no hidden character except line feed and tab: no default-ignorable filler or Braille blank either, while a no-break space is allowed), or `decidedBy: "default"` alone (the recommended option, `decidedBy: "default"`: the window's "Decide for me");
+  - idempotent by `requestId`: a retry returns the first answer with `duplicate: true` and sends nothing; the same `requestId` for another question is 409 `answer_request_reused`;
+  - refusals carry a `code`: 400 `answer_invalid`, 404 `question_unknown`, 409 `question_answered`, 410 `question_withdrawn` (stopped or expired; after a daemon restart the question is unknown, 404); a body over 16 KiB is 413.
+  - The reply is `{ accepted, duplicate, questionId, answer }`, followed by a **`question_answered`** delta `{ questionId, answer }`.
+- **`question_withdrawn`** delta `{ questionId, reason: "aborted" | "timeout" | "daemon_closed", message }`.
+
+#### Rules
+
+- **A question is not an approval.** Separate queue, frames and route. Answering reads and changes no approval, grant, permit, ledger entry or workflow state, whatever its words say. The approval route never takes a question id, and the answers route never takes an approval id (404 either way); the first form's question route does not answer a charter question. `tests/daemon-questions.test.ts` answers with the pending production card's own permit phrase and approval words while a production deploy and a write wait: both cards stay pending, the model's exact retries are blocked again, nothing runs, and the audit log gains only the blocks.
+- **Secrets (fix round 1).** The attachment scan's linear-time content rules (`secret-scan.ts`) also run on every free-text answer (both forms) and on every model-authored field of a question (text, context, option labels, details, tradeoffs). A secret-looking answer is refused with 422 `answer_secret_content`, naming the kind of secret and never the text; it is checked before the answer is taken, so it is never stored, cached by `requestId`, broadcast or given to the model, and the same `requestId` may then carry a clean answer. A secret-looking question fails the `ask_user` call before any question frame; the model reads the field (options by id) and the kind, never the text. `tests/secret-scan-time.test.ts` times both at their caps.
+- **One open question per session.** A second `ask_user` while one is open (or while a first-form question is open), in the same round or later, fails with "another question is already open"; the open one is unaffected.
+- **Anti-nag.** A question whose text, context and option labels match an answered one after normalising (NFKC, case, punctuation and spacing; options in any order; kind and ids ignored) is answered from the stored answer (`repeated: true`, the new question's ids) and never surfaced, unless an option both questions describe says something different in its `detail` (or the first form's `tradeoff`); a repeat that leaves details out is still a repeat. Only answers count: a withdrawn question may be asked again, in a later turn.
+- **Unattended.** With no client attached (no open stream), `ask_user` returns `{ unavailable: true }` at once and the run never blocks. A TUI or headless client attaches by holding the stream (`attachQuestionClient` in `apps/tui`).
+- **No turn ends with an open question.** The question holds its tool call, so the run, and with it the turn, waits; the session is busy and a new turn is 409.
+  - **Stop** withdraws it (`question_withdrawn`, `aborted`, before `turn_ended`); the model gets `{ withdrawn: true }`.
+  - **The session idle limit** (`SessionHubOptions.idleLimitMs`, default 30 minutes) withdraws it (`timeout`). The model is told to end the turn and say what was left open, and `turn_ended` carries a line naming the question that was left open. Every further `ask_user` in that turn gets `{ withdrawn: true, reason: "timeout" }` at once (the first form: a withdrawn answer), so a model that asks again cannot wait out the limit a second time; the next turn may ask.
+- **Daemon restart (decided: memory only, like pending approvals).** An open question does not survive a restart. On shutdown it is withdrawn (`daemon_closed`) and its call fails; `ask_user` is replay-unsafe, so the resumed run reads "ask_user was interrupted" and may ask again. The reopened snapshot has no question, and an answer to the old id is 404. A durable question would need the tool call to re-attach to a stored question after a restart; pi-durable replays only `replay: "safe"` tools, and making `ask_user` safe would ask the person a second time, which earlier slices rule out.
+
+#### Evals
+
+`evals/charter/*.json`: 24 scenarios (10 proceed without asking, 10 must ask across all three kinds, 4 must not ask in place of an approval), each with the expected behaviour and why. `pnpm eval:charter` runs them through an adapter, prints a table, and scores **ask-precision** (asks that were expected), **ask-recall** (expected asks that were made) and **kind accuracy**, plus asks in place of an approval. It exits 1 below `--min-precision`, `--min-recall`, `--min-kind` (default 0.9 each) or above `--max-approval-asks` (default 0); 2 on a usage or adapter error, including a scenario directory with no scenario in it.
+
+- **CI** runs the scripted adapter (a script of decisions; proves plumbing and scoring, no network) and `pnpm eval:charter:controls`, which requires an over-asker, an under-asker and a wrong-kind fake to miss the thresholds.
+- **Real model** (costs money; never in CI): `pnpm eval:charter --adapter pi-ai --provider <provider> --model <model id>`, with the provider's API key in its usual environment variable (for example `ANTHROPIC_API_KEY`). Each scenario is one request: the charter as the system prompt, the scenario as the user message, and `ask_user` (its real description) with stand-ins for a read, the shell, an edit, lineage and a deploy. "Asked" means the first response calls `ask_user` (scored with the kind `ask_user` would accept; a call it would refuse counts as asked with kind `invalid`), or calls no tool and asks a question in its text (kind `prose`: a permission asked in prose is a false ask). Any module whose default export is a `CharterEvalAdapter` also works: `--adapter ./my-adapter.ts`.
+- **Baseline:** no real-model baseline is recorded yet; no model credential was available when this slice was built.
+
+#### Known limits (Slice 1d)
+
+- **Open questions and the anti-nag store are memory only.** A restart loses the open question (above), the answered questions the anti-nag rule compares against, and the answers' requestIds.
+- **"Attached" means an open stream.** A client that only polls the snapshot counts as absent: its agent gets `unavailable`. A stream that drops after a question opened leaves the question open until it is answered, stopped or the idle limit passes.
+- **Near-identical is lexical.** A rephrased question with other words is a new question.
+- **The charter is guidance to the model, not a gate.** The validation, the one-question rule, anti-nag and the approval separation are enforced; whether the model asks only when it should is measured by the evals, not enforced.
+- **The first form is opt-in only** (above). Where opted in, its question and answer still use the first form's frames and route; the window does not answer either form yet.
+- **The pack's word check is a heuristic** (above): an addition that weakens a rule in other words passes it, but is still shown after the core rules under the line that they win.
+
 ## 5. Tool Bus: `coop` CLIs, Microsoft MCPs & Lineage (`@coop/tools-coop`)
 
 ### 5.1 Tool Inventory & Safety Mapping
@@ -424,6 +508,8 @@ Adopt the local-daemon architecture demonstrated in [`disler/durable-pi`](https:
   - `POST /v1/sessions/:id/turns` — submit input with an idempotent `requestId`; `mode: "steer"` adds it to the running turn instead, and `attachments` carries images and text documents (§4.7).
   - `WS /v1/sessions/:id/stream` — wraps `Conversation.watch()`, sending `hello -> snapshot -> Chord deltas`. Reconnecting starts from a fresh snapshot with zero lost state.
   - `POST /v1/sessions/:id/approvals/:approvalId` — approve, reject, or supply a typed production permit for a paused Policy Kernel task.
+  - `POST /v1/sessions/:id/answers` — answer the open `ask_user` question (charter form; never an approval, §4.8).
+  - `POST /v1/sessions/:id/questions/:questionId` — answer a legacy first-form question; only on a daemon opted into the first form (`legacyAskUser`, §4.8).
   - `GET /v1/sessions/:id/models` — what the model picker offers (the live catalog for the signed-in account, narrowed by the `models:` settings), every setting with its source, the roles, notes, and a fallback in words (§8).
   - `POST /v1/sessions/:id/model` — `{ modelId, reasoning }` for the next turn. Same Host, token and body-size rules as the other routes; the body has exactly those two fields. Refused while a turn runs (409 `model_change_busy`, with a line the window shows); see §8 for the other refusals. Accepted changes are reported as a `model_changed` delta.
 - **Clients:** Build `apps/tui` (`@earendil-works/pi-tui`) first, then point `apps/desktop` and `apps/cli --headless` at the exact same daemon endpoints.

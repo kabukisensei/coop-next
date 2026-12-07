@@ -197,6 +197,15 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
       ...(block !== undefined ? { block_source_commits: block } : {}),
     };
   }
+  if (raw.charter !== undefined) {
+    if (!isRecord(raw.charter)) throw invalid(file, "charter must be a mapping");
+    // Fail closed (fix round 1): a pack may only add rules, so `add` is the only key.
+    for (const key of Object.keys(raw.charter)) {
+      if (key !== "add") throw invalid(file, `charter${fieldKey(key)} is not allowed; a pack may only add rules (charter.add)`);
+    }
+    const add = optionalStringList(raw.charter.add, file, "charter.add");
+    config.charter = add !== undefined ? { add } : {};
+  }
   for (const key of Object.keys(raw)) {
     if (looksLikeModelsKey(key)) {
       throw invalid(file, `the top-level key ${shownValue(writtenOut(key))} looks like a misspelling of models; its model limits would be ignored. Spell it models`);

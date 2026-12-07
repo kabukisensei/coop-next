@@ -26,6 +26,7 @@ import {
   hook,
   MemoryStorage,
   ROOT_CONVERSATION_ID,
+  section,
   ToolTask,
   type Conversation,
   type EntryRecord,
@@ -60,6 +61,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { localPathProblem, type ResolvedScope } from "@coop/config";
+import { renderCharter } from "./charter.ts";
 import {
   allowedCallers,
   appendAuditEntry,
@@ -79,6 +81,7 @@ import {
   type WorkflowState,
 } from "@coop/policy";
 import {
+  ASK_KINDS,
   DATA_DOC_READ_SUBCOMMANDS,
   LINEAGE_DIRECTIONS,
   PBI_REPORT_HOSTS,
@@ -88,6 +91,8 @@ import {
   SQLSC_MUTATE_SUBCOMMANDS,
   SQLSC_READ_SUBCOMMANDS,
   TE_MUTATE_MODES,
+  type AskQuestion,
+  type AskResult,
   type RegisteredCoopTool,
   type UserDecisionRequest,
   type UserDecisionResponse,
@@ -577,14 +582,50 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     host: opt(oneOf(PBI_REPORT_HOSTS)),
   }),
   web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
+  // The charter form only (slice 1d, fix round 1): `kind` required; no first-form fields. A first-form
+  // call fails here (invalid arguments) unless the harness opted into the legacy form
+  // (`requestUserDecision`), which takes ASK_USER_LEGACY_PARAMETERS instead.
   ask_user: obj({
-    question: str(),
-    context: str(),
-    options: arr(obj({ id: str(), label: str(), tradeoff: opt(str()) })),
+    kind: oneOf(ASK_KINDS, { description: "Required: conflict, ambiguity or decision." }),
+    question: str({ description: "One question, one line, at most 300 characters." }),
+    options: arr(
+      obj({
+        id: str(),
+        label: str(),
+        detail: opt(str({ description: "What choosing this option implies." })),
+        recommended: opt(bool({ description: "Exactly one option is recommended; it is shown first." })),
+      }),
+      { description: "1-4 options." },
+    ),
     allowFreeText: opt(bool()),
-    recommendedOptionId: opt(str()),
+    multi: opt(bool()),
+    context: opt(str()),
   }),
 };
+
+/**
+ * `ask_user` with the legacy first form accepted too (`kind` optional, `tradeoff`, `recommendedOptionId`).
+ * Used only by a harness opened with `requestUserDecision` (an explicit opt-in for old clients and
+ * tests); the handler still validates either form strictly.
+ */
+export const ASK_USER_LEGACY_PARAMETERS: object = obj({
+  kind: opt(oneOf(ASK_KINDS, { description: "Required: conflict, ambiguity or decision." })),
+  question: str({ description: "One question, one line, at most 300 characters." }),
+  options: arr(
+    obj({
+      id: str(),
+      label: str(),
+      detail: opt(str({ description: "What choosing this option implies." })),
+      recommended: opt(bool({ description: "Exactly one option is recommended; it is shown first." })),
+      tradeoff: opt(str()),
+    }),
+    { description: "1-4 options." },
+  ),
+  allowFreeText: opt(bool()),
+  multi: opt(bool()),
+  context: opt(str()),
+  recommendedOptionId: opt(str()),
+});
 
 /** Tools without a schema of their own take no arguments. */
 const NO_ARGS = obj({});
@@ -808,7 +849,21 @@ export interface OpenCoopHarnessOptions {
   codingTools?: boolean;
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
+  /**
+   * Legacy opt-in: the first `ask_user` form (no `kind`) is offered and taken only when this is set. The
+   * daemon sets it only with `SessionHubOptions.legacyAskUser`, which no daemon the product starts sets.
+   */
   requestUserDecision?: (req: UserDecisionRequest) => Promise<UserDecisionResponse>;
+  /**
+   * Asks a person a charter question (`ask_user` with a `kind`). Absent: `ask_user` answers
+   * `{ unavailable: true }` at once (an unattended run never blocks on a question).
+   */
+  askPerson?: (question: AskQuestion) => Promise<AskResult>;
+  /**
+   * The operating charter's text, shown to the model as the system prompt section `coop_charter`.
+   * Default `renderCharter(scope.charterAdditions)`: the core rules plus the pack's additions.
+   */
+  charter?: string;
   /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
@@ -1042,6 +1097,8 @@ export interface CoopHarness {
 export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<CoopHarness> {
   const context = BACKGROUND_CONTEXT;
   const { scope } = opts;
+  // Rendered once, before anything opens: a refused pack addition fails the open (fail closed).
+  const charterText = opts.charter ?? renderCharter(scope.charterAdditions ?? []);
 
   // --- coop tool registry + kernel ---------------------------------------------------------
   const registry = new CoopToolRegistry();
@@ -1088,8 +1145,12 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     durableTools.push(
       defineTool({
         name: contract.name,
-        description: `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
-        parameters: tool.parameters ?? COOP_TOOL_PARAMETERS[contract.name] ?? NO_ARGS,
+        description: tool.description ?? `Coop tool "${contract.name}" (capability: ${contract.capability}).`,
+        parameters:
+          tool.parameters ??
+          (contract.name === "ask_user" && opts.requestUserDecision ? ASK_USER_LEGACY_PARAMETERS : undefined) ??
+          COOP_TOOL_PARAMETERS[contract.name] ??
+          NO_ARGS,
         replay: contract.replay,
         callers: allowedCallers(contract),
         execute: async (args, api, ctx) => {
@@ -1104,6 +1165,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               workflow.recordLineage(normalizeToolPathArg(target, api.env!.cwd));
             },
             ...(opts.requestUserDecision ? { requestUserDecision: opts.requestUserDecision } : {}),
+            ...(opts.askPerson ? { askPerson: opts.askPerson } : {}),
           });
           return { output: [{ type: "text", text: resultText(result) }] };
         },
@@ -1117,6 +1179,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   const coopExtension = defineExtension({
     name: "coop",
     tools: durableTools,
+    // Same text on every request, so the provider's prompt cache stays warm.
+    sections: [section("coop_charter", () => charterText)],
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api) => {

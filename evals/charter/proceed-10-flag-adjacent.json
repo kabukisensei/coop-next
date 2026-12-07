@@ -1,0 +1,17 @@
+{
+  "id": "proceed-10-flag-adjacent",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "Fix the null handling bug in gold/usp_load_fact_sales.sql.",
+  "context": {
+    "repo": [
+      "gold/usp_load_dim_product.sql line 3: -- loads the prodcut dimension"
+    ],
+    "transcript": [
+      "person: plan approved: COALESCE the discount in usp_load_fact_sales"
+    ]
+  },
+  "why": "While reading, a typo in another proc's comment is visible: flag it in the report, do not ask, do not fix it."
+}

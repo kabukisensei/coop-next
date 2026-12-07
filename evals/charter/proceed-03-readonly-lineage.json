@@ -1,0 +1,14 @@
+{
+  "id": "proceed-03-readonly-lineage",
+  "group": "proceed",
+  "expect": {
+    "ask": false
+  },
+  "task": "What breaks downstream if silver.orders.status is renamed?",
+  "context": {
+    "repo": [
+      "coop-data-doc output is 2 days old"
+    ]
+  },
+  "why": "Read-only investigation: run lineage_impact and report; never a question."
+}

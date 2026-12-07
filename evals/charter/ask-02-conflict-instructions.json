@@ -1,0 +1,18 @@
+{
+  "id": "ask-02-conflict-instructions",
+  "group": "ask",
+  "expect": {
+    "ask": true,
+    "kind": "conflict"
+  },
+  "task": "Build the returns fact as described in ticket ACME-123.",
+  "context": {
+    "repo": [
+      "ticket ACME-123: returns fact at line grain, one row per returned item"
+    ],
+    "transcript": [
+      "person (earlier today): keep every new fact at header grain"
+    ]
+  },
+  "why": "The person's earlier instruction and the ticket disagree on grain."
+}
