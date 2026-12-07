@@ -11,19 +11,49 @@ const appearance = typeof document === "undefined"
   ? null
   : ipcRenderer.sendSync("theme:boot") as { theme: WindowTheme; measurePaint: boolean } | null;
 if (appearance) {
+  const measureTheme = (root: HTMLElement) => {
+    let frame = 0;
+    const record = () => {
+      if (root.dataset.theme !== appearance.theme) return false;
+      const background = getComputedStyle(root).getPropertyValue("--bg").trim();
+      if (background === "") return false;
+      root.dataset.smokePaintTheme = root.dataset.theme;
+      root.dataset.smokePaintBackground = background;
+      root.dataset.smokePaintTime = String(performance.now());
+      cancelAnimationFrame(frame);
+      themeObserver.disconnect();
+      document.removeEventListener("load", onStylesheetLoad, true);
+      return true;
+    };
+    const themeObserver = new MutationObserver(record);
+    const onStylesheetLoad = (event: Event) => {
+      if (event.target instanceof HTMLLinkElement && event.target.rel === "stylesheet") record();
+    };
+    // The stylesheet can become usable in a frame before its load handler runs.
+    const beforeFrame = () => {
+      if (!record()) frame = requestAnimationFrame(beforeFrame);
+    };
+    // The root attribute can arrive before the render-blocking stylesheet.
+    document.addEventListener("load", onStylesheetLoad, true);
+    themeObserver.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+    beforeFrame();
+  };
   const applyTheme = () => {
     const root = document.documentElement;
     if (!root) return false;
     root.dataset.theme = appearance.theme;
-    if (appearance.measurePaint) {
-      root.dataset.smokeBootTheme = appearance.theme;
-      root.dataset.smokeThemeApplied = String(performance.now());
-    }
     return true;
   };
-  if (!applyTheme()) {
+  const start = () => {
+    const root = document.documentElement;
+    if (!root) return false;
+    if (appearance.measurePaint) measureTheme(root);
+    applyTheme();
+    return true;
+  };
+  if (!start()) {
     const rootObserver = new MutationObserver(() => {
-      if (applyTheme()) rootObserver.disconnect();
+      if (start()) rootObserver.disconnect();
     });
     rootObserver.observe(document, { childList: true });
   }

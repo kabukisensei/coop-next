@@ -365,14 +365,16 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
 
   const checkFirstPaint = async (id: string) => {
     await until("Chromium to record first paint", `performance.getEntriesByName("first-paint", "paint").length === 1`);
-    const paint = await js<{ theme?: string; applied?: string; first: number }>(`({
-      theme: document.documentElement.dataset.smokeBootTheme,
-      applied: document.documentElement.dataset.smokeThemeApplied,
+    const paint = await js<{ theme?: string; background?: string; applied?: string; first: number }>(`({
+      theme: document.documentElement.dataset.smokePaintTheme,
+      background: document.documentElement.dataset.smokePaintBackground,
+      applied: document.documentElement.dataset.smokePaintTime,
       first: performance.getEntriesByName("first-paint", "paint")[0].startTime,
     })`);
-    check(paint.theme === id && paint.applied !== undefined && Number(paint.applied) < paint.first,
-      `Theme ${id} was not set before first paint: ${JSON.stringify(paint)}`);
-    step(`first paint ${id}: theme set at ${paint.applied} ms, first paint at ${paint.first} ms`);
+    const expected = opts.expectedBackground();
+    check(paint.theme === id && paint.applied !== undefined && Number(paint.applied) < paint.first && paint.background === expected,
+      `Theme ${id} did not have background ${expected} before first paint: ${JSON.stringify(paint)}`);
+    step(`first paint ${id}: ${paint.background} at ${paint.applied} ms, first paint at ${paint.first} ms`);
   };
   await checkFirstPaint(opts.initialTheme);
 
@@ -448,6 +450,13 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await checkBackground("light");
   await until("Light at boot after reload", `${hasTheme("light")} && ${lightBackground}`);
   check(await js<string>("window.coop.themeGet()") === "light", "theme:get did not return the saved theme after reload.");
+
+  for (const id of ["system", "dark", "tokyo-night"]) {
+    await selectTheme(id);
+    await win.loadURL(wc.getURL());
+    await checkFirstPaint(id);
+  }
+  await selectTheme("light");
 
   step("the theme bridge refuses invalid values and the settings file holds just the enum");
   const invalidThemeRefused = () => js<boolean>(`(async () => {
