@@ -174,3 +174,16 @@ button, textarea, input, kbd { font: inherit; }
 .steerrow.bad { border-color: var(--red); } .steerrow.gone { border-color: var(--bd); }
 .steerrow .btn { padding: 0 8px; font-size: 12px; }
 .steerrow:focus-visible { outline: 1px solid var(--blue); }
+
+
+/* Leave room for sign-in and both pickers at the minimum window width. */
+@media (max-width: 960px) {
+  .top { position: relative; gap: 8px; }
+  .top .tabs { margin-left: 0; }
+  .top .tab.off, #session { display: none; }
+  .top .chips, #auth, .mwrap:has(> #model) { min-width: 0; }
+  .top .chips .chip, #auth > span, #model { overflow: hidden; text-overflow: ellipsis; }
+  #model { max-width: 100%; }
+  .mwrap:has(> #model) { position: static; }
+  #model-menu { right: 16px; top: 35px; }
+}

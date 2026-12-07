@@ -143,7 +143,7 @@ the unit tests. The self-test's throwaway `--user-data-dir` is the launcher's ow
 
 ## Themes
 
-Use the theme chip next to the model chip to choose System, Light, Dark, or Tokyo Night. System is
+Use the theme chip at the right edge of the top bar to choose System, Light, Dark, or Tokyo Night. System is
 the default and follows the OS, switching between Light and the neutral Dark palette. The desktop
 main process saves the choice in `window-settings.json` in the app's user data directory. Client
 packs cannot style the window or change that choice.

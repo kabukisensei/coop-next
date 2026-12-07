@@ -284,10 +284,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     wc.sendInputEvent({ type: "mouseUp", x: at!.x, y: at!.y, button: "left", clickCount: 1 });
   };
   /**
-   * Click an element once it has stopped moving and is what sits under its centre. The top bar lays out again
-   * when the host's answers arrive (the sign-in area fills in to the right of the theme chip), so a position read
-   * a few milliseconds before the mouse events can be stale; a click there lands on nothing and the wait that
-   * follows never ends. Two measurements one frame pair apart must agree, and the element must be hit.
+   * Click an element once it has stopped moving and is what sits under its centre. This also waits
+   * for menu rows to become hit targets after drawing: two measurements one frame pair apart must agree.
    */
   const clickStable = async (selector: string) => {
     const measure = () => js<{ x: number; y: number; hit: boolean } | null>(`(() => {
@@ -388,6 +386,16 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await checkBackground(opts.initialTheme);
 
   const themeChip = "#theme";
+  const checkMenuLayout = async (id: string) => {
+    const fits = await js<boolean>(`(() => {
+      const menu = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();
+      const theme = document.querySelector("#theme").getBoundingClientRect();
+      return menu.left >= 0 && menu.right <= innerWidth && menu.top >= theme.bottom &&
+        menu.bottom <= innerHeight && theme.right <= innerWidth &&
+        (${JSON.stringify(id)} !== "theme-menu" || Math.abs(menu.right - theme.right) < 1);
+    })()`);
+    check(fits, `The ${id} is clipped or overlaps the theme chip.`);
+  };
   const hasTheme = (id: string) => `document.documentElement.dataset.theme === ${JSON.stringify(id)}`;
   const lightBackground = `getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() === "#fafafa"`;
   const themeMenuOpen = () => until("the theme menu and item focus", `document.activeElement?.matches("#theme-menu [role=menuitemradio]")`);
@@ -408,11 +416,11 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   });
 
   step("theme menu: focus, Escape, click outside, and selecting Light");
-  // The top bar re-lays out when the host's first answers arrive: wait for them before the first click.
   await authSettles("signed out before the theme step", (a) => a.state === "signedOut");
   await until("the selected theme at boot", hasTheme(opts.initialTheme));
   await clickStable(themeChip);
   await themeMenuOpen();
+  await checkMenuLayout("theme-menu");
   check((await js<string>(`[...document.querySelectorAll("#theme-menu [role=menuitemradio]")].map((item) => item.textContent).join("|")`)) === "System|Light|Dark|Tokyo Night", "The theme menu has unexpected labels.");
   key("Escape");
   await themeMenuClosed("Escape");
@@ -503,6 +511,11 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await capture("a2-signed-out");
 
   step("sign in: the fake flow shows a code; nothing opens a browser");
+  const topBar = () => js<{ themeX: number; authWidth: number }>(`({
+    themeX: document.querySelector("#theme").getBoundingClientRect().x,
+    authWidth: document.querySelector("#auth").getBoundingClientRect().width,
+  })`);
+  const beforeSignIn = await topBar();
   await click("[data-item=notice][data-sign-in='1'] [data-action=sign-in]");
   const signing = await authSettles("signing in, with a code", (a) => a.state === "signingIn" && a.userCode !== undefined);
   const code = signing.auth.state === "signingIn" ? signing.auth.userCode : undefined;
@@ -512,6 +525,10 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     `the window does not show signing in with the host's code: ${await windowAuth()}`,
   );
   check((await text("#auth [data-action=cancel-sign-in] kbd")) === "esc", "Cancel shows esc");
+  const duringSignIn = await topBar();
+  check(beforeSignIn.authWidth !== duringSignIn.authWidth, "The smoke sign-in did not change the auth width.");
+  check(beforeSignIn.themeX === duringSignIn.themeX,
+    `The theme chip moved when auth resized: x=${beforeSignIn.themeX} to ${duringSignIn.themeX}.`);
   await capture("a2-signing-in");
   opts.releaseSignIn();
   await authSettles("signed in", (a) => a.state === "signedIn");
@@ -520,6 +537,23 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(!/fake-refresh|eyJ|access/i.test(await page()), "something token-like is shown in the window");
   await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
   await capture("a2-signed-in");
+
+  step("both pickers fit inside the minimum-width window");
+  const [width, height] = win.getContentSize() as [number, number];
+  win.setContentSize(760, height);
+  await until("the minimum-width layout", `innerWidth === 760`);
+  await clickStable(themeChip);
+  await themeMenuOpen();
+  await checkMenuLayout("theme-menu");
+  key("Escape");
+  await themeMenuClosed("Escape at minimum width");
+  ctrl("M");
+  await menuOpen();
+  await checkMenuLayout("model-menu");
+  key("Escape");
+  await menuClosed();
+  win.setContentSize(width, height);
+  await until("the original window width", `innerWidth === ${width}`);
 
   step("hostile text stays text");
   const title = await js<string>("document.title");
@@ -535,6 +569,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
   ctrl("M");
   await menuOpen();
+  await checkMenuLayout("model-menu");
   const rows = await js<string>(`[...document.querySelectorAll("#model-menu [data-model-row]")].map((r) => r.dataset.modelRow + "=" + r.querySelector("[data-clarity]").textContent + (r.textContent.includes(" default") ? " (default)" : "")).join("|")`);
   check(rows === "faux-1=128k-token context · no reasoning (default)|faux-2=200k-token context · reasoning off, minimal, low, medium, high", `menu rows: ${rows}`);
   check((await text("[data-menu-applies]")).includes("next message"), "the menu does not say the pick applies to the next message");
@@ -584,21 +619,26 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("[data-kind=approval] .command")) === DEMO_COMMAND, "the approval does not show the exact command");
   check((await text("[data-kind=prod] .command")) === DEMO_PROD_COMMAND, "the production card does not show the exact request");
 
-  const keysStayInThemeMenu = async (card: string, keys: string[]) => {
+  const keysStayInThemeMenu = async (card: string) => {
     await armed("the card beside the theme menu", card);
     check(await count(themeChip) === 1, "The window has no theme menu to keep card keys isolated.");
-    await click(themeChip);
-    await themeMenuOpen();
-    for (const key of keys) {
-      check(await js<boolean>(`!document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
-        key: ${JSON.stringify(key)}, bubbles: true, cancelable: true,
-      }))`), `Theme menu did not consume ${key} with a card waiting.`);
+    for (const [input, expected] of [["y", "y"], ["n", "n"], ["c", "c"], ["Escape", "Escape"], ["Enter", "Enter"], ["Space", " "]] as const) {
+      if (await js<boolean>(`document.querySelector("#theme-menu").hidden`)) await clickStable(themeChip);
+      await themeMenuOpen();
+      await js(`window.__themeKey = null; window.addEventListener("keydown", (event) => {
+        window.__themeKey = { key: event.key, trusted: event.isTrusted, consumed: event.defaultPrevented };
+      }, { once: true }); true`);
+      key(input);
+      await until(`the native ${input} key to reach the menu`, `window.__themeKey !== null`);
+      check(await js<boolean>(`window.__themeKey.key === ${JSON.stringify(expected)} &&
+        window.__themeKey.trusted && window.__themeKey.consumed`), `Theme menu did not consume native ${input} with a card waiting.`);
+      if (input === "Escape" || input === "Enter" || input === "Space") await themeMenuClosed(input);
+      else await themeMenuOpen();
+      check(await js<boolean>(`document.body.dataset.keysFor === document.querySelector(${JSON.stringify(card)})?.dataset.id`), "The menu keys changed the waiting card.");
     }
-    await themeMenuClosed("the card keys");
-    check(await js<boolean>(`document.body.dataset.keysFor === document.querySelector(${JSON.stringify(card)})?.dataset.id`), "The menu keys changed the waiting card.");
   };
   step("theme menu keys cannot copy, decline, or dismiss the waiting production card");
-  await keysStayInThemeMenu("[data-kind=prod][data-state=pending]", ["y", "n", "c", "Escape"]);
+  await keysStayInThemeMenu("[data-kind=prod][data-state=pending]");
   check(!(await js<boolean>(`document.querySelector("[data-kind=prod][data-dismissed='1']") || document.querySelector("#stream").textContent.includes("Request copied.")`)), "Theme menu keys acted on the production card.");
 
   if (opts.captures) {
@@ -700,7 +740,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(!(await js<boolean>(`document.querySelector("${longCard} [data-action=approve]").disabled`)), "Approve stays disabled after Show all");
   await armed("the long approval, shown whole", longCard);
   step("theme menu keys cannot approve, deny, or stop the waiting approval");
-  await keysStayInThemeMenu(longCard, ["y", "n", "c", "Escape"]);
+  await keysStayInThemeMenu(longCard);
   await js(`document.getElementById("stream").focus()`);
   key("y");
   await until("the long approval resolved", `document.querySelector('[data-id="${longId}"][data-state=approved]')`);
