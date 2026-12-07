@@ -107,6 +107,14 @@ test("100,000 changed lines give one approximate hunk quickly", { timeout: 10_00
   assert.deepEqual(hunk!.lines[100_001], { op: "add", newNo: 2, text: "LINE-0", eol: "lf" });
 });
 
+test("a created empty file has neither hunks nor a format change and is shown by its kind", () => {
+  const created = makeHop(path.resolve("empty.txt"), "empty.txt", false, "create", undefined, new Uint8Array());
+  assert.deepEqual(
+    [created!.kind, created!.baseHash, created!.afterSize, created!.hunks, created!.formatChange],
+    ["create", null, 0, [], []],
+  );
+});
+
 function hop(name: string, hunks: runtime.Hunk[] = []): runtime.Hop {
   return {
     path: path.resolve(name), display: name, kind: "create", baseHash: null, afterHash: "a".repeat(64),

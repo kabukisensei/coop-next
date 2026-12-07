@@ -8,8 +8,21 @@ without its terminator and carry an `eol` value of `crlf`, `lf`, `cr`, or
 `none` for that side. Each hop carries a `formatChange` array that records
 BOM additions and removals and reports byte differences that hunks cannot
 show, including changes to binary bytes. A hop with differing bytes has
-at least one hunk or a non-empty `formatChange` array. Binary hops also
-carry sizes, hashes, and replay bytes.
+at least one hunk or a non-empty `formatChange` array, with one exception:
+a created empty file has neither, and is shown by its `kind: "create"`
+(with `baseHash: null` and `afterSize: 0`). Binary hops also carry sizes,
+hashes, and replay bytes.
+
+## Untrusted text
+
+Everything this library returns that came from a file or a path is
+unsanitised, untrusted text: hunk line text, `before` and `after`,
+`display`, the physical `path`, and every `reason` and error message,
+since many of them include a raw path. It can hold bidirectional
+overrides, control and zero-width characters, and lines megabytes long.
+A4a-2 must sanitise (strip or escape bidirectional and control
+characters) and cap line and string lengths at the daemon and window
+boundary, before any of it reaches a model or a person.
 
 Presentation groups hunks at about 200 changed lines and splits hunks at
 a hard cap of 400. Ending-only changes count like other changed lines, and
