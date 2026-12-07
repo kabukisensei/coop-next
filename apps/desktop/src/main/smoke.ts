@@ -127,8 +127,7 @@ function check(ok: unknown, what: string): void {
  * The real credential store on this machine's safeStorage (DPAPI, Keychain, or the Linux keyring):
  * a random credential round-trips through a file, encrypted. Where the OS gives no secure storage
  * (Linux without a keyring), it says so; sign-in is then off in the app, as the window shows.
- * `safeStorage` is handed in by main.ts: this module imports no value from `electron`, so the unit
- * tests can import `makeSmokeFixture` under plain Node.
+ * Passing in `safeStorage` lets unit tests import `makeSmokeFixture` under plain Node.
  */
 export async function smokeSecureStorage(file: string, safeStorage: SafeStorageLike): Promise<void> {
   const store = new SafeStorageCredentialStore({ file, safeStorage });
@@ -255,6 +254,11 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
       await new Promise((r) => setTimeout(r, 50));
     }
   };
+  const bar = topBarSmoke(win, js, until);
+  const wideWidth = 1440;
+  const { screen } = await import("electron");
+  const workArea = screen.getDisplayMatching(win.getBounds()).workArea;
+  step(`ambient content width ${bar.contentWidth} px, display work area ${workArea.width}×${workArea.height} px at (${workArea.x}, ${workArea.y})`);
   const count = (selector: string) => js<number>(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
   const text = (selector: string) => js<string>(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ""`);
   const key = (keyCode: string) => {
@@ -424,13 +428,15 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   step("theme menu: focus, Escape, click outside, and selecting Light");
   await authSettles("signed out before the theme step", (a) => a.state === "signedOut");
   await until("the selected theme at boot", hasTheme(opts.initialTheme));
-  await clickStable(themeChip);
-  await themeMenuOpen();
-  await checkMenuLayout("theme-menu");
-  check((await js<string>(`[...document.querySelectorAll("#theme-menu [role=menuitemradio]")].map((item) => item.textContent).join("|")`)) === "System|Light|Dark|Tokyo Night", "The theme menu has unexpected labels.");
-  key("Escape");
-  await themeMenuClosed("Escape");
-  check(await js<boolean>(`document.activeElement?.id === "theme"`), "Escape did not return focus to the theme chip.");
+  await bar.atWidth(wideWidth, async () => {
+    await clickStable(themeChip);
+    await themeMenuOpen();
+    await checkMenuLayout("theme-menu");
+    check((await js<string>(`[...document.querySelectorAll("#theme-menu [role=menuitemradio]")].map((item) => item.textContent).join("|")`)) === "System|Light|Dark|Tokyo Night", "The theme menu has unexpected labels.");
+    key("Escape");
+    await themeMenuClosed("Escape");
+    check(await js<boolean>(`document.activeElement?.id === "theme"`), "Escape did not return focus to the theme chip.");
+  });
   await clickStable(themeChip);
   await themeMenuOpen();
   await clickStable("#stream");
@@ -489,7 +495,6 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("#auth [data-action=sign-in] kbd")) === "^S", "the Sign in button shows its key");
   check(await js<boolean>(`document.querySelector("#model").title.includes("Ctrl+M")`), "The first-run model title lost its Ctrl+M hint.");
   await capture("a2-first-run");
-  const bar = topBarSmoke(win, js, until);
   step(`top bar matrix passed ${await bar.sweep("first-run")}`);
   const page = () => js<string>(`document.body.innerText`);
   check(!(await page()).includes(path.sep + "acme-repo") && !(await page()).includes(os.tmpdir()), "a folder path is shown in the window");
@@ -537,24 +542,26 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   step("top bar shrink then grow passed for signed-out in Tokyo Night and Light");
 
   step("sign in: the fake flow shows a code; nothing opens a browser");
-  const topBar = () => js<{ themeX: number; authWidth: number }>(`({
-    themeX: document.querySelector("#theme").getBoundingClientRect().x,
-    authWidth: document.querySelector("#auth").getBoundingClientRect().width,
-  })`);
-  const beforeSignIn = await topBar();
-  await click("[data-item=notice][data-sign-in='1'] [data-action=sign-in]");
-  const signing = await authSettles("signing in, with a code", (a) => a.state === "signingIn" && a.userCode !== undefined);
-  const code = signing.auth.state === "signingIn" ? signing.auth.userCode : undefined;
-  check(/^FAKE-[0-9A-F]{4}$/.test(code ?? ""), `the fake code: ${code}`);
-  check(
-    (await js<string>("document.body.dataset.auth")) === "signingIn" && (await text("[data-user-code]")) === code,
-    `the window does not show signing in with the host's code: ${await windowAuth()}`,
-  );
-  check((await text("#auth [data-action=cancel-sign-in] kbd")) === "esc", "Cancel shows esc");
-  const duringSignIn = await topBar();
-  check(beforeSignIn.authWidth !== duringSignIn.authWidth, "The smoke sign-in did not change the auth width.");
-  check(beforeSignIn.themeX === duringSignIn.themeX,
-    `The theme chip moved when auth resized: x=${beforeSignIn.themeX} to ${duringSignIn.themeX}.`);
+  await bar.atWidth(wideWidth, async () => {
+    const topBar = () => js<{ themeX: number; authWidth: number }>(`({
+      themeX: document.querySelector("#theme").getBoundingClientRect().x,
+      authWidth: document.querySelector("#auth").getBoundingClientRect().width,
+    })`);
+    const beforeSignIn = await topBar();
+    await click("[data-item=notice][data-sign-in='1'] [data-action=sign-in]");
+    const signing = await authSettles("signing in, with a code", (a) => a.state === "signingIn" && a.userCode !== undefined);
+    const code = signing.auth.state === "signingIn" ? signing.auth.userCode : undefined;
+    check(/^FAKE-[0-9A-F]{4}$/.test(code ?? ""), `the fake code: ${code}`);
+    check(
+      (await js<string>("document.body.dataset.auth")) === "signingIn" && (await text("[data-user-code]")) === code,
+      `the window does not show signing in with the host's code: ${await windowAuth()}`,
+    );
+    check((await text("#auth [data-action=cancel-sign-in] kbd")) === "esc", "Cancel shows esc");
+    const duringSignIn = await topBar();
+    check(beforeSignIn.authWidth !== duringSignIn.authWidth, "The smoke sign-in did not change the auth width.");
+    check(beforeSignIn.themeX === duringSignIn.themeX,
+      `The theme chip moved when auth resized: x=${beforeSignIn.themeX} to ${duringSignIn.themeX}.`);
+  });
   await capture("a2-signing-in");
   step(`top bar matrix passed ${await bar.sweep("signing-in")}`);
   await bar.checkShrinkGrow("signing-in", selectTheme);
@@ -585,39 +592,45 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     return probe.fitCount - before;
   })()`);
   check(unchangedFits <= 2, `200 identical renders fitted the top bar ${unchangedFits} times (expected at most 2).`);
-  check(await js<boolean>(`(() => {
-    const top = document.querySelector(".top");
-    return !top.hasAttribute("data-tight") && ![...top.style].some((key) => key.startsWith("--"));
-  })()`), "The top bar retained tight layout properties after it grew.");
+  await bar.atWidth(wideWidth, async () => {
+    check(await js<boolean>(`(() => {
+      const top = document.querySelector(".top");
+      return !top.hasAttribute("data-tight") && ![...top.style].some((key) => key.startsWith("--"));
+    })()`), "The top bar retained tight layout properties after it grew.");
+  });
   step(`top bar render stability passed (200 identical renders, ${unchangedFits} fits; 1 client fit and 1 auth fit)`);
 
   await bar.checkThemeSwitch(selectTheme, step);
   await bar.checkHiddenChanges();
   step("top bar refit once per hidden attribute change on the model note and session");
-  step(`top bar refit after a real late font load (${await bar.checkFontLoad()})`);
-  await bar.checkThemeEdge();
-  await bar.resize(bar.minContentWidth);
-  for (const id of ["light", "system", "dark", "tokyo-night"]) {
-    if (id !== "light") await selectTheme(id);
+  await bar.atWidth(wideWidth, async () => {
+    step(`top bar refit after a real late font load (${await bar.checkFontLoad()})`);
+    await bar.checkThemeEdge();
+  });
+  await bar.atWidth(bar.minContentWidth, async () => {
+    for (const id of ["light", "system", "dark", "tokyo-night"]) {
+      if (id !== "light") await selectTheme(id);
+      await clickStable(themeChip);
+      await themeMenuOpen();
+      await checkMenuLayout("theme-menu");
+      key("Escape");
+      await themeMenuClosed("Escape at the native minimum");
+      ctrl("M");
+      await menuOpen();
+      await checkMenuLayout("model-menu");
+      key("Escape");
+      await menuClosed();
+    }
+  });
+  await bar.atWidth(wideWidth, async () => {
+    await selectTheme("light");
     await clickStable(themeChip);
     await themeMenuOpen();
     await checkMenuLayout("theme-menu");
     key("Escape");
-    await themeMenuClosed("Escape at the native minimum");
-    ctrl("M");
-    await menuOpen();
-    await checkMenuLayout("model-menu");
-    key("Escape");
-    await menuClosed();
-  }
-  await bar.resize(bar.contentWidth);
-  await selectTheme("light");
-  await clickStable(themeChip);
-  await themeMenuOpen();
-  await checkMenuLayout("theme-menu");
-  key("Escape");
-  await themeMenuClosed("Escape at the default width");
-  step("both pickers fit at the native minimum and the theme picker fits at the default width");
+    await themeMenuClosed("Escape at 1440 px");
+  });
+  step("both pickers fit at the native minimum and the theme picker fits at 1440 px");
 
   step("hostile text stays text");
   const title = await js<string>("document.title");
@@ -630,17 +643,19 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await js<string>(`[...document.querySelectorAll("[data-role=user]")].at(-1)?.textContent ?? ""`)) === hostile, "the user message is not shown verbatim");
 
   step("model picker: Ctrl+M opens the menu on the catalog; Esc closes it and changes nothing");
-  await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
-  ctrl("M");
-  await menuOpen();
-  await checkMenuLayout("model-menu");
-  const rows = await js<string>(`[...document.querySelectorAll("#model-menu [data-model-row]")].map((r) => r.dataset.modelRow + "=" + r.querySelector("[data-clarity]").textContent + (r.textContent.includes(" default") ? " (default)" : "")).join("|")`);
-  check(rows === "faux-1=128k-token context · no reasoning (default)|faux-2=200k-token context · reasoning off, minimal, low, medium, high", `menu rows: ${rows}`);
-  check((await text("[data-menu-applies]")).includes("next message"), "the menu does not say the pick applies to the next message");
-  check((await text("#model-menu .mrow.kf")).includes("faux-1"), "the keys do not start on the model in use");
-  key("Escape");
-  await menuClosed();
-  check((await text("#model")) === "faux-1 · off" && (await js<string>(`document.body.dataset.busy`)) === "0", "Esc changed the model or the session");
+  await bar.atWidth(wideWidth, async () => {
+    await js(`document.activeElement?.blur(); document.getElementById("stream").focus()`);
+    ctrl("M");
+    await menuOpen();
+    await checkMenuLayout("model-menu");
+    const rows = await js<string>(`[...document.querySelectorAll("#model-menu [data-model-row]")].map((r) => r.dataset.modelRow + "=" + r.querySelector("[data-clarity]").textContent + (r.textContent.includes(" default") ? " (default)" : "")).join("|")`);
+    check(rows === "faux-1=128k-token context · no reasoning (default)|faux-2=200k-token context · reasoning off, minimal, low, medium, high", `menu rows: ${rows}`);
+    check((await text("[data-menu-applies]")).includes("next message"), "the menu does not say the pick applies to the next message");
+    check((await text("#model-menu .mrow.kf")).includes("faux-1"), "the keys do not start on the model in use");
+    key("Escape");
+    await menuClosed();
+    check((await text("#model")) === "faux-1 · off" && (await js<string>(`document.body.dataset.busy`)) === "0", "Esc changed the model or the session");
+  });
 
   step("model picker: choose faux-2 at high by keyboard; the bar shows it pending, then confirmed; it is remembered");
   await js(`window.__chip = []; new MutationObserver(() => window.__chip.push(document.getElementById("model").textContent)).observe(document.getElementById("model"), { childList: true, characterData: true, subtree: true })`);

@@ -245,6 +245,18 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
   };
 
   const frames = () => js("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+  const atWidth = async <T>(next: number, check: () => Promise<T>): Promise<T> => {
+    try {
+      await resize(next);
+      await frames();
+      if (await js<number>("innerWidth") !== next) throw new Error(`Expected a ${next} px viewport for the layout check`);
+      return await check();
+    } finally {
+      await resize(contentWidth);
+      await frames();
+    }
+  };
+
   const layout = () => js<{ compact: boolean; tight: boolean; visible: boolean; custom: string[] }>(`(() => {
     const top = document.querySelector(".top");
     return {
@@ -258,7 +270,7 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
   return {
     minContentWidth,
     contentWidth,
-    resize,
+    atWidth,
     async checkResize() {
       await resize(1300);
       await frames();
