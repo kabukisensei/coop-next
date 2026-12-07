@@ -2,16 +2,20 @@ import { isWindowTheme, type CoopBridge, type WindowTheme } from "../shared/brid
 
 export class ThemeMenu {
   private selection = 0;
+  private readonly doc: Document;
+  private readonly bridge: Pick<CoopBridge, "themeGet" | "themeSet">;
   private readonly chip: HTMLButtonElement;
   private readonly menu: HTMLElement;
   private readonly items: HTMLButtonElement[];
 
   constructor(
-    private readonly doc: Document,
-    private readonly bridge: Pick<CoopBridge, "themeGet" | "themeSet">,
+    doc: Document,
+    bridge: Pick<CoopBridge, "themeGet" | "themeSet">,
     mayOpen: () => boolean,
     onError: () => void,
   ) {
+    this.doc = doc;
+    this.bridge = bridge;
     this.chip = doc.querySelector<HTMLButtonElement>("#theme")!;
     this.menu = doc.getElementById("theme-menu")!;
     this.items = [...this.menu.querySelectorAll<HTMLButtonElement>("button")];
