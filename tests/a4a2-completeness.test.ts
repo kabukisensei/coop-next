@@ -48,7 +48,7 @@ async function assertRefused(f: Awaited<ReturnType<typeof fixture>>, file: strin
     },
   ]);
   await f.start();
-  assert.equal(await f.outcome(), "ended", "An incomplete set must never get a card");
+  assert.ok(await f.outcome() === "ended", "An incomplete set must never get a card");
   assert.equal(opsOf(f.stream, "approval_requested").length, 0);
   assert.match(explanation, /too large for the person to review in full/);
   assert.match(explanation, /3,000 hunk lines/);
