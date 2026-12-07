@@ -35,6 +35,7 @@ import {
   CoopSessionRuntime,
   createConfiguredModels,
   renderCharter,
+  type ChangeSet,
   type CoopCredentialStore,
   type CoopFollower,
   type CoopPolicyBlock,
@@ -49,6 +50,7 @@ import {
   type ReasoningLevel,
 } from "@coop/runtime";
 import { normaliseAskText, type AskQuestion, type AskResult, type UserDecisionRequest, type UserDecisionResponse } from "@coop/tools-coop";
+import { previewChangeSet } from "./change-set-preview.ts";
 import { displayText, NOTE_TEXT_MAX } from "./display-text.ts";
 import type {
   AnswerQuestionRequest,
@@ -99,6 +101,8 @@ export type SessionModelFactory = (session: {
 }) => SessionModelChoice | Promise<SessionModelChoice>;
 
 export interface SessionHubOptions {
+  /** Test seam for a harness explicitly exercising the existing direct-write path. */
+  stageFileEdits?: boolean;
   modelFactory?: SessionModelFactory;
   /**
    * The host's credential store the default model factory signs requests from (pi-ai's
@@ -448,6 +452,7 @@ function modelChangeBody(body: unknown): { modelId: string; reasoning: Reasoning
 
 /** The daemon's turn: from an accepted submitTurn until its runs settled and no approval waits. */
 interface ActiveTurn {
+  changeReview?: { approvalId: string; set: ChangeSet } | undefined;
   /** Runs of this turn not settled yet (the input, then approval notes). */
   inflight: number;
   aborted: boolean;
@@ -666,12 +671,15 @@ export class SessionHub {
   private readonly idleLimitMs: number;
   private readonly legacyAskUser: boolean;
 
+  private readonly stageFileEdits: boolean;
+
   constructor(options: SessionHubOptions = {}) {
     this.platform = options.platform ?? process.platform;
     this.idleLimitMs = options.idleLimitMs ?? DEFAULT_IDLE_LIMIT_MS;
     this.legacyAskUser = options.legacyAskUser === true;
     const credentials = options.credentials;
     this.modelFactory = options.modelFactory ?? (() => createConfiguredModels({}, credentials ? { credentials } : {}));
+    this.stageFileEdits = options.stageFileEdits ?? true;
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
     this.machineDir = options.machineDir;
     this.beforeSubmit = options.beforeSubmit;
@@ -863,6 +871,7 @@ export class SessionHub {
       ...(model ? { model } : {}),
       ...(reasoning ? { reasoning } : {}),
       sqlitePath,
+      stageFileEdits: this.stageFileEdits,
       // Only approval notes and steers are ever queued (turn inputs are refused while busy). If the run
       // they wait behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.
       afterFailedRun: "withdraw",
@@ -1457,8 +1466,34 @@ export class SessionHub {
     void done.finally(() => turn.settling.delete(done));
   }
 
+  private proposeChanges(s: ManagedSession, turn: ActiveTurn, coop: CoopHarness, set: ChangeSet): void {
+    const decision = coop.reviewChangeSet(set);
+    if (decision.action === "deny") return;
+    const approval: PendingApproval = {
+      approvalId: `set_${crypto.randomUUID()}`,
+      sessionId: s.runtime.sessionId,
+      turnId: set.hash,
+      toolName: "apply_change_set",
+      args: {},
+      decision,
+      createdAt: new Date().toISOString(),
+      changeSet: previewChangeSet(set),
+    };
+    turn.changeReview = { approvalId: approval.approvalId, set };
+    s.pendingApprovals.set(approval.approvalId, approval);
+    this.emitDelta(s, { kind: "approval_requested", approval });
+  }
+
   private maybeEndTurn(s: ManagedSession, turn: ActiveTurn): void {
-    if (s.turn !== turn || turn.inflight > 0 || s.pendingApprovals.size > 0) return;
+    if (s.turn !== turn || turn.inflight > 0 || s.pendingApprovals.size > 0 || s.closing) return;
+    if (!turn.aborted && turn.last?.status === "done" && s.coop) {
+      const set = s.coop.changeSet();
+      if (set.hops.length) {
+        this.proposeChanges(s, turn, s.coop, set);
+        if (turn.changeReview) return;
+      }
+    }
+    s.coop?.discardChangeSet();
     s.turn = undefined;
     // Held steers wait for an approval decision; with none left to decide, none can be placed.
     this.withdrawHeldSteers(s, turn.aborted ? "aborted" : "turn_ended");
@@ -1549,6 +1584,7 @@ export class SessionHub {
 
   /** Withdraws every pending approval (`approval_resolved approved:false`). */
   private withdrawApprovals(s: ManagedSession): void {
+    if (s.turn) s.turn.changeReview = undefined;
     for (const approvalId of [...s.pendingApprovals.keys()]) {
       s.pendingApprovals.delete(approvalId);
       s.approvalScopes.delete(approvalId);

@@ -1,3 +1,4 @@
+import type { Hunk, HunkLine } from "@coop/runtime";
 import type { PolicyDecision, WorkflowState } from "@coop/policy";
 import type { AskKind, AskOption, UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 
@@ -96,6 +97,28 @@ export interface AnswerQuestionResponse {
   answer: QuestionAnswer;
 }
 
+export interface ChangeSetPreview {
+  hash: string;
+  /** Total hunk lines left out, including gaps the diff library already omitted. */
+  omittedLines: number;
+  hops: {
+    id: string;
+    path: string;
+    truncated?: true;
+    kind: "create" | "modify";
+    added: number;
+    removed: number;
+    approximate: boolean;
+    omitted: number;
+    formatChange: { text: string; truncated?: true }[];
+  }[];
+  parts: {
+    hopIds: string[];
+    continued?: true;
+    hunks: (Omit<Hunk, "lines"> & { hopId: string; lines: (HunkLine & { truncated?: true })[] })[];
+  }[];
+}
+
 export interface PendingApproval {
   approvalId: string;
   sessionId: string;
@@ -104,6 +127,7 @@ export interface PendingApproval {
   args: Record<string, unknown>;
   decision: PolicyDecision;
   createdAt: string;
+  changeSet?: ChangeSetPreview;
 }
 
 export interface SessionSnapshot {

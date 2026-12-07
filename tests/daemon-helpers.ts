@@ -59,6 +59,7 @@ export async function startDaemon(
   extra: { maxBodyBytes?: number; hub?: Partial<SessionHubOptions> } = {},
 ): Promise<Daemon> {
   const hub = new SessionHub({
+    stageFileEdits: false, // Exercise existing direct-write grants.
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),

@@ -79,6 +79,7 @@ async function startDaemon(fx: Fixture, extra: { maxBodyBytes?: number } = {}): 
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
     legacyAskUser: true, // fix round 1: these tests drive the legacy first form of ask_user (opt-in only)
+    stageFileEdits: false, // This fixture exercises direct writes and their existing approval ledger.
   });
   const server = new CoopDaemonServer({ hub, bearerToken: TOKEN, ...extra });
   const { url } = await server.start();
@@ -895,6 +896,7 @@ type BeforeSubmit = (sessionId: string, kind: "turn" | "note") => Promise<void> 
 
 async function startHookedDaemon(fx: Fixture, beforeSubmit: BeforeSubmit): Promise<Daemon> {
   const hub = new SessionHub({
+    stageFileEdits: false, // Exercise existing direct-write grants.
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
@@ -1250,6 +1252,7 @@ test("daemon approvals S3 split (c): a newline in the tool-call id alone, small 
 
 async function startDaemonWith(fx: Fixture, options: Partial<ConstructorParameters<typeof SessionHub>[0] & object>): Promise<Daemon> {
   const hub = new SessionHub({
+    stageFileEdits: false, // Exercise existing direct-write grants.
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),
@@ -1679,6 +1682,7 @@ test("daemon sessions: a shutdown that starts while an open resolves its reposit
   const fx = await makeFixture("coop-dt-close-early-");
   let factoryCalls = 0;
   const hub = new SessionHub({
+    stageFileEdits: false, // Exercise existing direct-write grants.
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => {
