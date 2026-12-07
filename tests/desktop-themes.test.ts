@@ -62,3 +62,31 @@ test("foregrounds and accents meet window contrast targets", () => {
     }
   }
 });
+
+test("Light and Dark text remains readable on component fills and the composer focus ring is visible", () => {
+  const textPairs = [
+    [".env", "green", "env-bg"], [".envp", "red", "danger-bg"],
+    [".btn.p", "fg", "primary-bg"], [".btn.p kbd", "blue", "primary-key-bg"],
+    [".btn.ok", "green", "ok-bg"], [".btn.ok kbd", "green", "ok-key-bg"],
+    [".btn.dg", "red", "danger-bg"], [".btn.dg kbd", "red", "danger-deep"],
+    [".chipf.bad", "red", "danger-bg"],
+    [".card.prod .b", "fg", "danger-deep"], [".card.prod .h", "red", "danger-deep"],
+    [".card.prod .dim", "dim", "danger-deep"],
+    ["menu row", "fg2", "bg2"], ["selected menu row", "fg", "bg2"],
+    ["focused menu row", "fg2", "hl"], ["focused selected menu row", "fg", "hl"],
+    [".tab.on", "fg", "bg2"],
+  ] as const;
+  const focusColor = css.match(/\n\.field:focus-within\s*\{[^}]*border-color:\s*var\(--([\w-]+)\)/)?.[1];
+  assert.ok(focusColor, "the composer uses a palette color for its focus ring");
+  for (const id of ["light", "dark"]) {
+    const colors = themes[id]!;
+    for (const [component, ink, fill] of textPairs) {
+      const ratio = contrast(colors[ink]!, colors[fill]!);
+      assert.ok(ratio >= 4.5, `${id} ${component} ${ink}/${fill} is ${ratio.toFixed(2)}:1, below 4.5:1`);
+    }
+    for (const fill of ["bg", "bg2"]) {
+      const ratio = contrast(colors[focusColor]!, colors[fill]!);
+      assert.ok(ratio >= 3, `${id} composer focus ${focusColor}/${fill} is ${ratio.toFixed(3)}:1, below 3:1`);
+    }
+  }
+});

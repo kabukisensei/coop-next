@@ -153,6 +153,10 @@ Light and Dark also meet 4.5:1 for accent colors and muted text on both backgrou
 accents meet 3:1 on both backgrounds. Its approved muted text stays at 3.86:1 on the background
 and 3.03:1 on the highlight.
 
+The composer focus indicator meets 3:1 contrast against both the window and panel backgrounds in Light
+and Dark. Ordinary borders on text-labelled controls are decorative and keep their existing colors
+to preserve the approved Tokyo Night appearance.
+
 ## How it fits together
 
 ```

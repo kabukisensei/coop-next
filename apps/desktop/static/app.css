@@ -117,7 +117,8 @@ button, textarea, input, kbd { font: inherit; }
 .q .btn { padding: 0 8px; font-size: 12px; }
 .qe { flex: 1; background: var(--bg2); color: var(--fg); border: 1px solid var(--bd); border-radius: 4px; padding: 1px 6px; outline: none; }
 .field { border: 1px solid var(--bd); border-radius: 6px; background: var(--bg); padding: 6px 8px 6px 12px; display: flex; align-items: flex-end; gap: 10px; }
-.field:focus-within { border-color: var(--primary-bd); }
+.field:focus-within { border-color: var(--blue); }
+[data-theme="tokyo-night"] .field:focus-within { border-color: var(--primary-bd); }
 #composer { flex: 1; resize: none; border: 0; outline: none; background: transparent; color: var(--fg); min-height: 28px; max-height: 160px; padding: 3px 0; field-sizing: content; }
 #composer::before { content: "❯"; }
 #composer:disabled { opacity: .5; }
