@@ -28,7 +28,7 @@ export interface TuiTerminal extends LineReader {
  * question) takes one exclusive turn on the terminal: its card, every retry and its post, so at most
  * one card is on screen and waiting, and two prompts never read the same typed line. A withdrawn
  * question's prompt is aborted. Ctrl+D (the terminal closing) ends the client cleanly. A line typed
- * while no card waits is a command (/model, /reasoning, /exit; a blank line also ends the client).
+ * while no card waits is a command (/model, /reasoning, /exit). Blank idle lines are ignored.
  */
 export async function runTuiClient(opts: {
   daemonUrl: string;
@@ -37,7 +37,7 @@ export async function runTuiClient(opts: {
   /** Default: a readline interface on stdin/stdout. */
   terminal?: TuiTerminal;
 }): Promise<void> {
-  const rl: TuiTerminal = opts.terminal ?? readline.createInterface({ input, output });
+  const rl: TuiTerminal = opts.terminal ?? readline.createInterface({ input, output, crlfDelay: Infinity });
   let terminalClosed = false;
   const closed = new Promise<void>((resolve) =>
     rl.once("close", () => {
@@ -131,12 +131,13 @@ export async function runTuiClient(opts: {
   const commands = new Set<Promise<unknown>>();
   const onLine = (raw: string) => {
     const line = raw.trim();
-    if (line === "" || line === "/exit") {
-      rl.close();
-      return;
-    }
+    if (line === "") return;
     const run = prompts
       .exclusive(async () => {
+        if (line === "/exit") {
+          rl.close();
+          return;
+        }
         const out = await runModelCommand(line, daemon, opts.sessionId).catch((error: unknown) => [`The daemon could not be reached: ${String(error)}`]);
         console.log((out ?? ["This terminal client runs /model, /reasoning and /exit for now."]).join("\n"));
       })
