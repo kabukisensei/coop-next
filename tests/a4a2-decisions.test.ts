@@ -182,3 +182,53 @@ test("the model can restage a rejected file and the daemon replaces the interim 
   assert.equal((await f.decide(interim)).status, 409);
   await assert.rejects(fs.stat(f.file(2)), { code: "ENOENT" });
 });
+
+test("simultaneous exact approvals apply once, and an approval during held feedback gets 409", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(1);
+  const write = GuardedDurableEnv.prototype.writeFile;
+  let enteredWrite = false;
+  const finishWrite = Promise.withResolvers<void>();
+  const writes = t.mock.method(GuardedDurableEnv.prototype, "writeFile", async function (this: GuardedDurableEnv, ...args: Parameters<typeof write>) {
+    enteredWrite = true;
+    await finishWrite.promise;
+    return write.apply(this, args);
+  });
+  f.answer();
+  const simultaneous = Promise.all([f.decide(a), f.decide(a)]);
+  try {
+    await waitFor("first guarded write", () => enteredWrite);
+  } finally {
+    finishWrite.resolve();
+  }
+  const decisions = await simultaneous;
+  assert.deepEqual(decisions.map((decision) => decision.status).sort(), [200, 409]);
+  assert.equal(decisions.find((decision) => decision.status === 200)?.json.result.outcome, "applied");
+  assert.equal(writes.mock.callCount(), 1);
+  await f.idle();
+  assert.equal(opsOf(f.stream, "approval_requested").length, 1);
+  assert.deepEqual(f.d.hub.getSnapshot(f.sessionId)?.pendingApprovals, []);
+
+  // The session lock serializes exact duplicates. A revised card can remain open while its model
+  // feedback is in flight, so it also exercises the in-flight check inside the locked route.
+  const original = await f.stage(2, "revision");
+  let startedFeedback = false;
+  const finishFeedback = Promise.withResolvers<void>();
+  f.fx.faux.setResponses([async () => {
+    startedFeedback = true;
+    await finishFeedback.promise;
+    return fauxAssistantMessage(fauxText("Acknowledged."));
+  }]);
+  try {
+    const revision = await f.decide(original, { rejectedHopIds: [original.changeSet!.hops[1]!.id] });
+    assert.equal(revision.json.result.outcome, "revised");
+    const revised = await f.card(2);
+    await waitFor("feedback running", () => startedFeedback);
+    const during = await f.decide(revised);
+    assert.equal(during.status, 409);
+    assert.match(during.json.error, /processing review feedback/);
+    assert.equal(writes.mock.callCount(), 1);
+  } finally {
+    finishFeedback.resolve();
+  }
+});
