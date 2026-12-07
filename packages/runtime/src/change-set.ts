@@ -80,12 +80,13 @@ function lineTokens(text: string): string[] {
 }
 
 /** Myers shortest edit script. Stop after a bounded number of frontier steps and token comparisons. */
-function middleOps(before: number[], after: number[]): Op[] | undefined {
+function middleOps(before: number[], after: number[], budget: { left: number }): Op[] | undefined {
   if (!before.length) return Array<Op>(after.length).fill("add");
   if (!after.length) return Array<Op>(before.length).fill("del");
 
   // Frontier d stores the furthest old offset at diagonals -d, -d+2, …, d.
   const trace: Int32Array[] = [];
+  const limit = Math.min(MAX_DIFF_WORK, budget.left);
   let work = 0;
   function previousX(frontier: Int32Array, distance: number, diagonal: number): number {
     return frontier[(diagonal + distance) / 2] ?? -1;
@@ -99,7 +100,10 @@ function middleOps(before: number[], after: number[]): Op[] | undefined {
     const frontier = new Int32Array(distance + 1);
     const previous = trace[distance - 1];
     for (let diagonal = -distance; diagonal <= distance; diagonal += 2) {
-      if (++work > MAX_DIFF_WORK) return undefined;
+      if (++work > limit) {
+        budget.left -= work;
+        return undefined;
+      }
       let x = 0;
       if (previous) {
         x = fromAddition(previous, distance, diagonal)
@@ -108,7 +112,10 @@ function middleOps(before: number[], after: number[]): Op[] | undefined {
       }
       let y = x - diagonal;
       while (x < before.length && y < after.length) {
-        if (++work > MAX_DIFF_WORK) return undefined;
+        if (++work > limit) {
+          budget.left -= work;
+          return undefined;
+        }
         if (before[x] !== after[y]) break;
         x++;
         y++;
@@ -134,6 +141,7 @@ function middleOps(before: number[], after: number[]): Op[] | undefined {
         y = priorY;
       }
       while (x-- > 0) reversed.push("ctx");
+      budget.left -= work;
       return reversed.reverse();
     }
     trace.push(frontier);
@@ -141,9 +149,9 @@ function middleOps(before: number[], after: number[]): Op[] | undefined {
   return undefined;
 }
 
-function numberedLines(ops: Op[], before: string[], after: string[], skipped: number): HunkLine[] {
-  let oldNo = skipped;
-  let newNo = skipped;
+function numberedLines(ops: Op[], before: string[], after: string[], oldSkipped: number, newSkipped: number): HunkLine[] {
+  let oldNo = oldSkipped;
+  let newNo = newSkipped;
   return ops.map((op) => {
     const old = op === "add" ? undefined : ++oldNo;
     const next = op === "del" ? undefined : ++newNo;
@@ -175,6 +183,148 @@ function makeHunk(lines: HunkLine[], oldOffset: number, newOffset: number, appro
   };
 }
 
+/** Work for one whole diff: every stretch's length plus every bounded Myers run. */
+const MAX_DIFF_TOTAL_WORK = 10 * MAX_DIFF_WORK;
+
+const UNSEEN = -2;
+const REPEATED = -1;
+
+interface Stretch {
+  oldStart: number;
+  oldEnd: number;
+  newStart: number;
+  newEnd: number;
+}
+
+/**
+ * Patience anchors: lines that occur exactly once on each side of the stretch, as [old, new]
+ * index pairs. The longest run whose new indexes increase keeps them in the order both sides share.
+ */
+function anchorsOf(
+  old: number[],
+  next: number[],
+  { oldStart, oldEnd, newStart, newEnd }: Stretch,
+  oldAt: Int32Array,
+  newAt: Int32Array,
+): [number, number][] {
+  // Indexed by line token: UNSEEN, REPEATED, or the line's only index. Reset before returning.
+  for (let i = oldStart; i < oldEnd; i++) oldAt[old[i]!] = oldAt[old[i]!] === UNSEEN ? i : REPEATED;
+  for (let j = newStart; j < newEnd; j++) newAt[next[j]!] = newAt[next[j]!] === UNSEEN ? j : REPEATED;
+  const pairs: [number, number][] = [];
+  for (let i = oldStart; i < oldEnd; i++) {
+    if (oldAt[old[i]!] !== i) continue;
+    const j = newAt[old[i]!]!;
+    if (j >= 0) pairs.push([i, j]);
+  }
+  for (let i = oldStart; i < oldEnd; i++) oldAt[old[i]!] = UNSEEN;
+  for (let j = newStart; j < newEnd; j++) newAt[next[j]!] = UNSEEN;
+  // Longest increasing subsequence of the new indexes (pairs are already in old order).
+  const tails: number[] = [];
+  const before = new Int32Array(pairs.length);
+  for (const [k, [, j]] of pairs.entries()) {
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (pairs[tails[mid]!]![1] < j) low = mid + 1;
+      else high = mid;
+    }
+    before[k] = low > 0 ? tails[low - 1]! : -1;
+    tails[low] = k;
+  }
+  const chain: [number, number][] = [];
+  for (let k = tails.at(-1) ?? -1; k >= 0; k = before[k]!) chain.push(pairs[k]!);
+  return chain.reverse();
+}
+
+/**
+ * Edit script for the middle. A stretch first trims its shared ends; one short enough runs the
+ * bounded Myers search; one too long (or over the work limit) is split at its anchors and each
+ * piece is handled the same way. Only a stretch with no anchors left becomes approximate.
+ */
+function stretchOps(
+  old: number[],
+  next: number[],
+  whole: Stretch,
+  tokenCount: number,
+): { ops: Op[]; approximate: [number, number][] } {
+  const ops: Op[] = [];
+  let oldAt: Int32Array | undefined;
+  let newAt: Int32Array | undefined;
+  const approximate: [number, number][] = [];
+  const budget = { left: MAX_DIFF_TOTAL_WORK };
+  function repeat(op: Op, count: number) {
+    for (let i = 0; i < count; i++) ops.push(op);
+  }
+  // A number is a run of shared lines; the stack is popped in file order.
+  const tasks: (Stretch | number)[] = [whole];
+  while (tasks.length) {
+    const task = tasks.pop()!;
+    if (typeof task === "number") {
+      repeat("ctx", task);
+      continue;
+    }
+    let { oldStart, oldEnd, newStart, newEnd } = task;
+    while (oldStart < oldEnd && newStart < newEnd && old[oldStart] === next[newStart]) {
+      oldStart++;
+      newStart++;
+      ops.push("ctx");
+    }
+    let tail = 0;
+    while (oldEnd > oldStart && newEnd > newStart && old[oldEnd - 1] === next[newEnd - 1]) {
+      oldEnd--;
+      newEnd--;
+      tail++;
+    }
+    if (tail) tasks.push(tail);
+    const oldLength = oldEnd - oldStart;
+    const newLength = newEnd - newStart;
+    // Only adds or only deletes is exact at any length.
+    if (!oldLength || !newLength) {
+      repeat("del", oldLength);
+      repeat("add", newLength);
+      continue;
+    }
+    budget.left -= oldLength + newLength;
+    if (budget.left > 0) {
+      const exact = oldLength + newLength > MAX_DIFF_LINES ? undefined
+        : middleOps(old.slice(oldStart, oldEnd), next.slice(newStart, newEnd), budget);
+      if (exact) {
+        for (const op of exact) ops.push(op);
+        continue;
+      }
+    }
+    let anchors: [number, number][] = [];
+    if (budget.left > 0) {
+      oldAt ??= new Int32Array(tokenCount).fill(UNSEEN);
+      newAt ??= new Int32Array(tokenCount).fill(UNSEEN);
+      anchors = anchorsOf(old, next, { oldStart, oldEnd, newStart, newEnd }, oldAt, newAt);
+    }
+    if (anchors.length) {
+      let pieceOldEnd = oldEnd;
+      let pieceNewEnd = newEnd;
+      for (let k = anchors.length - 1; k >= 0; k--) {
+        const [i, j] = anchors[k]!;
+        // Adjacent anchors with nothing between them join one run of shared lines.
+        const top = tasks.at(-1);
+        if (i + 1 === pieceOldEnd && j + 1 === pieceNewEnd && typeof top === "number" && k < anchors.length - 1) {
+          tasks[tasks.length - 1] = top + 1;
+        } else {
+          tasks.push({ oldStart: i + 1, oldEnd: pieceOldEnd, newStart: j + 1, newEnd: pieceNewEnd }, 1);
+        }
+        pieceOldEnd = i;
+        pieceNewEnd = j;
+      }
+      tasks.push({ oldStart, oldEnd: pieceOldEnd, newStart, newEnd: pieceNewEnd });
+      continue;
+    }
+    approximate.push([ops.length, ops.length + oldLength + newLength]);
+    repeat("del", oldLength);
+    repeat("add", newLength);
+  }
+  return { ops, approximate };
+}
+
 export function diffLines(before: string, after: string, context = 3): Hunk[] {
   if (!Number.isSafeInteger(context) || context < 0) throw new RangeError("Diff context must be a non-negative integer");
   const old = lineTokens(before);
@@ -186,10 +336,6 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
   let suffix = 0;
   while (prefix + suffix < shorter && old[old.length - suffix - 1] === next[next.length - suffix - 1]) suffix++;
 
-  const oldMiddle = old.slice(prefix, old.length - suffix);
-  const newMiddle = next.slice(prefix, next.length - suffix);
-  // A middle that only adds or only deletes is exact at any length. Otherwise bound the search.
-  const tooLong = oldMiddle.length > 0 && newMiddle.length > 0 && oldMiddle.length + newMiddle.length > MAX_DIFF_LINES;
   // Intern lines once so the bounded frontier compares even very long lines in constant time.
   const tokens = new Map<string, number>();
   function token(line: string): number {
@@ -199,18 +345,20 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
     tokens.set(line, id);
     return id;
   }
-  const exact = tooLong ? undefined : middleOps(oldMiddle.map(token), newMiddle.map(token));
-  const middle = exact ?? [...Array<Op>(oldMiddle.length).fill("del"), ...Array<Op>(newMiddle.length).fill("add")];
-  // Materialise only the changed middle and the context around it, not the shared prefix and suffix.
+  const oldMiddle = old.slice(prefix, old.length - suffix).map(token);
+  const newMiddle = next.slice(prefix, next.length - suffix).map(token);
+  const middle = stretchOps(oldMiddle, newMiddle, {
+    oldStart: 0, oldEnd: oldMiddle.length, newStart: 0, newEnd: newMiddle.length,
+  }, tokens.size);
+  // Materialise only the hunks, not the shared prefix, suffix or the long shared runs between edits.
   const lead = Math.min(prefix, context);
   const skipped = prefix - lead;
-  const ops = [...Array<Op>(lead).fill("ctx"), ...middle, ...Array<Op>(Math.min(suffix, context)).fill("ctx")];
-  const lines = numberedLines(ops, old, next, skipped);
+  const ops = Array<Op>(lead).fill("ctx").concat(middle.ops, Array<Op>(Math.min(suffix, context)).fill("ctx"));
   const ranges: { start: number; end: number }[] = [];
   for (const [index, op] of ops.entries()) {
     if (op === "ctx") continue;
     const start = Math.max(0, index - context);
-    const end = Math.min(lines.length, index + context + 1);
+    const end = Math.min(ops.length, index + context + 1);
     const last = ranges.at(-1);
     if (last && start <= last.end) last.end = end;
     else ranges.push({ start, end });
@@ -218,13 +366,17 @@ export function diffLines(before: string, after: string, context = 3): Hunk[] {
   let oldOffset = skipped;
   let newOffset = skipped;
   let index = 0;
+  let rough = 0;
   return ranges.map(({ start, end }) => {
-    while (index < start) {
-      const line = lines[index++]!;
-      if (line.oldNo !== undefined) oldOffset++;
-      if (line.newNo !== undefined) newOffset++;
+    for (; index < start; index++) {
+      if (ops[index] !== "add") oldOffset++;
+      if (ops[index] !== "del") newOffset++;
     }
-    const hunk = makeHunk(lines.slice(start, end), oldOffset, newOffset, exact === undefined);
+    // A hunk is approximate when it holds any line of a stretch that had no anchors left.
+    while (rough < middle.approximate.length && middle.approximate[rough]![1] + lead <= start) rough++;
+    const approximate = rough < middle.approximate.length && middle.approximate[rough]![0] + lead < end;
+    const lines = numberedLines(ops.slice(start, end), old, next, oldOffset, newOffset);
+    const hunk = makeHunk(lines, oldOffset, newOffset, approximate);
     oldOffset += hunk.oldLines;
     newOffset += hunk.newLines;
     index = end;

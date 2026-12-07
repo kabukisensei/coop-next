@@ -30,10 +30,20 @@ a hop with only a format change costs one line toward the presentation limit.
 
 Staging allows up to 2 MiB per file version, 10 MiB across base and replay
 bytes, and 100 hops. Line count is not a limit. The diff trims the common
-prefix and suffix first and builds lines only for the changed middle and
-its context. A middle that both deletes and adds more than 20,000 lines in
-total, or that reaches the diff's work limit, returns one approximate hunk
-around the changed region.
+prefix and suffix first and builds lines only for the hunks and their
+context. A changed middle of up to 20,000 lines (both sides together) runs a
+bounded Myers search. A longer middle, or one that reaches the search's work
+limit, is split at anchors: lines that occur exactly once on each side, kept
+in an order both sides share (the longest such run). Each stretch between
+anchors trims its own shared ends and is diffed on its own, and a stretch
+still too long is split again by the same rule. Edits scattered through a
+large file therefore come out exact, each in its own small hunk with true
+line numbers. Only a stretch that is still too long and has no anchors left
+(for example a block where every line changed, or one made only of repeated
+lines) becomes an approximate hunk: its old lines deleted and its new lines
+added, flagged `approximate`. Hunks elsewhere in the file stay exact. A work
+budget for the whole diff (ten times the per-search limit) bounds the time;
+a stretch reached after it is spent is approximate too.
 
 Replay requires the approved change-set hash. It checks every base and path
 before writing, uses the guarded environment's out-of-repo backups, verifies

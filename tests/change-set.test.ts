@@ -290,3 +290,169 @@ test("2500 seeded text pairs round-trip their exact bytes and check visibility a
     assert.deepEqual(reconstruct(before, after, hop, label), Buffer.from(after), label);
   }
 });
+
+/** Diffs a large pair through a hop, checks every hunk line and the rebuilt bytes, and returns the hunks. */
+function bigDiff(before: string, after: string, label: string): runtime.Hunk[] {
+  const hop = textHop(before, after);
+  assert.deepEqual(reconstruct(before, after, hop, label), Buffer.from(after), label);
+  return hop.hunks;
+}
+
+function shape(hunks: runtime.Hunk[]) {
+  return hunks.map(({ oldStart, oldLines, newStart, newLines, approximate }) =>
+    [oldStart, oldLines, newStart, newLines, approximate === true]);
+}
+
+function changedLines(hunks: runtime.Hunk[]) {
+  return hunks.flatMap((hunk) => hunk.lines.filter(({ op }) => op !== "ctx"));
+}
+
+function joined(lines: readonly string[], ending = "\n"): string {
+  return lines.map((line) => line + ending).join("");
+}
+
+const numbered = (count: number) => Array.from({ length: count }, (_, i) => `line-${i}`);
+// Mostly repeated lines; a unique procedure header every 1,000 lines.
+const repetitive = (count: number) => Array.from({ length: count }, (_, i) =>
+  i % 1_000 === 0 ? `PROCEDURE p${i};` : ["END;", "", "  x := 0;"][i % 3]!);
+
+test("edits at both ends of 100,000 lines stay exact and small with true line numbers", { timeout: 20_000 }, () => {
+  const lines = numbered(100_000);
+  const after = lines.slice();
+  after[1] = "edited-1";
+  after[99_998] = "edited-99998";
+  const hunks = bigDiff(joined(lines), joined(after), "both ends");
+  assert.deepEqual(shape(hunks), [[1, 5, 1, 5, false], [99_996, 5, 99_996, 5, false]]);
+  assert.deepEqual(changedLines(hunks), [
+    { op: "del", oldNo: 2, text: "line-1", eol: "lf" },
+    { op: "add", newNo: 2, text: "edited-1", eol: "lf" },
+    { op: "del", oldNo: 99_999, text: "line-99998", eol: "lf" },
+    { op: "add", newNo: 99_999, text: "edited-99998", eol: "lf" },
+  ]);
+});
+
+test("far-apart edits among mostly duplicate lines anchor on the unique ones and stay exact", { timeout: 20_000 }, () => {
+  const lines = repetitive(100_000);
+  const after = lines.slice();
+  after[9] = "END; -- a";
+  after[95_004] = "END; -- b";
+  const hunks = bigDiff(joined(lines), joined(after), "duplicates");
+  assert.deepEqual(shape(hunks), [[7, 7, 7, 7, false], [95_002, 7, 95_002, 7, false]]);
+  assert.deepEqual(changedLines(hunks), [
+    { op: "del", oldNo: 10, text: "END;", eol: "lf" },
+    { op: "add", newNo: 10, text: "END; -- a", eol: "lf" },
+    { op: "del", oldNo: 95_005, text: "END;", eol: "lf" },
+    { op: "add", newNo: 95_005, text: "END; -- b", eol: "lf" },
+  ]);
+});
+
+test("a large file with no unique lines, changed everywhere, falls back to one approximate hunk", { timeout: 20_000 }, () => {
+  // Every text line occurs twice and the shared blank lines repeat, so nothing can anchor.
+  const lines = (tag: string) => Array.from({ length: 50_000 }, (_, i) => i % 2 ? "" : `${tag}-${Math.floor(i / 4)}`);
+  const hunks = bigDiff(joined(lines("old")), joined(lines("new")), "no anchors");
+  assert.deepEqual(shape(hunks), [[1, 50_000, 1, 50_000, true]]);
+  assert.equal(changedLines(hunks).length, 2 * 49_999);
+});
+
+test("edits right next to an anchor line keep the anchor as context", { timeout: 20_000 }, () => {
+  const lines = repetitive(100_000);
+  const after = lines.slice();
+  after[5] = "start";
+  after[99_995] = "finish";
+  // Replace the line before the unique header at 50,000 and delete the line after it.
+  after[49_999] = "before the anchor";
+  after.splice(50_001, 1);
+  const hunks = bigDiff(joined(lines), joined(after), "adjacent");
+  assert.deepEqual(shape(hunks), [
+    [3, 7, 3, 7, false], [49_997, 9, 49_997, 8, false], [99_993, 7, 99_992, 7, false],
+  ]);
+  assert.deepEqual(hunks[1]!.lines.slice(3, 6), [
+    { op: "del", oldNo: 50_000, text: lines[49_999], eol: "lf" },
+    { op: "add", newNo: 50_000, text: "before the anchor", eol: "lf" },
+    { op: "ctx", oldNo: 50_001, newNo: 50_001, text: "PROCEDURE p50000;" },
+  ]);
+  assert.deepEqual(hunks[1]!.lines[6], { op: "del", oldNo: 50_002, text: lines[50_001], eol: "lf" });
+});
+
+test("insertions at the very start and very end of 100,000 lines are two exact hunks", { timeout: 20_000 }, () => {
+  const before = joined(numbered(100_000));
+  const hunks = bigDiff(before, "new first\n" + before + "new last\n", "start and end");
+  assert.deepEqual(shape(hunks), [[1, 3, 1, 4, false], [99_998, 3, 99_999, 4, false]]);
+  assert.deepEqual(changedLines(hunks), [
+    { op: "add", newNo: 1, text: "new first", eol: "lf" },
+    { op: "add", newNo: 100_002, text: "new last", eol: "lf" },
+  ]);
+});
+
+test("scattered edits in large CRLF and mixed-ending files are exact, including an ending-only edit", { timeout: 20_000 }, () => {
+  const lines = numbered(100_000);
+  const crlf = lines.slice();
+  crlf.splice(0, 1);
+  crlf[99_998] = "last edited";
+  const crlfHunks = bigDiff(joined(lines, "\r\n"), joined(crlf, "\r\n"), "crlf");
+  assert.deepEqual(shape(crlfHunks), [[1, 4, 1, 3, false], [99_997, 4, 99_996, 4, false]]);
+  assert.deepEqual(changedLines(crlfHunks), [
+    { op: "del", oldNo: 1, text: "line-0", eol: "crlf" },
+    { op: "del", oldNo: 100_000, text: "line-99999", eol: "crlf" },
+    { op: "add", newNo: 99_999, text: "last edited", eol: "crlf" },
+  ]);
+
+  const endings = ["\r\n", "\n", "\r"];
+  const mixed = (texts: string[], ends: string[]) => texts.map((text, i) => text + ends[i]!).join("");
+  const ends = lines.map((_, i) => endings[i % 3]!);
+  const newEnds = ends.slice();
+  newEnds[2] = "\r\n";
+  const texts = lines.slice();
+  texts[99_000] = "edited";
+  const mixedHunks = bigDiff(mixed(lines, ends), mixed(texts, newEnds), "mixed");
+  assert.deepEqual(shape(mixedHunks), [[1, 6, 1, 6, false], [98_998, 7, 98_998, 7, false]]);
+  assert.deepEqual(changedLines(mixedHunks), [
+    { op: "del", oldNo: 3, text: "line-2", eol: "cr" },
+    { op: "add", newNo: 3, text: "line-2", eol: "crlf" },
+    { op: "del", oldNo: 99_001, text: "line-99000", eol: "crlf" },
+    { op: "add", newNo: 99_001, text: "edited", eol: "crlf" },
+  ]);
+});
+
+test("two unique lines that swap places far apart cannot cross anchors and stay exact", { timeout: 20_000 }, () => {
+  const lines = numbered(100_000);
+  const after = lines.slice();
+  [after[10], after[90_000]] = [after[90_000]!, after[10]!];
+  const hunks = bigDiff(joined(lines), joined(after), "crossing");
+  assert.ok(hunks.every((hunk) => !hunk.approximate));
+  assert.equal(hunks.length, 2);
+  assert.equal(changedLines(hunks).length, 4);
+});
+
+test("a stretch between anchors that is still too long is split again at its own unique lines", { timeout: 20_000 }, () => {
+  // Each line of the two halves repeats in the other, so the first split finds few anchors.
+  const half = numbered(30_000);
+  const lines = [...half, "separator", ...half];
+  const after = lines.slice();
+  after[1_000] = "edit-a";
+  after[20_000] = "edit-b";
+  after[32_001] = "edit-c";
+  after[52_001] = "edit-d";
+  const hunks = bigDiff(joined(lines), joined(after), "recursion");
+  assert.deepEqual(shape(hunks), [1_001, 20_001, 32_002, 52_002].map((n) => [n - 3, 7, n - 3, 7, false]));
+  assert.deepEqual(changedLines(hunks).filter(({ op }) => op === "add").map(({ text }) => text),
+    ["edit-a", "edit-b", "edit-c", "edit-d"]);
+});
+
+test("only the stretch with no anchors is approximate; edits elsewhere stay exact", { timeout: 20_000 }, () => {
+  const lines = numbered(100_000);
+  const after = lines.slice();
+  after[4] = "edit-start";
+  for (let i = 50_000; i < 62_000; i++) after[i] = `fresh-${i}`;
+  after[99_990] = "edit-end";
+  const hunks = bigDiff(joined(lines), joined(after), "partial");
+  assert.deepEqual(shape(hunks), [
+    [2, 7, 2, 7, false], [49_998, 12_006, 49_998, 12_006, true], [99_988, 7, 99_988, 7, false],
+  ]);
+  assert.deepEqual(changedLines([hunks[0]!, hunks[2]!]), [
+    { op: "del", oldNo: 5, text: "line-4", eol: "lf" },
+    { op: "add", newNo: 5, text: "edit-start", eol: "lf" },
+    { op: "del", oldNo: 99_991, text: "line-99990", eol: "lf" },
+    { op: "add", newNo: 99_991, text: "edit-end", eol: "lf" },
+  ]);
+});
