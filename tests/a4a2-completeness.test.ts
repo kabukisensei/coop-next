@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import { previewChangeSet } from "../packages/daemon/src/change-set-preview.ts";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { MAX_CHANGE_FRAME_BYTES, previewChangeSet } from "../packages/daemon/src/change-set-preview.ts";
+import { DEFAULT_MAX_STREAM_BUFFER_BYTES } from "../packages/daemon/src/server.ts";
 import { changeSetHash, makeHop, MAX_FILE_BYTES } from "../packages/runtime/src/change-set.ts";
 import type { ChangeSetPreview } from "../packages/daemon/src/protocol.ts";
 import { GuardedDurableEnv } from "../packages/runtime/dist/index.js";
@@ -15,8 +16,16 @@ const write = (file: string, lines: string[]) => fauxAssistantMessage(
   fauxToolCall("write", { path: file, content: lines.join("\n") + "\n" }), { stopReason: "toolUse" },
 );
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, wideModel = false) {
   const fx = await makeFixture("coop-complete-review-", 100_000);
+  if (wideModel) {
+    // The cap test needs a whole file in one model tool call without triggering context compaction.
+    fx.faux = fauxProvider({
+      provider: fx.model.provider, models: [{ id: fx.model.modelId, contextWindow: 2_000_000, maxTokens: 300_000 }],
+      tokenSize: { min: 16_384, max: 16_384 },
+    });
+    fx.models.setProvider(fx.faux.provider);
+  }
   const d = await startDaemon(fx, { hub: { stageFileEdits: true } });
   t.after(() => cleanup(d, fx));
   const { sessionId } = await createSession(d, fx, "complete-review");
@@ -223,4 +232,73 @@ test("BOM-only and line-ending-only changes are offered", async (t) => {
   const approval = await f.outcome();
   assert.ok(approval !== "ended" && approval.changeSet?.complete);
   assert.equal(approval.changeSet.hops.length, 2);
+});
+
+test("3,000 lines of 2,000 three-byte characters are incomplete at the byte cap", () => {
+  // Build a synthetic preview to isolate the wire limits from the earlier per-file and overlay byte limits.
+  const hop = makeHop("/file", "file", false, "create", undefined, Buffer.from(numbered(3_000).join("\n") + "\n"));
+  for (const hunk of hop.hunks) for (const line of hunk.lines) line.text = "中".repeat(2_000);
+  const preview = previewChangeSet({ hash: changeSetHash([hop]), hops: [hop] });
+  assert.equal(linesOf(preview).length, 3_000);
+  assert.equal(preview.omittedLines, 0);
+  assert.ok(Buffer.byteLength(JSON.stringify(preview), "utf8") > DEFAULT_MAX_STREAM_BUFFER_BYTES);
+  assert.equal(preview.complete, false);
+});
+
+test("a real staged change over the byte cap is refused with the byte limit and overlay reset", async (t) => {
+  const f = await fixture(t, true);
+  const file = "docs/too-many-bytes.txt";
+  let explanation = "";
+  let stagedCount: number | undefined;
+  f.fx.faux.setResponses([
+    write(file, Array<string>(300).fill("中".repeat(2_000))),
+    () => {
+      assert.equal(f.coop.changeSet().hops.length, 1);
+      return fauxAssistantMessage(fauxText("Proposed."));
+    },
+    (ctx) => {
+      explanation = textOf(ctx.messages.at(-1)?.content);
+      stagedCount = f.coop.changeSet().hops.length;
+      return fauxAssistantMessage(fauxText("Understood."));
+    },
+  ]);
+  await f.start();
+  assert.ok(await f.outcome() === "ended", "An over-budget file must never get a card");
+  assert.match(explanation, /1,500,000 UTF-8 bytes/);
+  assert.match(explanation, /The overlay was cleared and previously staged hops were discarded/);
+  assert.equal(stagedCount, 0);
+  assert.equal(opsOf(f.stream, "approval_requested").length, 0);
+  await assert.rejects(fs.stat(path.join(f.fx.repoRoot, file)), { code: "ENOENT" });
+});
+
+test("a preview just under the byte cap arrives whole and reconnects below the stream buffer cap", async (t) => {
+  const f = await fixture(t, true);
+  const relative = path.join("docs", "byte-limit.txt");
+  const expected = Array<string>(250).fill("中".repeat(2_000));
+  const hop = makeHop("/file", relative, false, "create", undefined, Buffer.from(expected.join("\n") + "\n"));
+  const candidate = previewChangeSet({ hash: changeSetHash([hop]), hops: [hop] });
+  const excess = Buffer.byteLength(JSON.stringify({ ...candidate, complete: true }), "utf8") - MAX_CHANGE_FRAME_BYTES + 1;
+  const shorten = Math.ceil(excess / 3 / 2);
+  assert.ok(shorten > 0 && shorten < 2_000);
+  for (const i of [248, 249]) expected[i] = expected[i]!.slice(shorten);
+  f.fx.faux.setResponses([write(relative, expected), fauxAssistantMessage(fauxText("Proposed."))]);
+  await f.start();
+  const approval = await f.outcome();
+  assert.ok(approval !== "ended" && approval.changeSet?.complete);
+  assert.deepEqual(linesOf(approval.changeSet).map((line) => line.text), expected);
+  const previewBytes = Buffer.byteLength(JSON.stringify(approval.changeSet), "utf8");
+  assert.ok(previewBytes < MAX_CHANGE_FRAME_BYTES && previewBytes >= MAX_CHANGE_FRAME_BYTES - 6, String(previewBytes));
+
+  const frame = f.stream.frames.find((frame) => frame.type === "delta" && frame.op.kind === "approval_requested");
+  assert.ok(frame);
+  const reconnect = await openStream(f.d, approval.sessionId);
+  t.after(() => reconnect.close());
+  const snapshot = reconnect.frames.find((frame) => frame.type === "snapshot");
+  assert.ok(snapshot);
+  assert.deepEqual(snapshot.snapshot.pendingApprovals.map((item) => item.changeSet), [approval.changeSet]);
+  for (const value of [frame, snapshot]) {
+    const bytes = Buffer.byteLength(`data: ${JSON.stringify(value)}\n\n`, "utf8");
+    assert.ok(bytes < DEFAULT_MAX_STREAM_BUFFER_BYTES, String(bytes));
+    t.diagnostic(`${value.type} SSE frame: ${bytes} bytes (preview: ${previewBytes} bytes)`);
+  }
 });

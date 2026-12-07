@@ -1,9 +1,10 @@
 import { changeSetHash, partsOf, sanitizeChangeText, type ChangeSet, type Hop } from "@coop/runtime";
 import type { ChangeSetPreview } from "./protocol.ts";
 
-// Total hunk lines per approval, including context. At the wire text cap this
-// keeps a complete, densely packed frame around 19 MB even with three-byte UTF-8.
+// Total hunk lines per approval, including context.
 export const MAX_CHANGE_FRAME_LINES = 3_000;
+// Leave room for approval metadata and the rest of a reconnect snapshot.
+export const MAX_CHANGE_FRAME_BYTES = 1_500_000;
 export const CHANGE_PART_SOFT_LINES = 200;
 export const CHANGE_PART_HARD_LINES = 400;
 
@@ -57,7 +58,15 @@ export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
       lines: hunk.lines.map((line) => ({ ...line, ...wireText(line.text, true) })),
     })),
   }));
-  return { hash: set.hash, omittedLines, complete: omittedLines === 0 && !hasGap && !truncatedText && set.hops.every((hop) => hop.kind !== "binary"), hops, parts };
+  const preview = {
+    hash: set.hash, omittedLines,
+    complete: omittedLines === 0 && !hasGap && !truncatedText && set.hops.every((hop) => hop.kind !== "binary"),
+    hops, parts,
+  };
+  if (preview.complete && Buffer.byteLength(JSON.stringify(preview), "utf8") > MAX_CHANGE_FRAME_BYTES) {
+    preview.complete = false;
+  }
+  return preview;
 }
 
 export function hopId(hop: Hop): string {

@@ -53,7 +53,7 @@ import {
   type ReasoningLevel,
 } from "@coop/runtime";
 import { normaliseAskText, type AskQuestion, type AskResult, type UserDecisionRequest, type UserDecisionResponse } from "@coop/tools-coop";
-import { hopId, MAX_CHANGE_FRAME_LINES, previewChangeSet } from "./change-set-preview.ts";
+import { hopId, MAX_CHANGE_FRAME_BYTES, MAX_CHANGE_FRAME_LINES, previewChangeSet } from "./change-set-preview.ts";
 import { displayText, NOTE_TEXT_MAX } from "./display-text.ts";
 import type {
   AnswerQuestionRequest,
@@ -1485,7 +1485,9 @@ export class SessionHub {
       }
       return "The change set was too large for the person to review in full, or had a line or other text longer " +
         `than the ${MAX_CHANGE_TEXT_CHARS.toLocaleString("en-US")}-character display limit. A review can include up to ` +
-        `${MAX_CHANGE_FRAME_LINES.toLocaleString("en-US")} hunk lines, including context. Stage the work in smaller sets with shorter lines.`;
+        `${MAX_CHANGE_FRAME_LINES.toLocaleString("en-US")} hunk lines, including context, and ` +
+        `${MAX_CHANGE_FRAME_BYTES.toLocaleString("en-US")} UTF-8 bytes. The overlay was cleared and previously staged hops were discarded. ` +
+        "Stage the work in smaller sets with shorter lines.";
     }
     const approval: PendingApproval = {
       approvalId: `set_${crypto.randomUUID()}`,
