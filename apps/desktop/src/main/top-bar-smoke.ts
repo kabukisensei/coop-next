@@ -388,6 +388,49 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         }
       }
     },
+    async checkFontLoad() {
+      const loaded = await js<{ trusted: boolean; beforeWidth: number; afterWidth: number; fits: number }>(`(async () => {
+        await document.fonts.ready;
+        const chip = document.querySelector("#theme");
+        const face = new FontFace("Smoke Late Mono", 'url("./fonts/JetBrainsMono-Regular.woff2")');
+        const oldFamily = chip.style.fontFamily;
+        try {
+          chip.style.fontFamily = '"Smoke Late Mono", Arial, sans-serif';
+          const beforeWidth = chip.getBoundingClientRect().width;
+          const before = window.topBarSmoke.fitCount;
+          const done = new Promise((resolve) => {
+            const listener = (event) => {
+              if (!event.fontfaces.includes(face)) return;
+              document.fonts.removeEventListener("loadingdone", listener);
+              clearTimeout(timeout);
+              resolve(event.isTrusted);
+            };
+            const timeout = setTimeout(() => {
+              document.fonts.removeEventListener("loadingdone", listener);
+              resolve(false);
+            }, 5000);
+            document.fonts.addEventListener("loadingdone", listener);
+          });
+          document.fonts.add(face);
+          await face.load();
+          const trusted = await done;
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          return {
+            trusted,
+            beforeWidth,
+            afterWidth: chip.getBoundingClientRect().width,
+            fits: window.topBarSmoke.fitCount - before,
+          };
+        } finally {
+          chip.style.fontFamily = oldFamily;
+          document.fonts.delete(face);
+        }
+      })()`);
+      if (!loaded.trusted || Math.abs(loaded.afterWidth - loaded.beforeWidth) < 1 || loaded.fits < 1) {
+        throw new Error(`The late font did not change metrics and refit the top bar (${JSON.stringify(loaded)})`);
+      }
+      return `${loaded.beforeWidth} → ${loaded.afterWidth} px, ${loaded.fits} fit(s)`;
+    },
     async checkThemeEdge() {
       const failure = await js<string | null>(`(async () => {
         const top = document.querySelector(".top");
