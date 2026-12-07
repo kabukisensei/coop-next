@@ -232,3 +232,28 @@ for (const { platform, code, attempts } of [
     if (attempts === 2) assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
   });
 }
+
+test("loading a theme uses the available nonblocking and no-follow open flags", async (t) => {
+  const file = profile(t);
+  const { loadTheme } = await settings();
+  fs.writeFileSync(file, '{"theme":"dark"}');
+  const open = t.mock.method(fs, "openSync");
+  assert.equal(loadTheme(file), "dark");
+  const calls = open.mock.calls.filter(({ arguments: [target] }) => target === file);
+  assert.equal(calls.length, 1);
+  const flags = calls[0]!.arguments[1];
+  assert.equal(typeof flags, "number");
+  for (const name of ["O_NOFOLLOW", "O_NONBLOCK"] as const) {
+    const flag = fs.constants[name];
+    if (flag !== undefined) assert.equal((flags as number) & flag, flag, name);
+  }
+
+  if (fs.constants.O_NOFOLLOW === undefined) {
+    // On platforms such as Windows, the lstat check refuses a symlink before opening it.
+    const lstat = t.mock.method(fs, "lstatSync", () => ({ isFile: () => false, isSymbolicLink: () => true }));
+    open.mock.resetCalls();
+    assert.equal(loadTheme(file), "system");
+    assert.equal(lstat.mock.callCount(), 1);
+    assert.equal(open.mock.callCount(), 0);
+  }
+});
