@@ -232,3 +232,39 @@ test("simultaneous exact approvals apply once, and an approval during held feedb
     finishFeedback.resolve();
   }
 });
+
+test("abort clears the held review before awaiting the harness and queued decisions", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(1);
+  const session = f.d.hub["requireSession"](f.sessionId);
+  assert.equal(session.turn?.changeReview?.approvalId, a.approvalId);
+  const coop = session.coop!;
+  const abort = coop.abort;
+  let atHarnessAbort = false;
+  const finishAbort = Promise.withResolvers<void>();
+  t.mock.method(coop, "abort", async () => {
+    atHarnessAbort = true;
+    await finishAbort.promise;
+    return abort.call(coop);
+  });
+  const aborting = call(f.d, "POST", `${f.route}/abort`, {});
+  let deciding: ReturnType<typeof f.d.hub.resolveApproval>;
+  try {
+    await waitFor("harness abort started", () => atHarnessAbort);
+    assert.equal(session.turn?.aborted, true);
+    assert.equal(session.turn?.changeReview, undefined);
+    assert.deepEqual(f.d.hub.getSnapshot(f.sessionId)?.pendingApprovals, []);
+    const withdrawn = await waitFor("approval withdrawn", () => opsOf(f.stream, "approval_resolved")[0]);
+    assert.equal(withdrawn.approvalId, a.approvalId);
+    assert.equal(withdrawn.approved, false);
+    deciding = f.d.hub.resolveApproval(f.sessionId, a.approvalId, {
+      approved: true, changeSetHash: a.changeSet!.hash,
+    });
+  } finally {
+    finishAbort.resolve();
+  }
+  assert.equal((await aborting).status, 200);
+  assert.equal((await deciding).status, 409);
+  await f.idle();
+  await assert.rejects(fs.stat(f.file(1)), { code: "ENOENT" });
+});

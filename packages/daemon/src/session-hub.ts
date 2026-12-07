@@ -1779,7 +1779,7 @@ export class SessionHub {
   ): Promise<{ ok: boolean; status?: number; error?: string; result?: ChangeSetDecisionResult }> {
     const turn = s.turn;
     const review = turn?.changeReview;
-    if (!turn || turn.aborted || !review || review.approvalId !== approvalId || body?.changeSetHash !== review.set.hash) {
+    if (!turn || !review || review.approvalId !== approvalId || body?.changeSetHash !== review.set.hash) {
       return { ok: false, status: 409, error: STALE_CHANGE_SET };
     }
     if (turn.inflight > 0) {
