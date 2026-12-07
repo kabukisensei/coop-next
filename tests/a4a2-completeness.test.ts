@@ -170,3 +170,57 @@ test("the decision route refuses an incomplete held preview before reaching appl
   assert.equal(writes.mock.callCount(), 0);
   await assert.rejects(fs.stat(path.join(f.fx.repoRoot, "docs", "held.txt")), { code: "ENOENT" });
 });
+
+for (const { name, original, lines, mixed } of [
+  { name: "NUL in a 5,000-line write", lines: [...numbered(5_000), "\0"] },
+  { name: "Latin-1 base overwritten with 4,000 UTF-8 lines", original: Buffer.from("caf\xe9\n", "latin1"), lines: numbered(4_000) },
+  { name: "PNG header in the base file", original: Buffer.from("89504e470d0a1a0a", "hex"), lines: ["replacement"] },
+  { name: "one binary hop mixed with three text hops", lines: ["\0"], mixed: true },
+]) {
+  test(`${name} prevents the entire set from being offered`, async (t) => {
+    const f = await fixture(t);
+    const file = "docs/unreadable.dat";
+    const absolute = path.join(f.fx.repoRoot, file);
+    if (original) await fs.writeFile(absolute, original);
+    const textFiles = mixed ? ["docs/first.txt", "docs/second.txt", "docs/third.txt"] : [];
+    let note = "";
+    let stagedCount: number | undefined;
+    f.fx.faux.setResponses([
+      ...textFiles.map((target) => write(target, ["text change"])),
+      write(file, lines),
+      () => {
+        assert.equal(f.coop.changeSet().hops.length, textFiles.length + 1);
+        return fauxAssistantMessage(fauxText("Proposed."));
+      },
+      (ctx) => {
+        note = textOf(ctx.messages.at(-1)?.content);
+        stagedCount = f.coop.changeSet().hops.length;
+        return fauxAssistantMessage(fauxText("Understood."));
+      },
+    ]);
+    await f.start();
+    assert.ok(await f.outcome() === "ended", "A binary hop must never get a card");
+    assert.match(note, /Binary or non-UTF-8 content cannot be reviewed and must not be written with the file tools/);
+    assert.match(note, /unreadable\.dat/);
+    assert.equal(stagedCount, 0);
+    assert.equal(opsOf(f.stream, "approval_requested").length, 0);
+    if (original) await fs.readFile(absolute).then((bytes) => assert.deepEqual(bytes, original));
+    else await assert.rejects(fs.stat(absolute), { code: "ENOENT" });
+    for (const target of textFiles) await assert.rejects(fs.stat(path.join(f.fx.repoRoot, target)), { code: "ENOENT" });
+  });
+}
+
+test("BOM-only and line-ending-only changes are offered", async (t) => {
+  const f = await fixture(t);
+  await fs.writeFile(path.join(f.fx.repoRoot, "docs/bom.txt"), "\uFEFFsame\n");
+  await fs.writeFile(path.join(f.fx.repoRoot, "docs/eol.txt"), "same\r\n");
+  f.fx.faux.setResponses([
+    write("docs/bom.txt", ["same"]),
+    write("docs/eol.txt", ["same"]),
+    fauxAssistantMessage(fauxText("Proposed.")),
+  ]);
+  await f.start();
+  const approval = await f.outcome();
+  assert.ok(approval !== "ended" && approval.changeSet?.complete);
+  assert.equal(approval.changeSet.hops.length, 2);
+});

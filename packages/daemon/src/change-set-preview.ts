@@ -57,7 +57,7 @@ export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
       lines: hunk.lines.map((line) => ({ ...line, ...wireText(line.text) })),
     })),
   }));
-  return { hash: set.hash, omittedLines, complete: omittedLines === 0 && !hasGap && !truncatedText, hops, parts };
+  return { hash: set.hash, omittedLines, complete: omittedLines === 0 && !hasGap && !truncatedText && set.hops.every((hop) => hop.kind !== "binary"), hops, parts };
 }
 
 export function hopId(hop: Hop): string {

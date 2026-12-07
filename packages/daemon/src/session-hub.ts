@@ -1478,6 +1478,11 @@ export class SessionHub {
     const preview = previewChangeSet(set);
     if (!preview.complete) {
       coop.discardChangeSet();
+      const binaryFiles = set.hops.filter((hop) => hop.kind === "binary").map((hop) => sanitizeChangeText(hop.display).text);
+      if (binaryFiles.length) {
+        return "Binary or non-UTF-8 content cannot be reviewed and must not be written with the file tools. " +
+          `The overlay was cleared and previously staged hops were discarded. Affected files ${JSON.stringify(binaryFiles)}`;
+      }
       return "The change set was too large for the person to review in full, or had a line or other text longer " +
         `than the ${MAX_CHANGE_TEXT_CHARS.toLocaleString("en-US")}-character display limit. A review can include up to ` +
         `${MAX_CHANGE_FRAME_LINES.toLocaleString("en-US")} hunk lines, including context. Stage the work in smaller sets with shorter lines.`;
