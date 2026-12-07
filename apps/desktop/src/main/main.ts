@@ -104,15 +104,20 @@ function start(): void {
     await app.whenReady();
     const userData = app.getPath("userData");
     const themeFile = path.join(userData, WINDOW_SETTINGS_FILE);
-    // All writes are serialized by main's event loop. Publish the choice only once it is saved.
-    let theme = args.theme === undefined ? loadTheme(themeFile) : saveTheme(themeFile, args.theme);
+    // Publish each choice only once it is saved, in the order the requests arrived.
+    let theme = args.theme === undefined ? loadTheme(themeFile) : await saveTheme(themeFile, args.theme);
+    let themeSaves = Promise.resolve();
     nativeTheme.themeSource = nativeThemeSource(theme);
     handle(CHANNELS.themeGet, () => theme);
     handle(CHANNELS.themeSet, (...values) => {
       if (values.length !== 1) throw new Error("Invalid window theme.");
-      theme = saveTheme(themeFile, values[0]);
-      nativeTheme.themeSource = nativeThemeSource(theme);
-      return theme;
+      const saved = themeSaves.then(async () => {
+        theme = await saveTheme(themeFile, values[0]);
+        nativeTheme.themeSource = nativeThemeSource(theme);
+        return theme;
+      });
+      themeSaves = saved.then(() => undefined, () => undefined);
+      return saved;
     });
 
     // Sign-in: one encrypted file under userData (fake credentials stay in memory).

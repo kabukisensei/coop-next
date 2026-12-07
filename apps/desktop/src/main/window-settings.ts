@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { replaceFile } from "@coop/config";
 import path from "node:path";
 import { isWindowTheme, type WindowTheme } from "../shared/bridge.ts";
 
@@ -32,24 +34,38 @@ export function loadTheme(file: string): WindowTheme {
   }
 }
 
-export function saveTheme(file: string, theme: unknown): WindowTheme {
+async function removeTemp(file: string): Promise<void> {
+  // fs.rm only applies its built-in retries in recursive mode. This path is a single file.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fs.promises.rm(file, { force: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || attempt >= 5 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      await delay(50 * (attempt + 1));
+    }
+  }
+}
+
+export async function saveTheme(file: string, theme: unknown): Promise<WindowTheme> {
   if (!isWindowTheme(theme)) throw new Error("Invalid window theme.");
   const temp = `${file}.${randomUUID()}.tmp`;
   let created = false;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const fd = fs.openSync(temp, "wx", 0o600);
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const handle = await fs.promises.open(temp, "wx", 0o600);
     created = true;
     try {
-      fs.writeFileSync(fd, JSON.stringify({ theme }));
+      await handle.writeFile(JSON.stringify({ theme }));
+      await handle.sync();
     } finally {
-      fs.closeSync(fd);
+      await handle.close();
     }
-    fs.renameSync(temp, file);
+    await replaceFile(temp, file);
   } catch (error) {
     if (created) {
       try {
-        fs.rmSync(temp, { force: true });
+        await removeTemp(temp);
       } catch {
         // The original write error still takes precedence.
       }

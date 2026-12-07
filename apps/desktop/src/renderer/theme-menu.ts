@@ -1,6 +1,7 @@
 import { isWindowTheme, type CoopBridge, type WindowTheme } from "../shared/bridge.ts";
 
 export class ThemeMenu {
+  private selection = 0;
   private readonly chip: HTMLButtonElement;
   private readonly menu: HTMLElement;
   private readonly items: HTMLButtonElement[];
@@ -36,13 +37,24 @@ export class ThemeMenu {
         const theme = item.dataset.pickTheme;
         if (this.menu.hidden || !isWindowTheme(theme)) return;
         this.close(true);
-        void this.bridge.themeSet(theme).then((saved) => this.apply(saved), onError);
+        const selection = ++this.selection;
+        void this.bridge.themeSet(theme).then((saved) => {
+          if (selection === this.selection) this.apply(saved);
+        }, async () => {
+          if (selection !== this.selection) return;
+          onError();
+          // An earlier queued choice may have succeeded before this one failed.
+          const current = await this.bridge.themeGet().catch(() => undefined);
+          if (current !== undefined && selection === this.selection) this.apply(current);
+        });
       });
     }
   }
 
   async load(): Promise<void> {
-    this.apply(await this.bridge.themeGet().catch(() => "system" as const));
+    const selection = this.selection;
+    const theme = await this.bridge.themeGet().catch(() => "system" as const);
+    if (selection === this.selection) this.apply(theme);
   }
 
   private apply(theme: WindowTheme): void {

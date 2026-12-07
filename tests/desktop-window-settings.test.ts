@@ -48,11 +48,11 @@ test("window settings writes contain only an enum and reject invalid input befor
   const file = profile(t);
   const { saveTheme } = await settings();
   for (const theme of ["system", "light", "dark", "tokyo-night"]) {
-    assert.equal(saveTheme(file, theme), theme);
+    assert.equal(await saveTheme(file, theme), theme);
     assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify({ theme }));
   }
   for (const bad of ["Dark", "dark ", "purple", "", null, undefined, 1, ["light"], { theme: "light", style: "custom" }]) {
-    assert.throws(() => saveTheme(file, bad), { message: "Invalid window theme." });
+    await assert.rejects(() => saveTheme(file, bad), { message: "Invalid window theme." });
     assert.equal(fs.readFileSync(file, "utf8"), '{"theme":"tokyo-night"}');
     assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
   }
@@ -61,8 +61,8 @@ test("window settings writes contain only an enum and reject invalid input befor
 test("window settings replace the complete file atomically and remove the temporary file on failure", async (t) => {
   const file = profile(t);
   const { saveTheme } = await settings();
-  saveTheme(file, "light");
-  const spy = t.mock.method(fs, "renameSync", (from: string, to: string) => {
+  await saveTheme(file, "light");
+  const spy = t.mock.method(fs.promises, "rename", async (from: string, to: string) => {
     assert.equal(path.dirname(from), path.dirname(file));
     assert.notEqual(from, to);
     assert.equal(to, file);
@@ -70,12 +70,12 @@ test("window settings replace the complete file atomically and remove the tempor
     assert.equal(fs.readFileSync(to, "utf8"), '{"theme":"light"}');
     throw new Error("rename failed");
   });
-  assert.throws(() => saveTheme(file, "dark"), { message: "Could not save the window theme.", cause: new Error("rename failed") });
+  await assert.rejects(() => saveTheme(file, "dark"), { message: "Could not save the window theme.", cause: new Error("rename failed") });
   assert.equal(spy.mock.callCount(), 1);
   assert.equal(fs.readFileSync(file, "utf8"), '{"theme":"light"}');
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
   spy.mock.restore();
-  saveTheme(file, "dark");
+  await saveTheme(file, "dark");
   assert.equal(fs.readFileSync(file, "utf8"), '{"theme":"dark"}');
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
 });
@@ -119,4 +119,47 @@ test("window settings recheck the opened file and require an own theme key", asy
 
   t.mock.method(JSON, "parse", () => Object.assign(Object.create({ theme: "dark" }), { extra: true }));
   assert.equal(loadTheme(file), "system", "an inherited theme is refused");
+});
+
+test("theme saves retry a transient Windows rename and clean up after persistent EPERM", async (t) => {
+  const file = profile(t);
+  const { saveTheme } = await settings();
+  fs.writeFileSync(file, '{"theme":"light"}');
+  const platform = process.platform;
+  Object.defineProperty(process, "platform", { value: "win32" });
+  t.after(() => Object.defineProperty(process, "platform", { value: platform }));
+
+  const renameSync = fs.renameSync;
+  const rename = fs.promises.rename;
+  const rm = fs.promises.rm;
+  let attempts = 0;
+  let cleanup = 0;
+  let blocked = false;
+  function checkRename() {
+    attempts++;
+    if (blocked || attempts < 3) throw Object.assign(new Error("rename EPERM"), { code: "EPERM" });
+  }
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    checkRename();
+    renameSync(from, to);
+  });
+  t.mock.method(fs.promises, "rename", async (from: string, to: string) => {
+    checkRename();
+    await rename(from, to);
+  });
+  t.mock.method(fs.promises, "rm", async (temp: string, options: Parameters<typeof rm>[1]) => {
+    if (++cleanup === 1) throw Object.assign(new Error("cleanup EPERM"), { code: "EPERM" });
+    await rm(temp, options);
+  });
+  assert.equal(await saveTheme(file, "dark"), "dark", "transient Windows EPERM should be retried");
+  assert.equal(attempts, 3);
+  assert.equal(fs.readFileSync(file, "utf8"), '{"theme":"dark"}');
+
+  blocked = true;
+  attempts = 0;
+  await assert.rejects(async () => saveTheme(file, "light"), { message: "Could not save the window theme." });
+  assert.equal(attempts, 6);
+  assert.equal(cleanup, 2, "the transient cleanup error is retried");
+  assert.equal(fs.readFileSync(file, "utf8"), '{"theme":"dark"}');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
 });
