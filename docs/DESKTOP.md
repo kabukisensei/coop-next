@@ -98,7 +98,10 @@ Daemon work the window's Steer and `+` (shipped in slice A3, `APP.md`) need:
 - [x] Attachments on turns and steers: images and text documents, secret-blocked on the server (slice 1c).
 - [ ] PDF and Office attachments: refused as "not supported yet" until a vetted extractor exists.
 - [x] The window's steer and attachment UI (A3 in `APP.md`: `+` and pasted screenshots read by the main process, drag-and-drop read by Chromium and passed as bytes; chips; Alt+Enter steer with the stream's states).
-- [ ] The A3 checks only a person can do on Windows: drag from Explorer, paste a Win+Shift+S screenshot (and no read without a paste key), a OneDrive online-only file, a Windows short (8.3) name of a secret file, a file on a network share (refused). `APP.md`, "Trying it on the Windows VM", steps 11-12.
+- [x] The A3 attachment path rules on a real Windows 11 machine (probe, 2026-12-07): 25 cases through the real `AttachmentStore`: secret names (also through an 8.3 short name), a link or junction into a place the app keeps to itself, a link out of the folder, a UNC share, a `\\?\` path, a device name, an alternate data stream and a network-mapped drive are refused with the right reason; a plain file, a `subst` drive and a junction to an ordinary folder are accepted. Not a UI test.
+- [x] The A3 window checks by a person on Windows (owner-reported 2026-12-07, development build of `main` on the VM, no screenshots kept): drag from Explorer, a Win+Shift+S paste, the `+` picker, the `demo` approval and production cards, and the model picker all worked.
+- [x] macOS Cmd+V on a real Mac (issue #29, 2026-12-07, development build): a screenshot pasted with Cmd+V, the same through Edit > Paste, Cmd+V into the file picker's "Go to the folder" box (press Cmd+Shift+G first: a macOS open dialog has no path field until then) and plain text.
+- [ ] Still open from the A3 list: a OneDrive online-only file (needs a signed-in OneDrive), a network share dragged from Explorer through the window itself, and the docked-DevTools quirk in development builds (issue #29).
 
 Daemon work the window's question card (A4 in `APP.md`) needs:
 

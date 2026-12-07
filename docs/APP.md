@@ -75,6 +75,7 @@ daemon's token. The packaged build is started without the launcher; there its fu
 only lets `--fake-auth` through; the app itself still refuses it without `--fake-model` (`flags.ts`).
 
 **macOS**: as above. The development binary is unsigned (see Packaging).
+In the `+` file picker a macOS open dialog has no path field until you press Cmd+Shift+G ("Go to the folder"); Cmd+V pastes into that box.
 
 ### Self-test
 
