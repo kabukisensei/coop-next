@@ -6,7 +6,7 @@ const denseWidths = Array.from({ length: 111 }, (_, i) => 1150 + i);
 const themes = ["light", "tokyo-night", "system", "dark"];
 const longModel = "claude-sonnet-4-5-20250929-thinking-preview · high";
 const fallbackNote = "Your selected model is unavailable. This session is running on the default model.";
-const accountName = "Account".repeat(8) + "Name";
+const accountName = "Account".repeat(24) + "Name";
 
 type AuthPhase = "first-run" | "refused" | "signed-out" | "signing-in" | "signed-in";
 interface Stress {
@@ -14,6 +14,7 @@ interface Stress {
   model?: string;
   note?: string;
   account?: string;
+  floorStress?: true;
 }
 interface FullWidth {
   state: string;
@@ -30,7 +31,8 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
   const note = document.querySelector<HTMLElement>(".mnote")!;
   const auth = document.querySelector<HTMLElement>("#auth")!;
   const client = document.querySelector<HTMLElement>("#client")!;
-  const label = auth.querySelector<HTMLElement>("[data-signed-in]");
+  const brand = top.querySelector<HTMLElement>(".brand")!;
+  const realLabel = auth.querySelector<HTMLElement>("[data-signed-in]");
   const button = auth.querySelector<HTMLButtonElement>(".btn")!;
   const code = auth.querySelector<HTMLElement>("[data-user-code]")?.parentElement;
   const signing = auth.querySelector<HTMLElement>(".y");
@@ -38,9 +40,12 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
   const initialTheme = root.dataset.theme!;
   const initialThemeText = theme.textContent;
   const initialFont = root.style.getPropertyValue("--mono");
-  const saved = [model, note, ...(label ? [label] : [])].map((el) => ({
+  const saved = [model, note, ...(realLabel ? [realLabel] : [])].map((el) => ({
     el, text: el.textContent!, title: el.getAttribute("title"),
   }));
+  const syntheticLabel = document.createElement("span");
+  syntheticLabel.className = "dim";
+  syntheticLabel.dataset.signedIn = "";
   const setText = (el: HTMLElement, value: string) => {
     const old = el.textContent!;
     // Keep an app-provided full-text tooltip in sync with its synthetic label.
@@ -48,6 +53,9 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
     el.textContent = value;
   };
   const restore = () => {
+    syntheticLabel.remove();
+    brand.style.removeProperty("display");
+    button.style.removeProperty("min-width");
     for (const { el, text, title } of saved) {
       if (el.textContent !== text) el.textContent = text;
       if (title === null) el.removeAttribute("title");
@@ -96,12 +104,35 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
           restore();
           if (state.model) setText(model, state.model);
           if (state.note) setText(note, state.note);
-          if (state.account && label) setText(label, `● signed in as ${state.account}`);
+          const label = realLabel ?? (state.account ? syntheticLabel : null);
+          if (state.account && label) {
+            const name = `● signed in as ${state.account}`;
+            if (label === syntheticLabel) {
+              label.title = name;
+              label.textContent = name;
+              auth.prepend(label);
+              // This synthetic combination has an account label as well as all the device controls.
+              // Make room for the extra slot while keeping all the real auth controls whole.
+              brand.style.display = "none";
+            } else {
+              setText(label, name);
+            }
+          }
           // Let the renderer's mutation observer fit this fixture before measuring it.
           await fit();
 
           if (innerWidth !== width) return result(`${cell}: viewport is ${innerWidth} px`);
           const accountFloor = label ? 9 * ch(label) : 0;
+          const floorStress = minimum && id === "tokyo-night" && state.floorStress;
+          if (floorStress && label) {
+            // Use the protected button to consume the remaining room down to the account floor.
+            const padding = parseFloat(style(top).paddingRight);
+            const surplus = width - padding - rect(theme).right;
+            button.style.minWidth = `${rect(button).width + rect(label).width - accountFloor + surplus + 2}px`;
+            theme.textContent = theme.textContent;
+            await fit();
+            if (rect(label).width > accountFloor + 1) return result(`${cell}: floor stress did not reach the 9ch account floor (${rect(label).width} > ${accountFloor})`);
+          }
           if (measure) {
             const compact = top.hasAttribute("data-compact");
             const tight = top.hasAttribute("data-tight");
@@ -163,6 +194,21 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
           if (labelClipped && top.hasAttribute("data-tight") && (rect(note).width > 0 || rect(model).width > modelFloor + 1)) {
             return result(`${cell}: the account label shrank before the note and model reached their floors`);
           }
+          if (labelClipped && top.hasAttribute("data-tight") && rect(client).width > 1 / 64) {
+            return result(`${cell}: the account label shrank before the client chips reached their zero-width floor (${rect(client).width}px remain)`);
+          }
+          if (top.hasAttribute("data-compact") && !note.textContent) {
+            // The spacer absorbs the missing gap at fixed width, so compare intrinsic positions.
+            top.style.width = "max-content";
+            const neighbours = [note.previousElementSibling!, note.nextElementSibling!];
+            const before = neighbours.map((el) => rect(el).left);
+            const noteWidth = rect(note).width;
+            note.style.display = "none";
+            const noGap = neighbours.every((el, i) => rect(el).left === before[i]);
+            note.style.removeProperty("display");
+            top.style.removeProperty("width");
+            if (noteWidth !== 0 || !noGap) return result(`${cell}: empty model note leaves a gap`);
+          }
         }
       }
     }
@@ -195,12 +241,41 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
     minContentWidth,
     contentWidth,
     resize,
+    async checkThemeEdge() {
+      const failure = await js<string | null>(`(async () => {
+        const top = document.querySelector(".top");
+        const theme = document.querySelector("#theme");
+        const cell = innerWidth + " px / signed-in / light / page / fractional theme overflow";
+        const rightEdge = top.clientWidth - parseFloat(getComputedStyle(top).paddingRight);
+        const refit = async () => {
+          theme.textContent = theme.textContent;
+          await Promise.resolve();
+        };
+        try {
+          theme.style.transform = "translateX(" + (rightEdge + 0.25 - theme.getBoundingClientRect().right) + "px)";
+          if (top.scrollWidth !== top.clientWidth || theme.getBoundingClientRect().right <= rightEdge) {
+            return cell + ": the fixture did not isolate theme overflow from integer scroll width";
+          }
+          await refit();
+          if (!top.hasAttribute("data-tight")) return cell + ": the theme edge overflow did not enter tight mode";
+          return null;
+        } finally {
+          theme.style.removeProperty("transform");
+          await refit();
+        }
+      })()`);
+      if (failure) throw new Error(failure);
+    },
     async sweep(phase: AuthPhase) {
       const states: Stress[] = [{ name: phase }];
       if (phase === "signed-in") states.push(
         { name: "signed-in long model", model: longModel },
         { name: "signed-in note", note: fallbackNote },
-        { name: "signed-in long model, note and account", model: longModel, note: fallbackNote, account: accountName },
+        { name: "signed-in longer account", account: "Account".repeat(3) },
+        { name: "signed-in long model, note and account", model: longModel, note: fallbackNote, account: accountName, floorStress: true },
+      );
+      if (phase === "signing-in") states.push(
+        { name: "signing-in long model, note and account", model: longModel, note: fallbackNote, account: accountName, floorStress: true },
       );
       await js("document.fonts.ready.then(() => true)");
       const started = performance.now();

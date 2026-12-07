@@ -156,6 +156,16 @@ test("desktop window: createMainWindow forwards the supplied native background",
   assert.equal(fake.record.options?.backgroundColor, "#1a1b26");
 });
 
+test("desktop window: only smoke can size the window larger than the display", () => {
+  const normal = fakeElectron();
+  createMainWindow({ BrowserWindow: normal.BrowserWindow as never }, "/p.cjs", false);
+  assert.ok(!Object.hasOwn(normal.record.options!, "enableLargerThanScreen"));
+
+  const smoke = fakeElectron();
+  createMainWindow({ BrowserWindow: smoke.BrowserWindow as never }, "/p.cjs", false, false, undefined, true);
+  assert.equal(smoke.record.options?.enableLargerThanScreen, true);
+});
+
 for (const { name, theme, systemDark, background } of [
   { name: "saved Tokyo Night", theme: "tokyo-night", systemDark: false, background: "#1a1b26" },
   { name: "System with a dark OS", theme: "system", systemDark: true, background: "#1b1b1d" },
