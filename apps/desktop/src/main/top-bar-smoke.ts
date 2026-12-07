@@ -267,6 +267,10 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
     };
   })()`);
 
+  const restoreLight = async (selectTheme: (id: string) => Promise<void>) => {
+    if (await js<string>("document.documentElement.dataset.theme") !== "light") await selectTheme("light");
+  };
+
   return {
     minContentWidth,
     contentWidth,
@@ -305,8 +309,9 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
       })()`);
       // The real device code row needs tight mode even at 1280 px. Shorten only the
       // session label for this cleanup fixture; the matrix still covers the real label.
-      const saved = phase === "signing-in" ? await sessionText("s") : null;
+      let saved: string | null = null;
       try {
+        if (phase === "signing-in") saved = await sessionText("s");
         for (const id of ["tokyo-night", "light"]) {
           await selectTheme(id);
           await resize(760);
@@ -323,18 +328,12 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
       } finally {
         if (saved !== null) await sessionText(saved);
         await resize(contentWidth);
+        await restoreLight(selectTheme);
         await frames();
       }
     },
     async checkThemeSwitch(selectTheme: (id: string) => Promise<void>, step: (message: string) => void) {
       const width = 1312;
-      await resize(width);
-      const savedAccount = await js<string>(`(() => {
-        const account = document.querySelector("#auth [data-signed-in]");
-        const savedAccount = account.textContent;
-        account.textContent = "● signed in as " + "Account".repeat(3);
-        return savedAccount;
-      })()`);
       const check = async (id: string, expectedTight: boolean, fit?: { before: number; afterMutation: number }) => {
         await frames();
         const measured = await js<{ tight: boolean; scroll: number; client: number; themeLeft: number; themeRight: number; fits: number }>(`(() => {
@@ -360,7 +359,15 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         }
       };
       let widthRule: number | undefined;
+      let savedAccount: string | undefined;
       try {
+        await resize(width);
+        savedAccount = await js<string>(`(() => {
+          const account = document.querySelector("#auth [data-signed-in]");
+          const savedAccount = account.textContent;
+          account.textContent = "● signed in as " + "Account".repeat(3);
+          return savedAccount;
+        })()`);
         await check("light", false);
         await selectTheme("tokyo-night");
         await check("tokyo-night", true);
@@ -385,27 +392,38 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         step(`top bar refit for data-theme alone from Light → Tokyo Night → Light at ${width} px`);
       } finally {
         if (widthRule !== undefined) await js(`document.styleSheets[0].deleteRule(${widthRule})`);
-        await js(`(() => {
-          if (document.documentElement.dataset.theme !== "light") document.documentElement.dataset.theme = "light";
-          document.querySelector("#auth [data-signed-in]").textContent = ${JSON.stringify(savedAccount)};
-        })()`);
+        if (savedAccount !== undefined) {
+          await js(`document.querySelector("#auth [data-signed-in]").textContent = ${JSON.stringify(savedAccount)}`);
+        }
         await resize(contentWidth);
+        await restoreLight(selectTheme);
         await frames();
       }
     },
     async checkHiddenChanges() {
-      for (const id of ["model-note", "session"]) {
-        for (const hidden of [true, false]) {
-          const fits = await js<number>(`(async () => {
-            const el = document.getElementById(${JSON.stringify(id)});
-            if (el.hidden === ${hidden}) throw new Error("Expected the hidden attribute to change");
-            const before = window.topBarSmoke.fitCount;
-            el.hidden = ${hidden};
-            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-            return window.topBarSmoke.fitCount - before;
-          })()`);
-          if (fits !== 1) throw new Error(`#${id} hidden=${hidden}: fitted the top bar ${fits} times (expected 1)`);
+      const ids = ["model-note", "session"];
+      const saved = await js<boolean[]>(`${JSON.stringify(ids)}.map((id) => document.getElementById(id).hidden)`);
+      try {
+        for (const id of ids) {
+          for (const hidden of [true, false]) {
+            const fits = await js<number>(`(async () => {
+              const el = document.getElementById(${JSON.stringify(id)});
+              if (el.hidden === ${hidden}) throw new Error("Expected the hidden attribute to change");
+              const before = window.topBarSmoke.fitCount;
+              el.hidden = ${hidden};
+              await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+              return window.topBarSmoke.fitCount - before;
+            })()`);
+            if (fits !== 1) throw new Error(`#${id} hidden=${hidden}: fitted the top bar ${fits} times (expected 1)`);
+          }
         }
+      } finally {
+        await js(`${JSON.stringify(ids)}.forEach((id, i) => {
+          const el = document.getElementById(id);
+          const hidden = ${JSON.stringify(saved)}[i];
+          if (el.hidden !== hidden) el.hidden = hidden;
+        })`);
+        await frames();
       }
     },
     async checkFontLoad() {
@@ -494,37 +512,40 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
       let cells = 0;
       let denseCells = 0;
       let previouslyCompact: string[] | undefined;
-      for (const width of sweep) {
-        const dense = width >= denseWidths[0]! && width <= denseWidths.at(-1)!;
-        if (dense && !denseStarted) denseStarted = performance.now();
-        await resize(width);
-        const minimum = width === minContentWidth;
-        if (minimum && win.getSize()[0] !== minWidth) {
-          throw new Error(`${width} px / ${phase} / light / page: native width ${win.getSize()[0]} px differs from the minimum ${minWidth} px`);
+      try {
+        for (const width of sweep) {
+          const dense = width >= denseWidths[0]! && width <= denseWidths.at(-1)!;
+          if (dense && !denseStarted) denseStarted = performance.now();
+          await resize(width);
+          const minimum = width === minContentWidth;
+          if (minimum && win.getSize()[0] !== minWidth) {
+            throw new Error(`${width} px / ${phase} / light / page: native width ${win.getSize()[0]} px differs from the minimum ${minWidth} px`);
+          }
+          const count = themes.length * states.length * 2;
+          const { failure, fullWidths, compactCells } = await js<{
+            failure: string | null; fullWidths: FullWidth[]; compactCells: string[];
+          }>(
+            `(${checkCells})(${JSON.stringify(themes)}, ${JSON.stringify(states)}, ${width}, ${minimum}, ${width === sweep.at(-1)})`,
+          );
+          if (failure) throw new Error(failure);
+          if (denseStarted) {
+            // Widths are ascending. Once the full row appears, the tabs and session must stay visible.
+            const returned = previouslyCompact && compactCells.find((cell) => !previouslyCompact!.includes(cell));
+            if (returned) throw new Error(`${width} px / ${returned}: compact returned at a wider width`);
+            previouslyCompact = compactCells;
+          }
+          if (fullWidths.length) console.log(`smoke: top bar intrinsic widths ${JSON.stringify(fullWidths)}`);
+          cells += count;
+          if (dense) {
+            denseCells += count;
+            denseMs = performance.now() - denseStarted;
+          }
         }
-        const count = themes.length * states.length * 2;
-        const { failure, fullWidths, compactCells } = await js<{
-          failure: string | null; fullWidths: FullWidth[]; compactCells: string[];
-        }>(
-          `(${checkCells})(${JSON.stringify(themes)}, ${JSON.stringify(states)}, ${width}, ${minimum}, ${width === sweep.at(-1)})`,
-        );
-        if (failure) throw new Error(failure);
-        if (denseStarted) {
-          // Widths are ascending. Once the full row appears, the tabs and session must stay visible.
-          const returned = previouslyCompact && compactCells.find((cell) => !previouslyCompact!.includes(cell));
-          if (returned) throw new Error(`${width} px / ${returned}: compact returned at a wider width`);
-          previouslyCompact = compactCells;
-        }
-        if (fullWidths.length) console.log(`smoke: top bar intrinsic widths ${JSON.stringify(fullWidths)}`);
-        cells += count;
-        if (dense) {
-          denseCells += count;
-          denseMs = performance.now() - denseStarted;
-        }
+      } finally {
+        await resize(contentWidth);
+        // Let the ResizeObserver finish before the caller counts fits caused by actual state changes.
+        await frames();
       }
-      await resize(contentWidth);
-      // Let the ResizeObserver finish before the caller counts fits caused by actual state changes.
-      await js("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
       return `${cells} ${phase} cells, 0 failures, ${((performance.now() - started) / 1000).toFixed(2)} s (${denseCells} dense cells in ${(denseMs / 1000).toFixed(2)} s)`;
     },
   };
