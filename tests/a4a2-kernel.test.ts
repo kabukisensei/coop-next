@@ -56,3 +56,11 @@ test("a set needs its own one-shot grant and production cannot spend one", async
     }, kernel.grantChangeSet(a))).action, "require_prod_permit");
   }
 });
+
+test("a single secret-named path denies review of the entire set", async (t) => {
+  const { kernel, ctx } = await fixture(t);
+  const hash = "a".repeat(64);
+  const paths = ["docs/notes.md", "docs/.env"];
+  assert.equal(kernel.reviewChangeSet(hash, paths, ctx.scope).action, "deny");
+  assert.equal((await kernel.evaluateChangeSet(hash, paths, ctx, kernel.grantChangeSet(hash))).action, "deny");
+});
