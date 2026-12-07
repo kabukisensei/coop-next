@@ -64,6 +64,7 @@ import { createCodingTools, type createEditTool, type createWriteTool } from "@e
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { localPathProblem, type ResolvedScope } from "@coop/config";
 import { renderCharter } from "./charter.ts";
+import { sanitizeChangeText } from "./change-text.ts";
 import {
   changePathKey, changeSetHash, hashBytes, makeHop, MAX_CHANGE_SET_BYTES, MAX_CHANGE_SET_HOPS, MAX_FILE_BYTES,
   type ChangeSet, type Hop,
@@ -801,7 +802,7 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
   let tail = Promise.resolve();
   let generation = 0;
   return {
-    run(name: string, args: ModelToolArguments) {
+    run(name: string, args: ModelToolArguments, expectedPath?: string) {
       const started = generation;
       const result = tail.then(async () => {
         if (started !== generation) throw new Error("Staging session was discarded");
@@ -812,6 +813,9 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
         const { args: resolved } = await resolvePathArgs(arguments_, env.cwd, PATH_ARG_KEYS);
         const requested = String(resolved.path);
         const target = await env.resolveChangePath(requested, context);
+        if (expectedPath !== undefined && !await sameChangePath(env, expectedPath, target)) {
+          throw new Error("File target changed after policy evaluation. Retry staging the edit.");
+        }
         const ignoreCase = await env.changePathsIgnoreCase(target);
         const key = changePathKey(target, ignoreCase);
         const prior = files.get(key);
@@ -832,6 +836,18 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
       });
       tail = result.then(() => undefined, () => undefined);
       return result;
+    },
+    async readOverlay(p: string): Promise<string | undefined> {
+      await tail;
+      if (!files.size) return undefined;
+      const target = await env.resolveChangePath(p, context);
+      const ignoreCase = await env.changePathsIgnoreCase(target);
+      const prior = files.get(changePathKey(target, ignoreCase));
+      return prior && Buffer.from(prior.hop.afterBytes).toString("utf8").replace(/^\uFEFF/, "");
+    },
+    retain(set: ChangeSet) {
+      const kept = new Set(set.hops.map((hop) => changePathKey(hop.path, hop.ignorePathCase)));
+      for (const key of files.keys()) if (!kept.has(key)) files.delete(key);
     },
     /** Each call returns its own hops and bytes. Their hunks and formats are shared and frozen. */
     changeSet(): ChangeSet {
@@ -1252,7 +1268,7 @@ async function resolvePathArgs(
   args: Record<string, unknown>,
   cwd: string,
   keys: readonly string[],
-): Promise<{ args: Record<string, unknown>; aliases: string[]; realPaths: Record<string, string>; bound: Record<string, string> }> {
+): Promise<{ args: Record<string, unknown>; aliases: string[]; realPaths: Record<string, string>; resolved: Record<string, string>; bound: Record<string, string> }> {
   const isFileArg = (key: string) => !(PATH_ARG_KEYS as readonly string[]).includes(key);
   // Lexically first: on Windows, resolving a UNC path (`\\host\share`) opens an SMB connection, and
   // may send the person's credentials, before the kernel or a person has judged the call. `path` /
@@ -1269,6 +1285,7 @@ async function resolvePathArgs(
   let out = input;
   const aliases: string[] = [];
   const realPaths: Record<string, string> = {};
+  const resolved: Record<string, string> = {};
   const bound: Record<string, string> = {};
   let realCwd: string | undefined;
   for (const key of keys) {
@@ -1280,6 +1297,7 @@ async function resolvePathArgs(
     // argument as spelled already names exactly it from the physical working directory (no link, no
     // `..` after a link): then the CLI opens the same file through the same directories either way.
     const real = isFileArg(key) ? await realPathAsOpened(v, cwd) : await realPathOfNearestAncestor(p);
+    resolved[key] = real;
     if (isFileArg(key) && real !== path.resolve(realCwd, v)) out = { ...out, [key]: real };
     if (!isBelow(cwd, p)) bound[key] = real;
     const spelled = await physicalSpelling(p, cwd, realCwd);
@@ -1289,7 +1307,7 @@ async function resolvePathArgs(
     bound[key] = real;
     if (!aliases.includes(real)) aliases.push(real);
   }
-  return { args: out, aliases, realPaths, bound };
+  return { args: out, aliases, realPaths, resolved, bound };
 }
 
 /**
@@ -1374,6 +1392,8 @@ export interface OpenCoopHarnessOptions {
   extraTools?: RegisteredCoopTool<any, any>[];
   /** Install pi-durable's read/write/edit/bash under coop contracts. Default true. */
   codingTools?: boolean;
+  /** Enable the overlay for a host that owns turn groups and reviews their change sets. */
+  stageFileEdits?: boolean;
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
   /**
@@ -1556,6 +1576,12 @@ export interface CoopHarness {
   readonly context: Context;
   /** The guarded environment the Harness gives tools for `cwd` (default: the root cwd). */
   env(cwd?: string): DurableExecutionEnv;
+  /** Staging is host-controlled and exists in memory for the current root turn group. */
+  changeSet(): ChangeSet;
+  discardChangeSet(): void;
+  retainChangeSet(set: ChangeSet): void;
+  reviewChangeSet(set: ChangeSet): PolicyDecision;
+  applyApprovedChangeSet(turnId: string, set: ChangeSet, approvedHash: string): Promise<ApplyChangeSetResult>;
   root(): Promise<Conversation>;
   /**
    * The working directory stored with the root conversation, or undefined when storage holds no root
@@ -1625,16 +1651,24 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   const context = BACKGROUND_CONTEXT;
   const { scope } = opts;
   // Rendered once, before anything opens: a refused pack addition fails the open (fail closed).
-  const charterText = opts.charter ?? renderCharter(scope.charterAdditions ?? []);
+  const baseCharter = opts.charter ?? renderCharter(scope.charterAdditions ?? []);
+  const charterText = opts.stageFileEdits
+    ? baseCharter + "\nFile edits are staged and applied only after the person approves the change set."
+    : baseCharter;
 
   // --- coop tool registry + kernel ---------------------------------------------------------
   const registry = new CoopToolRegistry();
   const coopTools = opts.coopTools ?? [...registerAllCoopCliTools(new CoopToolRegistry()).values()];
   const allCoopTools = [...coopTools, ...(opts.extraTools ?? [])];
   const includeCoding = opts.codingTools ?? true;
+  const stagedTools = new Set(opts.stageFileEdits && includeCoding
+    ? ["edit", "write"].filter((name) => !allCoopTools.some((tool) => tool.contract.name === name))
+    : []);
   if (includeCoding) {
     for (const c of CODING_TOOL_CONTRACTS) {
-      if (!allCoopTools.some((t) => t.contract.name === c.name)) registry.register(c);
+      if (!allCoopTools.some((t) => t.contract.name === c.name)) {
+        registry.register(stagedTools.has(c.name) ? { ...c, capability: "write_staged" } : c);
+      }
     }
   }
   for (const tool of allCoopTools) registry.register(tool.contract);
@@ -1654,8 +1688,16 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     scope,
   );
   const makeRaw = opts.rawEnv ?? ((cwd: string) => new NodeExecutionEnv({ cwd }));
-  const envFor = (cwd: string | undefined): DurableExecutionEnv =>
+  const envFor = (cwd: string | undefined): GuardedDurableEnv =>
     new GuardedDurableEnv(makeRaw(cwd ?? opts.cwd), guard);
+
+  const stagedEnv = opts.stageFileEdits ? envFor(opts.cwd) : undefined;
+  const staging = stagedEnv && openStaging(stagedEnv);
+  const stagedTargets = new Map<string, string>();
+  const discardStaging = () => {
+    stagedTargets.clear();
+    staging?.discard();
+  };
 
   // --- tools ------------------------------------------------------------------------------
   const durableTools: ToolRegistration[] = [];
@@ -1664,7 +1706,56 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     for (const tool of coding.tools ?? []) {
       const contract = registry.get(tool.name);
       if (!contract || allCoopTools.some((t) => t.contract.name === tool.name)) continue;
-      durableTools.push({ ...tool, replay: contract.replay, callers: allowedCallers(contract) } as ToolRegistration);
+      const registered = { ...tool, replay: contract.replay, callers: allowedCallers(contract) } as ToolRegistration;
+      if (staging && stagedTools.has(tool.name)) {
+        registered.execute = async (args, api) => {
+          const target = stagedTargets.get(api.callId);
+          stagedTargets.delete(api.callId);
+          try {
+            if (!target) throw new Error("No file target was authorized for the staged call.");
+            if (api.conversationId !== ROOT_CONVERSATION_ID || api.env?.cwd !== opts.cwd) {
+              throw new Error("Staging is available only in the root conversation's working directory.");
+            }
+            const result = await staging.run(tool.name, args as JsonObject, target);
+            if (result.isError) {
+              return {
+                isError: true,
+                output: result.output?.filter((block) => block.type === "text")
+                  .map((block) => ({ type: "text", ...sanitizeChangeText(block.text) })) ?? [],
+              };
+            }
+            return { output: [{ type: "text", text: "File change staged in the review overlay." }] };
+          } catch (error) {
+            return { isError: true, diagnostics: [{ severity: "error", message: sanitizeChangeText(errorMessage(error)).text }] };
+          }
+        };
+      }
+      if (staging && tool.name === "read") {
+        const execute = registered.execute;
+        registered.execute = async (args, api, ctx) => {
+          const { path: p, offset, limit } = args as JsonObject;
+          if (typeof p !== "string" || api.conversationId !== ROOT_CONVERSATION_ID || api.env?.cwd !== opts.cwd) {
+            return execute(args, api, ctx);
+          }
+          const overlay = await staging.readOverlay(p).catch(() => undefined);
+          if (overlay === undefined) return execute(args, api, ctx);
+          const lines = overlay.split("\n");
+          const start = typeof offset === "number" ? Math.max(0, Math.trunc(offset) - 1) : 0;
+          if (start >= lines.length) {
+            return { isError: true, output: [{ type: "text", text: `Offset is past the staged file's ${lines.length} lines.` }] };
+          }
+          const end = start + (typeof limit === "number" ? Math.min(400, Math.max(0, Math.trunc(limit))) : 400);
+          const text = lines.slice(start, end).map((line) => sanitizeChangeText(line).text).join("\n");
+          return {
+            output: [{ type: "text", text }],
+            structuredOutput: text,
+            ...(end < lines.length ? {
+              diagnostics: [{ severity: "info" as const, message: `${lines.length - end} more staged lines. Use offset=${end + 1} to continue.` }],
+            } : {}),
+          };
+        };
+      }
+      durableTools.push(registered);
     }
   }
   for (const tool of allCoopTools) {
@@ -1739,31 +1830,38 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
           let args: Record<string, unknown>;
           let pathAliases: string[];
           let realPaths: Record<string, string>;
+          let resolvedPaths: Record<string, string>;
           try {
             // `path` / `file_path`, and the file arguments the tool declares (a CLI tool's modelPath, reportPath).
             const keys = [...PATH_ARG_KEYS, ...(registry.get(call.name)?.pathArgs ?? [])];
             // The grant binds `bound`, per argument, not the deduplicated display (`pathAliases`).
             // Each is first judged a local path by its text (before any lookup), then normalised and resolved.
-            ({ args, aliases: pathAliases, bound: realPaths } = await resolvePathArgs(raw, cwd, keys));
+            ({ args, aliases: pathAliases, resolved: resolvedPaths, bound: realPaths } = await resolvePathArgs(raw, cwd, keys));
           } catch (error) {
             const reason =
               error instanceof PathArgumentError
                 ? `Refused a file argument before any lookup: ${error.message}`
                 : `Cannot resolve the path argument (fail-closed): ${error instanceof Error ? error.message : String(error)}`;
             await denyBeforeKernel("destructive", reason);
-            return { block: `[coop-policy:deny] ${reason}` };
+            const message = `[coop-policy:deny] ${reason}`;
+            return { block: stagedTools.has(call.name) ? sanitizeChangeText(message).text : message };
           }
+          const isStaged = stagedTools.has(call.name);
           const rewritten = args === raw ? undefined : { arguments: args as JsonObject };
           const decision = await kernel.evaluate(call.name, args, {
             sessionId: opts.sessionId,
             turnId: call.id,
             scope,
             workflow: workflow.get(),
+            ...(isStaged ? { executionEnv: "staging" } as const : {}),
             ...(pathAliases.length > 0 ? { pathAliases } : {}),
             ...(opts.probes ? { probes: opts.probes } : {}),
           });
           decisions.set(call.id, decision);
-          if (decision.action === "allow") return rewritten;
+          if (decision.action === "allow") {
+            if (isStaged && resolvedPaths.path) stagedTargets.set(call.id, resolvedPaths.path);
+            return rewritten;
+          }
           if (
             decision.action === "require_approval" &&
             approvals.consume(call.name, args, {
@@ -1822,7 +1920,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
               : decision.action === "require_approval"
                 ? " Waiting for a person's approval of this exact call."
                 : "";
-          return { block: `[coop-policy:${decision.action}] ${decision.reason}${suffix}` };
+          const message = `[coop-policy:${decision.action}] ${decision.reason}${suffix}`;
+          return { block: isStaged ? sanitizeChangeText(message).text : message };
         },
       }),
     ],
@@ -1875,6 +1974,20 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     harness,
     context,
     env: (cwd) => envFor(cwd),
+    changeSet: () => staging?.changeSet() ?? { hops: [], hash: changeSetHash([]) },
+    discardChangeSet: discardStaging,
+    retainChangeSet: (set) => staging?.retain(set),
+    reviewChangeSet: (set) => kernel.reviewChangeSet(set.hash, set.hops.map((hop) => hop.path), scope),
+    async applyApprovedChangeSet(turnId, set, approvedHash) {
+      if (!stagedEnv) return { ok: false, stage: "preflight", failedHop: null, reason: "Staging is disabled." };
+      const decision = await kernel.evaluateChangeSet(set.hash, set.hops.map((hop) => hop.path), {
+        sessionId: opts.sessionId, turnId, scope, workflow: workflow.get(),
+      }, kernel.grantChangeSet(approvedHash));
+      if (decision.action !== "allow") {
+        return { ok: false, stage: "preflight", failedHop: null, reason: decision.reason };
+      }
+      return applyChangeSet(set, stagedEnv, approvedHash);
+    },
     root,
     async rootCwd() {
       const conversation = await harness.conversation(ROOT_CONVERSATION_ID, context);
@@ -2033,7 +2146,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     },
     resume: () => harness.resume(),
     waitForIdle: () => harness.waitForIdle(context),
-    close: () => harness.close(context),
+    close: () => {
+      discardStaging();
+      return harness.close(context);
+    },
   };
 }
 
