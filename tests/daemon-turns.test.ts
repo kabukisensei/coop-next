@@ -23,6 +23,7 @@ import {
 } from "../packages/daemon/src/index.ts";
 import { loadProjectConfig, resolveScope } from "../packages/config/src/index.ts";
 import { openCoopHarness } from "../packages/runtime/src/index.ts";
+import { validateCharterAdditions } from "../packages/runtime/src/charter.ts";
 // The built module the daemon itself loads (through @coop/runtime), so a test can wrap what it opens.
 import { CoopSessionRuntime as DaemonCoopSessionRuntime } from "../packages/runtime/dist/index.js";
 
@@ -1878,3 +1879,36 @@ function countSnapshotState(stream: Stream): void {
     stream.frames.push({ type: "delta", seq, op: { kind: "message_added", message } });
   }
 }
+
+test("daemon approvals: a valid charter addition leaves production permit enforcement in place", async () => {
+  const fx = await makeFixture("coop-dt-charter-permit-");
+  let d: Daemon | undefined;
+  let stream: Stream | undefined;
+  try {
+    const addition = "Production changes go through the usual review.";
+    assert.deepEqual(validateCharterAdditions([addition]), [addition]);
+    await fs.appendFile(path.join(fx.repoRoot, ".coop", "project.yml"), `charter:\n  add:\n    - "${addition}"\n`);
+    d = await startDaemon(fx);
+    const { sessionId } = await createSession(d, fx);
+    stream = await openStream(d, sessionId);
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("sqlsc_mutate", { subcommand: "deploy", environment: "Acme-Prod" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Waiting for production review.")),
+    ]);
+    const turn = await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "deploy", text: "Deploy to production." });
+    assert.equal(turn.status, 200);
+
+    const approval = await waitForApproval(stream);
+    assert.equal(approval.decision.action, "require_prod_permit");
+    const route = `/v1/sessions/${sessionId}/approvals/${approval.approvalId}`;
+    for (const body of [{ approved: true }, { approved: true, typedPermit: approval.decision.requiredPermitPhrase }]) {
+      assert.equal((await call(d, "POST", route, body)).status, 403);
+    }
+    const snap = await snapshotOf(d, sessionId);
+    assert.deepEqual(snap.pendingApprovals.map((item) => item.approvalId), [approval.approvalId]);
+    assert.deepEqual(snap.workflow.activeProdPermits, []);
+  } finally {
+    stream?.close();
+    await cleanup(d, fx);
+  }
+});

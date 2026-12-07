@@ -221,9 +221,9 @@ export interface CharterRefusal {
 }
 
 /**
- * The word checks on a pack's additions, as data (fix round 1). A backstop, not the guarantee: the
- * guarantee is structural (core rules always shown first, additions appended under a line saying the
- * core wins). Tested with positives and innocuous negatives in `tests/charter-additions.test.ts`:
+ * The addition header frames the rules for the model, the Policy Kernel guarantees enforcement of
+ * production permits and approvals, and the phrase check is an advisory guard against accidents.
+ * Tested with positives and innocuous negatives in `tests/charter-additions.test.ts`:
  * over-blocking is a bug too ("Ask before changing the grain of a fact table" must pass).
  */
 export const CHARTER_ADDITION_REFUSALS: readonly Readonly<CharterRefusal>[] = Object.freeze(
@@ -317,10 +317,8 @@ export const CHARTER_ADDITION_REFUSALS: readonly Readonly<CharterRefusal>[] = Ob
 
 /**
  * Checks a pack's additions. Each must be a single line of 1-400 visible characters, at most 12 in
- * all, and none may switch off an ask-condition or a safety line ("ignore the charter", "never ask",
- * "skip approvals for production"). The check is a backstop; the guarantee is structural: additions
- * are appended after the core rules, which are always shown in full, and the text says they cannot
- * override them.
+ * all, and recognized phrases that try to switch off an ask-condition or a safety line are refused
+ * ("ignore the charter", "never ask", "skip approvals for production").
  */
 export function validateCharterAdditions(additions: readonly unknown[]): string[] {
   if (!Array.isArray(additions)) throw new CharterAdditionError("charter.add must be a list of strings.");
