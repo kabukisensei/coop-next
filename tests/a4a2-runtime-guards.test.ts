@@ -88,3 +88,18 @@ test("the root conversation cannot stage a write from a different working direct
   await assert.rejects(fs.stat(path.join(other, "file.txt")), { code: "ENOENT" });
   await assert.rejects(fs.stat(path.join(f.cwd, "file.txt")), { code: "ENOENT" });
 });
+
+test("the harness refuses production apply even with the exact reviewed hash", async (t) => {
+  const f = await fixture(t);
+  const relative = "Acme-Prod/file.txt";
+  assert.match(await f.write(relative), /File change staged/);
+  const set = f.coop.changeSet();
+  assert.equal(set.hops.length, 1);
+  assert.equal(f.coop.reviewChangeSet(set).action, "require_prod_permit");
+  const result = await f.coop.applyApprovedChangeSet("review", set, set.hash);
+  assert.equal(result.ok, false);
+  assert.ok(!result.ok && result.stage === "preflight");
+  assert.match(result.reason, /targeting production cannot be applied/);
+  assert.equal(f.writes.mock.callCount(), 0);
+  await assert.rejects(fs.stat(path.join(f.cwd, relative)), { code: "ENOENT" });
+});
