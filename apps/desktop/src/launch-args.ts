@@ -1,6 +1,8 @@
+import { isWindowTheme } from "./shared/bridge.ts";
+
 // What the launcher hands to Electron, decided without side effects so it can be tested.
 
-/** The launcher's own flags, the only ones it accepts. Each is forwarded as `--flag` or `--flag=value`. */
+/** The shared launch flags. The development smoke harness also accepts a theme seed. */
 export const LAUNCH_FLAGS = {
   "--client": { value: true },
   "--fake-model": { value: false },
@@ -11,12 +13,12 @@ export const LAUNCH_FLAGS = {
 } as const;
 
 export const LAUNCH_USAGE =
-  "usage: coop-desktop [--client <folder>] [--fake-model [--fake-auth]] | coop-desktop --smoke [--screenshot <file.png>] [--captures <dir>]";
+  "usage: coop-desktop [--client <folder>] [--fake-model [--fake-auth]] | coop-desktop --smoke [--screenshot <file.png>] [--captures <dir>] [--theme <id>]";
 
 export type LaunchPlan = { ok: true; mode: "normal" | "smoke"; forward: string[] } | { ok: false; message: string };
 
 /**
- * Parses the launcher's arguments. Anything that is not one of `LAUNCH_FLAGS` (an Electron, Chromium
+ * Parses the launcher's arguments. Anything that is not an app flag (an Electron, Chromium
  * or Node switch such as `--inspect`, `--remote-debugging-port`, `--no-sandbox`, `--js-flags`,
  * `--user-data-dir`, or a bare word) is refused with one line, and nothing is forwarded. A value may
  * not start with `-`, so `--client --inspect` cannot smuggle a switch through as a folder. Values are
@@ -29,7 +31,8 @@ export function planLaunch(argv: readonly string[]): LaunchPlan {
     const arg = argv[i]!;
     const eq = arg.indexOf("=");
     const flag = eq === -1 ? arg : arg.slice(0, eq);
-    const spec = Object.hasOwn(LAUNCH_FLAGS, flag) ? LAUNCH_FLAGS[flag as keyof typeof LAUNCH_FLAGS] : undefined;
+    const spec = flag === "--theme" ? { value: true }
+      : Object.hasOwn(LAUNCH_FLAGS, flag) ? LAUNCH_FLAGS[flag as keyof typeof LAUNCH_FLAGS] : undefined;
     if (!spec) return { ok: false, message: `coop-desktop: ${JSON.stringify(arg.slice(0, 80))} is not an option of this app. ${LAUNCH_USAGE}` };
     if (!spec.value) {
       if (eq !== -1) return { ok: false, message: `coop-desktop: ${flag} takes no value. ${LAUNCH_USAGE}` };
@@ -41,9 +44,10 @@ export function planLaunch(argv: readonly string[]): LaunchPlan {
     if (value === undefined || value === "" || value.startsWith("-")) {
       return { ok: false, message: `coop-desktop: ${flag} needs a value that does not start with "-". ${LAUNCH_USAGE}` };
     }
+    if (flag === "--theme" && !isWindowTheme(value)) return { ok: false, message: "coop-desktop: Invalid window theme." };
     forward.push(`${flag}=${value}`);
   }
-  for (const smokeOnly of ["--screenshot", "--captures"]) {
+  for (const smokeOnly of ["--screenshot", "--captures", "--theme"]) {
     if (!smoke && forward.some((a) => a.startsWith(`${smokeOnly}=`))) {
       return { ok: false, message: `coop-desktop: ${smokeOnly} belongs to --smoke. ${LAUNCH_USAGE}` };
     }

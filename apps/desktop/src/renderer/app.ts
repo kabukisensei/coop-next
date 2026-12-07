@@ -10,10 +10,13 @@ import { PageKeys } from "./page-keys.ts";
 import { menuBlocked, menuKey, modelChipText, modelNoteText, openMenu, pickLevel, reconcileMenu, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
+import { ThemeMenu } from "./theme-menu.ts";
 import { authWord, elapsedText, renderAuth, renderDraft, renderMain, renderQueue, renderSide, renderSteers, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
 const coop = (window as unknown as { coop: CoopBridge }).coop;
 const $ = (id: string) => document.getElementById(id)!;
+const modelNote = $("model-note");
+const modelChip = $("model");
 const stream = $("stream");
 const composer = $("composer") as HTMLTextAreaElement;
 const sendButton = $("send");
@@ -26,6 +29,11 @@ const steers = new SteerBook();
 // A picker (file or folder) is on top of the window: no key acts on the page behind it. Only while
 // the dialog is open, not while the files picked in it are read afterwards.
 const dialogs = new Dialogs();
+const themes = new ThemeMenu(document, coop, () => {
+  if (dialogs.open) return false;
+  closeMenu(false);
+  return true;
+}, () => dispatch({ type: "notice", tone: "error", text: "Could not save the window theme." }));
 
 // The host's status, undefined until its first answer: nothing is drawn from a status it did not send.
 const host = new HostStatusCopy();
@@ -70,6 +78,8 @@ let drawnAuth: AuthState | null = null;
 let queueDirty = true;
 let draftDirty = true;
 let drawnSteers = "";
+let drawnClientKey = "";
+let drawnAuthKey = "";
 // The card the keys may answer: taken from what was drawn, and only once it has been on screen a frame.
 const keys = new PageKeys();
 
@@ -78,12 +88,77 @@ function redrawQueue(): void {
   schedule();
 }
 
+/** Fit the full row first, then hide inactive views if its shrinkable labels cannot make room. */
+function fitTopBar(): void {
+  const topBar = document.querySelector<HTMLElement>(".top");
+  const themeChip = document.getElementById("theme");
+  if (!topBar || !themeChip) return;
+  if (topBarSmoke) topBarSmoke.fitCount++;
+  delete topBar.dataset.compact;
+  delete topBar.dataset.tight;
+  const available = topBar.clientWidth;
+  const rightEdge = available - parseFloat(getComputedStyle(topBar).paddingRight);
+  const fits = () => topBar.scrollWidth <= available && themeChip.getBoundingClientRect().right <= rightEdge + 1 / 64;
+  const width = (element: Element | null) => element?.getBoundingClientRect().width ?? 0;
+  const account = $("auth").querySelector("[data-signed-in], .am, [data-auth-unavailable], [data-auth-prompt]");
+  const measure = () => {
+    topBar.style.width = "max-content";
+    try {
+      return {
+        "--deficit": width(topBar) - available,
+        "--client-width": width($("client")),
+        "--model-width": width(modelChip),
+        "--note-width": width(modelNote),
+        "--account-width": width(account),
+      };
+    } finally {
+      topBar.style.removeProperty("width");
+    }
+  };
+  const tighten = () => {
+    for (const [name, value] of Object.entries(measure())) topBar.style.setProperty(name, `${value}px`);
+    topBar.dataset.tight = "";
+  };
+  if (!fits()) {
+    tighten();
+    if (!fits()) {
+      delete topBar.dataset.tight;
+      topBar.dataset.compact = "";
+      if (!fits()) tighten();
+    }
+  }
+  if (topBar.dataset.tight === undefined && topBar.hasAttribute("style")) {
+    for (const name of Array.from(topBar.style)) {
+      if (name.startsWith("--")) topBar.style.removeProperty(name);
+    }
+  }
+}
+
+const smokeWindow = window as Window & {
+  coopSmoke?: true;
+  topBarSmoke?: { fitCount: number; render: () => void };
+};
+const topBarSmoke = smokeWindow.coopSmoke ? (smokeWindow.topBarSmoke = { fitCount: 0, render }) : undefined;
+
+const topBarText = new MutationObserver(fitTopBar);
+for (const item of [$("client"), $("session"), $("auth"), $("theme"), modelChip, modelNote]) {
+  topBarText.observe(item, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["hidden"] });
+}
+topBarText.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+new ResizeObserver(fitTopBar).observe(document.documentElement);
+void document.fonts.ready.then(fitTopBar);
+document.fonts.addEventListener("loadingdone", fitTopBar);
+
 /** The top bar's model chip. Also drawn at once when a pick is sent, so "pending" shows before any answer. */
 function drawChip(): void {
   const open = host.current?.state === "open";
-  const chip = $("model");
-  chip.textContent = open ? modelChipText(state) : "";
-  chip.hidden = !open || chip.textContent === "";
+  const chip = modelChip;
+  const label = open ? modelChipText(state) : "";
+  if (chip.textContent !== label) chip.textContent = label;
+  const hint = "model, reasoning for your next message (Ctrl+M)";
+  chip.title = label ? `${label} - ${hint}` : hint;
+  const hidden = !open || label === "";
+  if (chip.hidden !== hidden) chip.hidden = hidden;
   chip.dataset.pending = state.pendingModel ? "1" : "0";
 }
 
@@ -100,13 +175,24 @@ function schedule(): void {
 function render(): void {
   const status = host.current;
   const top = status ? renderTop(status) : { client: [], session: "" };
-  draw(document, $("client"), top.client);
-  $("session").textContent = top.session;
+  const clientKey = JSON.stringify(top.client);
+  if (drawnClientKey !== clientKey) {
+    drawnClientKey = clientKey;
+    draw(document, $("client"), top.client);
+  }
+  if ($("session").textContent !== top.session) $("session").textContent = top.session;
   const open = status?.state === "open";
   drawChip();
-  $("model-note").textContent = open ? modelNoteText(modelsInfo) : "";
+  const note = open ? modelNoteText(modelsInfo) : "";
+  if (modelNote.textContent !== note) modelNote.textContent = note;
+  modelNote.title = note;
   draw(document, $("side"), status ? [...renderSide(status, connection), ...(open ? renderModelSettings(modelsInfo, state) : [])] : []);
-  draw(document, $("auth"), renderAuth(auth));
+  const authNodes = renderAuth(auth);
+  const authKey = JSON.stringify(authNodes);
+  if (drawnAuthKey !== authKey) {
+    drawnAuthKey = authKey;
+    draw(document, $("auth"), authNodes);
+  }
   document.body.dataset.auth = auth.state;
   // The host's revision this drawing shows (the smoke waits on it).
   document.body.dataset.authRevision = String(authRevision);
@@ -439,6 +525,7 @@ function focusZone(): FocusZone {
 }
 
 document.addEventListener("keydown", (event) => {
+  if (themes.key(event)) return;
   const status = host.current;
   const cmd = keys.command(event, focusZone(), state, status?.state !== "open", {
     recent: status?.state === "open" ? 0 : (status?.recent?.length ?? 0),
@@ -461,6 +548,8 @@ document.addEventListener("click", (event) => {
   const id = btn.getAttribute("data-id") ?? "";
   void run({ type: action, approvalId: id, id, index: Number(id) } as Command);
 });
+
+await themes.load();
 
 coop.onEvent((event: HostEvent) => {
   if (event.kind === "connection") {

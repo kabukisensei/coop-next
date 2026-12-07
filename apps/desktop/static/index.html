@@ -21,11 +21,20 @@
     <span class="sp"></span>
     <span id="model-note" class="y mnote" data-model-note-bar=""></span>
     <span class="mwrap">
-      <button id="model" type="button" class="chip mchip" data-action="model-menu" title="model · reasoning for your next message (Ctrl+M)" aria-haspopup="listbox" hidden></button>
+      <button id="model" type="button" class="chip mchip" data-action="model-menu" title="model, reasoning for your next message (Ctrl+M)" aria-haspopup="listbox" hidden></button>
       <div id="model-menu" class="menu" tabindex="-1" aria-label="model for your next message" hidden></div>
     </span>
     <span id="session" class="dim"></span>
     <span id="auth" class="auth"></span>
+    <span class="mwrap">
+      <button id="theme" type="button" class="chip mchip" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu">theme: system</button>
+      <div id="theme-menu" class="menu" role="menu" aria-label="Window theme" hidden>
+        <button type="button" class="mrow" role="menuitemradio" aria-checked="true" tabindex="-1" data-pick-theme="system">System</button>
+        <button type="button" class="mrow" role="menuitemradio" aria-checked="false" tabindex="-1" data-pick-theme="light">Light</button>
+        <button type="button" class="mrow" role="menuitemradio" aria-checked="false" tabindex="-1" data-pick-theme="dark">Dark</button>
+        <button type="button" class="mrow" role="menuitemradio" aria-checked="false" tabindex="-1" data-pick-theme="tokyo-night">Tokyo Night</button>
+      </div>
+    </span>
   </header>
   <div class="main">
     <main id="stream" class="pane" tabindex="-1" aria-live="polite"></main>

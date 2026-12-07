@@ -102,6 +102,7 @@ Daemon work the window's Steer and `+` (shipped in slice A3, `APP.md`) need:
 - [x] The A3 window checks by a person on Windows (owner-reported 2026-12-07, development build of `main` on the VM, no screenshots kept): drag from Explorer, a Win+Shift+S paste, the `+` picker, the `demo` approval and production cards, and the model picker all worked.
 - [x] macOS Cmd+V on a real Mac (issue #29, 2026-12-07, development build): a screenshot pasted with Cmd+V, the same through Edit > Paste, Cmd+V into the file picker's "Go to the folder" box (press Cmd+Shift+G first: a macOS open dialog has no path field until then) and plain text.
 - [ ] Still open from the A3 list: a OneDrive online-only file (needs a signed-in OneDrive), a network share dragged from Explorer through the window itself, and the docked-DevTools quirk in development builds (issue #29).
+- [ ] On Windows and macOS, check that each theme looks right, the choice survives an app restart, and System follows an OS appearance switch.
 
 Daemon work the window's question card (A4 in `APP.md`) needs:
 

@@ -496,3 +496,15 @@ test("desktop first run: whichever reply lands first, the first-run card is neve
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("a window theme save error is visible on the first-run and refused gates", () => {
+  const auth: AuthState = { state: "signedOut" };
+  const state = reduce(initialViewState(), { type: "notice", tone: "error", text: "Could not save the window theme." });
+  const firstRun: HostStatus = { state: "none" };
+  const refused: HostStatus = { state: "refused", clientId: "acme", environments: [], reason: "no-nonprod", message: "No nonprod environment." };
+  for (const status of [firstRun, refused]) {
+    const nodes = renderMain(status, state, auth);
+    assert.match(textOf(nodes), /Could not save the window theme\./, status.state);
+    assert.ok(nodes.some((node) => node.attrs["data-item"] === (status.state === "none" ? "no-client" : "refusal")));
+  }
+});

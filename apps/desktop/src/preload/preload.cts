@@ -1,13 +1,71 @@
+/// <reference lib="dom" />
+/// <reference lib="dom.asynciterable" />
+
 // Sandboxed preload: runs as a plain script with only `require("electron")`, so the channel names are
 // spelled here rather than imported (they match CHANNELS in ../shared/bridge.ts; the smoke run proves it).
-import type { AuthUpdate, CoopBridge, DaemonRequest, HostEvent } from "../shared/bridge.ts";
+import type { AuthUpdate, CoopBridge, DaemonRequest, HostEvent, WindowTheme } from "../shared/bridge.ts";
 
 const { contextBridge, ipcRenderer, webUtils } = require("electron") as typeof import("electron");
+
+const appearance = typeof document === "undefined"
+  ? null
+  : ipcRenderer.sendSync("theme:boot") as { theme: WindowTheme; measurePaint: boolean } | null;
+if (appearance?.measurePaint) contextBridge.exposeInMainWorld("coopSmoke", true);
+if (appearance) {
+  const measureTheme = (root: HTMLElement) => {
+    let frame = 0;
+    const record = () => {
+      if (root.dataset.theme !== appearance.theme) return false;
+      const background = getComputedStyle(root).getPropertyValue("--bg").trim();
+      if (background === "") return false;
+      root.dataset.smokePaintTheme = root.dataset.theme;
+      root.dataset.smokePaintBackground = background;
+      root.dataset.smokePaintTime = String(performance.now());
+      cancelAnimationFrame(frame);
+      themeObserver.disconnect();
+      document.removeEventListener("load", onStylesheetLoad, true);
+      return true;
+    };
+    const themeObserver = new MutationObserver(record);
+    const onStylesheetLoad = (event: Event) => {
+      if (event.target instanceof HTMLLinkElement && event.target.rel === "stylesheet") record();
+    };
+    // The stylesheet can become usable in a frame before its load handler runs.
+    const beforeFrame = () => {
+      if (!record()) frame = requestAnimationFrame(beforeFrame);
+    };
+    // The root attribute can arrive before the render-blocking stylesheet.
+    document.addEventListener("load", onStylesheetLoad, true);
+    themeObserver.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+    beforeFrame();
+  };
+  const applyTheme = () => {
+    const root = document.documentElement;
+    if (!root) return false;
+    root.dataset.theme = appearance.theme;
+    return true;
+  };
+  const start = () => {
+    const root = document.documentElement;
+    if (!root) return false;
+    if (appearance.measurePaint) measureTheme(root);
+    applyTheme();
+    return true;
+  };
+  if (!start()) {
+    const rootObserver = new MutationObserver(() => {
+      if (start()) rootObserver.disconnect();
+    });
+    rootObserver.observe(document, { childList: true });
+  }
+}
 
 /** Ids as a plain list of strings (the host checks them again). */
 const ids = (list: unknown): string[] => (Array.isArray(list) ? list.slice(0, 64).map((id) => String(id)) : []);
 
 const bridge: CoopBridge = {
+  themeGet: () => ipcRenderer.invoke("theme:get"),
+  themeSet: (theme) => ipcRenderer.invoke("theme:set", theme),
   start: () => ipcRenderer.invoke("app:start"),
   openClient: () => ipcRenderer.invoke("app:open-client"),
   copy: (text: string) => ipcRenderer.invoke("app:copy", String(text)),

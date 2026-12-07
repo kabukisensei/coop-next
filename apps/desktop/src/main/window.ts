@@ -1,17 +1,18 @@
 import type { BrowserWindow, BrowserWindowConstructorOptions, MenuItemConstructorOptions, WebContents } from "electron";
+import { windowBackground } from "./window-settings.ts";
 
 /**
  * The window's options. The renderer is a sandboxed page with no Node and an isolated preload; it
  * reaches the host through the preload's IPC calls only. `webSecurity` is left at its default (on).
  */
-export function windowOptions(preload: string, show: boolean, devTools = false): BrowserWindowConstructorOptions {
+export function windowOptions(preload: string, show: boolean, devTools = false, backgroundColor = windowBackground("system", false)): BrowserWindowConstructorOptions {
   return {
     width: 1280,
     height: 820,
     minWidth: 760,
     minHeight: 480,
     show,
-    backgroundColor: "#1a1b26",
+    backgroundColor,
     title: "coop·next",
     webPreferences: {
       preload,
@@ -76,8 +77,11 @@ export function appMenuTemplate(platform: string, onPaste?: () => void): MenuIte
   ];
 }
 
-export function createMainWindow(deps: WindowDeps, preload: string, show: boolean, devTools = false): BrowserWindow {
-  const win = new deps.BrowserWindow(windowOptions(preload, show, devTools));
+export function createMainWindow(deps: WindowDeps, preload: string, show: boolean, devTools = false, backgroundColor?: string, smoke = false): BrowserWindow {
+  const options = windowOptions(preload, show, devTools, backgroundColor);
+  // A small macOS runner display must not cap the widest smoke matrix cell.
+  if (smoke) options.enableLargerThanScreen = true;
+  const win = new deps.BrowserWindow(options);
   hardenWebContents(win.webContents);
   return win;
 }

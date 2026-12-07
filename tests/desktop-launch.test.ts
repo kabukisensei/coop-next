@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseArgs, themeFlagRefusal } from "../apps/desktop/src/main/flags.ts";
 import { childEnv, LAUNCH_FLAGS, planLaunch, retryWithoutSandbox } from "../apps/desktop/src/launch-args.ts";
 
 // Fix round 1, finding 3: the launcher forwards only its own flags and starts Electron without
@@ -131,4 +132,26 @@ test("desktop launcher: Electron starts without PI_OAUTH_CALLBACK_HOST, whatever
     PI_CODING_AGENT_DIR: "/home/someone/.pi",
   });
   assert.deepEqual(env, { PATH: "/usr/bin", PI_CODING_AGENT_DIR: "/home/someone/.pi" });
+});
+
+test("desktop launcher: theme seeding accepts only a known id during development smoke", () => {
+  assert.deepEqual(planLaunch(["--smoke", "--theme", "tokyo-night"]), {
+    ok: true,
+    mode: "smoke",
+    forward: ["--smoke", "--theme=tokyo-night"],
+  });
+  for (const argv of [
+    ["--theme=dark"],
+    ["--smoke", "--theme"],
+    ["--smoke", "--theme=Dark"],
+    ["--smoke", "--theme", "--inspect"],
+  ]) assert.equal(planLaunch(argv).ok, false, argv.join(" "));
+});
+
+test("desktop main process: theme seeds are refused without development smoke", () => {
+  const seed = (argv: string[], packaged = false) => themeFlagRefusal(parseArgs(argv), packaged);
+  assert.equal(seed(["--smoke", "--theme=dark"]), undefined);
+  assert.match(seed(["--theme=dark"]) ?? "", /development smoke runs only/);
+  assert.match(seed(["--smoke", "--theme=dark"], true) ?? "", /development smoke runs only/);
+  assert.equal(seed(["--smoke", "--theme=Dark"]), "Invalid window theme.");
 });

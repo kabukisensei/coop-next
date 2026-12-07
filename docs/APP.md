@@ -63,6 +63,7 @@ profile. The launcher does not pass `--no-sandbox` (or any other Chromium switch
 
 **What the launcher accepts.** Exactly `--client <folder>` (or `--client=<folder>`), `--fake-model`,
 `--fake-auth`, `--smoke` and, with `--smoke` only, `--screenshot <file>` and `--captures <dir>`.
+Development smoke runs also accept `--theme <id>` to seed their temporary profile.
 Anything else, such as `--inspect`,
 `--remote-debugging-port`, `--no-sandbox`, `--disable-web-security`, `--js-flags` or
 `--user-data-dir`, ends the launcher with exit code 2 and one line, and Electron is not started. A
@@ -132,13 +133,43 @@ each step. Before the window steps it round-trips a random credential through th
 store where the OS offers secure storage (Windows, macOS, a Linux desktop with a keyring) and says so
 where it does not. Then it shuts down, checks that the daemon no longer answers, and exits 0.
 `--captures <dir>` saves the first-run, refusal, sign-in and model picker captures shown above, and
-A3's chips and steer captures.
+A3's chips and steer captures. It also saves one chat screenshot per theme as `theme-<id>-chat.png`.
+With no arguments the smoke command runs twice, once with the default settings and once with a
+saved Dark theme to check the native background and first paint at startup.
 
 On Linux the launcher also checks that no Electron process with its profile directory is left. If
 Chromium aborts because the OS cannot give it a sandbox (some containers), the launcher says so and
 runs the smoke again with `--no-sandbox`. Only the self-test does this; a normal launch never does,
 and the unit tests check both. The window's own `sandbox: true` is unchanged, and it is asserted by
 the unit tests. The self-test's throwaway `--user-data-dir` is the launcher's own, also smoke-only.
+
+## Themes
+
+Use the theme chip at the right edge of the top bar to choose System, Light, Dark, or Tokyo Night. System is
+the default and follows the OS, switching between Light and the neutral Dark palette. The desktop
+main process saves the choice in `window-settings.json` in the app's user data directory. Client
+packs cannot style the window or change that choice.
+
+The theme chip and its wrapper, the sign-in buttons, and both the device code and “signing in…”
+stay fully visible. When space runs out, the model note gives way first and can reach zero width.
+The model chip gives way next and keeps at least 12 characters' worth of space. The signed-in
+label gives way last and keeps eight characters plus room for an ellipsis. Each shortened label
+has an ellipsis and a title with its full text. Client and environment chips can also give up
+space before the signed-in label shortens.
+
+The bar measures the current layout when its content, theme, font, or window width changes.
+If the full row runs out of space, it tries the shrink order above. If the full row still cannot
+fit with its right padding, the bar hides inactive tabs and the session label, aligns the model
+menu with the bar’s right padding, and fits the shorter row. Each state uses its own measurements.
+
+Foreground text meets 4.5:1 contrast on the window background and highlight in every palette.
+Light and Dark also meet 4.5:1 for accent colors and muted text on both backgrounds. Tokyo Night's
+accents meet 3:1 on both backgrounds. Its approved muted text stays at 3.86:1 on the background
+and 3.03:1 on the highlight.
+
+The composer focus indicator meets 3:1 contrast against both the window and panel backgrounds in Light
+and Dark. Ordinary borders on text-labelled controls are decorative and keep their existing colors
+to preserve the approved Tokyo Night appearance.
 
 ## How it fits together
 

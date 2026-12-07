@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, nativeTheme, safeStorage, shell, type IpcMainInvokeEvent } from "electron";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type HostStatus } from "../shared/bridge.ts";
 import { defaultClientBaseDir, defaultMachineDir } from "@coop/config";
@@ -10,7 +10,7 @@ import { AttachmentStore, clipboardJpeg, createFilePicker, makeThumbnail, sendWi
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
-import { fakeFlagsRefusal, parseArgs } from "./flags.ts";
+import { fakeFlagsRefusal, parseArgs, themeFlagRefusal } from "./flags.ts";
 import { openHost, type HostOptions, type OpenHost } from "./host.ts";
 import { IpcRefusal, validateDaemonRequest } from "./ipc.ts";
 import { Latch } from "./latch.ts";
@@ -21,6 +21,7 @@ import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { closeSession } from "./shutdown.ts";
 import { claimSingleInstance } from "./single-instance.ts";
 import { makeSmokeFixture, runSmoke, smokePng, smokeSecureStorage } from "./smoke.ts";
+import { loadTheme, nativeThemeSource, saveTheme, windowBackground, WINDOW_SETTINGS_FILE } from "./window-settings.ts";
 import { appMenuTemplate, createMainWindow, fromOurPage, hardenEveryWebContents } from "./window.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -35,9 +36,10 @@ const fakeAuth = args.fakeAuth || args.smoke;
 const packaged = packagedBuild(app);
 
 const refusal = fakeFlagsRefusal(args, { isPackaged: packaged, env: process.env });
-if (refusal) {
-  console.error(`coop-desktop: ${refusal}`);
-  if (packaged && !args.smoke) dialog.showErrorBox("coop·next", refusal);
+const stopReason = refusal ?? themeFlagRefusal(args, packaged);
+if (stopReason) {
+  console.error(`coop-desktop: ${stopReason}`);
+  if (packaged && !args.smoke) dialog.showErrorBox("coop·next", stopReason);
   app.exit(2);
 } else {
   start();
@@ -101,6 +103,32 @@ function start(): void {
   async function main(): Promise<void> {
     await app.whenReady();
     const userData = app.getPath("userData");
+    const themeFile = path.join(userData, WINDOW_SETTINGS_FILE);
+    // Publish each choice only once it is saved, in the order the requests arrived.
+    let theme = args.theme === undefined ? loadTheme(themeFile) : await saveTheme(themeFile, args.theme);
+    let themeSaves = Promise.resolve();
+    nativeTheme.themeSource = nativeThemeSource(theme);
+    const background = () => windowBackground(theme, nativeTheme.shouldUseDarkColors);
+    const refreshBackground = () => {
+      if (win && !win.isDestroyed()) win.setBackgroundColor(background());
+    };
+    nativeTheme.on("updated", refreshBackground);
+    // Preload needs the current in-memory choice before the document paints, including after reload.
+    ipcMain.on(CHANNELS.themeBoot, (event) => {
+      event.returnValue = fromOurPage(win, event, isOurPage) ? { theme, measurePaint: args.smoke } : null;
+    });
+    handle(CHANNELS.themeGet, () => theme);
+    handle(CHANNELS.themeSet, (...values) => {
+      if (values.length !== 1) throw new Error("Invalid window theme.");
+      const saved = themeSaves.then(async () => {
+        theme = await saveTheme(themeFile, values[0]);
+        nativeTheme.themeSource = nativeThemeSource(theme);
+        refreshBackground();
+        return theme;
+      });
+      themeSaves = saved.then(() => undefined, () => undefined);
+      return saved;
+    });
 
     // Sign-in: one encrypted file under userData (fake credentials stay in memory).
     const credentials = fakeAuth ? memoryCredentialStore() : new SafeStorageCredentialStore({ file: path.join(userData, "sign-in.bin"), safeStorage });
@@ -267,7 +295,13 @@ function start(): void {
     // in any other focused window, such as the file picker's sheet, it is AppKit's ordinary paste).
     const menu = appMenuTemplate(process.platform, () => menuPaste(pasteGate, win, () => Menu.sendActionToFirstResponder("paste:")));
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
-    win = createMainWindow({ BrowserWindow }, preload, true, !packaged);
+    win = createMainWindow({ BrowserWindow }, preload, true, !packaged, background(), args.smoke);
+    if (args.smoke && args.theme !== undefined) {
+      const expected = background();
+      const actual = win.getBackgroundColor().toLowerCase();
+      if (actual !== expected) throw new Error(`Smoke boot background for ${theme}: expected ${expected}, got ${actual}.`);
+      console.log(`smoke: boot background ${theme}: ${actual}`);
+    }
     pasteGate.watch(win);
     win.removeMenu();
     await win.loadFile(indexFile);
@@ -277,6 +311,9 @@ function start(): void {
     try {
       await smokeSecureStorage(path.join(fixture.tmp, "secure-storage-check.bin"), safeStorage);
       await runSmoke(win, {
+        themeFile,
+        initialTheme: theme,
+        expectedBackground: background,
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(args.captures ? { captures: args.captures } : {}),
         releaseSignIn: () => releaseSignIn?.(),
@@ -305,7 +342,7 @@ function start(): void {
             return (res.body as { busy?: unknown } | null)?.busy === true;
           },
           held: () => store.count,
-          denied: path.join(userData, "recent-clients.json"),
+          denied: [path.join(userData, "recent-clients.json"), themeFile],
           holdPick: (on: boolean) => {
             holdPicks = on;
             if (!on) pickHold.open();

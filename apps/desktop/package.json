@@ -28,7 +28,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "fetch-electron": "install-electron",
     "start": "node dist/launch.js",
-    "smoke": "node dist/launch.js --smoke",
+    "smoke": "node scripts/smoke.mjs",
     "package": "node --experimental-strip-types scripts/package.ts",
     "smoke-package": "node --experimental-strip-types scripts/smoke-package.ts"
   }
