@@ -29,6 +29,7 @@ export interface Hop {
   /** The exact payload for replay, including for binary hops. */
   afterBytes: Uint8Array;
   hunks: Hunk[];
+  formatChange: string[];
   added: number;
   removed: number;
 }
@@ -52,6 +53,7 @@ export interface HunkLine {
   oldNo?: number;
   newNo?: number;
   text: string;
+  eol?: "crlf" | "lf" | "cr" | "none";
   noNewline?: true;
 }
 
@@ -72,8 +74,8 @@ export function changeSetHash(hops: readonly Pick<Hop, "path" | "ignorePathCase"
 type Op = HunkLine["op"];
 
 function lineTokens(text: string): string[] {
-  // Retain the terminator as part of the token so changing just the final newline is visible.
-  const tokens = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").match(/[^\n]*\n|[^\n]+/g) ?? [];
+  // Retain raw terminators so an ending-only edit changes the line token.
+  const tokens = text.replace(/^\uFEFF/, "").match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+/g) ?? [];
   if (tokens.length > MAX_DIFF_LINES) throw new Error("Staging limit: 20,000 lines per diffed file");
   return tokens;
 }
@@ -147,13 +149,15 @@ function numberedLines(ops: Op[], before: string[], after: string[]): HunkLine[]
     const old = op === "add" ? undefined : ++oldNo;
     const next = op === "del" ? undefined : ++newNo;
     const token = old === undefined ? after[next! - 1]! : before[old - 1]!;
-    const terminated = token.endsWith("\n");
+    const eol = token.endsWith("\r\n") ? "crlf" : token.endsWith("\n") ? "lf" : token.endsWith("\r") ? "cr" : "none";
+    const endingLength = eol === "crlf" ? 2 : eol === "none" ? 0 : 1;
     return {
       op,
       ...(old === undefined ? {} : { oldNo: old }),
       ...(next === undefined ? {} : { newNo: next }),
-      text: terminated ? token.slice(0, -1) : token,
-      ...(terminated ? {} : { noNewline: true }),
+      text: token.slice(0, token.length - endingLength),
+      ...(op === "ctx" ? {} : { eol }),
+      ...(eol === "none" ? { noNewline: true } : {}),
     };
   });
 }
@@ -255,6 +259,15 @@ export function makeHop(
   const after = decodeText(bytes);
   const binary = before === undefined || after === undefined;
   const hunks = binary ? [] : diffLines(before, after);
+  const baseHash = base === undefined ? null : hashBytes(base);
+  const afterHash = hashBytes(bytes);
+  const formatChange: string[] = [];
+  if (!binary && before.startsWith("\uFEFF") !== after.startsWith("\uFEFF")) {
+    formatChange.push(after.startsWith("\uFEFF") ? "BOM added" : "BOM removed");
+  }
+  if (!hunks.length && !formatChange.length && (baseHash === null ? bytes.byteLength > 0 : baseHash !== afterHash)) {
+    formatChange.push(binary ? "Binary bytes changed" : "File bytes changed");
+  }
   let added = 0;
   let removed = 0;
   for (const hunk of hunks) {
@@ -268,8 +281,8 @@ export function makeHop(
     display,
     ...(ignoreCase ? { ignorePathCase: true } : {}),
     kind: binary ? "binary" : kind,
-    baseHash: base === undefined ? null : hashBytes(base),
-    afterHash: hashBytes(bytes),
+    baseHash,
+    afterHash,
     beforeSize: base?.byteLength ?? 0,
     afterSize: bytes.byteLength,
     afterBytes: bytes,
@@ -279,6 +292,7 @@ export function makeHop(
       afterFormat: textFormat(after),
     }),
     hunks,
+    formatChange,
     added,
     removed,
   };
@@ -304,7 +318,12 @@ export function partsOf(set: ChangeSet, soft = 200, hard = 400): ChangeSetPart[]
   }
 
   for (const [hopIndex, hop] of set.hops.entries()) {
-    if (!hop.hunks.length) part.hopIndexes.push(hopIndex);
+    if (!hop.hunks.length) {
+      const count = Number(hop.formatChange.length > 0);
+      if (changes + count > soft) flush();
+      part.hopIndexes.push(hopIndex);
+      changes += count;
+    }
     for (const hunk of hop.hunks) {
       const count = hunk.lines.filter(({ op }) => op !== "ctx").length;
       if (changes + count > soft) flush();

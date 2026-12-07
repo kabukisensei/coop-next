@@ -3,8 +3,17 @@
 The runtime can run the built-in file tools against an in-memory overlay.
 It records one hop per physical path in first-touch order, with SHA-256
 hashes, exact replay bytes, and text hunks with three lines of context.
-Binary hops carry sizes, hashes, and replay bytes. Presentation groups hunks
-at about 200 changed lines and splits hunks at a hard cap of 400.
+Text comparisons include raw line endings. Changed lines display the text
+without its terminator and carry an `eol` value of `crlf`, `lf`, `cr`, or
+`none` for that side. Each hop carries a `formatChange` array that records
+BOM additions and removals and reports byte differences that hunks cannot
+show, including changes to binary bytes. A hop with differing bytes has
+at least one hunk or a non-empty `formatChange` array. Binary hops also
+carry sizes, hashes, and replay bytes.
+
+Presentation groups hunks at about 200 changed lines and splits hunks at
+a hard cap of 400. Ending-only changes count like other changed lines, and
+a hop with only a format change costs one line toward the presentation limit.
 
 Staging allows up to 2 MiB per file version, 10 MiB across base and replay
 bytes, 100 hops, and 20,000 lines per diffed version. A diff that reaches

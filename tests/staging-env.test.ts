@@ -34,7 +34,7 @@ function readPatch(patch: string) {
 }
 
 function changed(hunks: runtime.Hunk[]) {
-  return hunks.flatMap((hunk) => hunk.lines.filter(({ op }) => op !== "ctx").map(({ noNewline, ...line }) => line));
+  return hunks.flatMap((hunk) => hunk.lines.filter(({ op }) => op !== "ctx").map(({ noNewline, eol, ...line }) => line));
 }
 
 type Case = {
@@ -229,3 +229,50 @@ test("staging names each limit and retains the last valid change set", async (t)
   await assert.rejects(session.run("write", write("over.txt", "x").args), /100 hops/);
   assert.equal(session.changeSet().hops.length, 100);
 });
+
+const formatCorpus = [
+  { name: "write LF over CRLF", before: "a\r\nb\r\n", after: "a\nb\n", del: ["crlf", "crlf"], add: ["lf", "lf"] },
+  { name: "write CRLF over LF", before: "a\nb\n", after: "a\r\nb\r\n", del: ["lf", "lf"], add: ["crlf", "crlf"] },
+  { name: "add only a BOM", before: "a\n", after: "\uFEFFa\n", del: [], add: [], format: ["BOM added"] },
+  { name: "remove only a BOM", before: "\uFEFFa\n", after: "a\n", del: [], add: [], format: ["BOM removed"] },
+  { name: "write LF over lone CR", before: "a\rb\r", after: "a\nb\n", del: ["cr", "cr"], add: ["lf", "lf"] },
+  {
+    name: "edit changes one ending in a mixed file", before: "old\nkeep\r\nlast\n", after: "new\nkeep\nlast\n",
+    call: edit(doc, "old", "new"), del: ["lf", "crlf"], add: ["lf", "lf"],
+  },
+];
+
+for (const example of formatCorpus) {
+  test(`staging format corpus: ${example.name}`, async (t) => {
+    const root = await tempTree(t);
+    const staged = await codingFixture(t, path.join(root, "staged"));
+    const real = await codingFixture(t, path.join(root, "real"));
+    const stagedPath = path.join(staged.cwd, doc);
+    const realPath = path.join(real.cwd, doc);
+    await fs.writeFile(stagedPath, example.before);
+    await fs.writeFile(realPath, example.before);
+    const call = example.call ?? write(doc, example.after);
+    const session = openStaging(staged.env);
+    await session.run(call.name, call.args);
+    const result = await real.runReal(call);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    const realBytes = await fs.readFile(realPath);
+    assert.deepEqual(realBytes, Buffer.from(example.after));
+    assert.deepEqual(await fs.readFile(stagedPath), Buffer.from(example.before));
+
+    const set = session.changeSet();
+    assert.equal(set.hops.length, 1);
+    const hop = set.hops[0]!;
+    assert.notEqual(hop.baseHash, hop.afterHash);
+    assert.deepEqual([hop.removed, hop.added], [example.del.length, example.add.length]);
+    const lines = hop.hunks.flatMap((hunk) => hunk.lines);
+    assert.deepEqual(lines.filter(({ op }) => op === "del").map(({ eol }) => eol), example.del);
+    assert.deepEqual(lines.filter(({ op }) => op === "add").map(({ eol }) => eol), example.add);
+    assert.deepEqual(hop.formatChange, example.format ?? []);
+    assert.ok(hop.hunks.length > 0 || hop.formatChange.length > 0);
+    assert.deepEqual(Buffer.from(hop.afterBytes), realBytes);
+
+    assert.equal((await runtime.applyChangeSet(set, staged.env, set.hash)).ok, true);
+    assert.deepEqual(await fs.readFile(stagedPath), realBytes);
+  });
+}
