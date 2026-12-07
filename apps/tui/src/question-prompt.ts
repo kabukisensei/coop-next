@@ -168,6 +168,7 @@ export async function attachQuestionClient(opts: QuestionClientOptions): Promise
     stopped = true;
     current?.controller.abort();
     wake?.();
+    if (!controller.signal.aborted) print("The daemon question stream ended.");
   })();
   const done = (async () => {
     while (!stopped) {

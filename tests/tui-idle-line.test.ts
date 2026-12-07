@@ -65,7 +65,11 @@ async function fixture(t: TestContext) {
   }
 
   return {
-    d, input, log, rawLines, start, ask,
+    d, fx, input, log, rawLines, start, ask,
+    stopDaemon: async () => {
+      await d.stop();
+      daemon = undefined;
+    },
     observe: async () => (observer = await openStream(d, sid)),
     shown: () => shown,
     closed: () => closed,
@@ -166,3 +170,59 @@ test("tui question POST: withdrawal aborts the request and suppresses a late ref
     "withdrawing the first question must abort its POST and keep late errors off the second card",
   );
 });
+
+test("tui close: EOF during stream attachment suppresses a pending approval card", async (t) => {
+  const f = await fixture(t);
+  f.fx.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "A=1" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxText("Waiting.")),
+  ]);
+  assert.equal((await call(f.d, "POST", `/v1/sessions/${sid}/turns`, { requestId: "approval", text: "Write a file." })).status, 200);
+  await waitFor("an approval in the initial snapshot", () => f.d.hub.getSnapshot(sid)?.pendingApprovals[0]);
+
+  let streamConnected = false;
+  const resume = Promise.withResolvers<void>();
+  const fetchDaemon = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    const response = await fetchDaemon(url, init);
+    if (String(url).endsWith("/stream")) {
+      streamConnected = true;
+      await resume.promise;
+    }
+    return response;
+  });
+  const client = f.start();
+  try {
+    await waitFor("the delayed stream to connect", () => streamConnected);
+    f.input.end();
+    await waitFor("terminal close during attachment", f.closed);
+  } finally {
+    resume.resolve();
+  }
+  await client;
+  assert.deepEqual(f.log.filter((line) => line.includes("--- POLICY KERNEL APPROVAL REQUIRED ---")), [],
+    "an approval card printed after stdin reached EOF");
+  assert.equal(f.shown(), "");
+});
+
+for (const daemonEnded of [true, false]) {
+  test(`tui close: ${daemonEnded ? "daemon stream loss reports once" : "Ctrl+D reports no stream loss"}`, async (t) => {
+    const f = await fixture(t);
+    const client = f.start();
+    await f.attached();
+    await f.ask("disconnect");
+    await waitFor("a question on screen", () => f.shown() === "> ");
+    const notices = () => f.log.filter((line) => line === "The daemon question stream ended.");
+    if (daemonEnded) {
+      await f.stopDaemon();
+      // Once the active question is aborted, a typed line is back on the command path.
+      await waitFor("the terminal to report the lost question stream", () => notices().length > 0, 1_000);
+      f.input.write("hello\n");
+      await waitFor("the terminal to handle an idle line", () =>
+        f.log.includes("This terminal client runs /model, /reasoning and /exit for now."));
+    }
+    f.input.end();
+    await client;
+    assert.equal(notices().length, daemonEnded ? 1 : 0);
+  });
+}

@@ -38,14 +38,17 @@ export async function runTuiClient(opts: {
   terminal?: TuiTerminal;
 }): Promise<void> {
   const rl: TuiTerminal = opts.terminal ?? readline.createInterface({ input, output, crlfDelay: Infinity });
+  const prompts = createPromptQueue(rl);
   let terminalClosed = false;
+  let questions: Awaited<ReturnType<typeof attachQuestionClient>> | undefined;
   const closed = new Promise<void>((resolve) =>
     rl.once("close", () => {
       terminalClosed = true;
+      prompts.close();
+      questions?.close();
       resolve();
     }),
   );
-  const prompts = createPromptQueue(rl);
   let state = createInitialViewState();
 
   const headers = {
@@ -62,11 +65,12 @@ export async function runTuiClient(opts: {
     throw new Error(`Failed to connect to daemon (${snapRes.status})`);
   }
   const initialSnap = await snapRes.json();
+  if (terminalClosed) return;
   state = applyStreamFrame(state, { type: "snapshot", snapshot: initialSnap } as StreamFrame);
 
   // Attached from here on: the agent may ask this client charter questions (numbered options, answered
   // by number or text) until the person closes the input (Ctrl+D). Without it, ask_user is unavailable.
-  const questions = await attachQuestionClient({
+  questions = await attachQuestionClient({
     daemonUrl: opts.daemonUrl,
     bearerToken: opts.bearerToken,
     sessionId: opts.sessionId,
@@ -75,6 +79,11 @@ export async function runTuiClient(opts: {
   });
   // Handled from the start, and awaited on exit below.
   questions.done.catch(() => undefined);
+  if (terminalClosed) {
+    questions.close();
+    await Promise.allSettled([questions.done]);
+    return;
+  }
 
   console.log(
     formatCoopFooter({
@@ -149,8 +158,6 @@ export async function runTuiClient(opts: {
 
   await closed;
   rl.off?.("line", onLine);
-  prompts.close();
-  questions.close();
   // Ctrl+D while a prompt waits rejects it: settled here, never an unhandled rejection.
   await Promise.allSettled([questions.done, pending, ...commands]);
 }
