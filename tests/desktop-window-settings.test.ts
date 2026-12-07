@@ -121,6 +121,30 @@ test("window settings recheck the opened file and require an own theme key", asy
   assert.equal(loadTheme(file), "system", "an inherited theme is refused");
 });
 
+test("window settings refuse a theme inherited from Object.prototype", async (t) => {
+  const file = profile(t);
+  const { loadTheme } = await settings();
+  fs.writeFileSync(file, '{"x":1}');
+
+  const prototype = Object.prototype as { theme?: string };
+  const original = Object.getOwnPropertyDescriptor(prototype, "theme");
+  const restore = () => {
+    if (original) Object.defineProperty(prototype, "theme", original);
+    else delete prototype.theme;
+    assert.deepEqual(Object.getOwnPropertyDescriptor(prototype, "theme"), original);
+  };
+  t.after(restore);
+
+  let theme;
+  try {
+    prototype.theme = "dark";
+    theme = loadTheme(file);
+  } finally {
+    restore();
+  }
+  assert.equal(theme, "system");
+});
+
 test("theme saves retry a transient Windows rename and clean up after persistent EPERM", async (t) => {
   const file = profile(t);
   const { saveTheme } = await settings();
