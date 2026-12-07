@@ -82,7 +82,8 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
   };
   const fullWidths: FullWidth[] = [];
   const fit = async () => { await Promise.resolve(); };
-  const result = (failure: string | null) => ({ failure, fullWidths });
+  const compactCells: string[] = [];
+  const result = (failure: string | null) => ({ failure, fullWidths, compactCells });
   const setFont = (mode: string) => {
     if (mode === "fallback") root.style.setProperty("--mono", '"DejaVu Sans Mono", monospace');
     else if (initialFont) root.style.setProperty("--mono", initialFont);
@@ -143,6 +144,12 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
             top.style.removeProperty("width");
             if (compact) top.dataset.compact = "";
             if (tight) top.dataset.tight = "";
+          }
+          // Keep all tabs and the session whenever the shrink order alone can fit the row.
+          // At 1280 px it can do so for every fixture, even when the full labels need to shrink.
+          if (top.hasAttribute("data-compact")) {
+            if (width === 1280) return result(`${cell}: compacted even though the shrink order fits`);
+            compactCells.push(`${state.name} / ${id} / ${font}`);
           }
           for (const el of Array.from(top.querySelectorAll(".tab.off, #session"))) {
             if ((style(el).display === "none") !== top.hasAttribute("data-compact")) {
@@ -283,6 +290,7 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
       let denseMs = 0;
       let cells = 0;
       let denseCells = 0;
+      let previouslyCompact: string[] | undefined;
       for (const width of sweep) {
         const dense = width >= denseWidths[0]! && width <= denseWidths.at(-1)!;
         if (dense && !denseStarted) denseStarted = performance.now();
@@ -292,10 +300,18 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
           throw new Error(`${width} px / ${phase} / light / page: native width ${win.getSize()[0]} px differs from the minimum ${minWidth} px`);
         }
         const count = themes.length * states.length * 2;
-        const { failure, fullWidths } = await js<{ failure: string | null; fullWidths: FullWidth[] }>(
+        const { failure, fullWidths, compactCells } = await js<{
+          failure: string | null; fullWidths: FullWidth[]; compactCells: string[];
+        }>(
           `(${checkCells})(${JSON.stringify(themes)}, ${JSON.stringify(states)}, ${width}, ${minimum}, ${width === sweep.at(-1)})`,
         );
         if (failure) throw new Error(failure);
+        if (denseStarted) {
+          // Widths are ascending. Once the full row appears, the tabs and session must stay visible.
+          const returned = previouslyCompact && compactCells.find((cell) => !previouslyCompact!.includes(cell));
+          if (returned) throw new Error(`${width} px / ${returned}: compact returned at a wider width`);
+          previouslyCompact = compactCells;
+        }
         if (fullWidths.length) console.log(`smoke: top bar intrinsic widths ${JSON.stringify(fullWidths)}`);
         cells += count;
         if (dense) {
