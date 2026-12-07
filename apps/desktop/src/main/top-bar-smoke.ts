@@ -314,6 +314,65 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         await frames();
       }
     },
+    async checkThemeSwitch(selectTheme: (id: string) => Promise<void>) {
+      // The longer-account fixture measures about 1337 px in Light and 1381 px in Tokyo Night before the session can wrap.
+      const width = 1312;
+      await resize(width);
+      const { rule, savedAccount } = await js<{ rule: number; savedAccount: string }>(`(() => {
+        const chip = document.querySelector("#theme");
+        const account = document.querySelector("#auth [data-signed-in]");
+        const savedAccount = account.textContent;
+        const sheet = document.styleSheets[0];
+        // The real menu still supplies both labels. Show them via CSS so the chip
+        // text observer cannot hide a missing root theme observer.
+        const rule = sheet.insertRule("#theme::after { content: attr(data-smoke-label); }");
+        chip.dataset.smokeLabel = chip.textContent;
+        chip.textContent = "";
+        Object.defineProperty(chip, "textContent", {
+          configurable: true,
+          get: () => chip.dataset.smokeLabel,
+          set: (label) => { chip.dataset.smokeLabel = label; },
+        });
+        account.textContent = "● signed in as " + "Account".repeat(3);
+        return { rule, savedAccount };
+      })()`);
+      const check = async (id: string, expectedTight: boolean) => {
+        await frames();
+        const measured = await js<{ tight: boolean; scroll: number; client: number; themeRight: number }>(`(() => {
+          const top = document.querySelector(".top");
+          return {
+            tight: top.hasAttribute("data-tight"),
+            scroll: top.scrollWidth,
+            client: top.clientWidth,
+            themeRight: document.querySelector("#theme").getBoundingClientRect().right,
+          };
+        })()`);
+        const { compact, custom } = await layout();
+        if (compact || measured.tight !== expectedTight || (!expectedTight && custom.length) ||
+            measured.scroll > measured.client || measured.themeRight > width) {
+          throw new Error(`${width} px / signed-in / ${id}: live theme fit failed (${JSON.stringify(measured)})`);
+        }
+      };
+      try {
+        await check("light", false);
+        await selectTheme("tokyo-night");
+        await check("tokyo-night", true);
+        await selectTheme("light");
+        await check("light", false);
+      } finally {
+        await js(`(() => {
+          const chip = document.querySelector("#theme");
+          const label = chip.textContent;
+          delete chip.textContent;
+          chip.textContent = label;
+          delete chip.dataset.smokeLabel;
+          document.styleSheets[0].deleteRule(${rule});
+          document.querySelector("#auth [data-signed-in]").textContent = ${JSON.stringify(savedAccount)};
+        })()`);
+        await resize(contentWidth);
+        await frames();
+      }
+    },
     async checkThemeEdge() {
       const failure = await js<string | null>(`(async () => {
         const top = document.querySelector(".top");

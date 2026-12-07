@@ -591,6 +591,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   })()`), "The top bar retained tight layout properties after it grew.");
   step(`top bar render stability passed (200 identical renders, ${unchangedFits} fits; 1 client fit and 1 auth fit)`);
 
+  await bar.checkThemeSwitch(selectTheme);
+  step("top bar refit for live Light → Tokyo Night → Light at 1312 px");
   await bar.checkThemeEdge();
   await bar.resize(bar.minContentWidth);
   for (const id of ["light", "system", "dark", "tokyo-night"]) {
