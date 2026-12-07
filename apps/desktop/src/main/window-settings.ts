@@ -8,9 +8,10 @@ const MAX_SETTINGS_BYTES = 1024;
 
 export function loadTheme(file: string): WindowTheme {
   try {
-    if (!fs.statSync(file).isFile()) return "system";
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    if (!fs.lstatSync(file).isFile()) return "system";
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0));
     try {
+      if (!fs.fstatSync(fd).isFile()) return "system";
       const bytes = Buffer.alloc(MAX_SETTINGS_BYTES + 1);
       let size = 0;
       while (size < bytes.length) {
@@ -20,7 +21,9 @@ export function loadTheme(file: string): WindowTheme {
       }
       if (size > MAX_SETTINGS_BYTES) return "system";
       const settings = JSON.parse(bytes.toString("utf8", 0, size));
-      return settings && Object.keys(settings).length === 1 && isWindowTheme(settings.theme) ? settings.theme : "system";
+      return settings && Object.getPrototypeOf(settings) === Object.prototype
+        && Object.keys(settings).length === 1 && Object.hasOwn(settings, "theme") && isWindowTheme(settings.theme)
+        ? settings.theme : "system";
     } finally {
       fs.closeSync(fd);
     }

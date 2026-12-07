@@ -87,3 +87,36 @@ test("native theme follows System and makes Tokyo Night dark", async () => {
   assert.equal(nativeThemeSource("dark"), "dark");
   assert.equal(nativeThemeSource("tokyo-night"), "dark");
 });
+
+test("window settings refuse a symbolic link", async (t) => {
+  const file = profile(t);
+  const { loadTheme } = await settings();
+  const target = path.join(path.dirname(file), "target.json");
+  fs.writeFileSync(target, '{"theme":"dark"}');
+  try {
+    fs.symlinkSync(target, file, "file");
+  } catch (error) {
+    if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    t.skip("This platform cannot create the symlink.");
+    return;
+  }
+  assert.equal(loadTheme(file), "system");
+});
+
+test("window settings recheck the opened file and require an own theme key", async (t) => {
+  const file = profile(t);
+  const { loadTheme } = await settings();
+  for (const content of ['{"theme":"dark","__proto__":{}}', '{"theme":"dark","extra":true}']) {
+    fs.writeFileSync(file, content);
+    assert.equal(loadTheme(file), "system", content);
+  }
+
+  fs.writeFileSync(file, '{"theme":"dark"}');
+  const stat = fs.statSync(file);
+  const spy = t.mock.method(fs, "fstatSync", () => ({ ...stat, isFile: () => false }));
+  assert.equal(loadTheme(file), "system", "the opened descriptor is not a regular file");
+  spy.mock.restore();
+
+  t.mock.method(JSON, "parse", () => Object.assign(Object.create({ theme: "dark" }), { extra: true }));
+  assert.equal(loadTheme(file), "system", "an inherited theme is refused");
+});
