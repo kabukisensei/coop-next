@@ -21,7 +21,7 @@ import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { closeSession } from "./shutdown.ts";
 import { claimSingleInstance } from "./single-instance.ts";
 import { makeSmokeFixture, runSmoke, smokePng, smokeSecureStorage } from "./smoke.ts";
-import { loadTheme, nativeThemeSource, saveTheme, WINDOW_SETTINGS_FILE } from "./window-settings.ts";
+import { loadTheme, nativeThemeSource, saveTheme, windowBackground, WINDOW_SETTINGS_FILE } from "./window-settings.ts";
 import { appMenuTemplate, createMainWindow, fromOurPage, hardenEveryWebContents } from "./window.ts";
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -108,12 +108,22 @@ function start(): void {
     let theme = args.theme === undefined ? loadTheme(themeFile) : await saveTheme(themeFile, args.theme);
     let themeSaves = Promise.resolve();
     nativeTheme.themeSource = nativeThemeSource(theme);
+    const background = () => windowBackground(theme, nativeTheme.shouldUseDarkColors);
+    const refreshBackground = () => {
+      if (win && !win.isDestroyed()) win.setBackgroundColor(background());
+    };
+    nativeTheme.on("updated", refreshBackground);
+    // Preload needs the current in-memory choice before the document paints, including after reload.
+    ipcMain.on(CHANNELS.themeBoot, (event) => {
+      event.returnValue = fromOurPage(win, event, isOurPage) ? { theme, measurePaint: args.smoke } : null;
+    });
     handle(CHANNELS.themeGet, () => theme);
     handle(CHANNELS.themeSet, (...values) => {
       if (values.length !== 1) throw new Error("Invalid window theme.");
       const saved = themeSaves.then(async () => {
         theme = await saveTheme(themeFile, values[0]);
         nativeTheme.themeSource = nativeThemeSource(theme);
+        refreshBackground();
         return theme;
       });
       themeSaves = saved.then(() => undefined, () => undefined);
@@ -285,7 +295,7 @@ function start(): void {
     // in any other focused window, such as the file picker's sheet, it is AppKit's ordinary paste).
     const menu = appMenuTemplate(process.platform, () => menuPaste(pasteGate, win, () => Menu.sendActionToFirstResponder("paste:")));
     Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
-    win = createMainWindow({ BrowserWindow }, preload, true, !packaged);
+    win = createMainWindow({ BrowserWindow }, preload, true, !packaged, background());
     pasteGate.watch(win);
     win.removeMenu();
     await win.loadFile(indexFile);
@@ -296,7 +306,8 @@ function start(): void {
       await smokeSecureStorage(path.join(fixture.tmp, "secure-storage-check.bin"), safeStorage);
       await runSmoke(win, {
         themeFile,
-        initialTheme: args.theme ?? "system",
+        initialTheme: theme,
+        expectedBackground: background,
         ...(args.screenshot ? { screenshot: args.screenshot } : {}),
         ...(args.captures ? { captures: args.captures } : {}),
         releaseSignIn: () => releaseSignIn?.(),

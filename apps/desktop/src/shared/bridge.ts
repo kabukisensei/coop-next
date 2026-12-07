@@ -6,6 +6,7 @@ import type { StreamFrame } from "@coop/daemon";
  * host decides whether to forward it (`validateDaemonRequest`).
  */
 export const CHANNELS = {
+  themeBoot: "theme:boot",
   themeGet: "theme:get",
   themeSet: "theme:set",
   /** invoke: host status; (re)starts the event stream for this window. */

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
+import * as windowSettings from "../apps/desktop/src/main/window-settings.ts";
 
 // The approved Tokyo Night colors at acf9c33, including the colors originally in individual rules.
 const tokyoNight = {
@@ -87,6 +88,16 @@ test("Light and Dark text remains readable on component fills and the composer f
     for (const fill of ["bg", "bg2"]) {
       const ratio = contrast(colors[focusColor]!, colors[fill]!);
       assert.ok(ratio >= 3, `${id} composer focus ${focusColor}/${fill} is ${ratio.toFixed(3)}:1, below 3:1`);
+    }
+  }
+});
+
+test("native window backgrounds match the effective CSS palette", () => {
+  assert.equal(typeof windowSettings.windowBackground, "function", "the window needs a palette-matched native background");
+  for (const osIsDark of [false, true]) {
+    assert.equal(windowSettings.windowBackground("system", osIsDark), themes[osIsDark ? "dark" : "light"]!.bg);
+    for (const id of ["light", "dark", "tokyo-night"] as const) {
+      assert.equal(windowSettings.windowBackground(id, osIsDark), themes[id]!.bg, id);
     }
   }
 });

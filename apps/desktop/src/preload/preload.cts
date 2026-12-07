@@ -1,8 +1,33 @@
+/// <reference lib="dom" />
+/// <reference lib="dom.asynciterable" />
+
 // Sandboxed preload: runs as a plain script with only `require("electron")`, so the channel names are
 // spelled here rather than imported (they match CHANNELS in ../shared/bridge.ts; the smoke run proves it).
-import type { AuthUpdate, CoopBridge, DaemonRequest, HostEvent } from "../shared/bridge.ts";
+import type { AuthUpdate, CoopBridge, DaemonRequest, HostEvent, WindowTheme } from "../shared/bridge.ts";
 
 const { contextBridge, ipcRenderer, webUtils } = require("electron") as typeof import("electron");
+
+const appearance = typeof document === "undefined"
+  ? null
+  : ipcRenderer.sendSync("theme:boot") as { theme: WindowTheme; measurePaint: boolean } | null;
+if (appearance) {
+  const applyTheme = () => {
+    const root = document.documentElement;
+    if (!root) return false;
+    root.dataset.theme = appearance.theme;
+    if (appearance.measurePaint) {
+      root.dataset.smokeBootTheme = appearance.theme;
+      root.dataset.smokeThemeApplied = String(performance.now());
+    }
+    return true;
+  };
+  if (!applyTheme()) {
+    const rootObserver = new MutationObserver(() => {
+      if (applyTheme()) rootObserver.disconnect();
+    });
+    rootObserver.observe(document, { childList: true });
+  }
+}
 
 /** Ids as a plain list of strings (the host checks them again). */
 const ids = (list: unknown): string[] => (Array.isArray(list) ? list.slice(0, 64).map((id) => String(id)) : []);

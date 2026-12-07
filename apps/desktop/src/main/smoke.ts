@@ -153,6 +153,7 @@ export interface SmokeOptions {
   captures?: string;
   themeFile: string;
   initialTheme: string;
+  expectedBackground(): string;
   /** Lets the fake sign-in finish (it waits, so the window can be checked mid-flow). */
   releaseSignIn(): void;
   /** The host's sign-in state and its revision. */
@@ -364,6 +365,28 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     step(`captured ${name}`);
   };
 
+  const checkFirstPaint = async (id: string) => {
+    await until("Chromium to record first paint", `performance.getEntriesByName("first-paint", "paint").length === 1`);
+    const paint = await js<{ theme?: string; applied?: string; first: number }>(`({
+      theme: document.documentElement.dataset.smokeBootTheme,
+      applied: document.documentElement.dataset.smokeThemeApplied,
+      first: performance.getEntriesByName("first-paint", "paint")[0].startTime,
+    })`);
+    check(paint.theme === id && paint.applied !== undefined && Number(paint.applied) < paint.first,
+      `Theme ${id} was not set before first paint: ${JSON.stringify(paint)}`);
+    step(`first paint ${id}: theme set at ${paint.applied} ms, first paint at ${paint.first} ms`);
+  };
+  await checkFirstPaint(opts.initialTheme);
+
+  const checkBackground = async (id: string) => {
+    const expected = opts.expectedBackground();
+    const actual = win.getBackgroundColor();
+    const css = await js<string>(`getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()`);
+    check(actual.toLowerCase() === expected && css === expected, `Theme ${id} background: expected ${expected}, native ${actual}, CSS ${css}`);
+    console.log(`smoke: theme background ${id}: native ${actual}, CSS ${css}`);
+  };
+  await checkBackground(opts.initialTheme);
+
   const themeChip = "#theme";
   const hasTheme = (id: string) => `document.documentElement.dataset.theme === ${JSON.stringify(id)}`;
   const lightBackground = `getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() === "#fafafa"`;
@@ -377,6 +400,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     await until(`theme ${id} to apply`, hasTheme(id));
     check(await js<boolean>(`document.activeElement?.id === "theme"`), "A theme selection did not return focus to the chip.");
     await themeMenuClosed("choosing a theme");
+    await checkBackground(id);
   };
   const readThemeFile = () => fs.readFile(opts.themeFile, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
@@ -408,8 +432,12 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("Light to apply from the keyboard", hasTheme("light"));
   check(await js<boolean>(lightBackground), "Selecting Light did not apply the Light background.");
 
+  await checkBackground("light");
+
   step("Light survives reloading the window");
   await win.loadURL(wc.getURL());
+  await checkFirstPaint("light");
+  await checkBackground("light");
   await until("Light at boot after reload", `${hasTheme("light")} && ${lightBackground}`);
   check(await js<string>("window.coop.themeGet()") === "light", "theme:get did not return the saved theme after reload.");
 

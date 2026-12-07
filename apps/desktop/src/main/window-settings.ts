@@ -78,3 +78,9 @@ export async function saveTheme(file: string, theme: unknown): Promise<WindowThe
 export function nativeThemeSource(theme: WindowTheme): "system" | "light" | "dark" {
   return theme === "tokyo-night" ? "dark" : theme;
 }
+
+export function windowBackground(theme: WindowTheme, osIsDark: boolean): string {
+  if (theme === "tokyo-night") return "#1a1b26";
+  if (theme === "dark" || (theme === "system" && osIsDark)) return "#1b1b1d";
+  return "#fafafa";
+}
