@@ -333,3 +333,40 @@ test("a single preflight reports and drops two stale hops before offering the re
   assert.match(note, /hop-2\.txt/);
   assert.match(note, /hop-4\.txt/);
 });
+
+test("rollback failure reports use review paths throughout the frame, HTTP result and model note", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(2);
+  const write = GuardedDurableEnv.prototype.writeFile;
+  const remove = GuardedDurableEnv.prototype.remove;
+  t.mock.method(GuardedDurableEnv.prototype, "writeFile", async function (this: GuardedDurableEnv, ...args: Parameters<typeof write>) {
+    if (args[0] === f.file(2)) throw new Error(`Write failed for ${f.file(2)}`);
+    return write.apply(this, args);
+  });
+  t.mock.method(GuardedDurableEnv.prototype, "remove", async function (this: GuardedDurableEnv, ...args: Parameters<typeof remove>) {
+    if (args[0] === f.file(1)) throw new Error(`Rollback blocked for ${f.file(1)}`);
+    return remove.apply(this, args);
+  });
+  let note = "";
+  f.fx.faux.setResponses([(ctx) => {
+    note = textOf(ctx.messages.at(-1)?.content);
+    return fauxAssistantMessage(fauxText("Acknowledged."));
+  }]);
+  const res = await f.decide(a);
+  const frame = await waitFor("rollback failure result", () => opsOf(f.stream, "approval_resolved")[0]);
+  assert.equal(res.json.result.outcome, "write_failed");
+  const relative = path.join("docs", "hop-1.txt");
+  assert.deepEqual(res.json.result.rollbackFailures, [{
+    path: { text: relative }, reason: { text: `Rollback blocked for ${relative}` },
+  }]);
+  assert.deepEqual(frame.changeSetResult, res.json.result);
+  await f.idle();
+  assert.ok(note.includes("Rollback blocked for"));
+  function withoutRepoRoot(value: string) {
+    assert.ok(!value.includes(f.fx.repoRoot));
+    assert.ok(!value.includes(JSON.stringify(f.fx.repoRoot).slice(1, -1)));
+  }
+  withoutRepoRoot(JSON.stringify(f.stream.frames));
+  withoutRepoRoot(JSON.stringify(res.json));
+  withoutRepoRoot(note);
+});

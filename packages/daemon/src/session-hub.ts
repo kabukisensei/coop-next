@@ -592,6 +592,15 @@ async function writeRepoBinding(file: string, repoKey: string): Promise<void> {
   }
 }
 
+function changeSetReason(reason: string, repoRoot: string, backupsDir: string): ReturnType<typeof sanitizeChangeText> {
+  // Filesystem errors can echo the repository, an out-of-repo backup, or a path a symlink points to.
+  const relative = reason.replaceAll(repoRoot + path.sep, "").replaceAll(repoRoot, ".")
+    .replaceAll(backupsDir, "<backup>");
+  return sanitizeChangeText(/(?:^|[\s"'(>])(?:[A-Za-z]:)?[\\/]/.test(relative)
+    ? "A filesystem error occurred while processing the change set."
+    : relative);
+}
+
 interface ManagedSession {
   runtime: CoopSessionRuntime;
   /** Set for sessions the daemon opened on a durable harness (`openSession`). */
@@ -1845,12 +1854,16 @@ export class SessionHub {
         result.outcome = "applied";
       } else {
         result.outcome = applied.stage === "preflight" ? "preflight_failed" : "write_failed";
-        result.reason = sanitizeChangeText(applied.reason);
+        const { paths, allowedWriteRoots: [repoRoot] } = s.runtime.scope;
+        const reviewRoot = s.repoRoot ?? repoRoot!;
+        const wireReason = (reason: string) => changeSetReason(reason, reviewRoot, paths.backupsDir);
+        result.reason = wireReason(applied.reason);
         if (applied.failedHop) result.failedHopId = hopId(applied.failedHop);
         if (applied.stage === "write") {
           result.restoredHopIds = set.hops.filter((hop) => applied.restored.includes(hop.path)).map(hopId);
-          result.rollbackFailures = applied.rollbackFailures.slice(0, 100).map(({ path, reason }) => ({
-            path: sanitizeChangeText(path), reason: sanitizeChangeText(reason),
+          result.rollbackFailures = applied.rollbackFailures.slice(0, 100).map(({ path: physicalPath, reason }) => ({
+            path: sanitizeChangeText(set.hops.find((hop) => hop.path === physicalPath)?.display ?? path.relative(reviewRoot, physicalPath)),
+            reason: wireReason(reason),
           }));
           if (applied.rollbackFailures.length > 100) result.omittedRollbackFailures = applied.rollbackFailures.length - 100;
         }
