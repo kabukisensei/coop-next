@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import { rmSync, symlinkSync } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { resolveScope } from "../packages/config/src/index.ts";
+import { GuardedDurableEnv, openCoopHarness } from "../packages/runtime/src/index.ts";
+import { tempTree } from "./staging-fixture.ts";
+
+async function fixture(t: TestContext) {
+  const tmp = await tempTree(t);
+  const cwd = path.join(tmp, "repo");
+  await fs.mkdir(cwd);
+  const scope = resolveScope({
+    repoRoot: cwd, clientBaseDir: path.join(tmp, "clients"),
+    project: { schema_version: 1, client_id: "acme", repositories: [] },
+  });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const model = faux.getModel();
+  const coop = await openCoopHarness({
+    sessionId: "staging-guards", scope, cwd, models, model: { provider: model.provider, modelId: model.id },
+    stageFileEdits: true, storage: "memory",
+    workflow: {
+      get: () => ({ phase: "plan", isAtDeskSession: true, activeProdPermits: [], lineageCheckedTargets: [] }),
+      recordLineage: () => {},
+    },
+  });
+  t.after(() => coop.close());
+  const writes = t.mock.method(GuardedDurableEnv.prototype, "writeFile", GuardedDurableEnv.prototype.writeFile);
+  async function write(file: string, name = "write", args: Parameters<typeof fauxToolCall>[1] = { content: "replacement" }) {
+    let result = "";
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall(name, { path: file, ...args }), { stopReason: "toolUse" }),
+      (ctx) => {
+        const tool = ctx.messages.findLast((message) => message.role === "toolResult");
+        result = JSON.stringify(tool);
+        return fauxAssistantMessage(fauxText("Done."));
+      },
+    ]);
+    assert.equal((await coop.prompt("Prepare the file changes.")).status, "done");
+    return result;
+  }
+  return { cwd, coop, write, writes };
+}
+
+test("a symlink swap after policy allows the target refuses the staged edit", async (t) => {
+  const f = await fixture(t);
+  const first = path.join(f.cwd, "first");
+  const second = path.join(f.cwd, "second");
+  const link = path.join(f.cwd, "link");
+  await fs.mkdir(first);
+  await fs.mkdir(second);
+  for (const dir of [first, second]) await fs.writeFile(path.join(dir, "file.txt"), "base");
+  await fs.symlink(first, link, "junction");
+  const evaluate = f.coop.kernel.evaluate;
+  let evaluated: string | undefined;
+  t.mock.method(f.coop.kernel, "evaluate", async (...args: Parameters<typeof evaluate>) => {
+    const decision = await evaluate.apply(f.coop.kernel, args);
+    if (args[0] === "edit") {
+      evaluated = decision.action;
+      rmSync(link);
+      symlinkSync(second, link, "junction");
+    }
+    return decision;
+  });
+  const result = await f.write("link/file.txt", "edit", { edits: [{ oldText: "base", newText: "replacement" }] });
+  assert.equal(evaluated, "allow");
+  assert.equal(await fs.realpath(link), second);
+  assert.match(result, /File target changed after policy evaluation/);
+  assert.deepEqual(f.coop.changeSet().hops, []);
+  assert.equal(f.writes.mock.callCount(), 0);
+  for (const dir of [first, second]) assert.equal(await fs.readFile(path.join(dir, "file.txt"), "utf8"), "base");
+});
