@@ -244,10 +244,51 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
     await until(`the ${next} px layout`, `innerWidth === ${next}`);
   };
 
+  const frames = () => js("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+  const layout = () => js<{ compact: boolean; tight: boolean; visible: boolean; custom: string[] }>(`(() => {
+    const top = document.querySelector(".top");
+    return {
+      compact: top.hasAttribute("data-compact"),
+      tight: top.hasAttribute("data-tight"),
+      visible: [...top.querySelectorAll(".tab.off, #session")].every((el) => el.getClientRects().length > 0),
+      custom: [...top.style].filter((name) => name.startsWith("--")),
+    };
+  })()`);
+
   return {
     minContentWidth,
     contentWidth,
     resize,
+    async checkShrinkGrow(phase: AuthPhase, selectTheme: (id: string) => Promise<void>) {
+      const sessionText = (value: string) => js<string>(`(() => {
+        const session = document.querySelector("#session");
+        const previous = session.textContent;
+        session.textContent = ${JSON.stringify(value)};
+        return previous;
+      })()`);
+      // The real device code row needs tight mode even at 1280 px. Shorten only the
+      // session label for this cleanup fixture; the matrix still covers the real label.
+      const saved = phase === "signing-in" ? await sessionText("s") : null;
+      try {
+        for (const id of ["tokyo-night", "light"]) {
+          await selectTheme(id);
+          await resize(760);
+          await frames();
+          const narrow = await layout();
+          if (!narrow.compact || narrow.visible) throw new Error(`760 px / ${phase} / ${id}: expected compact layout`);
+          await resize(1280);
+          await frames();
+          const wide = await layout();
+          if (wide.compact || wide.tight || !wide.visible || wide.custom.length > 0) {
+            throw new Error(`1280 px / ${phase} / ${id}: layout did not clear after growing (${JSON.stringify(wide)})`);
+          }
+        }
+      } finally {
+        if (saved !== null) await sessionText(saved);
+        await resize(contentWidth);
+        await frames();
+      }
+    },
     async checkThemeEdge() {
       const failure = await js<string | null>(`(async () => {
         const top = document.querySelector(".top");

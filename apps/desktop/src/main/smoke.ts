@@ -531,6 +531,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("#status")).includes("signed out"), "the status bar says signed out");
   await capture("a2-signed-out");
   step(`top bar matrix passed ${await bar.sweep("signed-out")}`);
+  await bar.checkShrinkGrow("signed-out", selectTheme);
+  step("top bar shrink then grow passed for signed-out in Tokyo Night and Light");
 
   step("sign in: the fake flow shows a code; nothing opens a browser");
   const topBar = () => js<{ themeX: number; authWidth: number }>(`({
@@ -553,6 +555,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     `The theme chip moved when auth resized: x=${beforeSignIn.themeX} to ${duringSignIn.themeX}.`);
   await capture("a2-signing-in");
   step(`top bar matrix passed ${await bar.sweep("signing-in")}`);
+  await bar.checkShrinkGrow("signing-in", selectTheme);
+  step("top bar shrink then grow passed for signing-in in Tokyo Night and Light");
   const beforeAuth = await fitCount();
   opts.releaseSignIn();
   await authSettles("signed in", (a) => a.state === "signedIn");
@@ -566,6 +570,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await capture("a2-signed-in");
 
   step(`top bar matrix passed ${await bar.sweep("signed-in")}`);
+  await bar.checkShrinkGrow("signed-in", selectTheme);
+  step("top bar shrink then grow passed for signed-in in Tokyo Night and Light");
 
   const unchangedFits = await js<number>(`(async () => {
     const probe = window.topBarSmoke;
