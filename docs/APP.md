@@ -157,10 +157,10 @@ label gives way last and keeps eight characters plus room for an ellipsis. Each 
 has an ellipsis and a title with its full text. Client and environment chips can also give up
 space before the signed-in label shortens.
 
-At 1201 pixels and below, the bar hides inactive tabs and the session label and aligns the model
-menu with the bar’s right padding. The breakpoint is rounded up from 1200.52 pixels, the full
-signed-in bar with the default model in Tokyo Night, including the right padding. The bar applies
-the same shrink order above the breakpoint when longer text or device sign-in needs more space.
+The bar measures the current layout when its content, theme, font, or window width changes.
+If the full row runs out of space, it tries the shrink order above. If the full row still cannot
+fit with its right padding, the bar hides inactive tabs and the session label, aligns the model
+menu with the bar’s right padding, and fits the shorter row. Each state uses its own measurements.
 
 Foreground text meets 4.5:1 contrast on the window background and highlight in every palette.
 Light and Dark also meet 4.5:1 for accent colors and muted text on both backgrounds. Tokyo Night's

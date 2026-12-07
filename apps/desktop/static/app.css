@@ -50,8 +50,7 @@ button, textarea, input, kbd { font: inherit; }
 /* The theme, auth buttons and device sign-in text stay whole. Shrink the note
    first (down to zero), the model next (12ch of text), and the account label
    last (8 characters plus room for the ellipsis). Each has a full-text title.
-   Compact hides inactive tabs and the session at 1201px, just above the measured
-   1200.52px full signed-in bar including both paddings. */
+   The renderer hides inactive tabs and the session if the full row cannot fit. */
 .top { display: flex; align-items: center; gap: 14px; height: 40px; flex: none; padding: 0 16px; background: var(--bg2); border-bottom: 1px solid var(--bd); }
 .brand { color: var(--blue); font-weight: 700; } .brand i { color: var(--mag); font-style: normal; }
 .chips { display: flex; gap: 14px; }
@@ -212,13 +211,11 @@ button, textarea, input, kbd { font: inherit; }
 }
 .top[data-tight] .chips .chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
-@media (max-width: 1201px) {
-  .top { position: relative; gap: 8px; }
-  .top .tabs { margin-left: 0; }
-  .top .tab.off, #session, .mnote:empty { display: none; }
-  .mwrap:has(> #model) { position: static; }
-  #model-menu { right: 16px; top: 35px; }
-}
+.top:where([data-compact]) { position: relative; gap: 8px; }
+.top[data-compact] .tabs { margin-left: 0; }
+.top[data-compact] :is(.tab.off, #session, .mnote:empty) { display: none; }
+.top[data-compact] .mwrap:has(> #model) { position: static; }
+.top[data-compact] #model-menu { right: 16px; top: 35px; }
 
 @media (max-width: 800px) {
   .top { gap: 4px; padding-inline: 8px; }

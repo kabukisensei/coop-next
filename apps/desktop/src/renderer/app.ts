@@ -87,33 +87,50 @@ function redrawQueue(): void {
   schedule();
 }
 
-/** Read the intrinsic widths in the current breakpoint so CSS can allocate the shortfall. */
+/** Fit the full row first, then hide inactive views if its shrinkable labels cannot make room. */
 function fitTopBar(): void {
+  delete topBar.dataset.compact;
   delete topBar.dataset.tight;
+  const themeChip = $("theme");
   const available = topBar.clientWidth;
-  if (topBar.scrollWidth <= available && $("theme").getBoundingClientRect().right <= available) return;
-
+  const rightEdge = available - parseFloat(getComputedStyle(topBar).paddingRight);
+  const fits = () => topBar.scrollWidth <= available && themeChip.getBoundingClientRect().right <= rightEdge + 1 / 64;
   const width = (element: Element | null) => element?.getBoundingClientRect().width ?? 0;
   const account = $("auth").querySelector("[data-signed-in], .am, [data-auth-unavailable], [data-auth-prompt]");
-  topBar.style.width = "max-content";
-  try {
-    topBar.style.setProperty("--deficit", `${width(topBar) - available}px`);
-    topBar.style.setProperty("--client-width", `${width($("client"))}px`);
-    topBar.style.setProperty("--model-width", `${width(modelChip)}px`);
-    topBar.style.setProperty("--note-width", `${width(modelNote)}px`);
-    topBar.style.setProperty("--account-width", `${width(account)}px`);
-  } finally {
+  const measure = () => {
+    topBar.style.width = "max-content";
+    const widths = {
+      "--deficit": width(topBar) - available,
+      "--client-width": width($("client")),
+      "--model-width": width(modelChip),
+      "--note-width": width(modelNote),
+      "--account-width": width(account),
+    };
     topBar.style.removeProperty("width");
+    return widths;
+  };
+  const tighten = () => {
+    for (const [name, value] of Object.entries(measure())) topBar.style.setProperty(name, `${value}px`);
+    topBar.dataset.tight = "";
+  };
+  if (!fits()) {
+    tighten();
+    if (!fits()) {
+      delete topBar.dataset.tight;
+      topBar.dataset.compact = "";
+      if (!fits()) tighten();
+    }
   }
-  topBar.dataset.tight = "";
 }
 
 const topBarText = new MutationObserver(fitTopBar);
 for (const item of [$("client"), $("session"), $("auth"), $("theme"), modelChip, modelNote]) {
   topBarText.observe(item, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["hidden"] });
 }
+topBarText.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 new ResizeObserver(fitTopBar).observe(document.documentElement);
 void document.fonts.ready.then(fitTopBar);
+document.fonts.addEventListener("loadingdone", fitTopBar);
 
 /** The top bar's model chip. Also drawn at once when a pick is sent, so "pending" shows before any answer. */
 function drawChip(): void {

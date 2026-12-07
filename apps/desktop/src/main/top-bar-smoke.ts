@@ -1,41 +1,53 @@
 import type { BrowserWindow } from "electron";
 
-const widths = [760, 800, 900, 960, 1000, 1100, 1143, 1180, 1181, 1200, 1246, 1247, 1280, 1440];
+const widths = [760, 761, 799, 800, 801, 900, 960, 1000, 1100, 1143, 1180, 1181, 1199, 1200,
+  1202, 1204, 1219, 1220, 1245, 1246, 1247, 1248, 1280, 1440];
+const denseWidths = Array.from({ length: 111 }, (_, i) => 1150 + i);
+const themes = ["light", "tokyo-night", "system", "dark"];
 const longModel = "claude-sonnet-4-5-20250929-thinking-preview · high";
 const fallbackNote = "Your selected model is unavailable. This session is running on the default model.";
 const accountName = "Account".repeat(8) + "Name";
 
-type AuthPhase = "signed-out" | "signing-in" | "signed-in";
+type AuthPhase = "first-run" | "refused" | "signed-out" | "signing-in" | "signed-in";
 interface Stress {
   name: string;
   model?: string;
   note?: string;
   account?: string;
 }
+interface FullWidth {
+  state: string;
+  theme: string;
+  font: string;
+  width: number;
+}
 
-// Runs in the page against real auth DOM. Only the stress labels and theme selection are temporary.
-async function checkCells(themes: string[], states: Stress[], width: number, compact?: number) {
+// Runs in the page against real auth DOM. Theme, font and stress labels are temporary.
+async function checkCells(themes: string[], states: Stress[], width: number, minimum: boolean, measure: boolean) {
   const top = document.querySelector<HTMLElement>(".top")!;
   const theme = document.querySelector<HTMLButtonElement>("#theme")!;
   const model = document.querySelector<HTMLButtonElement>("#model")!;
   const note = document.querySelector<HTMLElement>(".mnote")!;
-  const label = top.querySelector<HTMLElement>("[data-signed-in]");
-  const button = top.querySelector<HTMLButtonElement>(".auth .btn")!;
-  const code = top.querySelector<HTMLElement>("[data-user-code]")?.parentElement;
-  const signing = top.querySelector<HTMLElement>(".auth > .y");
+  const auth = document.querySelector<HTMLElement>("#auth")!;
+  const client = document.querySelector<HTMLElement>("#client")!;
+  const label = auth.querySelector<HTMLElement>("[data-signed-in]");
+  const button = auth.querySelector<HTMLButtonElement>(".btn")!;
+  const code = auth.querySelector<HTMLElement>("[data-user-code]")?.parentElement;
+  const signing = auth.querySelector<HTMLElement>(".y");
   const root = document.documentElement;
   const initialTheme = root.dataset.theme!;
   const initialThemeText = theme.textContent;
+  const initialFont = root.style.getPropertyValue("--mono");
   const saved = [model, note, ...(label ? [label] : [])].map((el) => ({
     el, text: el.textContent!, title: el.getAttribute("title"),
   }));
   const setText = (el: HTMLElement, value: string) => {
     const old = el.textContent!;
     // Keep an app-provided full-text tooltip in sync with its synthetic label.
-    if (el.title.startsWith(old) && el.hasAttribute("title")) el.title = value;
+    if (el.title.startsWith(old) && el.hasAttribute("title")) el.title = value + el.title.slice(old.length);
     el.textContent = value;
   };
-  const restoreText = () => {
+  const restore = () => {
     for (const { el, text, title } of saved) {
       if (el.textContent !== text) el.textContent = text;
       if (title === null) el.removeAttribute("title");
@@ -45,106 +57,121 @@ async function checkCells(themes: string[], states: Stress[], width: number, com
   const rect = (el: Element) => el.getBoundingClientRect();
   const style = (el: Element) => getComputedStyle(el);
   const row = (el: HTMLElement) => [el.clientWidth, el.scrollWidth, rect(el).right].join("/");
-  const modelStyle = style(model);
-  const font = document.createElement("canvas").getContext("2d")!;
-  font.font = `${modelStyle.fontSize} ${modelStyle.fontFamily}`;
-  const modelFloor = 12 * font.measureText("0").width
-    + [modelStyle.paddingLeft, modelStyle.paddingRight, modelStyle.borderLeftWidth, modelStyle.borderRightWidth]
-      .reduce((sum, value) => sum + parseFloat(value), 0);
+  const canvas = document.createElement("canvas").getContext("2d")!;
+  const ch = (el: HTMLElement) => {
+    const css = style(el);
+    canvas.font = `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
+    return canvas.measureText("0").width;
+  };
   const protectedItem = (el: HTMLElement) => {
     const box = rect(el);
     return style(el).flexShrink === "0" && style(el).overflow === "visible" &&
       box.width > 0 && box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth;
   };
+  const overlap = (parent: HTMLElement) => {
+    const boxes = Array.from(parent.children, rect).filter((box) => box.width > 0);
+    return boxes.some((box, i) => i > 0 && box.left < boxes[i - 1]!.right);
+  };
+  const fullWidths: FullWidth[] = [];
+  const fit = async () => { await Promise.resolve(); };
+  const result = (failure: string | null) => ({ failure, fullWidths });
+  const setFont = (mode: string) => {
+    if (mode === "fallback") root.style.setProperty("--mono", '"DejaVu Sans Mono", monospace');
+    else if (initialFont) root.style.setProperty("--mono", initialFont);
+    else root.style.removeProperty("--mono");
+  };
 
   try {
-    for (const id of themes) {
-      root.dataset.theme = id;
-      theme.textContent = "theme: " + id;
-      for (const state of states) {
-        const cell = `${width} px / ${state.name} / ${id}`;
-        restoreText();
-        if (state.model) setText(model, state.model);
-        if (state.note) setText(note, state.note);
-        if (state.account && label) setText(label, `● signed in as ${state.account}`);
-        // Let the renderer's mutation observer fit this fixture before measuring it.
-        await Promise.resolve();
+    for (const font of ["page", "fallback"]) {
+      setFont(font);
+      const modelStyle = style(model);
+      const modelFloor = 12 * ch(model)
+        + [modelStyle.paddingLeft, modelStyle.paddingRight, modelStyle.borderLeftWidth, modelStyle.borderRightWidth]
+          .reduce((sum, value) => sum + parseFloat(value), 0);
+      for (const id of themes) {
+        root.dataset.theme = id;
+        theme.textContent = "theme: " + id;
+        for (const state of states) {
+          const cell = `${width} px / ${state.name} / ${id} / ${font}`;
+          restore();
+          if (state.model) setText(model, state.model);
+          if (state.note) setText(note, state.note);
+          if (state.account && label) setText(label, `● signed in as ${state.account}`);
+          // Let the renderer's mutation observer fit this fixture before measuring it.
+          await fit();
 
-        if (innerWidth !== width) return `${cell}: viewport is ${innerWidth} px`;
-        if (compact !== undefined) {
-          const hidden = width <= compact;
+          if (innerWidth !== width) return result(`${cell}: viewport is ${innerWidth} px`);
+          const accountFloor = label ? 9 * ch(label) : 0;
+          if (measure) {
+            const compact = top.hasAttribute("data-compact");
+            const tight = top.hasAttribute("data-tight");
+            delete top.dataset.compact;
+            delete top.dataset.tight;
+            top.style.width = "max-content";
+            fullWidths.push({ state: state.name, theme: id, font, width: rect(top).width });
+            top.style.removeProperty("width");
+            if (compact) top.dataset.compact = "";
+            if (tight) top.dataset.tight = "";
+          }
           for (const el of Array.from(top.querySelectorAll(".tab.off, #session"))) {
-            if ((style(el).display === "none") !== hidden) {
-              return `${cell}: inactive tabs and session must hide at the measured ${compact} px breakpoint`;
+            if ((style(el).display === "none") !== top.hasAttribute("data-compact")) {
+              return result(`${cell}: inactive tabs and session visibility disagrees with the compact tier`);
             }
           }
-        }
-        if (top.scrollWidth > top.clientWidth) return `${cell}: top bar scrolls (${top.scrollWidth} > ${top.clientWidth})`;
-        if (!protectedItem(theme) || !protectedItem(theme.parentElement!)) return `${cell}: theme chip or wrapper shrinks or clips (${row(theme)})`;
-        if (!protectedItem(button) || rect(button).right > rect(theme).left) return `${cell}: auth button shrinks, clips or overlaps the theme chip (${row(button)})`;
-        if (state.name === "signing-in" && (!code || !signing || !protectedItem(code) || !protectedItem(signing))) {
-          return `${cell}: device code or signing-in label shrinks or clips (${code ? row(code) : "missing code"})`;
-        }
+          if (top.scrollWidth > top.clientWidth) return result(`${cell}: top bar scrolls (${top.scrollWidth} > ${top.clientWidth})`);
+          if (!protectedItem(theme) || !protectedItem(theme.parentElement!)) return result(`${cell}: theme chip or wrapper shrinks or clips (${row(theme)})`);
+          if (!protectedItem(button)) return result(`${cell}: auth button shrinks or clips (${row(button)})`);
+          if (state.name.startsWith("signing-in")) {
+            if (!client.querySelector("[data-client]") || model.hidden) return result(`${cell}: signing-in fixture has no open session with client chips`);
+            if (!code || !signing || !protectedItem(code) || !protectedItem(signing)) {
+              return result(`${cell}: device code or signing-in label is missing, shrinks or clips (${code ? row(code) : "missing code"})`);
+            }
+          }
+          if (overlap(top) || overlap(auth)) return result(`${cell}: top bar items overlap`);
 
-        const modelClipped = model.scrollWidth > model.clientWidth;
-        const labelClipped = label !== null && label.scrollWidth > label.clientWidth;
-        if (rect(model).width < modelFloor - 1) return `${cell}: the model fell below its 12ch floor`;
-        if (label && style(label).display !== "none") {
-          const prefix = document.createRange();
-          prefix.setStart(label.firstChild!, 0);
-          // Leave a character cell for Chromium's ellipsis when checking the visible prefix.
-          prefix.setEnd(label.firstChild!, labelClipped ? 9 : 8);
-          const text = prefix.getBoundingClientRect();
-          const box = rect(label);
-          const signInVisible = text.width > 0 && text.left >= 0 && text.right <= Math.min(box.right, innerWidth);
-          if (!signInVisible) return `${cell}: fewer than eight signed-in characters fit (${row(label)})`;
-        }
-        for (const el of [model, note, ...(label ? [label] : []), ...Array.from(top.querySelectorAll<HTMLElement>(".chips .chip"))]) {
-          const hidden = style(el).display === "none";
-          if (hidden && !el.textContent) continue;
-          const client = el.closest(".chips");
-          const clipped = hidden || el.scrollWidth > el.clientWidth || (client && rect(el).right > rect(client).right);
-          const hasFullTitle = el === label ? el.title.startsWith(el.textContent!) : el.title === el.textContent;
-          if (clipped && (!el.title || !hasFullTitle)) {
-            return `${cell}: clipped text has no full title (${el.textContent})`;
+          const modelClipped = model.scrollWidth > model.clientWidth;
+          const labelClipped = label !== null && label.scrollWidth > label.clientWidth;
+          if (!model.hidden && rect(model).width < modelFloor - 1) return result(`${cell}: the model fell below its 12ch floor`);
+          if (label) {
+            if (rect(label).width < accountFloor - 1 / 32) {
+              return result(`${cell}: the account label fell below its 9ch floor (${rect(label).width} < ${accountFloor})`);
+            }
+            const prefix = document.createRange();
+            prefix.setStart(label.firstChild!, 0);
+            prefix.setEnd(label.firstChild!, 8);
+            const text = prefix.getBoundingClientRect();
+            const box = rect(label);
+            if (text.width <= 0 || text.left < 0 || text.right > Math.min(box.right, innerWidth)) {
+              return result(`${cell}: fewer than eight signed-in characters fit (${row(label)})`);
+            }
           }
-          if (clipped && !hidden && style(el).textOverflow !== "ellipsis") {
-            return `${cell}: clipped text has no ellipsis (${el.textContent})`;
+          for (const el of [model, note, ...(label ? [label] : []), ...Array.from(client.querySelectorAll<HTMLElement>(".chip"))]) {
+            const hidden = style(el).display === "none";
+            if (hidden && !el.textContent) continue;
+            const clipped = hidden || el.scrollWidth > el.clientWidth || (client.contains(el) && rect(el).right > rect(client).right);
+            const hasFullTitle = el === label ? el.title.startsWith(el.textContent!) : el.title === el.textContent;
+            if (clipped && (!el.title || !hasFullTitle)) {
+              return result(`${cell}: clipped text has no full title (${el.textContent})`);
+            }
+            if (clipped && !hidden && style(el).textOverflow !== "ellipsis") {
+              return result(`${cell}: clipped text has no ellipsis (${el.textContent})`);
+            }
           }
-        }
-        if (modelClipped && rect(note).width > 0) {
-          return `${cell}: the model shrank before the note reached zero`;
-        }
-        if (labelClipped && (rect(note).width > 0 || rect(model).width > modelFloor + 1)) {
-          return `${cell}: the account label shrank before the note and model reached their floors`;
+          if (modelClipped && rect(note).width > 0) {
+            return result(`${cell}: the model shrank before the note reached zero`);
+          }
+          if (labelClipped && top.hasAttribute("data-tight") && (rect(note).width > 0 || rect(model).width > modelFloor + 1)) {
+            return result(`${cell}: the account label shrank before the note and model reached their floors`);
+          }
         }
       }
     }
-    return null;
+    return result(null);
   } finally {
-    restoreText();
+    restore();
+    setFont("page");
     root.dataset.theme = initialTheme;
     theme.textContent = initialThemeText;
-  }
-}
-
-function measureFullBar() {
-  const bar = document.querySelector<HTMLElement>(".top")!;
-  const theme = document.querySelector<HTMLButtonElement>("#theme")!;
-  const root = document.documentElement;
-  const originalTheme = root.dataset.theme!;
-  const originalText = theme.textContent;
-  try {
-    bar.style.width = "max-content";
-    return Math.max(...["light", "dark", "system", "tokyo-night"].map((id) => {
-      root.dataset.theme = id;
-      theme.textContent = "theme: " + id;
-      return bar.getBoundingClientRect().width;
-    }));
-  } finally {
-    bar.style.removeProperty("width");
-    root.dataset.theme = originalTheme;
-    theme.textContent = originalText;
   }
 }
 
@@ -156,7 +183,8 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
   const [contentWidth, contentHeight] = win.getContentSize() as [number, number];
   const [minWidth] = win.getMinimumSize() as [number, number];
   const minContentWidth = minWidth - (width - contentWidth);
-  const sweep = [...new Set([minContentWidth, ...widths].filter((item) => item >= minContentWidth))];
+  const sweep = [...new Set([minContentWidth, ...widths, ...denseWidths].filter((item) => item >= minContentWidth))]
+    .sort((a, b) => a - b);
 
   const resize = async (next: number) => {
     win.setContentSize(next, contentHeight);
@@ -165,40 +193,43 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
 
   return {
     minContentWidth,
-    contentWidth: contentWidth,
+    contentWidth,
     resize,
     async sweep(phase: AuthPhase) {
-      const states: Stress[] = phase === "signed-in" ? [
-        { name: "signed-in default" },
+      const states: Stress[] = [{ name: phase }];
+      if (phase === "signed-in") states.push(
         { name: "signed-in long model", model: longModel },
         { name: "signed-in note", note: fallbackNote },
         { name: "signed-in long model, note and account", model: longModel, note: fallbackNote, account: accountName },
-      ] : [{ name: phase }];
+      );
       await js("document.fonts.ready.then(() => true)");
-      let compact: number | undefined;
-      if (phase === "signed-in") {
-        await resize(1440);
-        const full = await js<number>(`(${measureFullBar})()`);
-        compact = Math.floor(full) + 1;
-        console.log(`smoke: full signed-in top bar ${full.toFixed(2)} px including padding; compact at ${compact} px`);
-      }
-
+      const started = performance.now();
+      let denseStarted = 0;
+      let denseMs = 0;
       let cells = 0;
-      for (const [index, width] of sweep.entries()) {
+      let denseCells = 0;
+      for (const width of sweep) {
+        const dense = width >= denseWidths[0]! && width <= denseWidths.at(-1)!;
+        if (dense && !denseStarted) denseStarted = performance.now();
         await resize(width);
-        if (index === 0 && win.getSize()[0] !== minWidth) {
-          throw new Error(`${width} px / ${phase} / light: native width ${win.getSize()[0]} px differs from the minimum ${minWidth} px`);
+        const minimum = width === minContentWidth;
+        if (minimum && win.getSize()[0] !== minWidth) {
+          throw new Error(`${width} px / ${phase} / light / page: native width ${win.getSize()[0]} px differs from the minimum ${minWidth} px`);
         }
-        const themes = width === minContentWidth || width === 1100 || width === sweep.at(-1)
-          ? ["light", "tokyo-night", "system", "dark"] : ["light", "tokyo-night"];
-        const failure = await js<string | null>(
-          `(${checkCells})(${JSON.stringify(themes)}, ${JSON.stringify(states)}, ${width}, ${compact})`,
+        const count = themes.length * states.length * 2;
+        const { failure, fullWidths } = await js<{ failure: string | null; fullWidths: FullWidth[] }>(
+          `(${checkCells})(${JSON.stringify(themes)}, ${JSON.stringify(states)}, ${width}, ${minimum}, ${width === sweep.at(-1)})`,
         );
         if (failure) throw new Error(failure);
-        cells += themes.length * states.length;
+        if (fullWidths.length) console.log(`smoke: top bar intrinsic widths ${JSON.stringify(fullWidths)}`);
+        cells += count;
+        if (dense) {
+          denseCells += count;
+          denseMs = performance.now() - denseStarted;
+        }
       }
       await resize(contentWidth);
-      return cells;
+      return `${cells} ${phase} cells, 0 failures, ${((performance.now() - started) / 1000).toFixed(2)} s (${denseCells} dense cells in ${(denseMs / 1000).toFixed(2)} s)`;
     },
   };
 }

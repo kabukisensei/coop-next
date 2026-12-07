@@ -488,6 +488,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await js<string>("document.body.dataset.auth")) === "signedOut", "signed out at first");
   check((await text("#auth [data-action=sign-in] kbd")) === "^S", "the Sign in button shows its key");
   await capture("a2-first-run");
+  const bar = topBarSmoke(win, js, until);
+  step(`top bar matrix passed ${await bar.sweep("first-run")}`);
   const page = () => js<string>(`document.body.innerText`);
   check(!(await page()).includes(path.sep + "acme-repo") && !(await page()).includes(os.tmpdir()), "a folder path is shown in the window");
 
@@ -499,6 +501,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("[data-item=refusal]")).includes("declares no nonprod environment"), "the refusal shows the gate's message");
   check((await text("[data-client]")) === "acme-bare", "the refused pack's client id");
   await capture("a2-refused-no-nonprod");
+  step(`top bar matrix passed ${await bar.sweep("refused")}`);
 
   step("open the nonprod client from the recent list, by mouse");
   await click("[data-action=open-recent][data-id='0']");
@@ -522,8 +525,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await text("[data-sign-in='1']")).includes("sign-in"), "the notice carries the daemon's sign-in line");
   check((await text("#status")).includes("signed out"), "the status bar says signed out");
   await capture("a2-signed-out");
-  const bar = topBarSmoke(win, js, until);
-  step(`top bar matrix passed ${await bar.sweep("signed-out")} signed-out cells`);
+  step(`top bar matrix passed ${await bar.sweep("signed-out")}`);
 
   step("sign in: the fake flow shows a code; nothing opens a browser");
   const topBar = () => js<{ themeX: number; authWidth: number }>(`({
@@ -545,7 +547,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(beforeSignIn.themeX === duringSignIn.themeX,
     `The theme chip moved when auth resized: x=${beforeSignIn.themeX} to ${duringSignIn.themeX}.`);
   await capture("a2-signing-in");
-  step(`top bar matrix passed ${await bar.sweep("signing-in")} device sign-in cells`);
+  step(`top bar matrix passed ${await bar.sweep("signing-in")}`);
   opts.releaseSignIn();
   await authSettles("signed in", (a) => a.state === "signedIn");
   check((await js<string>("document.body.dataset.auth")) === "signedIn" && (await count("#auth [data-signed-in]")) === 1, `the window does not show signed in: ${await windowAuth()}`);
@@ -554,7 +556,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the notice's signed-in line", `document.querySelector("[data-sign-in='1'] .na.g")`);
   await capture("a2-signed-in");
 
-  step(`top bar matrix passed ${await bar.sweep("signed-in")} signed-in cells`);
+  step(`top bar matrix passed ${await bar.sweep("signed-in")}`);
 
   await bar.resize(bar.minContentWidth);
   for (const id of ["light", "system", "dark", "tokyo-night"]) {
