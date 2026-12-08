@@ -22,7 +22,7 @@ import { menuPaste, PasteGate } from "./paste-gate.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
 import { closeSession } from "./shutdown.ts";
 import { claimSingleInstance } from "./single-instance.ts";
-import { makeSmokeFixture, runSmoke, smokePng, smokeSecureStorage } from "./smoke.ts";
+import { longSmokeReview, makeSmokeFixture, runSmoke, smokePng, smokeSecureStorage } from "./smoke.ts";
 import { loadTheme, nativeThemeSource, saveTheme, windowBackground, WINDOW_SETTINGS_FILE } from "./window-settings.ts";
 import { appMenuTemplate, createMainWindow, fromOurPage, hardenEveryWebContents } from "./window.ts";
 
@@ -201,14 +201,16 @@ function start(): void {
     // The self-test can hold the stream's frames back (a window that has not heard the turn end yet).
     let heldEvents: HostEvent[] | undefined;
     let incompleteReview = false;
+    let longReview = false;
     let reviewResult: ChangeSetDecisionResult | undefined;
     let approvalPosts = 0;
     const forward = (event: HostEvent) => {
       if (args.smoke && event.kind === "frame" && event.frame.type === "delta") {
         const { op } = event.frame;
         if (op.kind === "approval_resolved" && op.changeSetResult) reviewResult = op.changeSetResult;
-        if (incompleteReview && op.kind === "approval_requested" && op.approval.changeSet) {
-          const approval = { ...op.approval, changeSet: { ...op.approval.changeSet, complete: false } };
+        if ((incompleteReview || longReview) && op.kind === "approval_requested" && op.approval.changeSet) {
+          const set = op.approval.changeSet;
+          const approval = { ...op.approval, changeSet: longReview ? longSmokeReview(set) : { ...set, complete: false } };
           event = { ...event, frame: { ...event.frame, op: { ...op, approval } } };
         }
       }
@@ -369,6 +371,7 @@ function start(): void {
         userConfigFile: path.join(fixture.clientBaseDir, "acme-dw", "user-config.json"),
         repoRoot: fixture.repoRoot,
         incompleteReview: (on) => { incompleteReview = on; },
+        longReview: (on) => { longReview = on; },
         reviewResult: () => reviewResult,
         approvalPosts: () => approvalPosts,
         attach: {

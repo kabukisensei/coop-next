@@ -1,4 +1,4 @@
-import type { ChangeSetDecisionResult, SessionSnapshot } from "@coop/daemon";
+import type { ChangeSetDecisionResult, ChangeSetPreview, SessionSnapshot } from "@coop/daemon";
 import { DEMO_CHANGES, DEMO_CHANGE_PROMPT, seedDemoChanges } from "./change-set-demo.ts";
 import fs from "node:fs/promises";
 import { topBarSmoke } from "./top-bar-smoke.ts";
@@ -150,6 +150,22 @@ export async function smokeSecureStorage(file: string, safeStorage: SafeStorageL
   console.log(`smoke: secure storage round trip ok (${process.platform})`);
 }
 
+/** A view-only preview with 400 visible lines and one folded hop. Keep the daemon's hash for Reject all. */
+export function longSmokeReview(set: ChangeSetPreview): ChangeSetPreview {
+  const hops: ChangeSetPreview["hops"] = Array.from({ length: 9 }, (_, i) => ({
+    id: `hop_${i}`, path: `docs/file-${i}.txt`, kind: "create", added: i === 4 ? 61 : 50, removed: 0,
+    approximate: false, omitted: 0, formatChange: [],
+  }));
+  const parts = hops.map(({ id, added }) => ({
+    hopIds: [id],
+    hunks: [{
+      hopId: id, oldStart: 0, oldLines: 0, newStart: 1, newLines: added,
+      lines: Array.from({ length: added }, (_, i) => ({ op: "add" as const, text: `line ${i + 1}`, newNo: i + 1 })),
+    }],
+  }));
+  return { ...set, hops, parts };
+}
+
 export interface SmokeOptions {
   screenshot?: string;
   /** A directory for captures of the first-run card and each sign-in state. */
@@ -172,6 +188,8 @@ export interface SmokeOptions {
   repoRoot: string;
   /** Marks the next real review frame incomplete at the smoke window's delivery boundary. */
   incompleteReview(on: boolean): void;
+  /** Substitutes a long preview at the same delivery boundary. */
+  longReview(on: boolean): void;
   /** The last structured review result received from the daemon. */
   reviewResult(): ChangeSetDecisionResult | undefined;
   /** Approval requests sent from the window across IPC. */
@@ -934,6 +952,30 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     const focusStream = () => js(`document.getElementById("stream").focus()`);
     const read = (relative: string) => fs.readFile(path.join(opts.repoRoot, relative));
     const absent = (relative: string) => read(relative).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+    const reviewContrast = `(elements) => {
+      const luminance = (rgb) => rgb.match(/[0-9.]+/g).slice(0, 3).map((v) => {
+        const x = Number(v) / 255;
+        return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4;
+      }).reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0);
+      const background = (el) => {
+        for (let node = el; node; node = node.parentElement) {
+          const color = getComputedStyle(node).backgroundColor;
+          if (color !== "rgba(0, 0, 0, 0)") return color;
+        }
+      };
+      for (const el of elements) {
+        const input = el instanceof HTMLInputElement;
+        if (!input && ![...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim())) continue;
+        const colors = [getComputedStyle(el).color];
+        if (input) colors.push(getComputedStyle(el, "::placeholder").color);
+        for (const color of colors) {
+          const a = luminance(color), b = luminance(background(el));
+          const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+          if (ratio < 4.5) return el.textContent + " has contrast " + ratio.toFixed(2);
+        }
+      }
+      return "";
+    }`;
     const [measure, note, sql] = DEMO_CHANGES;
     const start = async () => {
       await typeAndSend(DEMO_CHANGE_PROMPT);
@@ -988,28 +1030,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
             if (!diffs.some((diff) => diff.scrollWidth > diff.clientWidth && getComputedStyle(diff).overflowX === "auto")) {
               return "the long line does not scroll inside its own diff";
             }
-            const luminance = (rgb) => rgb.match(/[0-9.]+/g).slice(0, 3).map((v) => {
-              const x = Number(v) / 255;
-              return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4;
-            }).reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0);
-            const background = (el) => {
-              for (let node = el; node; node = node.parentElement) {
-                const color = getComputedStyle(node).backgroundColor;
-                if (color !== "rgba(0, 0, 0, 0)") return color;
-              }
-            };
-            for (const el of card.querySelectorAll("*")) {
-              const input = el instanceof HTMLInputElement;
-              if (!input && ![...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim())) continue;
-              const colors = [getComputedStyle(el).color];
-              if (input) colors.push(getComputedStyle(el, "::placeholder").color);
-              for (const color of colors) {
-                const a = luminance(color), b = luminance(background(el));
-                const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
-                if (ratio < 4.5) return el.textContent + " has contrast " + ratio.toFixed(2);
-              }
-            }
-            return "";
+            return (${reviewContrast})(card.querySelectorAll("*"));
           })()`);
           check(!problem, `change-set ${theme}, ${width} px: ${problem}`);
         });
@@ -1111,6 +1132,61 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
       const rejectedBefore = await count(outcome("rejected"));
       await clickStable(`${card} [data-action=review-reject]`);
       await until("the incomplete review rejected", `document.querySelectorAll(${JSON.stringify(outcome("rejected"))}).length > ${rejectedBefore}`);
+      await idle();
+    });
+
+    step("change-set sticky bars and contrast: System, Light, Dark and Tokyo Night at 744, 1024 and 1440 px");
+    opts.longReview(true);
+    try {
+      await start();
+    } finally {
+      opts.longReview(false);
+    }
+    check(await count(`${card} .review-line`) === 400, "the long review did not draw 400 lines");
+    for (const theme of ["system", "light", "dark", "tokyo-night"]) {
+      await bar.atWidth(1024, () => selectTheme(theme));
+      for (const width of [744, 1024, 1440]) {
+        await bar.atWidth(width, async () => {
+          const problem = await js<string>(`(() => {
+            const card = ${query(card)};
+            const stream = document.getElementById("stream");
+            const header = card.querySelector(".h");
+            const actions = card.querySelector(".actions");
+            const rows = card.querySelectorAll(".review-line");
+            const rect = (el) => el.getBoundingClientRect();
+            const viewport = rect(stream);
+            const visible = (el) => rect(el).top >= viewport.top - 1 && rect(el).bottom <= viewport.bottom + 1;
+            const clear = (el) => rect(el).top >= rect(header).bottom && rect(el).bottom <= rect(actions).top;
+
+            stream.scrollTop += rect(card).top - viewport.top;
+            if (!visible(header) || !visible(actions)) return "a bar is out of view at the top of the review";
+            if (!visible(rows[0]) || !clear(rows[0])) return "the first diff line is covered";
+            stream.scrollTop = stream.scrollHeight;
+            if (!visible(header) || !visible(actions)) return "a bar is out of view at the bottom of the stream";
+            if (!visible(rows[rows.length - 1]) || !clear(rows[rows.length - 1])) return "the last diff line is covered";
+            if ([header, actions].some((bar) => !getComputedStyle(bar).backgroundColor.startsWith("rgb("))) return "a sticky bar is not opaque";
+            return (${reviewContrast})(card.querySelectorAll(".h *, .actions *"));
+          })()`);
+          check(!problem, `long change-set ${theme}, ${width} px: ${problem}`);
+        });
+      }
+    }
+    await bar.atWidth(1024, async () => {
+      await selectTheme("light");
+      const folded = `${card} [data-action=review-expand]`;
+      await clickStable(folded);
+      await until("the folded hop to open under the sticky bars", `${query(folded)}?.getAttribute("aria-expanded") === "true"`);
+      // Reverse tab from the Hide diff button to its open diff.
+      wc.sendInputEvent({ type: "keyDown", keyCode: "Tab", modifiers: ["shift"] });
+      wc.sendInputEvent({ type: "keyUp", keyCode: "Tab", modifiers: ["shift"] });
+      await until("keyboard focus to reach the open diff", `document.activeElement?.classList.contains("review-diff")`);
+      check(await js<boolean>(`(() => {
+        const focused = document.activeElement.getBoundingClientRect();
+        const header = ${query(`${card} .h`)}.getBoundingClientRect();
+        const actions = ${query(`${card} .actions`)}.getBoundingClientRect();
+        return Math.min(focused.bottom, actions.top) > Math.max(focused.top, header.bottom);
+      })()`), "keyboard focus hid the diff behind a sticky bar");
+      await clickStable(`${card} [data-action=review-reject]`);
       await idle();
     });
   }

@@ -225,6 +225,12 @@ button, textarea, input, kbd { font: inherit; }
 /* Change-set review uses the window palette and keeps long lines inside the diff. */
 .review .h, .review-file, .review-gap, .review-no, .review-status { color: var(--fg2); }
 .review .h, .review-file { flex-wrap: wrap; }
+/* Offset the pane's 18px block padding so both bars meet its visible edges.
+   The bars still occupy their normal space at the ends of the review. */
+#stream:has(.review) { scroll-padding-block: 38px 92px; }
+.review > .h, .review > .b > .actions { position: sticky; z-index: 2; background: var(--bg2); }
+.review > .h { top: -18px; }
+.review > .b > .actions { bottom: -18px; border-top: 1px solid var(--bd); padding: 6px 0; }
 .review-hop + .review-hop { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--bd); }
 .review-file { display: flex; gap: 4px 10px; align-items: baseline; margin-bottom: 6px; font-size: 12px; }
 .review-file b { color: var(--fg); min-width: 0; }
