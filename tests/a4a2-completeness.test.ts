@@ -25,6 +25,11 @@ async function fixture(t: TestContext, wideModel = false) {
       tokenSize: { min: 16_384, max: 16_384 },
     });
     fx.models.setProvider(fx.faux.provider);
+  } else {
+    // The faux provider waits on a timer for every chunk. Use larger chunks to keep the
+    // review wait within its budget on Windows.
+    fx.faux = fauxProvider({ tokensPerSecond: 100_000, tokenSize: { min: 256, max: 256 } });
+    fx.models.setProvider(fx.faux.provider);
   }
   const d = await startDaemon(fx, { hub: { stageFileEdits: true } });
   t.after(() => cleanup(d, fx));
