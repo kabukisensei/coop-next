@@ -70,3 +70,28 @@ test("the window IPC forwards a hash-bound review and leaves decision validation
   assert.throws(() => request({ ...revised, typedPermit: "example" }), /may not carry "typedPermit"/);
   assert.throws(() => request({ ...revised, path: "docs/example.txt" }), /may not carry "path"/);
 });
+
+test("the window IPC refuses malformed or oversized change-set decision fields", () => {
+  const session = "s_demo";
+  const path = `/v1/sessions/${session}/approvals/apr_review`;
+  const request = (body: Record<string, unknown>) => validateDaemonRequest({ method: "POST", path, body }, session);
+  const valid = { approved: true, changeSetHash: "h".repeat(128), rejectedHopIds: ["a".repeat(128)], comment: "x".repeat(2_000) };
+  const forwarded = request(valid).body;
+  assert.deepEqual(forwarded, valid);
+  assert.notEqual(forwarded, valid);
+  for (const [fields, error] of [
+    [{ changeSetHash: null }, /changeSetHash must/],
+    [{ changeSetHash: 42 }, /changeSetHash must/],
+    [{ changeSetHash: "h".repeat(129) }, /changeSetHash must/],
+    [{ rejectedHopIds: "hop" }, /rejectedHopIds must/],
+    [{ rejectedHopIds: [12] }, /rejectedHopIds must/],
+    [{ rejectedHopIds: Array(1) }, /rejectedHopIds must/],
+    [{ rejectedHopIds: Array(101).fill("hop") }, /rejectedHopIds must/],
+    [{ rejectedHopIds: ["h".repeat(129)] }, /rejectedHopIds must/],
+    [{ comment: 42 }, /comment must/],
+    [{ comment: "a".repeat(200 * 1024) }, /comment must/],
+    [{ Extra: true }, /may not carry "Extra"/],
+  ] as const) {
+    assert.throws(() => request({ ...valid, ...fields }), error);
+  }
+});
