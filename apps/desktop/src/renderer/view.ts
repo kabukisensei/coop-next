@@ -1,6 +1,7 @@
-import type { AttachmentChip, PendingApproval } from "@coop/daemon";
+import type { AttachmentChip, ChangeSetPreview, PendingApproval } from "@coop/daemon";
 import type { AttachmentView, AuthState, HostStatus, RecentClient } from "../shared/bridge.ts";
 import { shownName } from "../shared/hidden-chars.ts";
+import { changeSetCard, INCOMPLETE_REVIEW, REVIEW_COMMENT_MAX, reviewOutcome } from "./change-set-card.ts";
 import type { SteerRow } from "./composer.ts";
 import { h, thumbnail, type VNode } from "./dom.ts";
 import { parseMarkdownLite } from "./markup.ts";
@@ -88,6 +89,77 @@ function toolLine(item: Extract<ChatItem, { kind: "tool" }>, waiting: PendingApp
   );
 }
 
+function diffBlock(hunks: ChangeSetPreview["parts"][number]["hunks"]): VNode {
+  let lastOld = 0;
+  const rows: VNode[] = [];
+  for (const hunk of hunks) {
+    const before = hunk.oldStart - Number(hunk.oldLines > 0);
+    if (before > lastOld) {
+      rows.push(h("div", { class: "review-gap" }, `${before - lastOld} unchanged lines not shown`));
+    }
+    lastOld = before + hunk.oldLines;
+    rows.push(h("div", { class: "review-gap" }, `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`));
+    let gapIndex = 0;
+    for (let i = 0; i <= hunk.lines.length; i++) {
+      while (hunk.omitted?.[gapIndex]?.at === i) {
+        const gap = hunk.omitted[gapIndex++]!;
+        rows.push(h("div", { class: "review-gap" }, `${gap.count} ${gap.op === "del" ? "deleted" : "added"} lines not shown`));
+      }
+      const line = hunk.lines[i];
+      if (!line) continue;
+      rows.push(h("div", { class: "review-line", "data-diff-op": line.op },
+        h("span", { class: "review-no" }, String(line.oldNo ?? "")),
+        h("span", { class: "review-no" }, String(line.newNo ?? "")),
+        h("span", {}, line.op === "add" ? "+" : line.op === "del" ? "-" : " "),
+        h("code", { class: "review-text", ...(line.eol ? { title: line.eol === "none" ? "No final newline" : line.eol.toUpperCase() } : {}) }, line.text),
+      ));
+      if (line.noNewline || line.eol === "none") rows.push(h("div", { class: "review-gap" }, "No newline at end of file"));
+    }
+  }
+  return h("div", { class: "review-diff", tabindex: "0", role: "region", "aria-label": "Unified diff" }, ...rows);
+}
+
+function reviewCard(item: Extract<ChatItem, { kind: "approval" }>, set: ChangeSetPreview, active: boolean, demo: boolean): VNode {
+  const { approvalId } = item.approval;
+  const pending = item.outcome === "pending" && !item.dismissed;
+  const outcome = item.changeSetResult;
+  const card = changeSetCard(set, pending ? item.review?.rejected : outcome?.rejectedHopIds, item.review?.expanded);
+  return h(
+    "div",
+    { class: `card review${active ? " active" : ""}`, "data-item": "approval", "data-kind": "change-set",
+      "data-id": approvalId, "data-state": item.outcome, ...(item.dismissed ? { hidden: "" } : {}) },
+    h("div", { class: "h" },
+      h("span", {}, `review · ${card.files} ${card.files === 1 ? "file" : "files"}, +${card.added} −${card.removed}`),
+      demo && h("span", {}, "demo · temp folder"),
+    ),
+    h("div", { class: "b" },
+      !set.complete && h("div", { class: "review-status" }, INCOMPLETE_REVIEW),
+      ...card.hops.map((hop) => h("div", { class: "review-hop", "data-hop": hop.id },
+        h("div", { class: "review-file" },
+          h("b", {}, hop.path),
+          h("span", {}, `${hop.kind === "create" ? "new file" : "modified"} · +${hop.added} −${hop.removed}`),
+          hop.approximate && h("span", {}, "approximate diff"),
+          ...hop.formatChange.map(({ text }) => h("span", { class: "chip" }, text)),
+          hop.lineEndings && h("span", { class: "chip" }, hop.lineEndings),
+          pending && button("review-toggle", "Reject this file", "", "", approvalId, { "data-hop-id": hop.id, "aria-pressed": String(hop.rejected) }),
+          !pending && hop.rejected && h("span", {}, "rejected"),
+        ),
+        hop.folded ? button("review-expand", `Show ${hop.added + hop.removed} lines`, "", "", approvalId, { "data-hop-id": hop.id, "aria-expanded": "false" })
+          : hop.hunks.length > 0 && diffBlock(hop.hunks),
+        !hop.folded && hop.added + hop.removed > 60 &&
+          button("review-expand", "Hide diff", "", "", approvalId, { "data-hop-id": hop.id, "aria-expanded": "true" }),
+      )),
+      pending ? h("div", { class: "actions" },
+        h("input", { class: "review-comment", type: "text", "data-review-comment": approvalId, "aria-label": "Tell coop what to change",
+          placeholder: "tell coop what to change", maxlength: String(REVIEW_COMMENT_MAX), value: item.review?.comment ?? "" }),
+        set.complete && card.kept > 0 && button("review-approve", card.label, card.kept === card.files ? "y" : "", "ok", approvalId),
+        button("review-reject", "Reject all", "n", "dg", approvalId),
+      ) : h("div", { class: "review-status", role: "status", "data-outcome": outcome?.outcome ?? "withdrawn" },
+        outcome ? reviewOutcome(set, outcome) : "review closed"),
+    ),
+  );
+}
+
 function approvalCard(item: Extract<ChatItem, { kind: "approval" }>, active: boolean): VNode {
   const a = item.approval;
   const id = a.approvalId;
@@ -172,7 +244,7 @@ function noticeLine(item: Extract<ChatItem, { kind: "notice" }>, auth: AuthState
 }
 
 /** The chat stream: messages, tool lines, cards and notices, in order. */
-export function renderStream(state: ViewState, auth?: AuthState): VNode[] {
+export function renderStream(state: ViewState, auth?: AuthState, demo = false): VNode[] {
   const active = activeCard(state);
   const waiting = new Map<string, PendingApproval>();
   for (const item of state.items) {
@@ -203,8 +275,11 @@ export function renderStream(state: ViewState, auth?: AuthState): VNode[] {
         );
       case "tool":
         return toolLine(item, waiting.get(item.callId));
-      case "approval":
-        return approvalCard(item, active?.approvalId === item.approval.approvalId);
+      case "approval": {
+        const selected = active?.approvalId === item.approval.approvalId;
+        const set = item.approval.changeSet;
+        return set && !isProductionApproval(item.approval) ? reviewCard(item, set, selected, demo) : approvalCard(item, selected);
+      }
       case "notice":
         return noticeLine(item, auth);
     }
@@ -437,7 +512,7 @@ export function renderSide(status: HostStatus, connection: string): VNode[] {
  * so the first-run card always comes with the remembered folders.
  */
 export function renderMain(status: HostStatus | undefined, state: ViewState, auth: AuthState): VNode[] {
-  if (status?.state === "open") return renderStream(state, auth);
+  if (status?.state === "open") return renderStream(state, auth, status.changeSetDemo);
   const notices = state.items.flatMap((item) => item.kind === "notice" ? [noticeLine(item, auth)] : []);
   return status ? [...notices, ...renderGate(status)] : notices;
 }

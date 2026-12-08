@@ -57,7 +57,8 @@ const noBody = (body: unknown) => {
 
 /**
  * The daemon routes a window may use, for its own session only. Opening sessions, questions and
- * health stay with the host. The model picker reads `models` and posts `model` (`{ modelId, reasoning }`). An approval body is `{ approved }` alone: a typed permit never crosses.
+ * health stay with the host. The model picker reads `models` and posts `model` (`{ modelId, reasoning }`).
+ * Change-set decisions can carry review data alongside the hash. A typed permit never crosses.
  */
 function routes(sid: string): Route[] {
   return [
@@ -100,9 +101,11 @@ function routes(sid: string): Route[] {
       method: "POST",
       pattern: new RegExp(`^/v1/sessions/${sid}/approvals/${ID}$`),
       body: (raw) => {
-        const b = exactKeys(raw, ["approved"]);
+        const b = exactKeys(raw, ["approved", "changeSetHash", "rejectedHopIds", "comment"]);
         if (typeof b.approved !== "boolean") throw new IpcRefusal("approved must be true or false.");
-        return { approved: b.approved };
+        if (b.changeSetHash === undefined) return exactKeys(b, ["approved"]);
+        // The daemon checks the hash and hop IDs against the held approval and returns 409 or 400.
+        return b;
       },
     },
   ];

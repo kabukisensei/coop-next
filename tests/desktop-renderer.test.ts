@@ -915,3 +915,91 @@ test("desktop page keys: an approval of a card cut short is never sent, by key o
   closed.painted(closed.drew(live, false));
   assert.equal(closed.keysFor(), "");
 });
+
+test("a staged review replaces the command card, except for production", () => {
+  const changeSet = {
+    hash: "preview", complete: false, omittedLines: 1, parts: [],
+    hops: [{ id: "hop", path: "file.txt", kind: "modify" as const, added: 1, removed: 1,
+      approximate: false, omitted: 0, formatChange: [] }],
+  };
+  const review = { ...approval("review", "review-turn", "require_approval", "command"), changeSet };
+  const prod = { ...approval("prod", "prod-turn", "require_prod_permit", "command"), changeSet };
+  const state = run([review, prod].map((approval) => ({ kind: "approval_requested", approval })));
+  const cards = elements(mountAll(renderStream(state))).filter((el) => el.attrs.get("data-item") === "approval");
+  assert.deepEqual(cards.map((el) => el.attrs.get("data-kind")), ["change-set", "prod"]);
+  assert.match(textOf(cards[0]!), /full change set is unavailable/);
+  assert.deepEqual(elements(cards[0]!).filter((el) => el.tag === "button").map(textOf), ["Reject this file", "Reject all n"]);
+  assert.deepEqual(elements(cards[1]!).filter((el) => el.tag === "button").map(textOf), ["Copy request c", "Decline n", "Dismiss esc"]);
+});
+
+test("review keys are scoped to the painted, complete, still-pending change-set card", () => {
+  const changeSet = {
+    hash: "preview", complete: true, omittedLines: 0, parts: [],
+    hops: [{ id: "hop", path: "file.txt", kind: "modify" as const, added: 62, removed: 1, approximate: false, omitted: 0, formatChange: [] }],
+  };
+  const review = { ...approval("review", "review-turn", "require_approval", "command"), changeSet };
+  const normal = approval("normal", "normal-turn", "require_approval", "node --version");
+  const live = run([review, normal].map((approval) => ({ kind: "approval_requested", approval })));
+  const keys = new PageKeys();
+  const action = { type: "review-all", approvalId: "review" } as const;
+  const page = { zone: "page" } as const;
+  const generation = keys.drew(live, true);
+  assert.equal(keys.command(key("y"), page, live, false), null);
+  keys.painted(generation);
+  assert.deepEqual(keys.command(key("y"), page, live, false), action);
+  assert.deepEqual(keys.command(key("n"), page, live, false), { type: "review-reject", approvalId: "review" });
+  assert.equal(keys.command(key("y"), { zone: "review-comment" }, live, false), null);
+  assert.equal(keys.mayAnswer(action, live), true, "a folded hop stays approvable");
+  const pendingButtons = elements(mountAll(renderStream(live))).filter((el) => el.tag === "button");
+  assert.ok(pendingButtons.some((el) => el.attrs.get("data-action") === "review-approve" && !el.attrs.has("disabled")));
+  assert.ok(pendingButtons.some((el) => textOf(el) === "Show 63 lines"));
+  assert.equal(keys.mayAnswer({ type: "approve", approvalId: "review" }, live), false);
+  assert.equal(keys.mayAnswer({ type: "review-all", approvalId: "normal" }, live), false);
+  assert.equal(keys.mayAnswer({ type: "decline", approvalId: "review" }, live), false);
+  assert.equal(keys.mayAnswer(action, reduce(live, { type: "dismiss", approvalId: "review" })), false);
+
+  const changed = reduce(live, { type: "review-toggle", approvalId: "review", hopId: "hop" });
+  assert.equal(keys.mayAnswer({ type: "review-approve", approvalId: "review" }, changed), false, "the new selection has not been drawn");
+  assert.equal(keys.mayAnswer(action, changed), true, "y still approves all");
+  const resolved = run([{ kind: "approval_resolved", approvalId: "review", approved: true, changeSetResult: { hash: changeSet.hash, outcome: "applied" } }], changed);
+  assert.equal(keys.mayAnswer(action, resolved), false);
+  const cards = elements(mountAll(renderStream(resolved)));
+  assert.equal(textOf(cards.find((el) => el.attrs.get("data-outcome") === "applied")!), "applied 1 file");
+  const resultFile = cards.find((el) => el.attrs.get("data-hop") === "hop")!;
+  assert.doesNotMatch(textOf(resultFile), /rejected/, "y applied every file regardless of an unsent selection");
+  const rejected = run([{ kind: "approval_resolved", approvalId: "review", approved: false,
+    changeSetResult: { hash: changeSet.hash, outcome: "rejected", rejectedHopIds: ["hop"] } }], live);
+  const rejectedFile = elements(mountAll(renderStream(rejected))).find((el) => el.attrs.get("data-hop") === "hop")!;
+  assert.match(textOf(rejectedFile), /rejected/, "the resolved card uses the daemon's hop decision");
+  keys.painted(keys.drew(resolved, true));
+  assert.deepEqual(keys.command(key("y"), page, resolved, false), { type: "approve", approvalId: "normal" });
+  keys.painted(keys.drew(live, false));
+  assert.equal(keys.mayAnswer(action, live), false, "the gate has no drawn cards");
+});
+
+test("a folded hop can be opened and line gaps keep their real positions and kinds", () => {
+  const changeSet = {
+    hash: "preview", complete: false, omittedLines: 20,
+    hops: [{ id: "hop", path: "data/file.txt", kind: "modify" as const, added: 55, removed: 25, approximate: true, omitted: 20,
+      formatChange: [{ text: "BOM added" }] }],
+    parts: [{ hopIds: ["hop"], hunks: [{
+      hopId: "hop", oldStart: 9, oldLines: 22, newStart: 9, newLines: 2,
+      lines: [
+        { op: "ctx" as const, oldNo: 9, newNo: 9, text: "before" },
+        { op: "del" as const, oldNo: 30, text: "after" },
+        { op: "add" as const, newNo: 10, text: "\t<U+202E>" },
+      ],
+      omitted: [{ at: 1, op: "del" as const, count: 20 }],
+    }] }],
+  };
+  const review = { ...approval("review", "review-turn", "require_approval", "command"), changeSet };
+  const pending = run([{ kind: "approval_requested", approval: review }]);
+  const folded = mountAll(renderStream(pending));
+  assert.match(textOf(folded), /review · 1 file, \+55 −25/);
+  assert.match(textOf(folded), /approximate diffBOM added/);
+  assert.match(textOf(folded), /Show 80 lines/);
+  assert.doesNotMatch(textOf(folded), /20 deleted lines/);
+  const expanded = reduce(pending, { type: "review-expand", approvalId: "review", hopId: "hop" });
+  const drawn = mountAll(renderStream(expanded));
+  assert.match(textOf(drawn), /8 unchanged lines not shown@@ -9,22 \+9,2 @@99 before20 deleted lines not shown30-after10\+\t<U\+202E>/);
+});

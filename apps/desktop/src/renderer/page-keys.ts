@@ -1,5 +1,5 @@
 import { commandForKey, ShownCard, type Command, type FocusZone, type KeyContext, type KeyInput } from "./keys.ts";
-import { activeCard, answerable, shownWhole, type ViewState } from "./state.ts";
+import { activeCard, approvalKind, pendingCard, shownWhole, type ViewState } from "./state.ts";
 
 /**
  * The page's key and answer glue, kept out of app.ts (which binds to the DOM on import) so it is
@@ -15,7 +15,7 @@ export class PageKeys {
    * gate). Returns the generation to pass to `painted` from the next frame.
    */
   drew(state: ViewState, open: boolean): number {
-    this.drawnState = state;
+    this.drawnState = open ? state : null;
     return this.shown.drawn(open ? activeCard(state) : null);
   }
 
@@ -48,8 +48,29 @@ export class PageKeys {
    * approval also needs the card, as drawn, to have shown the whole request.
    */
   mayAnswer(cmd: Command, live: ViewState): boolean {
-    if (cmd.type !== "approve" && cmd.type !== "deny" && cmd.type !== "decline") return true;
-    if (!answerable(this.drawnState, live, cmd.approvalId)) return false;
-    return cmd.type !== "approve" || shownWhole(this.drawnState, cmd.approvalId);
+    switch (cmd.type) {
+      case "approve":
+      case "deny":
+      case "decline":
+      case "review-all":
+      case "review-approve":
+      case "review-reject": {
+        const drawn = pendingCard(this.drawnState, cmd.approvalId);
+        const current = pendingCard(live, cmd.approvalId);
+        if (!drawn || !current) return false;
+        const kind = approvalKind(drawn.approval);
+        if (kind !== approvalKind(current.approval)) return false;
+        if (cmd.type === "decline") return kind === "prod";
+        if (cmd.type === "approve" || cmd.type === "deny") {
+          return kind === "approval" && (cmd.type === "deny" || shownWhole(this.drawnState, cmd.approvalId));
+        }
+        if (kind !== "change-set" || drawn.approval.changeSet !== current.approval.changeSet) return false;
+        if (cmd.type === "review-reject") return true;
+        if (cmd.type === "review-approve" && drawn.review?.rejected !== current.review?.rejected) return false;
+        return drawn.approval.changeSet?.complete === true;
+      }
+      default:
+        return true;
+    }
   }
 }

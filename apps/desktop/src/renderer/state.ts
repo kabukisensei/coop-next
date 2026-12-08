@@ -1,4 +1,4 @@
-import type { AttachmentChip, PendingApproval, PendingSteer, SessionModel, StreamFrame, TranscriptMessage } from "@coop/daemon";
+import type { AttachmentChip, ChangeSetDecisionResult, PendingApproval, PendingSteer, SessionModel, StreamFrame, TranscriptMessage } from "@coop/daemon";
 import { displayText } from "./display-text.ts";
 import { requestClips } from "./request.ts";
 
@@ -9,8 +9,14 @@ export type ChatItem =
   | { kind: "message"; id: string; role: "user" | "assistant" | "system"; text: string; streaming: boolean; steer?: true; attachments?: AttachmentChip[] }
   | { kind: "tool"; callId: string; tool: string; status: "running" | "done" | "error"; summary: string }
   /** `expanded`: the person asked to see all of a request too long to show whole (`requestClips`). */
-  | { kind: "approval"; approval: PendingApproval; outcome: ApprovalOutcome; dismissed: boolean; expanded?: boolean }
+  | { kind: "approval"; approval: PendingApproval; outcome: ApprovalOutcome; dismissed: boolean; expanded?: boolean; review?: ReviewDraft; changeSetResult?: ChangeSetDecisionResult }
   | { kind: "notice"; id: string; tone: "info" | "error"; text: string; signIn?: true };
+
+interface ReviewDraft {
+  rejected?: string[];
+  expanded?: string[];
+  comment?: string;
+}
 
 export interface ViewState {
   /** A snapshot arrived since the stream (re)connected. */
@@ -66,6 +72,8 @@ export type ViewAction =
   | { type: "dismiss"; approvalId: string }
   /** Show all of a long request ("Show all"). */
   | { type: "expand"; approvalId: string }
+  | { type: "review-toggle" | "review-expand"; approvalId: string; hopId: string }
+  | { type: "review-comment"; approvalId: string; comment: string }
   | { type: "notice"; tone: "info" | "error"; text: string }
   /** The window made a model pick: shown as pending until the stream confirms (or supersedes) it. */
   | { type: "model_pending"; modelId: string; reasoning: string; pickId?: string }
@@ -84,6 +92,25 @@ export function initialViewState(): ViewState {
 /** The production card: the kernel wants a production go-ahead, which this app can never give. */
 export function isProductionApproval(approval: PendingApproval): boolean {
   return approval.decision.action === "require_prod_permit";
+}
+
+export function approvalKind(approval: PendingApproval): "prod" | "change-set" | "approval" {
+  if (isProductionApproval(approval)) return "prod";
+  return approval.changeSet ? "change-set" : "approval";
+}
+
+function findApproval(state: ViewState | null, approvalId: string) {
+  return state?.items.find((item): item is Extract<ChatItem, { kind: "approval" }> =>
+    item.kind === "approval" && item.approval.approvalId === approvalId);
+}
+
+export function pendingCard(state: ViewState | null, approvalId: string) {
+  const card = findApproval(state, approvalId);
+  return card?.outcome === "pending" && !card.dismissed ? card : undefined;
+}
+
+function toggle(ids: string[] = [], id: string): string[] {
+  return ids.includes(id) ? ids.filter((value) => value !== id) : [...ids, id];
 }
 
 function notice(state: ViewState, tone: "info" | "error", text: string, signIn = false): ViewState {
@@ -168,6 +195,20 @@ export function reduce(state: ViewState, action: ViewAction): ViewState {
           item.kind === "approval" && item.approval.approvalId === action.approvalId ? { ...item, expanded: true } : item,
         ),
       };
+    case "review-toggle":
+    case "review-expand":
+    case "review-comment": {
+      const card = action.type === "review-expand" ? findApproval(state, action.approvalId) : pendingCard(state, action.approvalId);
+      if (!card || card.dismissed || approvalKind(card.approval) !== "change-set") return state;
+      const review = { ...card.review };
+      if (action.type === "review-comment") review.comment = action.comment;
+      else {
+        if (!card.approval.changeSet?.hops.some((hop) => hop.id === action.hopId)) return state;
+        const field = action.type === "review-toggle" ? "rejected" : "expanded";
+        review[field] = toggle(review[field], action.hopId);
+      }
+      return { ...state, items: state.items.map((item) => item === card ? { ...card, review } : item) };
+    }
     case "notice":
       return notice(state, action.tone, action.text);
     case "model_pending":
@@ -283,7 +324,7 @@ function applyDelta(state: ViewState, frame: Extract<StreamFrame, { type: "delta
         ...next,
         items: next.items.map((item) =>
           item.kind === "approval" && item.approval.approvalId === op.approvalId && item.outcome === "pending"
-            ? { ...item, outcome: op.approved ? "approved" : "declined" }
+            ? { ...item, outcome: op.approved ? "approved" : "declined", ...(op.changeSetResult ? { changeSetResult: op.changeSetResult } : {}) }
             : item,
         ),
       };
@@ -358,10 +399,15 @@ export function isClipped(item: Extract<ChatItem, { kind: "approval" }>): boolea
  * The card the keyboard acts on: the oldest pending approval that was not dismissed. `clipped` is set
  * while its request is cut short on the card: then nothing may approve it.
  */
-export function activeCard(state: ViewState): { kind: "approval" | "prod"; approvalId: string; clipped?: true } | null {
+export function activeCard(state: ViewState): { kind: "approval" | "prod" | "change-set"; approvalId: string; clipped?: true; incomplete?: true } | null {
   for (const item of state.items) {
     if (item.kind === "approval" && item.outcome === "pending" && !item.dismissed) {
-      return { kind: isProductionApproval(item.approval) ? "prod" : "approval", approvalId: item.approval.approvalId, ...(isClipped(item) ? { clipped: true as const } : {}) };
+      const kind = approvalKind(item.approval);
+      return {
+        kind, approvalId: item.approval.approvalId,
+        ...(kind !== "change-set" && isClipped(item) ? { clipped: true as const } : {}),
+        ...(kind === "change-set" && !item.approval.changeSet?.complete ? { incomplete: true as const } : {}),
+      };
     }
   }
   return null;
@@ -372,8 +418,8 @@ export function activeCard(state: ViewState): { kind: "approval" | "prod"; appro
  * request (it was short enough, or the person had shown all of it). Checked on top of `answerable`.
  */
 export function shownWhole(drawn: ViewState | null, approvalId: string): boolean {
-  const item = drawn?.items.find((i) => i.kind === "approval" && i.approval.approvalId === approvalId);
-  return item?.kind === "approval" && !isClipped(item);
+  const item = findApproval(drawn, approvalId);
+  return item !== undefined && approvalKind(item.approval) === "approval" && !isClipped(item);
 }
 
 /**
@@ -381,7 +427,5 @@ export function shownWhole(drawn: ViewState | null, approvalId: string): boolean
  * (so the id is one a person saw) and still pending in the live state (so it is not already answered).
  */
 export function answerable(drawn: ViewState | null, live: ViewState, approvalId: string): boolean {
-  const pending = (state: ViewState) =>
-    state.items.some((item) => item.kind === "approval" && item.outcome === "pending" && item.approval.approvalId === approvalId);
-  return drawn !== null && pending(drawn) && pending(live);
+  return pendingCard(drawn, approvalId) !== undefined && pendingCard(live, approvalId) !== undefined;
 }

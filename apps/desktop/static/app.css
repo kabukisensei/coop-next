@@ -221,3 +221,23 @@ button, textarea, input, kbd { font: inherit; }
   .top { gap: 4px; padding-inline: 8px; }
   .top .tab { padding-inline: 8px; }
 }
+
+/* Change-set review uses the window palette and keeps long lines inside the diff. */
+.review .h, .review-file, .review-gap, .review-no, .review-status { color: var(--fg2); }
+.review .h, .review-file { flex-wrap: wrap; }
+.review-hop + .review-hop { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--bd); }
+.review-file { display: flex; gap: 4px 10px; align-items: baseline; margin-bottom: 6px; font-size: 12px; }
+.review-file b { color: var(--fg); min-width: 0; }
+.review-file .chip { white-space: normal; }
+.review-file [aria-pressed="true"] { background: var(--danger-bg); border-color: var(--danger-bd); color: var(--red); }
+.review-diff { max-width: 100%; overflow-x: auto; background: var(--bg); border: 1px solid var(--bd); border-radius: 4px; font: 12px/1.55 var(--mono); }
+.review-line { display: grid; grid-template-columns: 9ch 9ch 2ch auto; width: max-content; min-width: 100%; padding: 0 6px; }
+.review-no { text-align: right; padding-right: 2ch; }
+.review-text { font: inherit; white-space: pre; tab-size: 4; }
+.review-gap { padding: 0 6px; }
+.review-line[data-diff-op="add"] { color: var(--green); }
+.review-line[data-diff-op="del"] { color: var(--red); }
+.review-status { margin: 6px 0; }
+.review-comment { flex: 1 0 100%; min-width: 0; border: 1px solid var(--bd); border-radius: 4px; padding: 4px 8px; background: var(--bg); color: var(--fg); font-size: 13px; }
+.review-comment::placeholder { color: var(--fg2); opacity: 1; }
+.review-comment:focus-visible, .review-diff:focus-visible { outline: 1px solid var(--blue); outline-offset: 1px; }

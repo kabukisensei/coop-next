@@ -1,5 +1,7 @@
 import type { AuthState } from "../shared/bridge.ts";
 
+import type { ReviewDecision } from "./change-set-card.ts";
+
 export interface KeyInput {
   key: string;
   ctrlKey: boolean;
@@ -14,7 +16,7 @@ export interface KeyInput {
 
 /** Where the focus is, which decides which shortcuts may fire. */
 export type FocusZone =
-  | { zone: "composer" }
+  | { zone: "composer" | "review-comment" }
   | { zone: "queue-edit"; id: string }
   | { zone: "queued"; id: string }
   /** The model menu (it has the focus while it is open). */
@@ -58,13 +60,15 @@ export function keyAuth(auth: AuthState): NonNullable<KeyContext["auth"]> {
 }
 
 export interface ShownCardRef {
-  kind: "approval" | "prod";
+  kind: "approval" | "prod" | "change-set";
   approvalId: string;
   /** Its request is cut short on the card: `y` does nothing, `a` shows all of it. */
   clipped?: true;
+  incomplete?: true;
 }
 
 export type Command =
+  | { type: ReviewDecision; approvalId: string }
   | { type: "approve" | "deny" | "copy" | "decline" | "dismiss" | "expand"; approvalId: string }
   | { type: "stop" | "send" | "leave-composer" | "open-client" | "sign-in" | "cancel-sign-in" | "sign-out" }
   | { type: "open-recent"; index: number }
@@ -128,6 +132,7 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     if (k.key === "Escape") return { type: "leave-composer" };
     return null;
   }
+  if (focus.zone === "review-comment") return null;
   if (focus.zone === "queue-edit") {
     if (k.key === "Enter" && !k.shiftKey) return { type: "save-queued", id: focus.id };
     if (k.key === "Escape") return { type: "cancel-edit", id: focus.id };
@@ -158,6 +163,10 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     if (k.key === "y") return card.clipped ? null : { type: "approve", approvalId: card.approvalId };
     if (k.key === "n") return { type: "deny", approvalId: card.approvalId };
   }
+  if (card?.kind === "change-set") {
+    if (k.key === "y" && !card.incomplete) return { type: "review-all", approvalId: card.approvalId };
+    if (k.key === "n") return { type: "review-reject", approvalId: card.approvalId };
+  }
   if (card?.kind === "prod") {
     if (k.key === "c") return { type: "copy", approvalId: card.approvalId };
     if (k.key === "n") return { type: "decline", approvalId: card.approvalId };
@@ -187,8 +196,8 @@ export class ShownCard {
   /** The active card of the state just drawn. Returns the generation to pass to `painted`. */
   drawn(card: ShownCardRef | null): number {
     // A card shown whole after "Show all" is a new picture too: it waits a frame like a new card.
-    if (card?.approvalId !== this.card?.approvalId || card?.kind !== this.card?.kind || card?.clipped !== this.card?.clipped) {
-      this.card = card ? { kind: card.kind, approvalId: card.approvalId, ...(card.clipped ? { clipped: true as const } : {}) } : null;
+    if (card?.approvalId !== this.card?.approvalId || card?.kind !== this.card?.kind || card?.clipped !== this.card?.clipped || card?.incomplete !== this.card?.incomplete) {
+      this.card = card ? { ...card } : null;
       this.armed = false;
       this.gen++;
     }
