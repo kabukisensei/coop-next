@@ -1,3 +1,5 @@
+import type { ChangeSetDecisionResult, SessionSnapshot } from "@coop/daemon";
+import { DEMO_CHANGES, DEMO_CHANGE_PROMPT, seedDemoChanges } from "./change-set-demo.ts";
 import fs from "node:fs/promises";
 import { topBarSmoke } from "./top-bar-smoke.ts";
 import os from "node:os";
@@ -93,6 +95,7 @@ export async function makeSmokeFixture(): Promise<{
     ].join("\n"),
     "utf8",
   );
+  await seedDemoChanges(repoRoot);
   await fs.writeFile(path.join(repoRoot, "window.css"), ":root { --bg: #ff00ff; }");
   // Files to attach, outside the client folder (as a person's Downloads would be).
   const attachDir = path.join(tmp, "to-attach");
@@ -166,6 +169,11 @@ export interface SmokeOptions {
   sessionId(): string;
   /** Where the person's own settings for the smoke client are saved (the picker's pick). */
   userConfigFile: string;
+  repoRoot: string;
+  /** Marks the next real review frame incomplete at the smoke window's delivery boundary. */
+  incompleteReview(on: boolean): void;
+  /** The last structured review result received from the daemon. */
+  reviewResult(): ChangeSetDecisionResult | undefined;
   /** The attachment and steer steps' hooks (main.ts). */
   attach: {
     files: SmokeAttachFiles;
@@ -699,6 +707,12 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check((await actions("[data-kind=approval]")) === "approve:y,deny:n", `approval card buttons: ${await actions("[data-kind=approval]")}`);
   check((await text("[data-kind=approval] .command")) === DEMO_COMMAND, "the approval does not show the exact command");
   check((await text("[data-kind=prod] .command")) === DEMO_PROD_COMMAND, "the production card does not show the exact request");
+  const blocked = await js<DaemonResponse>(`(() => {
+    const card = document.querySelector("[data-kind=prod]");
+    return window.coop.request({ method: "POST", path: ${JSON.stringify(`/v1/sessions/${opts.sessionId()}/approvals/`)} + card.dataset.id,
+      body: { approved: true, changeSetHash: "a".repeat(64) } });
+  })()`);
+  check(blocked.status === 403, `production with review data answered ${blocked.status} instead of 403`);
 
   const keysStayInThemeMenu = async (card: string) => {
     await armed("the card beside the theme menu", card);
@@ -880,6 +894,8 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await idle();
   check((await text("#model")) === "faux-2 · high", "the model changed without a pick");
 
+  await reviewChanges();
+
   await attachAndSteer();
 
   step("sign out, then cancel a sign-in with esc");
@@ -909,6 +925,180 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   if (rendererErrors.length > 0) throw new Error(`renderer errors: ${rendererErrors.join("; ")}`);
 
   /** A3: attachments (picked through the test's stand-in for the picker, never a native dialog) and steer. */
+  async function reviewChanges(): Promise<void> {
+    const card = '[data-kind=change-set][data-state=pending]';
+    const query = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
+    const outcome = (name: string) => `[data-kind=change-set] [data-outcome=${name}]`;
+    const focusStream = () => js(`document.getElementById("stream").focus()`);
+    const read = (relative: string) => fs.readFile(path.join(opts.repoRoot, relative));
+    const absent = (relative: string) => read(relative).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+    const [measure, note, sql] = DEMO_CHANGES;
+    const start = async () => {
+      await typeAndSend(DEMO_CHANGE_PROMPT);
+      await armed("the staged change-set card", card);
+    };
+    const snapshot = async () => {
+      const res = await opts.daemon({ method: "GET", path: `/v1/sessions/${opts.sessionId()}/snapshot` });
+      check(res.status === 200, `daemon snapshot: ${res.status}`);
+      return res.body as SessionSnapshot;
+    };
+    const decide = (id: string, body: Record<string, unknown>) =>
+      js<DaemonResponse>(`window.coop.request(${JSON.stringify({
+        method: "POST", path: `/v1/sessions/${opts.sessionId()}/approvals/${id}`, body,
+      })})`);
+
+    step("change-set demo: three staged files, real columns, tab, escaped text and format notes");
+    await start();
+    const pending = (await snapshot()).pendingApprovals.find((approval) => approval.changeSet);
+    check(pending?.changeSet?.complete, "the daemon did not stage a complete change set");
+    const preview = pending!.changeSet!;
+    const header = await text(`${card} .h`);
+    const added = preview.hops.reduce((n, hop) => n + hop.added, 0);
+    const removed = preview.hops.reduce((n, hop) => n + hop.removed, 0);
+    check(header.includes(`review · 3 files, +${added} −${removed}`) && header.includes("demo · temp folder"), `review header: ${header}`);
+    check(await count(`${card} [data-hop]`) === 3, "three proposal hops were not drawn");
+    check((await text(`${card} .review-file b`)).endsWith("Sales.tmdl.txt"), "first hop is not the measure");
+    check(await js<boolean>(`[...${query(card)}.querySelectorAll(".review-line")].some((row) =>
+      row.dataset.diffOp === "add" && row.children[0].textContent === "" && row.children[1].textContent === "2" &&
+      row.children[2].textContent === "+" && row.children[3].textContent.startsWith("\tmeasure"))`), "the real tab, line 2, or addition marker was lost");
+    const content = await text(card);
+    check(content.includes("BOM added") && content.includes("CRLF") && content.includes("new file") && content.includes("unchanged lines not shown"), "format, new-file or hunk gap text is missing");
+    check(content.includes("sales<U+200B>activity") && !content.includes("sales​activity"), "hidden diff characters did not stay escaped");
+    const tab = await bar.atWidth(1024, () => js<string>(`(() => {
+      const style = getComputedStyle(${query(`${card} .review-text`)});
+      return style.whiteSpace + "/" + style.tabSize;
+    })()`));
+    check(tab === "pre/4", `diff whitespace and tab size: ${tab}`);
+    check((await read(measure.path)).equals(Buffer.from(measure.before)) && (await read(sql.path)).equals(Buffer.from(sql.before)) &&
+      await absent(note.path), "demo staged changes touched disk before approval");
+
+    step("change-set layout and contrast: System, Light, Dark and Tokyo Night at 744, 1024 and 1440 px");
+    for (const theme of ["system", "light", "dark", "tokyo-night"]) {
+      await bar.atWidth(1024, () => selectTheme(theme));
+      for (const width of [744, 1024, 1440]) {
+        await bar.atWidth(width, async () => {
+          const problem = await js<string>(`(() => {
+            const card = ${query(card)};
+            const stream = document.getElementById("stream");
+            const diffs = [...card.querySelectorAll(".review-diff")];
+            if (document.documentElement.scrollWidth > innerWidth || document.body.scrollWidth > innerWidth ||
+                stream.scrollWidth > stream.clientWidth) return "page or stream overflows";
+            if (!diffs.some((diff) => diff.scrollWidth > diff.clientWidth && getComputedStyle(diff).overflowX === "auto")) {
+              return "the long line does not scroll inside its own diff";
+            }
+            const luminance = (rgb) => rgb.match(/[0-9.]+/g).slice(0, 3).map((v) => {
+              const x = Number(v) / 255;
+              return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4;
+            }).reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0);
+            const background = (el) => {
+              for (let node = el; node; node = node.parentElement) {
+                const color = getComputedStyle(node).backgroundColor;
+                if (color !== "rgba(0, 0, 0, 0)") return color;
+              }
+            };
+            for (const el of card.querySelectorAll("*")) {
+              const input = el instanceof HTMLInputElement;
+              if (!input && ![...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim())) continue;
+              const colors = [getComputedStyle(el).color];
+              if (input) colors.push(getComputedStyle(el, "::placeholder").color);
+              for (const color of colors) {
+                const a = luminance(color), b = luminance(background(el));
+                const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+                if (ratio < 4.5) return el.textContent + " has contrast " + ratio.toFixed(2);
+              }
+            }
+            return "";
+          })()`);
+          check(!problem, `change-set ${theme}, ${width} px: ${problem}`);
+        });
+      }
+    }
+    await bar.atWidth(1024, () => selectTheme("light"));
+
+    await bar.atWidth(1024, async () => {
+      step("change-set decision: reject one hop and comment, then approve the two-file replacement");
+      const sqlHop = preview.hops.find((hop) => hop.path.endsWith("sales_activity.sql.txt"))!;
+      const toggle = `${card} [data-action=review-toggle][data-hop-id="${sqlHop.id}"]`;
+      await clickStable(toggle);
+      await until("the third file marked for rejection", `${query(toggle)}?.getAttribute("aria-pressed") === "true"`);
+      const comment = `${card} [data-review-comment]`;
+      await clickStable(comment);
+      await until("the comment field to take focus", `document.activeElement === ${query(comment)}`);
+      key("n");
+      await until("n to type in the comment", `${query(comment)}?.value === "n"`);
+      await wc.insertText("eed the SQL kept as-is");
+      await until("the review comment typed", `${query(comment)}?.value === "need the SQL kept as-is"`);
+      const primary = `${card} [data-action=review-approve]`;
+      check((await text(primary)).trim() === "Approve 2 of 3", "the partial approval count is wrong");
+      await clickStable(primary);
+      await until("the revised result", query(outcome("revised")));
+      check((await text(outcome("revised"))).includes("2 of 3 files kept; coop was told what you changed"), "the revised outcome is missing the count or feedback");
+      const revised = opts.reviewResult();
+      check(revised?.rejectedHopIds?.join() === sqlHop.id && revised.comment?.text === "need the SQL kept as-is", "the daemon lost the hop rejection or comment");
+      await armed("the replacement review", card);
+      check(await count(`${card} [data-hop]`) === 2, "the rejection did not open a two-file card");
+      check((await read(measure.path)).equals(Buffer.from(measure.before)) && await absent(note.path), "a partial approval wrote before reapproval");
+      const stale = await decide(pending!.approvalId, { approved: true, changeSetHash: preview.hash });
+      check(stale.status === 409, `the superseded card answered ${stale.status} instead of 409`);
+      const replacement = (await snapshot()).pendingApprovals.find((approval) => approval.changeSet)!;
+      const invalidBody = { approved: true, changeSetHash: replacement.changeSet!.hash, rejectedHopIds: ["unknown-hop"] };
+      const deadline = Date.now() + 10_000;
+      let invalid = await decide(replacement.approvalId, invalidBody);
+      // The replacement can be shown while the model is still processing the earlier decision.
+      while (invalid.status === 409 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        invalid = await decide(replacement.approvalId, invalidBody);
+      }
+      check(invalid.status === 400, `the invalid hop answered ${invalid.status} instead of 400`);
+      await focusStream();
+      key("y");
+      await until("the applied result", query(outcome("applied")));
+      await idle();
+      check((await text(outcome("applied"))) === "applied 2 files", "the applied outcome is missing the file count");
+      check((await read(measure.path)).equals(Buffer.from(measure.after)), "the approved CRLF measure bytes differ");
+      check((await read(note.path)).equals(Buffer.from(note.after)), "the approved note bytes differ");
+      check((await read(sql.path)).equals(Buffer.from(sql.before)), "the rejected SQL file was changed");
+
+      step("change-set preflight failure: a stale base names the file and no proposed bytes are written");
+      await fs.writeFile(path.join(opts.repoRoot, measure.path), measure.before);
+      await fs.rm(path.join(opts.repoRoot, note.path));
+      await start();
+      const changed = measure.before.replace("Gross", "Subtotal");
+      await fs.writeFile(path.join(opts.repoRoot, measure.path), changed);
+      await clickStable(primary);
+      await until("the preflight failure", query(outcome("preflight_failed")));
+      const failed = await text(outcome("preflight_failed"));
+      check(failed.includes("not applied:") && failed.includes("Sales.tmdl.txt") && failed.includes("restage") && failed.includes("nothing was written"), `preflight message: ${failed}`);
+      check((await read(measure.path)).equals(Buffer.from(changed)) && (await read(sql.path)).equals(Buffer.from(sql.before)) &&
+        await absent(note.path), "the stale review wrote a proposed file");
+      await armed("the retained review", card);
+      await focusStream();
+      key("n");
+      await until("the rejected result", query(outcome("rejected")));
+      await idle();
+
+      step("change-set incomplete frame: no Approve button or y action; Reject all still works");
+      opts.incompleteReview(true);
+      try {
+        await start();
+      } finally {
+        opts.incompleteReview(false);
+      }
+      check((await text(card)).includes("The full change set is unavailable") && await count(primary) === 0, "an incomplete review offered Approve");
+      await focusStream();
+      await js(`window.__reviewY = null; document.addEventListener("keydown", (e) => {
+        window.__reviewY = { key: e.key, prevented: e.defaultPrevented };
+      }, { once: true }); true`);
+      key("y");
+      await until("y to reach the incomplete card", `window.__reviewY?.key === "y"`);
+      check(await js<boolean>(`!window.__reviewY.prevented && Boolean(${query(card)})`), "y approved an incomplete review");
+      const rejectedBefore = await count(outcome("rejected"));
+      await clickStable(`${card} [data-action=review-reject]`);
+      await until("the incomplete review rejected", `document.querySelectorAll(${JSON.stringify(outcome("rejected"))}).length > ${rejectedBefore}`);
+      await idle();
+    });
+  }
+
   async function attachAndSteer(): Promise<void> {
     const A = opts.attach;
     const answered = (words: string) => `[...document.querySelectorAll("[data-role=assistant][data-streaming='0']")].some((e) => e.textContent.includes(${JSON.stringify(words)}))`;

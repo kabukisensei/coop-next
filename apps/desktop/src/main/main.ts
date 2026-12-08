@@ -1,3 +1,4 @@
+import type { ChangeSetDecisionResult } from "@coop/daemon";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { CHANNELS, type AttachmentView, type AuthUpdate, type HostEvent, type Ho
 import { defaultClientBaseDir, defaultMachineDir } from "@coop/config";
 import { AttachmentStore, clipboardJpeg, createFilePicker, makeThumbnail, sendWithAttachments } from "./attach.ts";
 import { AuthController, codexLogin, fakeLogin } from "./auth.ts";
+import { makeDemoRepo } from "./change-set-demo.ts";
 import { authIpcHandlers } from "./auth-ipc.ts";
 import { memoryCredentialStore, SafeStorageCredentialStore } from "./credential-store.ts";
 import { fakeFlagsRefusal, parseArgs, themeFlagRefusal } from "./flags.ts";
@@ -30,7 +32,8 @@ const indexFile = path.join(appDir, "static", "index.html");
 // Read once, from this process's own command line. Nothing else (the window, a pack, a URL, a second
 // launch) can set or change them.
 const args = parseArgs(process.argv.slice(1));
-const fakeAuth = args.fakeAuth || args.smoke;
+const tempDemo = args.fakeModel && !args.client && !args.smoke;
+const fakeAuth = args.fakeAuth || args.smoke || tempDemo;
 // Packaged: Electron's flag OR the build stamp the package script wrote (packaged.ts). Asked once;
 // every packaged-only rule below (the fakes' refusal, its dialog, DevTools) uses this answer.
 const packaged = packagedBuild(app);
@@ -46,15 +49,30 @@ if (stopReason) {
 }
 
 function start(): void {
-  // The self-test gets its own profile, so it never touches (or waits on) a real one.
+  // Demo and smoke use temporary profiles, separate from the ordinary app.
   let smokeProfile: string | undefined;
   if (args.smoke && !process.argv.some((a) => a.startsWith("--user-data-dir"))) {
     smokeProfile = fs.mkdtempSync(path.join(os.tmpdir(), "coop-desktop-smoke-profile-"));
     app.setPath("userData", smokeProfile);
   }
 
+  const demoTmp = tempDemo ? fs.mkdtempSync(path.join(os.tmpdir(), "coop-desktop-review-")) : undefined;
+  if (demoTmp) {
+    const profile = path.join(demoTmp, "profile");
+    fs.mkdirSync(profile);
+    app.setPath("userData", profile);
+    app.setPath("crashDumps", profile);
+  }
+
   let win: BrowserWindow | undefined;
   if (!claimSingleInstance(app, () => focusWindow())) return;
+  if (demoTmp) app.on("quit", () => {
+    try {
+      fs.rmSync(demoTmp, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 });
+    } catch {
+      // Chromium may still hold profile files on Windows; the demo stays under the temp directory.
+    }
+  });
 
   function focusWindow(): void {
     if (!win || win.isDestroyed()) return;
@@ -151,8 +169,12 @@ function start(): void {
     // seconds, so a person trying --fake-model can steer it.
     const modelHold = new Latch();
     const fakeHold = args.smoke ? () => modelHold.wait() : () => new Promise<void>((resolve) => setTimeout(resolve, 4_000));
-    const hostOptions: Omit<HostOptions, "repoRoot"> = { fakeModel: args.fakeModel || args.smoke, credentials, fakeHold };
-    let smokeDirs: Pick<HostOptions, "clientBaseDir" | "machineDir"> = {};
+    const hostOptions: Omit<HostOptions, "repoRoot"> = {
+      fakeModel: args.fakeModel || args.smoke, fakeHold,
+      ...(!tempDemo || args.fakeAuth ? { credentials } : {}),
+    };
+    let temporaryScope: Pick<HostOptions, "clientBaseDir" | "machineDir"> = {};
+    let reviewDemoRepo: string | undefined;
     // Places the app keeps to itself: no file in them is attached (its profile, where Chromium and the
     // sign-in live; the client store, other clients included; the machine folder).
     const appDirs: string[] = [userData];
@@ -166,7 +188,7 @@ function start(): void {
     // Attachments the window has not sent yet: bytes stay here, the window holds ids (attach.ts).
     const store = new AttachmentStore({
       thumbnail: (bytes) => makeThumbnail((b) => nativeImage.createFromBuffer(b), bytes),
-      deniedDirs: () => [...appDirs, smokeDirs.clientBaseDir ?? defaultClientBaseDir(), smokeDirs.machineDir ?? defaultMachineDir()],
+      deniedDirs: () => [...appDirs, temporaryScope.clientBaseDir ?? defaultClientBaseDir(), temporaryScope.machineDir ?? defaultMachineDir()],
     });
     attachments = store;
     // A pasted screenshot is read from the clipboard only right after a real paste key (paste-gate.ts).
@@ -178,7 +200,19 @@ function start(): void {
     let holdPicks = false;
     // The self-test can hold the stream's frames back (a window that has not heard the turn end yet).
     let heldEvents: HostEvent[] | undefined;
-    const forward = (event: HostEvent) => (heldEvents ? heldEvents.push(event) : send(CHANNELS.event, event));
+    let incompleteReview = false;
+    let reviewResult: ChangeSetDecisionResult | undefined;
+    const forward = (event: HostEvent) => {
+      if (args.smoke && event.kind === "frame" && event.frame.type === "delta") {
+        const { op } = event.frame;
+        if (op.kind === "approval_resolved" && op.changeSetResult) reviewResult = op.changeSetResult;
+        if (incompleteReview && op.kind === "approval_requested" && op.approval.changeSet) {
+          const approval = { ...op.approval, changeSet: { ...op.approval.changeSet, complete: false } };
+          event = { ...event, frame: { ...event.frame, op: { ...op, approval } } };
+        }
+      }
+      return heldEvents ? heldEvents.push(event) : send(CHANNELS.event, event);
+    };
 
     const withRecent = (s: HostStatus): HostStatus => (s.state === "open" ? s : { ...s, recent: recent.labels() });
 
@@ -186,7 +220,10 @@ function start(): void {
       if (host || opening) return;
       opening = true;
       try {
-        const result = await openHost({ ...hostOptions, ...smokeDirs, repoRoot });
+        const result = await openHost({
+          ...hostOptions, ...temporaryScope, repoRoot,
+          ...(repoRoot === reviewDemoRepo ? { changeSetDemo: true } : {}),
+        });
         if (result.kind === "open" && host) {
           await result.host.close(); // one client per run: never replace (and orphan) the open one
           return;
@@ -216,7 +253,7 @@ function start(): void {
     /** The folder picker, then the open: one at a time, so a second Open while one runs is ignored. */
     const pickAndOpen = oneAtATime(
       async (): Promise<HostStatus> => {
-        if (host || opening || !win) return withRecent(status); // one client per run
+        if (tempDemo || host || opening || !win) return withRecent(status); // one client per run
         const picked = await dialog.showOpenDialog(win, { title: "Open a client folder", properties: ["openDirectory"] });
         const dir = picked.filePaths[0];
         if (!picked.canceled && dir) await openClient(dir);
@@ -228,7 +265,7 @@ function start(): void {
     handle(CHANNELS.openRecent, async (index) => {
       if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= MAX_RECENT) throw new IpcRefusal("No such recent client.");
       const dir = recent.get(index);
-      if (dir && !host) await openClient(dir);
+      if (dir && !host && !tempDemo) await openClient(dir);
       return withRecent(status);
     });
     handle(CHANNELS.copy, (text) => {
@@ -283,10 +320,15 @@ function start(): void {
     let fixture: Awaited<ReturnType<typeof makeSmokeFixture>> | undefined;
     if (args.smoke) {
       fixture = await makeSmokeFixture();
-      smokeDirs = { clientBaseDir: fixture.clientBaseDir, machineDir: fixture.machineDir };
+      temporaryScope = { clientBaseDir: fixture.clientBaseDir, machineDir: fixture.machineDir };
+      reviewDemoRepo = fixture.repoRoot;
       // First run, as a person would meet it: two remembered folders, nothing open.
       await recent.add(fixture.bareRoot);
       await recent.add(fixture.repoRoot);
+    } else if (demoTmp) {
+      temporaryScope = { clientBaseDir: path.join(demoTmp, "clients"), machineDir: path.join(demoTmp, "machine") };
+      reviewDemoRepo = await makeDemoRepo(demoTmp);
+      await openClient(reviewDemoRepo);
     } else if (args.client) {
       await openClient(args.client);
     }
@@ -322,6 +364,9 @@ function start(): void {
         daemon: (req) => (host ? host.request(req) : Promise.reject(new Error("no client is open"))),
         sessionId: () => host?.status.sessionId ?? "",
         userConfigFile: path.join(fixture.clientBaseDir, "acme-dw", "user-config.json"),
+        repoRoot: fixture.repoRoot,
+        incompleteReview: (on) => { incompleteReview = on; },
+        reviewResult: () => reviewResult,
         attach: {
           files: fixture.attach,
           pickNext: (paths: string[]) => smokePicks.push(paths),

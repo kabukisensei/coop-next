@@ -11,6 +11,8 @@ import {
 import type { SessionModelChoice } from "@coop/daemon";
 import { CONFIGURED_PROVIDER_ID, SIGN_IN_MESSAGE } from "@coop/runtime";
 
+import { DEMO_CHANGES, DEMO_CHANGE_PROMPT } from "./change-set-demo.ts";
+
 /** Typing this runs the scripted approval demo. */
 export const DEMO_PROMPT = "demo";
 /** Not on the read allowlist, so it needs an ordinary approval; harmless wherever it runs. */
@@ -91,11 +93,21 @@ const call = (lead: string, command: string) =>
   fauxAssistantMessage([fauxText(lead), fauxToolCall("bash", { command })], { stopReason: "toolUse" });
 
 /** The scripted reply to a transcript: an echo, or one step of the approval demo. */
-export function fakeReply(context: TranscriptContext): AssistantMessage {
+export function fakeReply(context: TranscriptContext, changeSetDemo = false): AssistantMessage {
   const messages = context.messages;
   const last = messages[messages.length - 1];
   const turnStart = messages.findLastIndex((m) => m.role === "user" && !isNote(m));
   const said = turnStart >= 0 ? typedText(messages[turnStart]!) : "";
+  if (changeSetDemo && said.trim().toLowerCase() === DEMO_CHANGE_PROMPT) {
+    if (last && isNote(last)) return fauxAssistantMessage(fauxText("I received your review feedback."));
+    const staged = messages.slice(turnStart).filter((message) => message.role === "toolResult").length;
+    const file = DEMO_CHANGES[staged];
+    if (!file) return fauxAssistantMessage(fauxText("The proposed changes are ready for review."));
+    return fauxAssistantMessage([
+      ...(staged === 0 ? [fauxText("I’ll stage a measure edit, a note, and a reporting view update in the demo folder.")] : []),
+      fauxToolCall("write", { path: file.path, content: file.after }),
+    ], { stopReason: "toolUse" });
+  }
   if (last && isNote(last)) {
     return textOf(last).includes("approved")
       ? call("Running the approved command once.", lastCommand(messages.slice(turnStart)) ?? DEMO_COMMAND)
@@ -135,7 +147,7 @@ export function fakeReply(context: TranscriptContext): AssistantMessage {
  * `credentials` (`--fake-auth`), it behaves like the configured provider when nobody is signed in: the
  * request fails, and the turn ends `model_error` with the runtime's sign-in line.
  */
-export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "read">; hold?: () => Promise<void> } = {}): SessionModelChoice {
+export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "read">; hold?: () => Promise<void>; changeSetDemo?: boolean } = {}): SessionModelChoice {
   // Two models, so the picker has a choice: faux-1 (the default; it does not reason) and faux-2 (it does).
   const faux = fauxProvider({ provider: "coop-fake", models: FAKE_MODELS, tokensPerSecond: 250, tokenSize: { min: 4, max: 8 } });
   const credentials = opts.credentials;
@@ -147,7 +159,7 @@ export function createFakeModel(opts: { credentials?: Pick<CredentialStore, "rea
     // The steer demo's first answer waits, so a steer can be sent while the turn runs.
     const last = context.messages[context.messages.length - 1];
     if (opts.hold && last?.role === "user" && typedText(last).trim().toLowerCase() === DEMO_STEER_PROMPT) await opts.hold();
-    return fakeReply(context);
+    return fakeReply(context, opts.changeSetDemo);
   };
   faux.setResponses([step]);
   const models = createModels();
