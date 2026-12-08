@@ -66,6 +66,7 @@ export class PageKeys {
         }
         if (kind !== "change-set" || drawn.approval.changeSet !== current.approval.changeSet) return false;
         if (cmd.type === "review-reject") return true;
+        if (cmd.type === "review-all" && (drawn.review?.rejected?.length || current.review?.rejected?.length)) return false;
         if (cmd.type === "review-approve" && drawn.review?.rejected !== current.review?.rejected) return false;
         return drawn.approval.changeSet?.complete === true;
       }

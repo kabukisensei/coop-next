@@ -202,6 +202,7 @@ function start(): void {
     let heldEvents: HostEvent[] | undefined;
     let incompleteReview = false;
     let reviewResult: ChangeSetDecisionResult | undefined;
+    let approvalPosts = 0;
     const forward = (event: HostEvent) => {
       if (args.smoke && event.kind === "frame" && event.frame.type === "delta") {
         const { op } = event.frame;
@@ -276,7 +277,9 @@ function start(): void {
       const open = host;
       try {
         // Attachment ids become the held bytes here, on the way to this host's own daemon.
-        return await sendWithAttachments(validateDaemonRequest(req, open.status.sessionId), store, (r) => open.request(r));
+        const request = validateDaemonRequest(req, open.status.sessionId);
+        if (args.smoke && request.method === "POST" && request.path.includes("/approvals/")) approvalPosts++;
+        return await sendWithAttachments(request, store, (r) => open.request(r));
       } catch (error) {
         if (error instanceof IpcRefusal) return { status: 0, body: { error: error.message } };
         return { status: 0, body: { error: "The daemon could not be reached." } };
@@ -367,6 +370,7 @@ function start(): void {
         repoRoot: fixture.repoRoot,
         incompleteReview: (on) => { incompleteReview = on; },
         reviewResult: () => reviewResult,
+        approvalPosts: () => approvalPosts,
         attach: {
           files: fixture.attach,
           pickNext: (paths: string[]) => smokePicks.push(paths),

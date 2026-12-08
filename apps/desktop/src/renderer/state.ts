@@ -1,4 +1,5 @@
 import type { AttachmentChip, ChangeSetDecisionResult, PendingApproval, PendingSteer, SessionModel, StreamFrame, TranscriptMessage } from "@coop/daemon";
+import type { ShownCardRef } from "./keys.ts";
 import { displayText } from "./display-text.ts";
 import { requestClips } from "./request.ts";
 
@@ -399,7 +400,7 @@ export function isClipped(item: Extract<ChatItem, { kind: "approval" }>): boolea
  * The card the keyboard acts on: the oldest pending approval that was not dismissed. `clipped` is set
  * while its request is cut short on the card: then nothing may approve it.
  */
-export function activeCard(state: ViewState): { kind: "approval" | "prod" | "change-set"; approvalId: string; clipped?: true; incomplete?: true } | null {
+export function activeCard(state: ViewState): ShownCardRef | null {
   for (const item of state.items) {
     if (item.kind === "approval" && item.outcome === "pending" && !item.dismissed) {
       const kind = approvalKind(item.approval);
@@ -407,6 +408,7 @@ export function activeCard(state: ViewState): { kind: "approval" | "prod" | "cha
         kind, approvalId: item.approval.approvalId,
         ...(kind !== "change-set" && isClipped(item) ? { clipped: true as const } : {}),
         ...(kind === "change-set" && !item.approval.changeSet?.complete ? { incomplete: true as const } : {}),
+        ...(kind === "change-set" && item.review?.rejected?.length ? { hasRejected: true as const } : {}),
       };
     }
   }

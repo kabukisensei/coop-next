@@ -65,6 +65,7 @@ export interface ShownCardRef {
   /** Its request is cut short on the card: `y` does nothing, `a` shows all of it. */
   clipped?: true;
   incomplete?: true;
+  hasRejected?: true;
 }
 
 export type Command =
@@ -164,7 +165,7 @@ export function commandForKey(k: KeyInput, ctx: KeyContext): Command | null {
     if (k.key === "n") return { type: "deny", approvalId: card.approvalId };
   }
   if (card?.kind === "change-set") {
-    if (k.key === "y" && !card.incomplete) return { type: "review-all", approvalId: card.approvalId };
+    if (k.key === "y" && !card.incomplete && !card.hasRejected) return { type: "review-all", approvalId: card.approvalId };
     if (k.key === "n") return { type: "review-reject", approvalId: card.approvalId };
   }
   if (card?.kind === "prod") {
@@ -196,7 +197,8 @@ export class ShownCard {
   /** The active card of the state just drawn. Returns the generation to pass to `painted`. */
   drawn(card: ShownCardRef | null): number {
     // A card shown whole after "Show all" is a new picture too: it waits a frame like a new card.
-    if (card?.approvalId !== this.card?.approvalId || card?.kind !== this.card?.kind || card?.clipped !== this.card?.clipped || card?.incomplete !== this.card?.incomplete) {
+    if (card?.approvalId !== this.card?.approvalId || card?.kind !== this.card?.kind || card?.clipped !== this.card?.clipped || card?.incomplete !== this.card?.incomplete ||
+        card?.hasRejected !== this.card?.hasRejected) {
       this.card = card ? { ...card } : null;
       this.armed = false;
       this.gen++;

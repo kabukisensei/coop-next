@@ -20,7 +20,9 @@ field takes up to 2,000 characters. **Reject all** with a comment is the way
 to ask for a revised proposal.
 
 With the chat focused and a pending review card on screen, **y** approves
-all files and **n** rejects them all. Use the button for a partial approval.
+all files only while no file is toggled for rejection. Use the button for
+a partial approval. **n** rejects all files in any selection. With every
+file toggled, **n** and **Reject all** are the only decision controls.
 Typing in the comment field leaves those keys in the field. The production
 card still requires a person's separate go-ahead, given outside this session.
 

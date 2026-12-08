@@ -10,6 +10,7 @@ import { activeCard, answerable, initialViewState, reduce, type ViewState } from
 import { renderQueue, renderStream, requestText, shownRequest, TOOL_LINE_MAX } from "../apps/desktop/src/renderer/view.ts";
 import { shownWhole } from "../apps/desktop/src/renderer/state.ts";
 import { PageKeys } from "../apps/desktop/src/renderer/page-keys.ts";
+import { reviewDecisionBody } from "../apps/desktop/src/renderer/change-set-card.ts";
 
 // ---------------------------------------------------------------- helpers
 
@@ -960,7 +961,7 @@ test("review keys are scoped to the painted, complete, still-pending change-set 
 
   const changed = reduce(live, { type: "review-toggle", approvalId: "review", hopId: "hop" });
   assert.equal(keys.mayAnswer({ type: "review-approve", approvalId: "review" }, changed), false, "the new selection has not been drawn");
-  assert.equal(keys.mayAnswer(action, changed), true, "y still approves all");
+  assert.equal(keys.mayAnswer(action, changed), false, "y cannot approve after a file was toggled between paint and keypress");
   const resolved = run([{ kind: "approval_resolved", approvalId: "review", approved: true, changeSetResult: { hash: changeSet.hash, outcome: "applied" } }], changed);
   assert.equal(keys.mayAnswer(action, resolved), false);
   const cards = elements(mountAll(renderStream(resolved)));
@@ -1002,4 +1003,42 @@ test("a folded hop can be opened and line gaps keep their real positions and kin
   const expanded = reduce(pending, { type: "review-expand", approvalId: "review", hopId: "hop" });
   const drawn = mountAll(renderStream(expanded));
   assert.match(textOf(drawn), /8 unchanged lines not shown@@ -9,22 \+9,2 @@99 before20 deleted lines not shown30-after10\+\t<U\+202E>/);
+});
+
+test("review shortcuts send approve-all only with no file toggled and always allow reject-all", () => {
+  const hopIds = ["one", "two", "three"];
+  const changeSet = {
+    hash: "preview", complete: true, omittedLines: 0, parts: [],
+    hops: hopIds.map((id) => ({
+      id, path: `${id}.txt`, kind: "modify" as const, added: 1, removed: 0, approximate: false, omitted: 0, formatChange: [],
+    })),
+  };
+  const approvalId = "review";
+  const review = { ...approval(approvalId, "review-turn", "require_approval", "command"), changeSet };
+  const initial = run([{ kind: "approval_requested", approval: review }]);
+  const toggle = (state: ViewState, hopId: string) => reduce(state, { type: "review-toggle", approvalId, hopId });
+  const keys = new PageKeys();
+  const page = { zone: "page" } as const;
+  const approveAll = { type: "review-all", approvalId } as const;
+  const bodyFor = (letter: string, state: ViewState, rejected: string[]) => {
+    const command = keys.command(key(letter), page, state, false);
+    if (command && keys.mayAnswer(command, state) && (command.type === "review-all" || command.type === "review-reject")) {
+      return reviewDecisionBody(changeSet, command.type, rejected, "");
+    }
+  };
+
+  for (const selected of [[], hopIds.slice(0, 1), hopIds]) {
+    const state = selected.reduce(toggle, initial);
+    keys.painted(keys.drew(state, true));
+    assert.deepEqual(keys.command(key("y"), page, state, false), selected.length ? null : approveAll);
+    assert.deepEqual(bodyFor("y", state, selected), selected.length ? undefined : { approved: true, changeSetHash: changeSet.hash });
+    assert.deepEqual(bodyFor("n", state, selected), { approved: false, changeSetHash: changeSet.hash });
+    if (selected.length) {
+      assert.equal(keys.mayAnswer(approveAll, initial), false, "a selection still on screen blocks approve-all");
+    }
+  }
+  keys.painted(keys.drew(initial, true));
+  const beforePaint = toggle(initial, hopIds[0]!);
+  assert.deepEqual(keys.command(key("y"), page, beforePaint, false), approveAll);
+  assert.equal(bodyFor("y", beforePaint, [hopIds[0]!]), undefined, "a live selection blocks the command from the previous paint");
 });

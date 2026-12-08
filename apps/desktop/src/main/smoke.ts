@@ -174,6 +174,8 @@ export interface SmokeOptions {
   incompleteReview(on: boolean): void;
   /** The last structured review result received from the daemon. */
   reviewResult(): ChangeSetDecisionResult | undefined;
+  /** Approval requests sent from the window across IPC. */
+  approvalPosts(): number;
   /** The attachment and steer steps' hooks (main.ts). */
   attach: {
     files: SmokeAttachFiles;
@@ -1021,6 +1023,20 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
       const toggle = `${card} [data-action=review-toggle][data-hop-id="${sqlHop.id}"]`;
       await clickStable(toggle);
       await until("the third file marked for rejection", `${query(toggle)}?.getAttribute("aria-pressed") === "true"`);
+      step("change-set shortcut: y with a file toggled posts no decision and leaves all files untouched");
+      await armed("the review with a rejected file", card);
+      await focusStream();
+      const postsBefore = opts.approvalPosts();
+      await js(`window.__reviewY = null; document.addEventListener("keydown", (e) => {
+        window.__reviewY = e.key;
+      }, { once: true }); true`);
+      key("y");
+      await until("y to reach the review with a rejected file", `window.__reviewY === "y"`);
+      // A renderer IPC round trip follows the key handler's request, if it made one.
+      await js(`window.coop.request(${JSON.stringify({ method: "GET", path: `/v1/sessions/${opts.sessionId()}/snapshot` })})`);
+      check(opts.approvalPosts() === postsBefore, "y posted a decision with a file toggled");
+      check((await read(measure.path)).equals(Buffer.from(measure.before)) && (await read(sql.path)).equals(Buffer.from(sql.before)) &&
+        await absent(note.path), "y changed files with a file toggled");
       const comment = `${card} [data-review-comment]`;
       await clickStable(comment);
       await until("the comment field to take focus", `document.activeElement === ${query(comment)}`);
