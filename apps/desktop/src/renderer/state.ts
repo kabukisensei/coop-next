@@ -306,8 +306,8 @@ function applyDelta(state: ViewState, frame: Extract<StreamFrame, { type: "delta
       };
     case "approval_requested": {
       const a = op.approval;
-      // The blocked call's tool line comes first, as in the stream it belongs to; its status follows.
-      const withTool = next.items.some((item) => item.kind === "tool" && item.callId === a.turnId)
+      // The blocked call's tool line comes first. A staged review has no tool status to follow.
+      const withTool = a.changeSet !== undefined || next.items.some((item) => item.kind === "tool" && item.callId === a.turnId)
         ? next.items
         : [...next.items, { kind: "tool" as const, callId: a.turnId, tool: a.toolName, status: "running" as const, summary: "" }];
       return {

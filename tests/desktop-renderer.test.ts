@@ -1042,3 +1042,18 @@ test("review shortcuts send approve-all only with no file toggled and always all
   assert.deepEqual(keys.command(key("y"), page, beforePaint, false), approveAll);
   assert.equal(bodyFor("y", beforePaint, [hopIds[0]!]), undefined, "a live selection blocks the command from the previous paint");
 });
+
+test("a resolved change-set review leaves no synthetic running tool after the turn ends", () => {
+  const changeSet = { hash: "preview", complete: true, omittedLines: 0, parts: [], hops: [] };
+  const review = {
+    ...approval("review", "review-turn", "require_approval", "command"),
+    toolName: "apply_change_set", changeSet,
+  };
+  const state = run([
+    { kind: "approval_requested", approval: review },
+    { kind: "approval_resolved", approvalId: review.approvalId, approved: true, changeSetResult: { hash: changeSet.hash, outcome: "applied" } },
+    { kind: "turn_ended", reason: "answered" },
+  ]);
+  assert.ok(state.items.some((item) => item.kind === "approval" && item.outcome === "approved"));
+  assert.equal(state.items.some((item) => item.kind === "tool" && item.status === "running"), false);
+});
