@@ -62,7 +62,11 @@ test("review outcomes distinguish applied, rejected, revised, preflight and roll
   assert.equal(reviewOutcome(set, {
     hash: set.hash, outcome: "write_failed", failedHopId: "c", reason: { text: "write refused" }, restoredHopIds: ["a"],
     rollbackFailures: [{ path: { text: "docs/b.txt" }, reason: { text: "busy" } }], omittedRollbackFailures: 2,
-  }), "write failed and was rolled back: docs/a.txt · failed file: docs/c.txt · write refused · rollback failures: docs/b.txt: busy · 2 more rollback failures");
+  }), "write failed; rollback had errors: docs/b.txt: busy · 2 more rollback failures · restored: docs/a.txt · failed file: docs/c.txt · write refused");
+  assert.equal(reviewOutcome(set, { hash: set.hash, outcome: "write_failed", restoredHopIds: ["a"] }),
+    "write failed and was rolled back: docs/a.txt");
+  assert.match(reviewOutcome(set, { hash: set.hash, outcome: "write_failed", omittedRollbackFailures: 1 }),
+    /^write failed; rollback had errors: .*1 more rollback failures/);
 });
 
 test("review line-ending chips describe the changed sides", () => {

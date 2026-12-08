@@ -80,9 +80,11 @@ export function reviewOutcome(set: ChangeSetPreview, result: ChangeSetDecisionRe
       const failures = result.rollbackFailures?.map(({ path, reason }) => `${path.text}: ${reason.text}`).join("; ");
       const detail = result.failedHopId ? ` · failed file: ${path(result.failedHopId)}` : "";
       const reason = result.reason ? ` · ${result.reason.text}` : "";
-      const rollback = failures ? ` · rollback failures: ${failures}` : "";
       const omitted = result.omittedRollbackFailures ? ` · ${result.omittedRollbackFailures} more rollback failures` : "";
-      return `write failed and was rolled back: ${restored || "no files restored"}${detail}${reason}${rollback}${omitted}`;
+      if (failures || result.omittedRollbackFailures) {
+        return `write failed; rollback had errors: ${failures || "details omitted"}${omitted} · ${restored ? `restored: ${restored}` : "no files restored"}${detail}${reason}`;
+      }
+      return `write failed and was rolled back: ${restored || "no files restored"}${detail}${reason}`;
     }
   }
 }

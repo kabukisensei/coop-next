@@ -34,7 +34,7 @@ card still requires a person's separate go-ahead, given outside this session.
 | Rejected | “rejected” |
 | Revised | “N of M files kept; coop was told what you changed” |
 | Preflight failed | “not applied” with the reported file and reason, followed by “coop was told to restage them; nothing was written” |
-| Write failed | “write failed and was rolled back” with any restored files, the failed file and any rollback failures the daemon reported |
+| Write failed | “write failed and was rolled back” or “write failed; rollback had errors” with any reported errors, restored files and the failed file |
 
 A stale or invalid decision shows the daemon's refusal in chat (409 or 400).
 The preflight result names the first failed file from the stream. The daemon
@@ -75,6 +75,7 @@ suffixes so the demo needs no installed lineage CLI. Launching with
 
 ## Known gaps
 
-This slice covers the desktop only. The TUI, jump bar, structural units,
-word-level highlights, virtualized rendering, and the critique pass are
-pending. A daemon restart loses pending staged proposals.
+The daemon returns 409 when the TUI answers a change-set card because the
+TUI omits the change-set hash. Stop the turn in the TUI. The jump bar,
+structural units, word-level highlights, virtualized rendering, and the
+critique pass are pending. A daemon restart loses pending staged proposals.
