@@ -34,9 +34,9 @@ model to restage them. Any remaining changes go through a new review when
 the model finishes. The decision endpoint returns 409 for an incomplete
 preview or a superseded approval ID.
 
-Until the window can show change-set cards in slice A4b, the desktop and
-TUI cannot decide them. For a nonproduction review, an `approved` request
-without `changeSetHash` returns 409. The person must stop the turn.
+The [desktop review card](A4B-WINDOW.md) sends the current hash with
+each decision. The TUI cannot decide change sets in this slice. An approval
+request without the current hash returns 409.
 
 Start a review with these questions.
 
