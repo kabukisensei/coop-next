@@ -1,4 +1,5 @@
 import { MAX_IMAGES, MAX_TEXT_DOCUMENTS } from "@coop/daemon";
+import { MAX_CHANGE_SET_HOPS } from "@coop/runtime";
 import type { DaemonRequest } from "../shared/bridge.ts";
 
 /** Largest request body the renderer may send (serialized JSON). A turn's text is the only big one. */
@@ -57,7 +58,8 @@ const noBody = (body: unknown) => {
 
 /**
  * The daemon routes a window may use, for its own session only. Opening sessions, questions and
- * health stay with the host. The model picker reads `models` and posts `model` (`{ modelId, reasoning }`). An approval body is `{ approved }` alone: a typed permit never crosses.
+ * health stay with the host. The model picker reads `models` and posts `model` (`{ modelId, reasoning }`).
+ * Change-set decisions can carry review data alongside the hash. A typed permit never crosses.
  */
 function routes(sid: string): Route[] {
   return [
@@ -100,9 +102,30 @@ function routes(sid: string): Route[] {
       method: "POST",
       pattern: new RegExp(`^/v1/sessions/${sid}/approvals/${ID}$`),
       body: (raw) => {
-        const b = exactKeys(raw, ["approved"]);
+        const b = exactKeys(raw, ["approved", "changeSetHash", "rejectedHopIds", "comment"]);
         if (typeof b.approved !== "boolean") throw new IpcRefusal("approved must be true or false.");
-        return { approved: b.approved };
+        const { approved, changeSetHash, rejectedHopIds, comment } = b;
+        if (changeSetHash === undefined) {
+          exactKeys(b, ["approved"]);
+          return { approved };
+        }
+        if (typeof changeSetHash !== "string" || changeSetHash.length > 128) {
+          throw new IpcRefusal("changeSetHash must be a string of at most 128 characters.");
+        }
+        if (rejectedHopIds !== undefined && (!Array.isArray(rejectedHopIds) ||
+            rejectedHopIds.length > MAX_CHANGE_SET_HOPS ||
+            !Array.from(rejectedHopIds).every((id) => typeof id === "string" && id.length <= 128))) {
+          throw new IpcRefusal(`rejectedHopIds must be a list of at most ${MAX_CHANGE_SET_HOPS} strings of at most 128 characters.`);
+        }
+        if (comment !== undefined && (typeof comment !== "string" || comment.length > 2_000)) {
+          throw new IpcRefusal("comment must be a string of at most 2,000 characters.");
+        }
+        // The daemon checks the hash and hop IDs against the held approval and returns 409 or 400.
+        return {
+          approved, changeSetHash,
+          ...(rejectedHopIds !== undefined ? { rejectedHopIds } : {}),
+          ...(comment !== undefined ? { comment } : {}),
+        };
       },
     },
   ];

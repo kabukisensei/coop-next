@@ -11,7 +11,7 @@ export interface VNode {
 export type Child = VNode | string | false | null | undefined;
 
 export const ALLOWED_TAGS = new Set(["div", "span", "b", "button", "kbd", "pre", "code", "input", "ol", "li"]);
-const ALLOWED_ATTR = /^(?:class|title|type|tabindex|disabled|hidden|value|role|aria-[a-z]+|data-[a-z]+(?:-[a-z]+)*)$/;
+const ALLOWED_ATTR = /^(?:class|title|type|tabindex|disabled|hidden|value|placeholder|maxlength|role|aria-[a-z]+|data-[a-z]+(?:-[a-z]+)*)$/;
 
 export function h(tag: string, attrs: Record<string, string> = {}, ...children: Child[]): VNode {
   return { tag, attrs, children };

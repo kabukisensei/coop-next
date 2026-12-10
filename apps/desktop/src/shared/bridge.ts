@@ -100,7 +100,7 @@ export interface EnvironmentLabel {
 export type HostStatus =
   | { state: "none"; message?: string; recent?: RecentClient[] }
   | { state: "refused"; clientId: string; environments: EnvironmentLabel[]; message: string; reason?: "no-nonprod"; recent?: RecentClient[] }
-  | { state: "open"; clientId: string; environments: EnvironmentLabel[]; sessionId: string; model: string };
+  | { state: "open"; clientId: string; environments: EnvironmentLabel[]; sessionId: string; model: string; changeSetDemo?: true };
 
 export interface DaemonRequest {
   method: "GET" | "POST";

@@ -37,11 +37,12 @@ pnpm --filter @coop/desktop start --client <repoRoot> --fake-model
 ```
 
 - `--client <repoRoot>`: a repository that holds `.coop/project.yml`. Without it, the window opens on
-  the first-run card (below). A local folder only: a network share (`\\server\share`), a device path
+  the first-run card (below), or the temporary demo if launched with `--fake-model`. A local folder only: a network share (`\\server\share`), a device path
   and, on Windows, any path without a drive letter are refused from their text before anything is
   read, as for a folder picked in the window or remembered as recent.
 - `--fake-model`: a scripted model with no network use. Type `demo` to see an ordinary approval and a
-  production card; anything else is echoed back.
+  production card. With no `--client`, type `demo changes` to review staged
+  edits in a temporary folder. [Desktop change-set review](A4B-WINDOW.md)
 - `--fake-auth` (only together with `--fake-model`): a sign-in that never leaves the machine. Sign in
   shows a fake code and finishes after a moment; the fake model refuses until then, as the real
   provider does. The credential stays in memory.
@@ -684,7 +685,7 @@ CI smoke of the unpacked archive does. ("Packaged" means Electron's flag or the 
 
 ## First run (A2)
 
-Started without `--client`, the window shows one card, **Open a client folder `^O`** (the native
+Started without `--client` or `--fake-model`, the window shows one card, **Open a client folder `^O`** (the native
 folder picker). Below it are the folders opened before, newest first, as buttons with `1`-`5`.
 
 - Remembered folders: at most 5, under userData, paths only. A folder is remembered only once it has

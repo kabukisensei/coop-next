@@ -246,12 +246,17 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
 
   const frames = () => js("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
   const atWidth = async <T>(next: number, check: () => Promise<T>): Promise<T> => {
+    const [minimumWidth, minimumHeight] = win.getMinimumSize() as [number, number];
+    const minimumContentWidth = minimumWidth - (width - contentWidth);
+    const belowMinimum = next < minimumContentWidth;
     try {
+      if (belowMinimum) win.setMinimumSize(next + (width - contentWidth), minimumHeight);
       await resize(next);
       await frames();
       if (await js<number>("innerWidth") !== next) throw new Error(`Expected a ${next} px viewport for the layout check`);
       return await check();
     } finally {
+      if (belowMinimum) win.setMinimumSize(minimumWidth, minimumHeight);
       await resize(contentWidth);
       await frames();
     }

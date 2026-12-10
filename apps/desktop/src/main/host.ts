@@ -12,6 +12,8 @@ import { clientPathProblem } from "./recent.ts";
 export interface HostOptions {
   repoRoot: string;
   fakeModel: boolean;
+  /** Only the host-created temporary demo repository can run the scripted file edits. */
+  changeSetDemo?: true;
   /**
    * The sign-in store model requests are authenticated from (and a token refresh writes back to). With
    * `fakeModel`, the fake model requires a stored credential in it, as the real provider would.
@@ -78,7 +80,7 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
   const modelFactory = async ({ scope }: { scope: ResolvedScope }): Promise<SessionModelChoice> => {
     await assertOpenedScope(realRoot, scope);
     const credentials = opts.credentials;
-    if (opts.fakeModel) return createFakeModel({ ...(credentials ? { credentials } : {}), ...(opts.fakeHold ? { hold: opts.fakeHold } : {}) });
+    if (opts.fakeModel) return createFakeModel({ ...(credentials ? { credentials } : {}), ...(opts.fakeHold ? { hold: opts.fakeHold } : {}), ...(opts.changeSetDemo ? { changeSetDemo: true } : {}) });
     return createConfiguredModels({}, credentials ? { credentials } : {});
   };
   const hub = new SessionHub({
@@ -114,6 +116,7 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
         environments,
         sessionId,
         model: opts.fakeModel ? "fake model" : "openai-codex",
+        ...(opts.fakeModel && opts.changeSetDemo ? { changeSetDemo: true as const } : {}),
       },
       async request(req) {
         // `req.path` was validated against the daemon's own routes; the base is always this daemon.

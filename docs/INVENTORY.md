@@ -86,8 +86,10 @@ record of why each rule exists).
 
 The daemon stages built-in file edits in an overlay and asks for approval
 of the exact change-set hash before replay. It supports per-hop rejection,
-review comments, stale-base refusal, and rollback. The window and TUI
-review interfaces are A4b. [File staging and review](A4A-STAGING.md)
+review comments, stale-base refusal, and rollback. [File staging and review](A4A-STAGING.md)
+
+A4b first cut is implemented in the desktop window with a temporary demo.
+TUI change-set review is pending. [Desktop change-set review](A4B-WINDOW.md)
 
 ## How we measure "better"
 

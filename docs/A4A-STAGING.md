@@ -147,6 +147,6 @@ messages about it remain in the transcript. A decision for a cancelled,
 replaced or lost set returns 409. Restart-resume for pending proposals is
 tracked in issue #6.
 
-Until slice A4b adds change-set cards to the window, the desktop and TUI
-cannot decide a change set. For a nonproduction review, an `approved`
-request without `changeSetHash` returns 409. The person must stop the turn.
+The [desktop review card](A4B-WINDOW.md) sends the current hash with
+each decision. The TUI cannot decide change sets in this slice. An approval
+request without the current hash returns 409.

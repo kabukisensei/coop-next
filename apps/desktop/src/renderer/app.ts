@@ -1,5 +1,6 @@
 import type { ModelChangeResponse, SessionModelsInfo } from "@coop/daemon";
 import type { AttachmentView, AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
+import { REVIEW_COMMENT_MAX, reviewDecisionBody } from "./change-set-card.ts";
 import { connectAuth } from "./auth-sync.ts";
 import { Dialogs, Draft, pastedImageOnly, pickFiles, sendDraft, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
 import { draw } from "./dom.ts";
@@ -9,7 +10,7 @@ import { AnswerOrder, PickQueue } from "./model-sync.ts";
 import { PageKeys } from "./page-keys.ts";
 import { menuBlocked, menuKey, modelChipText, modelNoteText, openMenu, pickLevel, reconcileMenu, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
 import { Outbox } from "./queue.ts";
-import { initialViewState, reduce, type ViewAction, type ViewState } from "./state.ts";
+import { initialViewState, pendingCard, reduce, type ViewAction, type ViewState } from "./state.ts";
 import { ThemeMenu } from "./theme-menu.ts";
 import { authWord, elapsedText, renderAuth, renderDraft, renderMain, renderQueue, renderSide, renderSteers, renderTop, renderWorking, requestText, shownRequest } from "./view.ts";
 
@@ -201,7 +202,20 @@ function render(): void {
     drawnStatus = status;
     drawnAuth = auth;
     const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40;
+    const focused = document.activeElement;
+    const field = focused instanceof HTMLInputElement ? focused.dataset.reviewComment : undefined;
+    const reviewButton = focused instanceof HTMLButtonElement ? focused.dataset : undefined;
     draw(document, stream, renderMain(status, state, auth));
+    if (field && focused instanceof HTMLInputElement) {
+      const input = stream.querySelector<HTMLInputElement>(`[data-review-comment="${CSS.escape(field)}"]`);
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(focused.selectionStart, focused.selectionEnd, focused.selectionDirection ?? undefined);
+    }
+    if (reviewButton?.hopId && reviewButton.id && reviewButton.action) {
+      stream.querySelector<HTMLButtonElement>(
+        `[data-id="${CSS.escape(reviewButton.id)}"][data-action="${CSS.escape(reviewButton.action)}"][data-hop-id="${CSS.escape(reviewButton.hopId)}"]`,
+      )?.focus({ preventScroll: true });
+    }
     if (atBottom) stream.scrollTop = stream.scrollHeight;
     const working = $("working");
     working.hidden = !(status?.state === "open" && state.busy);
@@ -396,6 +410,8 @@ function approvalById(id: string) {
   return undefined;
 }
 
+const sendingReviews = new Set<string>();
+
 async function run(cmd: Command): Promise<void> {
   switch (cmd.type) {
     case "approve":
@@ -405,6 +421,23 @@ async function run(cmd: Command): Promise<void> {
       // needs the card, as drawn, to have shown the whole request.
       if (!keys.mayAnswer(cmd, state)) return;
       return post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { approved: cmd.type === "approve" });
+    case "review-all":
+    case "review-approve":
+    case "review-reject": {
+      if (!keys.mayAnswer(cmd, state) || sendingReviews.has(cmd.approvalId)) return;
+      const card = pendingCard(state, cmd.approvalId);
+      const set = card?.approval.changeSet;
+      if (!set) return;
+      const body = reviewDecisionBody(set, cmd.type, card.review?.rejected ?? [], card.review?.comment ?? "");
+      if (!body) return;
+      sendingReviews.add(cmd.approvalId);
+      try {
+        await post(sessionPath(`/approvals/${encodeURIComponent(cmd.approvalId)}`), { ...body });
+      } finally {
+        sendingReviews.delete(cmd.approvalId);
+      }
+      return;
+    }
     case "copy": {
       const a = approvalById(cmd.approvalId);
       const status = host.current;
@@ -512,6 +545,7 @@ async function run(cmd: Command): Promise<void> {
 function focusZone(): FocusZone {
   const el = document.activeElement;
   if (el === composer) return { zone: "composer" };
+  if (el?.matches("[data-review-comment]")) return { zone: "review-comment" };
   if (el && modelMenu.contains(el)) return { zone: "menu" };
   const editing = el?.closest("[data-queue-edit]");
   if (editing) return { zone: "queue-edit", id: editing.getAttribute("data-queue-edit")! };
@@ -546,7 +580,17 @@ document.addEventListener("click", (event) => {
   if (!btn) return;
   const action = btn.getAttribute("data-action")!;
   const id = btn.getAttribute("data-id") ?? "";
+  if (action === "review-toggle" || action === "review-expand") {
+    return dispatch({ type: action, approvalId: id, hopId: btn.getAttribute("data-hop-id") ?? "" });
+  }
   void run({ type: action, approvalId: id, id, index: Number(id) } as Command);
+});
+
+stream.addEventListener("input", (event) => {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || !input.dataset.reviewComment) return;
+  // Keep the native input in place while typing, including during an IME composition.
+  state = reduce(state, { type: "review-comment", approvalId: input.dataset.reviewComment, comment: input.value.slice(0, REVIEW_COMMENT_MAX) });
 });
 
 await themes.load();
