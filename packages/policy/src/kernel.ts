@@ -16,8 +16,16 @@ import type {
   ProdPermit,
 } from "./types.ts";
 
+export interface ChangeSetGrant {
+  readonly hash: string;
+}
+
+export const APPLY_CHANGE_SET = "apply_change_set";
+
 export class PolicyKernel {
   private readonly registry: CoopToolRegistry;
+
+  private readonly changeSetGrants = new WeakMap<ChangeSetGrant, string>();
 
   constructor(registry: CoopToolRegistry) {
     this.registry = registry;
@@ -32,6 +40,44 @@ export class PolicyKernel {
     );
   }
 
+  /** Host-only authorization. Each grant can be spent once on its exact hash. */
+  grantChangeSet(hash: string): ChangeSetGrant {
+    const grant = Object.freeze({ hash });
+    this.changeSetGrants.set(grant, hash);
+    return grant;
+  }
+
+  reviewChangeSet(hash: string, paths: readonly string[], scope: PolicyEvaluationContext["scope"]): PolicyDecision {
+    const decision = { effectiveCapability: APPLY_CHANGE_SET, replay: "unsafe" } as const;
+    if (paths.some((target) => matchesProductionTarget(target, scope))) {
+      return {
+        ...decision, action: "require_prod_permit", environment: "production",
+        reason: "A change set targeting production cannot be applied.",
+      };
+    }
+    if (!/^[a-f0-9]{64}$/.test(hash) || paths.length === 0 || paths.some((target) => isSecretFile(target))) {
+      return { ...decision, action: "deny", reason: "Invalid or protected change set." };
+    }
+    return { ...decision, action: "require_approval", reason: "Applying this exact change set requires approval." };
+  }
+
+  async evaluateChangeSet(
+    hash: string,
+    paths: readonly string[],
+    ctx: PolicyEvaluationContext,
+    grant?: ChangeSetGrant,
+  ): Promise<PolicyDecision> {
+    const decision = this.reviewChangeSet(hash, paths, ctx.scope);
+    const grantedHash = grant && this.changeSetGrants.get(grant);
+    if (grant) this.changeSetGrants.delete(grant);
+    if (decision.action !== "require_approval" || grantedHash !== hash) {
+      return this.finalize(APPLY_CHANGE_SET, ctx, decision);
+    }
+    return this.finalize(APPLY_CHANGE_SET, { ...ctx, workflow: { ...ctx.workflow, approvedPlanId: hash } }, {
+      ...decision, action: "allow", reason: "Approved change set (one-shot grant).",
+    }, true);
+  }
+
   /**
    * Evaluates a tool invocation before execution.
    * Fails closed on any unknown tool or unexpected exception.
@@ -44,7 +90,7 @@ export class PolicyKernel {
   ): Promise<PolicyDecision> {
     try {
       const contract = this.registry.get(toolName);
-      if (!contract) {
+      if (!contract || toolName === APPLY_CHANGE_SET || contract.capability === APPLY_CHANGE_SET) {
         return await this.finalize(toolName, ctx, {
           action: "deny",
           effectiveCapability: "destructive",
@@ -52,6 +98,10 @@ export class PolicyKernel {
           reason: `Unregistered tool "${toolName}" denied (fail-closed).`,
         });
       }
+
+      const capability = contract.capability === "write_staged" && ctx.executionEnv !== "staging"
+        ? "write_local"
+        : contract.capability;
 
       // 1. Secret file check on any file-path argument
       const pathArg =
@@ -65,8 +115,8 @@ export class PolicyKernel {
       const secret = pathNames.find((n) => isSecretFile(n));
       if (pathArg && secret) {
         return await this.finalize(toolName, ctx, {
-          action: "require_approval",
-          effectiveCapability: maxCapability(contract.capability, "write_local"),
+          action: capability === "write_staged" ? "deny" : "require_approval",
+          effectiveCapability: maxCapability(capability, "write_local"),
           replay: contract.replay,
           targets: pathNames,
           reason: `Secret file access requires explicit approval: ${secret === pathArg ? pathArg : `${pathArg} -> ${secret}`}`,
@@ -74,19 +124,21 @@ export class PolicyKernel {
       }
 
       // 2. Run tool-specific classifier (or default shell classifier for bash)
-      let effectiveCapability: CapabilityClass = contract.capability;
-      let reason = `Tool "${toolName}" evaluated under capability "${contract.capability}".`;
+      let effectiveCapability: CapabilityClass = capability;
+      let reason = `Tool "${toolName}" evaluated under capability "${capability}".`;
       let targets: string[] | undefined = pathArg ? pathNames : undefined;
       let environment: "nonprod" | "production" | undefined;
 
       if (contract.classifyArgs) {
         const res = contract.classifyArgs(args, ctx.scope);
-        effectiveCapability = maxCapability(effectiveCapability, res.effectiveCapability);
+        // An argument classifier can escalate risk, but only the tool registration can identify an overlay.
+        const classified = res.effectiveCapability === "write_staged" ? "write_local" : res.effectiveCapability;
+        effectiveCapability = maxCapability(effectiveCapability, classified);
         reason = res.reason;
         // The real files behind the arguments (ctx.pathAliases) are shown beside the classifier's spelling.
         if (res.targetPaths) targets = [...res.targetPaths, ...(ctx.pathAliases ?? []).filter((a) => !res.targetPaths!.includes(a))];
         if (res.environment) environment = res.environment;
-        if (res.action === "deny") {
+        if (res.action === "deny" || effectiveCapability === APPLY_CHANGE_SET) {
           return await this.finalize(toolName, ctx, {
             action: "deny",
             effectiveCapability,
@@ -271,6 +323,16 @@ export class PolicyKernel {
         });
       }
 
+      if (effectiveCapability === "write_staged") {
+        return await this.finalize(toolName, ctx, {
+          action: "allow",
+          effectiveCapability,
+          replay: contract.replay,
+          reason: "Write is confined to the staging overlay.",
+          ...(targets ? { targets } : {}),
+        });
+      }
+
       // 8. Approved local write
       return await this.finalize(toolName, ctx, {
         action: "allow",
@@ -293,6 +355,7 @@ export class PolicyKernel {
     toolName: string,
     ctx: PolicyEvaluationContext,
     decision: PolicyDecision,
+    approved = false,
   ): Promise<PolicyDecision> {
     await appendAuditEntry(ctx.scope.paths.auditLogPath, {
       ts: new Date().toISOString(),
@@ -301,7 +364,7 @@ export class PolicyKernel {
       tool: toolName,
       capability: decision.effectiveCapability,
       replay: decision.replay,
-      decision: decision.action,
+      decision: approved ? "approved" : decision.action,
       reason: decision.reason,
       ...(ctx.workflow.approvedPlanId ? { planId: ctx.workflow.approvedPlanId } : {}),
       ...(decision.environment ? { environment: decision.environment } : {}),

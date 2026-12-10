@@ -1,3 +1,4 @@
+import type { Hunk, HunkLine } from "@coop/runtime";
 import type { PolicyDecision, WorkflowState } from "@coop/policy";
 import type { AskKind, AskOption, UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 
@@ -96,6 +97,45 @@ export interface AnswerQuestionResponse {
   answer: QuestionAnswer;
 }
 
+export interface ChangeSetPreview {
+  hash: string;
+  /** Every hunk line is present and every wire text value is intact. */
+  complete: boolean;
+  /** Total hunk lines left out, including gaps the diff library already omitted. */
+  omittedLines: number;
+  hops: {
+    id: string;
+    path: string;
+    truncated?: true;
+    kind: "create" | "modify";
+    added: number;
+    removed: number;
+    approximate: boolean;
+    omitted: number;
+    formatChange: { text: string; truncated?: true }[];
+  }[];
+  parts: {
+    hopIds: string[];
+    continued?: true;
+    hunks: (Omit<Hunk, "lines"> & { hopId: string; lines: (HunkLine & { truncated?: true })[] })[];
+  }[];
+}
+
+export interface ChangeSetDecisionResult {
+  hash: string;
+  outcome: "applied" | "rejected" | "revised" | "preflight_failed" | "write_failed";
+  rejectedHopIds?: string[];
+  comment?: { text: string; truncated?: true };
+  failedHopId?: string;
+  reason?: { text: string; truncated?: true };
+  restoredHopIds?: string[];
+  rollbackFailures?: {
+    path: { text: string; truncated?: true };
+    reason: { text: string; truncated?: true };
+  }[];
+  omittedRollbackFailures?: number;
+}
+
 export interface PendingApproval {
   approvalId: string;
   sessionId: string;
@@ -104,6 +144,7 @@ export interface PendingApproval {
   args: Record<string, unknown>;
   decision: PolicyDecision;
   createdAt: string;
+  changeSet?: ChangeSetPreview;
 }
 
 export interface SessionSnapshot {
@@ -183,7 +224,7 @@ export type StreamFrame =
         | { kind: "message_added"; message: TranscriptMessage }
         | { kind: "workflow_updated"; workflow: WorkflowState }
         | { kind: "approval_requested"; approval: PendingApproval }
-        | { kind: "approval_resolved"; approvalId: string; approved: boolean }
+        | { kind: "approval_resolved"; approvalId: string; approved: boolean; changeSetResult?: ChangeSetDecisionResult }
         | { kind: "question_requested"; question: UserDecisionRequest }
         | { kind: "question_resolved"; response: UserDecisionResponse }
         | { kind: "assistant_text"; messageId: string; text: string; final: boolean }
@@ -255,6 +296,10 @@ export interface SubmitTurnResponse {
 export interface ApprovalDecisionBody {
   approved: boolean;
   typedPermit?: string;
+  /** Required for a change-set decision. */
+  changeSetHash?: string;
+  rejectedHopIds?: string[];
+  comment?: string;
 }
 
 export interface QuestionAnswerBody {

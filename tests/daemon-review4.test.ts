@@ -82,6 +82,7 @@ type HubOptions = NonNullable<ConstructorParameters<typeof SessionHub>[0]>;
 
 async function startDaemon(fx: Fixture, options: Partial<HubOptions> = {}): Promise<Daemon> {
   const hub = new SessionHub({
+    stageFileEdits: false, // Exercise existing direct-write grants.
     clientBaseDir: fx.clientBaseDir,
     machineDir: path.join(fx.tmp, "machine"),
     modelFactory: () => ({ models: fx.models, model: fx.model }),

@@ -12,3 +12,4 @@ export {
   MAX_CHANGE_SET_BYTES, MAX_CHANGE_SET_HOPS, MAX_DIFF_LINES, MAX_DIFF_WORK, MAX_FILE_BYTES,
 } from "./change-set.ts";
 export type { ChangeSet, ChangeSetPart, Hop, Hunk, HunkGap, HunkLine, TextFormat } from "./change-set.ts";
+export * from "./change-text.ts";

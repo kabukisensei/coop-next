@@ -2,6 +2,8 @@ import type { ResolvedScope } from "@coop/config";
 
 export type CapabilityClass =
   | "read"
+  | "write_staged"
+  | "apply_change_set"
   | "write_local"
   | "write_external"
   | "destructive"
@@ -63,6 +65,8 @@ export interface PolicyEvaluationContext {
   turnId: string;
   scope: ResolvedScope;
   workflow: WorkflowState;
+  /** Set by the host only when the selected implementation runs in its staging overlay. */
+  executionEnv?: "staging";
   /**
    * Other names of the path argument that the secret-file and lineage checks must judge too, e.g.
    * the real file a symlink points at (`docs/readme.txt -> ../.env`).
