@@ -9,8 +9,7 @@ import {
   type SyncCheckResult,
   type UpstreamLockfile,
 } from "@coop/config";
-import type { ExecutionEnv } from "@coop/policy";
-import { buildCommand } from "@coop/tools-coop";
+import type { SyncEnv, SyncFetch } from "./sync-env.ts";
 
 export interface CliPackageSource {
   id: string;
@@ -39,6 +38,8 @@ export interface CliPackageStatus {
   package: string;
   installedVersion?: string;
   latestVersion?: string;
+  /** Why the latest version could not be read (offline, registry error); the check is then unknown. */
+  latestVersionError?: string;
   updateAvailable: boolean;
 }
 
@@ -49,7 +50,9 @@ export interface SyncRunOptions {
   checkOnly?: boolean;
   lockOnly?: boolean;
   installTools?: boolean;
-  env: ExecutionEnv;
+  env: SyncEnv;
+  /** Reads the PyPI JSON API; default the global `fetch`. */
+  fetch?: SyncFetch;
   cwd: string;
 }
 
@@ -96,13 +99,12 @@ export async function loadLockfile(lockfilePath: string): Promise<UpstreamLockfi
 }
 
 async function queryRemoteSha(
-  env: ExecutionEnv,
+  env: SyncEnv,
   repo: string,
   ref: string,
   cwd: string,
 ): Promise<string> {
-  const cmd = buildCommand("git", ["ls-remote", repo, ref]);
-  const res = await env.exec(cmd, { cwd });
+  const res = await env.run("git", ["ls-remote", repo, ref], { cwd });
   if (res.exitCode !== 0) {
     throw new Error(`git ls-remote failed for ${repo} (${ref}): ${res.stderr.trim()}`);
   }
@@ -110,7 +112,7 @@ async function queryRemoteSha(
 }
 
 async function sparseCheckoutRepo(
-  env: ExecutionEnv,
+  env: SyncEnv,
   src: SkillRepoSource,
   targetDir: string,
   commitSha: string,
@@ -126,21 +128,16 @@ async function sparseCheckoutRepo(
   }
 
   if (!exists) {
-    const cloneCmd = buildCommand("git", [
-      "clone",
-      "--filter=blob:none",
-      "--no-checkout",
-      "--sparse",
-      src.repo,
-      targetDir,
-    ]);
-    const r = await env.exec(cloneCmd, { cwd });
+    const r = await env.run(
+      "git",
+      ["clone", "--filter=blob:none", "--no-checkout", "--sparse", src.repo, targetDir],
+      { cwd },
+    );
     if (r.exitCode !== 0) {
       throw new Error(`git clone failed for ${src.id}: ${r.stderr.trim()}`);
     }
   } else {
-    const fetchCmd = buildCommand("git", ["-C", targetDir, "fetch", "--depth", "1", "origin", commitSha]);
-    const r = await env.exec(fetchCmd, { cwd });
+    const r = await env.run("git", ["-C", targetDir, "fetch", "--depth", "1", "origin", commitSha], { cwd });
     if (r.exitCode !== 0) {
       throw new Error(`git fetch failed for ${src.id}: ${r.stderr.trim()}`);
     }
@@ -148,48 +145,71 @@ async function sparseCheckoutRepo(
 
   const sparsePaths = src.paths.filter((p) => p && p !== "/");
   if (sparsePaths.length > 0) {
-    const sparseCmd = buildCommand("git", [
-      "-C",
-      targetDir,
-      "sparse-checkout",
-      "set",
-      ...sparsePaths,
-    ]);
-    const r = await env.exec(sparseCmd, { cwd });
+    const r = await env.run("git", ["-C", targetDir, "sparse-checkout", "set", ...sparsePaths], { cwd });
     if (r.exitCode !== 0) {
       throw new Error(`git sparse-checkout failed for ${src.id}: ${r.stderr.trim()}`);
     }
   }
 
-  const checkoutCmd = buildCommand("git", ["-C", targetDir, "checkout", "--force", commitSha]);
-  const co = await env.exec(checkoutCmd, { cwd });
+  const co = await env.run("git", ["-C", targetDir, "checkout", "--force", commitSha], { cwd });
   if (co.exitCode !== 0) {
     throw new Error(`git checkout ${commitSha} failed for ${src.id}: ${co.stderr.trim()}`);
   }
 }
 
+const VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z.+!_-]{0,63}$/;
+
+/** Latest release from PyPI's JSON API (`info.version`), read with Node's fetch: no python3 needed. */
+export async function latestPypiVersion(
+  fetchImpl: SyncFetch,
+  pkg: string,
+): Promise<{ version: string } | { error: string }> {
+  try {
+    const res = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`, {
+      signal: AbortSignal.timeout(10_000),
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) return { error: `PyPI answered HTTP ${res.status}` };
+    const body = (await res.json()) as { info?: { version?: unknown } } | null;
+    const version = body?.info?.version;
+    if (typeof version !== "string" || !VERSION_PATTERN.test(version)) {
+      return { error: "PyPI answer has no usable info.version" };
+    }
+    return { version };
+  } catch (error) {
+    return { error: `PyPI lookup failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** `verify_cmd` is a plain program and its arguments separated by spaces; it never runs in a shell. */
+function verifyArgv(verifyCmd: string): [string, string[]] {
+  const [bin = "", ...args] = verifyCmd.trim().split(/\s+/);
+  return [bin, args];
+}
+
 async function checkCliPackage(
-  env: ExecutionEnv,
+  env: SyncEnv,
+  fetchImpl: SyncFetch,
   pkg: CliPackageSource,
   cwd: string,
 ): Promise<CliPackageStatus> {
-  const verify = await env.exec(pkg.verify_cmd, { cwd });
+  const [verifyBin, verifyArgs] = verifyArgv(pkg.verify_cmd);
+  const verify = verifyBin
+    ? await env.run(verifyBin, verifyArgs, { cwd })
+    : { exitCode: 1, stdout: "", stderr: "" };
   const installedVersion =
     verify.exitCode === 0 ? verify.stdout.trim().split("\n")[0] : undefined;
 
   let latestVersion: string | undefined;
+  let latestVersionError: string | undefined;
   if (pkg.manager === "npm") {
-    const res = await env.exec(buildCommand("npm", ["view", pkg.package, "version"]), { cwd });
+    const res = await env.run("npm", ["view", pkg.package, "version"], { cwd });
     if (res.exitCode === 0) latestVersion = res.stdout.trim();
+    else latestVersionError = `npm view failed: ${res.stderr.trim()}`;
   } else {
-    const res = await env.exec(
-      buildCommand("python3", [
-        "-c",
-        `import json,urllib.request;print(json.loads(urllib.request.urlopen("https://pypi.org/pypi/${pkg.package}/json",timeout=10).read())["info"]["version"])`,
-      ]),
-      { cwd },
-    );
-    if (res.exitCode === 0) latestVersion = res.stdout.trim();
+    const found = await latestPypiVersion(fetchImpl, pkg.package);
+    if ("version" in found) latestVersion = found.version;
+    else latestVersionError = found.error;
   }
 
   const updateAvailable = Boolean(
@@ -201,6 +221,7 @@ async function checkCliPackage(
     package: pkg.package,
     ...(installedVersion ? { installedVersion } : {}),
     ...(latestVersion ? { latestVersion } : {}),
+    ...(latestVersionError ? { latestVersionError } : {}),
     updateAvailable,
   };
 }
@@ -261,15 +282,14 @@ export async function runCoopSync(opts: SyncRunOptions): Promise<SyncRunReport> 
   const updatedClis: string[] = [];
   if (!opts.lockOnly) {
     for (const pkg of manifest.cli_packages ?? []) {
-      const status = await checkCliPackage(opts.env, pkg, opts.cwd);
+      const status = await checkCliPackage(opts.env, opts.fetch ?? globalThis.fetch, pkg, opts.cwd);
       cliChecks.push(status);
 
       if (!opts.checkOnly && opts.installTools && status.updateAvailable) {
-        const upgradeCmd =
+        const up =
           pkg.manager === "npm"
-            ? buildCommand("npm", ["install", "-g", `${pkg.package}@${pkg.channel}`])
-            : buildCommand("pipx", ["upgrade", pkg.package]);
-        const up = await opts.env.exec(upgradeCmd, { cwd: opts.cwd });
+            ? await opts.env.run("npm", ["install", "-g", `${pkg.package}@${pkg.channel}`], { cwd: opts.cwd })
+            : await opts.env.run("pipx", ["upgrade", pkg.package], { cwd: opts.cwd });
         if (up.exitCode === 0) {
           updatedClis.push(pkg.id);
         } else {
