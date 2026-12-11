@@ -244,7 +244,9 @@ test("staging a 2 MiB file of newlines stays exact and bounded in time and memor
   const elapsed = performance.now() - started;
   const grownKiB = process.resourceUsage().maxRSS - peakBefore;
   // Before R2-1 a deep copy per changeSet() made this 3.3 s and 627 MiB here; now about 0.8 s and 260-290 MiB.
-  assert.ok(elapsed < 3_000, `took ${Math.round(elapsed)} ms`);
+  // The memory bound and the hunk checks catch that regression. The time bound is loose so that a
+  // loaded machine cannot fail it (#50: 4.2 s once in a full-suite run).
+  assert.ok(elapsed < 10_000, `took ${Math.round(elapsed)} ms`);
   assert.ok(grownKiB < 448 * 1024, `peak resident memory grew ${Math.round(grownKiB / 1024)} MiB`);
   assert.equal(hop!.hunks.length, 1);
   assert.equal(hop!.hunks[0]!.approximate, undefined);
