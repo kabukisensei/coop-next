@@ -424,6 +424,29 @@ test("every execution-env method is classified, and no staging mutator reaches t
   assert.deepEqual(await snapshot(root), before);
 });
 
+test("overlayForRead serves the staged bytes at the absolute spelling of a relative linked path (#39)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, context } = await codingFixture(t, root);
+  await fs.writeFile(path.join(cwd, doc), "old\n");
+  try {
+    await fs.symlink(path.join(cwd, doc), path.join(cwd, "link.txt"));
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("filesystem does not allow file symlinks");
+      return;
+    }
+    throw error;
+  }
+  const session = openStaging(env);
+  await session.run("edit", edit(doc, "old", "new").args);
+  // A direct caller passes the path as written; the read tool then opens its absolute form.
+  const overlay = await session.overlayForRead("link.txt");
+  assert.ok(overlay);
+  const read = await overlay.readTextFile(path.join(cwd, "link.txt"), context);
+  assert.deepEqual(read.ok && read.value, "new\n");
+  assert.equal(await fs.readFile(path.join(cwd, doc), "utf8"), "old\n");
+});
+
 test("a file written back to its base leaves the change set and stops counting toward the limits", async (t) => {
   const root = await tempTree(t);
   const { cwd, env } = await codingFixture(t, root);
