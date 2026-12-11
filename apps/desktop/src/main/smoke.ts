@@ -1135,7 +1135,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
       await idle();
     });
 
-    step("change-set sticky bars and contrast: System, Light, Dark and Tokyo Night at 744, 1024 and 1440 px");
+    step("change-set sticky bars, focus clearance and contrast: System, Light, Dark and Tokyo Night at 744, 1024 and 1440 px");
     opts.longReview(true);
     try {
       await start();
@@ -1164,6 +1164,21 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
             stream.scrollTop = stream.scrollHeight;
             if (!visible(header) || !visible(actions)) return "a bar is out of view at the bottom of the stream";
             if (!visible(rows[rows.length - 1]) || !clear(rows[rows.length - 1])) return "the last diff line is covered";
+            // A small control that focus scrolls into view (scrollIntoView, block "nearest") lands clear of
+            // both bars: the stream's scroll-padding is taller than each sticky bar, at every width.
+            const toggles = card.querySelectorAll("[data-action=review-toggle]");
+            const small = toggles[Math.floor(toggles.length / 2)];
+            if (!small) return "the long review has no Reject this file button";
+            stream.scrollTop += rect(small).bottom - viewport.top + 200; // 200 px above the view
+            small.scrollIntoView({ block: "nearest" });
+            if (!visible(header) || !visible(small) || !clear(small)) {
+              return "a button scrolled into view from above is under the header (" + rect(small).top + " < " + rect(header).bottom + ")";
+            }
+            stream.scrollTop += rect(small).top - viewport.bottom - 200; // 200 px below the view
+            small.scrollIntoView({ block: "nearest" });
+            if (!visible(actions) || !visible(small) || !clear(small)) {
+              return "a button scrolled into view from below is under the actions (" + rect(small).bottom + " > " + rect(actions).top + ")";
+            }
             if ([header, actions].some((bar) => !getComputedStyle(bar).backgroundColor.startsWith("rgb("))) return "a sticky bar is not opaque";
             return (${reviewContrast})(card.querySelectorAll(".h *, .actions *"));
           })()`);

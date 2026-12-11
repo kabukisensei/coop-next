@@ -210,6 +210,8 @@ button, textarea, input, kbd { font: inherit; }
   overflow: clip;
 }
 .top[data-tight] .chips .chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Set by the renderer when a tightened item has shrunk to nothing: drop it so its gap goes too. */
+.top[data-spent] > [data-spent] { display: none; }
 
 .top:where([data-compact]) { position: relative; gap: 8px; }
 .top[data-compact] .tabs { margin-left: 0; }
@@ -217,7 +219,9 @@ button, textarea, input, kbd { font: inherit; }
 .top[data-compact] .mwrap:has(> #model) { position: static; }
 .top[data-compact] #model-menu { right: 16px; top: 35px; }
 
-@media (max-width: 800px) {
+/* Up to 810 px, not 800: from 801 px the note and client chips, shrunk to nothing, kept 8 px gaps that
+   pushed the theme chip into the right padding (signing-in, Tokyo Night, a model note). */
+@media (max-width: 810px) {
   .top { gap: 4px; padding-inline: 8px; }
   .top .tab { padding-inline: 8px; }
 }
@@ -228,6 +232,10 @@ button, textarea, input, kbd { font: inherit; }
 /* Offset the pane's 18px block padding so both bars meet its visible edges.
    The bars still occupy their normal space at the ends of the review. */
 #stream:has(.review) { scroll-padding-block: 38px 92px; }
+/* A narrow window wraps the header ("demo · temp folder" onto a second line): keep its rows close, and
+   clear the taller bar when focus scrolls a control into view. */
+.review > .h { gap: 2px 12px; }
+@media (max-width: 800px) { #stream:has(.review) { scroll-padding-top: 64px; } }
 .review > .h, .review > .b > .actions { position: sticky; z-index: 2; background: var(--bg2); }
 .review > .h { top: -18px; }
 .review > .b > .actions { bottom: -18px; border-top: 1px solid var(--bd); padding: 6px 0; }

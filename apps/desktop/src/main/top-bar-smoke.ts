@@ -1,8 +1,15 @@
 import type { BrowserWindow } from "electron";
 
-const widths = [760, 761, 799, 800, 801, 900, 960, 1000, 1100, 1143, 1180, 1181, 1199, 1200,
+const widths = [760, 761, 799, 800, 801, 805, 809, 810, 811, 900, 960, 1000, 1100, 1143, 1180, 1181, 1199, 1200,
   1202, 1204, 1219, 1220, 1245, 1246, 1247, 1248, 1280, 1440];
-const denseWidths = Array.from({ length: 111 }, (_, i) => 1150 + i);
+/**
+ * Every width within this many px of a measured tier change (a cell turning loose, tight or compact) is
+ * swept one by one. The changes are found by bisecting the coarse widths above, per phase, so the dense
+ * sweep sits where that phase's layout really changes, whatever the platform's fonts make it.
+ */
+const DENSE_REACH = 25;
+/** From this width up (as when the dense sweep was a fixed 1150-1260 px), compact must never return at a wider width. */
+const STEADY_FROM = 1150;
 const themes = ["light", "tokyo-night", "system", "dark"];
 const longModel = "claude-sonnet-4-5-20250929-thinking-preview · high";
 const fallbackNote = "Your selected model is unavailable. This session is running on the default model.";
@@ -83,7 +90,9 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
   const fullWidths: FullWidth[] = [];
   const fit = async () => { await Promise.resolve(); };
   const compactCells: string[] = [];
-  const result = (failure: string | null) => ({ failure, fullWidths, compactCells });
+  /** Cells drawn tight or compact at this width (not the full row). */
+  const shrunkCells: string[] = [];
+  const result = (failure: string | null) => ({ failure, fullWidths, compactCells, shrunkCells });
   const setFont = (mode: string) => {
     if (mode === "fallback") root.style.setProperty("--mono", '"DejaVu Sans Mono", monospace');
     else if (initialFont) root.style.setProperty("--mono", initialFont);
@@ -151,6 +160,7 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
             if (width === 1280) return result(`${cell}: compacted even though the shrink order fits`);
             compactCells.push(`${state.name} / ${id} / ${font}`);
           }
+          if (top.hasAttribute("data-compact") || top.hasAttribute("data-tight")) shrunkCells.push(`${state.name} / ${id} / ${font}`);
           for (const el of Array.from(top.querySelectorAll(".tab.off, #session"))) {
             if ((style(el).display === "none") !== top.hasAttribute("data-compact")) {
               return result(`${cell}: inactive tabs and session visibility disagrees with the compact tier`);
@@ -158,6 +168,12 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
           }
           if (top.scrollWidth > top.clientWidth) return result(`${cell}: top bar scrolls (${top.scrollWidth} > ${top.clientWidth})`);
           if (!protectedItem(theme) || !protectedItem(theme.parentElement!)) return result(`${cell}: theme chip or wrapper shrinks or clips (${row(theme)})`);
+          // The theme chip ends at the bar's right padding, as the fit measures it, not at the window edge.
+          // (The floor-stress fixture widens the auth button past the room on purpose.)
+          const rightEdge = top.clientWidth - parseFloat(style(top).paddingRight);
+          if (!floorStress && rect(theme).right > rightEdge + 1 / 64) {
+            return result(`${cell}: theme chip reaches ${(rect(theme).right - rightEdge).toFixed(2)} px into the right padding`);
+          }
           if (!protectedItem(button)) return result(`${cell}: auth button shrinks or clips (${row(button)})`);
           if (state.name.startsWith("signing-in")) {
             if (!client.querySelector("[data-client]") || model.hidden) return result(`${cell}: signing-in fixture has no open session with client chips`);
@@ -236,7 +252,7 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
   const [contentWidth, contentHeight] = win.getContentSize() as [number, number];
   const [minWidth] = win.getMinimumSize() as [number, number];
   const minContentWidth = minWidth - (width - contentWidth);
-  const sweep = [...new Set([minContentWidth, ...widths, ...denseWidths].filter((item) => item >= minContentWidth))]
+  const sweep = [...new Set([minContentWidth, ...widths].filter((item) => item >= minContentWidth))]
     .sort((a, b) => a - b);
 
   const resize = async (next: number) => {
@@ -557,50 +573,86 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         { name: "signed-in long model, note and account", model: longModel, note: fallbackNote, account: accountName, floorStress: true },
       );
       if (phase === "signing-in") states.push(
+        // The brand stays visible here (no synthetic account label), as a person signing in sees the bar.
+        { name: "signing-in note", note: fallbackNote },
         { name: "signing-in long model, note and account", model: longModel, note: fallbackNote, account: accountName, floorStress: true },
       );
       await js("document.fonts.ready.then(() => true)");
       const started = performance.now();
-      let denseStarted = 0;
-      let denseMs = 0;
       let cells = 0;
       let denseCells = 0;
-      let previouslyCompact: string[] | undefined;
+      let denseMs = 0;
+      /** What each width drew: the cells drawn compact, and the cells drawn tight or compact. */
+      const drawn = new Map<number, { compact: string[]; shrunk: string[] }>();
+      const count = themes.length * states.length * 2;
+      const checkAt = async (width: number) => {
+        const seen = drawn.get(width);
+        if (seen) return seen;
+        await resize(width);
+        const minimum = width === minContentWidth;
+        if (minimum && win.getSize()[0] !== minWidth) {
+          throw new Error(`${width} px / ${phase} / light / page: native width ${win.getSize()[0]} px differs from the minimum ${minWidth} px`);
+        }
+        const { failure, fullWidths, compactCells, shrunkCells } = await js<{
+          failure: string | null; fullWidths: FullWidth[]; compactCells: string[]; shrunkCells: string[];
+        }>(
+          `(${checkCells})(${JSON.stringify(themes)}, ${JSON.stringify(states)}, ${width}, ${minimum}, ${width === sweep.at(-1)})`,
+        );
+        if (failure) throw new Error(failure);
+        if (fullWidths.length) console.log(`smoke: top bar intrinsic widths ${JSON.stringify(fullWidths)}`);
+        cells += count;
+        const tiers = { compact: compactCells, shrunk: shrunkCells };
+        drawn.set(width, tiers);
+        return tiers;
+      };
+      const signature = (tiers: { compact: string[]; shrunk: string[] }) => JSON.stringify([tiers.compact, tiers.shrunk]);
+      const changes: number[] = [];
       try {
-        for (const width of sweep) {
-          const dense = width >= denseWidths[0]! && width <= denseWidths.at(-1)!;
-          if (dense && !denseStarted) denseStarted = performance.now();
-          await resize(width);
-          const minimum = width === minContentWidth;
-          if (minimum && win.getSize()[0] !== minWidth) {
-            throw new Error(`${width} px / ${phase} / light / page: native width ${win.getSize()[0]} px differs from the minimum ${minWidth} px`);
+        // Every coarse width, then each bracket whose ends drew differently is bisected down to the
+        // widths where a cell changes tier (the first width drawn the new way).
+        for (const width of sweep) await checkAt(width);
+        const bisect = async (lo: number, hi: number): Promise<void> => {
+          const [low, high] = [await checkAt(lo), await checkAt(hi)];
+          if (signature(low) === signature(high)) return;
+          if (hi - lo <= 1) {
+            changes.push(hi);
+            return;
           }
-          const count = themes.length * states.length * 2;
-          const { failure, fullWidths, compactCells } = await js<{
-            failure: string | null; fullWidths: FullWidth[]; compactCells: string[];
-          }>(
-            `(${checkCells})(${JSON.stringify(themes)}, ${JSON.stringify(states)}, ${width}, ${minimum}, ${width === sweep.at(-1)})`,
-          );
-          if (failure) throw new Error(failure);
-          if (denseStarted) {
-            // Widths are ascending. Once the full row appears, the tabs and session must stay visible.
-            const returned = previouslyCompact && compactCells.find((cell) => !previouslyCompact!.includes(cell));
-            if (returned) throw new Error(`${width} px / ${returned}: compact returned at a wider width`);
-            previouslyCompact = compactCells;
-          }
-          if (fullWidths.length) console.log(`smoke: top bar intrinsic widths ${JSON.stringify(fullWidths)}`);
-          cells += count;
-          if (dense) {
-            denseCells += count;
-            denseMs = performance.now() - denseStarted;
-          }
+          const mid = Math.floor((lo + hi) / 2);
+          await bisect(lo, mid);
+          await bisect(mid, hi);
+        };
+        // Not from the native minimum: its floor-stress fixture draws differently there on purpose.
+        for (let i = 1; i < sweep.length; i++) if (sweep[i - 1] !== minContentWidth) await bisect(sweep[i - 1]!, sweep[i]!);
+
+        // Every width within DENSE_REACH px of a change, one by one, ascending.
+        const dense = [...new Set(changes.flatMap((at) => Array.from({ length: 2 * DENSE_REACH + 1 }, (_, i) => at - DENSE_REACH + i)))]
+          .filter((width) => width >= minContentWidth && width <= sweep.at(-1)!)
+          .sort((a, b) => a - b);
+        const denseStarted = performance.now();
+        for (const width of dense) {
+          const before = cells;
+          await checkAt(width);
+          denseCells += cells - before;
+        }
+        denseMs = performance.now() - denseStarted;
+
+        // Every width drawn from STEADY_FROM up, ascending: once a cell has its full row (tabs and
+        // session), it keeps it at every wider width.
+        let previouslyCompact: string[] | undefined;
+        for (const width of [...drawn.keys()].filter((w) => w >= STEADY_FROM).sort((a, b) => a - b)) {
+          const { compact } = drawn.get(width)!;
+          const returned = previouslyCompact && compact.find((cell) => !previouslyCompact!.includes(cell));
+          if (returned) throw new Error(`${width} px / ${returned}: compact returned at a wider width`);
+          previouslyCompact = compact;
         }
       } finally {
         await resize(contentWidth);
         // Let the ResizeObserver finish before the caller counts fits caused by actual state changes.
         await frames();
       }
-      return `${cells} ${phase} cells, 0 failures, ${((performance.now() - started) / 1000).toFixed(2)} s (${denseCells} dense cells in ${(denseMs / 1000).toFixed(2)} s)`;
+      return `${cells} ${phase} cells, 0 failures, ${((performance.now() - started) / 1000).toFixed(2)} s ` +
+        `(${denseCells} dense cells within ${DENSE_REACH} px of the tier changes at ${changes.join(", ") || "none"} px, in ${(denseMs / 1000).toFixed(2)} s)`;
     },
   };
 }
