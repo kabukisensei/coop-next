@@ -8,7 +8,7 @@ import { HostStatusCopy } from "./host-status.ts";
 import { keyAuth, type Command, type FocusZone } from "./keys.ts";
 import { AnswerOrder, PickQueue } from "./model-sync.ts";
 import { PageKeys } from "./page-keys.ts";
-import { menuBlocked, menuKey, modelChipText, modelNoteText, openMenu, pickLevel, reconcileMenu, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
+import { menuBlocked, menuKey, modelChipText, modelNoteText, modelRefusedText, openMenu, pickLevel, reconcileMenu, rememberProblemText, renderMenu, renderModelSettings, selectModel, type MenuState, type Pick } from "./picker.ts";
 import { Outbox } from "./queue.ts";
 import { initialViewState, pendingCard, reduce, type ViewAction, type ViewState } from "./state.ts";
 import { ThemeMenu } from "./theme-menu.ts";
@@ -378,12 +378,12 @@ const picks = new PickQueue(async (pick, pickId) => {
     .catch((e: unknown) => ({ status: 0, body: { error: String(e) } }));
   if (host.current !== status) return;
   if (res.status !== 200) {
-    const error = (res.body as { error?: unknown } | null)?.error;
-    dispatch({ type: "model_refused", pickId, text: `Model not changed (${res.status || "no answer"})${typeof error === "string" ? `: ${error}` : "."}` });
+    dispatch({ type: "model_refused", pickId, text: modelRefusedText(res.status, res.body) });
   } else {
     const reply = res.body as ModelChangeResponse;
     dispatch({ type: "model_accepted", pickId, ...(typeof reply.seq === "number" ? { seq: reply.seq } : {}) });
-    if (!reply.remembered && reply.rememberProblem) dispatch({ type: "notice", tone: "info", text: reply.rememberProblem });
+    const problem = rememberProblemText(reply);
+    if (problem !== undefined) dispatch({ type: "notice", tone: "info", text: problem });
   }
   void refreshModels();
 });
