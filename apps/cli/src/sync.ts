@@ -143,12 +143,14 @@ async function sparseCheckoutRepo(
     }
   }
 
+  // `--sparse` starts with only the repository root's own files, and a later sync keeps whatever
+  // patterns an earlier one set. So the whole repository (`"/"`, or no paths) needs an explicit
+  // `disable`, never a skipped step.
   const sparsePaths = src.paths.filter((p) => p && p !== "/");
-  if (sparsePaths.length > 0) {
-    const r = await env.run("git", ["-C", targetDir, "sparse-checkout", "set", ...sparsePaths], { cwd });
-    if (r.exitCode !== 0) {
-      throw new Error(`git sparse-checkout failed for ${src.id}: ${r.stderr.trim()}`);
-    }
+  const sparseArgs = sparsePaths.length > 0 ? ["set", ...sparsePaths] : ["disable"];
+  const sp = await env.run("git", ["-C", targetDir, "sparse-checkout", ...sparseArgs], { cwd });
+  if (sp.exitCode !== 0) {
+    throw new Error(`git sparse-checkout failed for ${src.id}: ${sp.stderr.trim()}`);
   }
 
   const co = await env.run("git", ["-C", targetDir, "checkout", "--force", commitSha], { cwd });

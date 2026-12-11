@@ -88,3 +88,53 @@ test("runCoopSync (not lock-only) clones and checks out a local file:// upstream
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('runCoopSync with paths ["/"] checks out the whole repository, nested skills included', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-sync-git-"));
+  try {
+    const up = await makeUpstream(root);
+    const manifestPath = path.join(root, "upstreams.yml");
+    const lockfilePath = path.join(root, "upstreams.lock.json");
+    const machineDir = path.join(root, "machine");
+    await writeManifest(manifestPath, up.url, ["/"]);
+
+    await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+
+    const checkout = upstreamCheckoutDir(machineDir, "coop-standards");
+    assert.equal(await exists(path.join(checkout, "README.md")), true);
+    assert.equal(await exists(path.join(checkout, "skills", "b", "SKILL.md")), true);
+    assert.equal(await exists(path.join(checkout, "standards", "skills", "a", "SKILL.md")), true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runCoopSync widens an existing checkout when paths change from ["skills/"] to ["/"]', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-sync-git-"));
+  try {
+    const up = await makeUpstream(root);
+    const manifestPath = path.join(root, "upstreams.yml");
+    const lockfilePath = path.join(root, "upstreams.lock.json");
+    const machineDir = path.join(root, "machine");
+    const checkout = upstreamCheckoutDir(machineDir, "coop-standards");
+    const nested = path.join(checkout, "standards", "skills", "a", "SKILL.md");
+
+    await writeManifest(manifestPath, up.url, ["skills/"]);
+    await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+    assert.equal(await exists(path.join(checkout, "skills", "b", "SKILL.md")), true);
+    assert.equal(await exists(nested), false, "the narrow checkout leaves standards/ out");
+
+    // A new upstream commit, so the second sync fetches into the existing checkout.
+    await writeFiles(up.dir, { "README.md": "readme v2\n" });
+    git(up.dir, "commit", "-q", "-am", "two");
+    await writeManifest(manifestPath, up.url, ["/"]);
+    const report = await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+
+    assert.deepEqual(report.updatedRepos, ["coop-standards"]);
+    assert.equal(git(checkout, "rev-parse", "HEAD").trim(), git(up.dir, "rev-parse", "HEAD").trim());
+    assert.equal(await exists(nested), true);
+    assert.equal(await fs.readFile(path.join(checkout, "README.md"), "utf8"), "readme v2\n");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
