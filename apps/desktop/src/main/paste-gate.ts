@@ -31,6 +31,8 @@ export interface PasteWindow {
   readonly webContents: {
     on(event: "before-input-event", listener: (event: unknown, input: PasteInput) => void): unknown;
     paste?(): void;
+    /** Whether DevTools has the keys (a development run; docked DevTools leaves the window focused). */
+    isDevToolsFocused?(): boolean;
   };
 }
 
@@ -80,10 +82,12 @@ export class PasteGate {
 
   /**
    * Arms one paste allowance from the host's own Edit > Paste menu item (macOS, where AppKit intercepts
-   * Cmd+V before `before-input-event`) and triggers native paste into `win`.
+   * Cmd+V before `before-input-event`) and triggers native paste into `win`. Not while DevTools has the
+   * keys: docked DevTools keeps `win.isFocused()` true, and its paste belongs to DevTools, not the page.
    */
   pasteFromMenu(win: PasteWindow | undefined): boolean {
     if (!win || win.isDestroyed() || !win.isFocused() || win.isMinimized()) return false;
+    if (win.webContents.isDevToolsFocused?.() === true) return false;
     this.arm();
     win.webContents.paste?.();
     return true;
@@ -115,7 +119,7 @@ export class PasteGate {
 /**
  * The macOS Edit > Paste item's action (Cmd+V comes here too). Into our own focused window it goes
  * through the gate (`pasteFromMenu`). When our window is not the focused one (a file picker sheet's text
- * field, a development run's DevTools), it is the ordinary paste the item replaced (`role: "paste"`:
+ * field, a development run's DevTools, docked or not), it is the ordinary paste the item replaced (`role: "paste"`:
  * AppKit's `paste:` to the first responder), and the gate stays shut.
  */
 export function menuPaste(gate: PasteGate, win: PasteWindow | undefined, pasteElsewhere: () => void): void {
