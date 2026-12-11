@@ -217,7 +217,9 @@ button, textarea, input, kbd { font: inherit; }
 .top[data-compact] .mwrap:has(> #model) { position: static; }
 .top[data-compact] #model-menu { right: 16px; top: 35px; }
 
-@media (max-width: 800px) {
+/* Up to 810 px, not 800: from 801 px the note and client chips, shrunk to nothing, kept 8 px gaps that
+   pushed the theme chip into the right padding (signing-in, Tokyo Night, a model note). */
+@media (max-width: 810px) {
   .top { gap: 4px; padding-inline: 8px; }
   .top .tab { padding-inline: 8px; }
 }

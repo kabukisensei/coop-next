@@ -1,6 +1,6 @@
 import type { BrowserWindow } from "electron";
 
-const widths = [760, 761, 799, 800, 801, 900, 960, 1000, 1100, 1143, 1180, 1181, 1199, 1200,
+const widths = [760, 761, 799, 800, 801, 805, 809, 810, 811, 900, 960, 1000, 1100, 1143, 1180, 1181, 1199, 1200,
   1202, 1204, 1219, 1220, 1245, 1246, 1247, 1248, 1280, 1440];
 /**
  * Every width within this many px of a measured tier change (a cell turning loose, tight or compact) is
@@ -168,6 +168,12 @@ async function checkCells(themes: string[], states: Stress[], width: number, min
           }
           if (top.scrollWidth > top.clientWidth) return result(`${cell}: top bar scrolls (${top.scrollWidth} > ${top.clientWidth})`);
           if (!protectedItem(theme) || !protectedItem(theme.parentElement!)) return result(`${cell}: theme chip or wrapper shrinks or clips (${row(theme)})`);
+          // The theme chip ends at the bar's right padding, as the fit measures it, not at the window edge.
+          // (The floor-stress fixture widens the auth button past the room on purpose.)
+          const rightEdge = top.clientWidth - parseFloat(style(top).paddingRight);
+          if (!floorStress && rect(theme).right > rightEdge + 1 / 64) {
+            return result(`${cell}: theme chip reaches ${(rect(theme).right - rightEdge).toFixed(2)} px into the right padding`);
+          }
           if (!protectedItem(button)) return result(`${cell}: auth button shrinks or clips (${row(button)})`);
           if (state.name.startsWith("signing-in")) {
             if (!client.querySelector("[data-client]") || model.hidden) return result(`${cell}: signing-in fixture has no open session with client chips`);
@@ -567,6 +573,8 @@ export function topBarSmoke(win: BrowserWindow, js: Page, until: Wait) {
         { name: "signed-in long model, note and account", model: longModel, note: fallbackNote, account: accountName, floorStress: true },
       );
       if (phase === "signing-in") states.push(
+        // The brand stays visible here (no synthetic account label), as a person signing in sees the bar.
+        { name: "signing-in note", note: fallbackNote },
         { name: "signing-in long model, note and account", model: longModel, note: fallbackNote, account: accountName, floorStress: true },
       );
       await js("document.fonts.ready.then(() => true)");
