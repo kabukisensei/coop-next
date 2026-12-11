@@ -145,6 +145,34 @@ test("M7: a staged executor refuses a call ID with no authorized target", async 
   assert.equal(f.writes.mock.callCount(), 0);
 });
 
+test("a staged tool's long error comes back as one bounded diagnostic with exactly its own keys (#40)", async (t) => {
+  const f = await fixture(t);
+  await fs.writeFile(path.join(f.cwd, "file.txt"), "original\n");
+  const long = "\u202E" + "x".repeat(5_000);
+  t.mock.method(GuardedDurableEnv.prototype, "readBinaryFile", async () => {
+    throw new Error(long);
+  });
+  const root = await f.coop.root();
+  const tool = (await root.agent(f.coop.context)).tools.find((registration) => registration.name === "write");
+  assert.ok(tool);
+  const execute = t.mock.method(tool, "execute", tool.execute);
+  const result = await f.write("file.txt");
+  assert.equal(execute.mock.callCount(), 1);
+  const returned = await execute.mock.calls[0]!.result;
+  assert.ok(returned && "isError" in returned && returned.isError);
+  assert.deepEqual(Object.keys(returned).sort(), ["diagnostics", "isError"]);
+  const diagnostics = (returned as { diagnostics: Record<string, unknown>[] }).diagnostics;
+  assert.equal(diagnostics.length, 1);
+  assert.deepEqual(Object.keys(diagnostics[0]!).sort(), ["message", "severity"]);
+  const message = String(diagnostics[0]!.message);
+  assert.equal(diagnostics[0]!.severity, "error");
+  assert.equal(message.length, 2_000);
+  assert.ok(message.startsWith("<U+202E>xxx") && message.endsWith("..."), message.slice(0, 40));
+  assert.ok(!result.includes("\u202E"));
+  assert.deepEqual(f.coop.changeSet().hops, []);
+  assert.equal(f.writes.mock.callCount(), 0);
+});
+
 test("M8: a read from another cwd or a non-root conversation sees only disk", async (t) => {
   const f = await fixture(t);
   const file = path.join(f.cwd, "file.txt");

@@ -447,6 +447,32 @@ test("overlayForRead serves the staged bytes at the absolute spelling of a relat
   assert.equal(await fs.readFile(path.join(cwd, doc), "utf8"), "old\n");
 });
 
+test("a read-only overlay refuses writes and directories; an edit or write overlay opens no binary reader (#40)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, context } = await codingFixture(t, root);
+  // A staged new file in a new directory: without the read-only guard both calls below would succeed.
+  const target = path.join(cwd, "new", doc);
+  const staged = Buffer.from("staged\n");
+  const before = await snapshot(root);
+  const reader = new runtime.StagingEnv(env, new Map(), target, target, false, staged, "read");
+  assert.equal((await reader.writeFile(target, "changed\n", context)).ok, false);
+  // Refused before any staging check runs, not merely by the directory step after them.
+  assert.equal((await reader.writeFile(target, "x".repeat(2 * 1024 * 1024 + 1), context)).ok, false);
+  assert.equal((await reader.createDir(path.dirname(target), { recursive: true }, context)).ok, false);
+  assert.equal(reader.pending, undefined);
+  const opened = await reader.openBinaryReader(target, undefined, context);
+  assert.ok(opened.ok);
+  const bytes = await opened.value.read(0, 64);
+  assert.deepEqual(bytes.ok && Buffer.from(bytes.value), staged);
+  for (const tool of ["edit", "write"] as const) {
+    const writer = new runtime.StagingEnv(env, new Map(), target, target, false, staged, tool);
+    const refused = await writer.openBinaryReader(target, undefined, context);
+    assert.equal(refused.ok, false, `${tool} overlay must not open a binary reader`);
+    assert.match(!refused.ok ? refused.error.message : "", /staging supports edit and write only/);
+  }
+  assert.deepEqual(await snapshot(root), before);
+});
+
 test("a file written back to its base leaves the change set and stops counting toward the limits", async (t) => {
   const root = await tempTree(t);
   const { cwd, env } = await codingFixture(t, root);

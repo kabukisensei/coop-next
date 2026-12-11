@@ -594,8 +594,9 @@ async function writeRepoBinding(file: string, repoKey: string): Promise<void> {
 
 function changeSetReason(reason: string, repoRoot: string, backupsDir: string): ReturnType<typeof sanitizeChangeText> {
   // Filesystem errors can echo the repository, an out-of-repo backup, or a path a symlink points to.
+  // The backup placeholder must not end in ">", which the absolute-path test below treats as a path start.
   const relative = reason.replaceAll(repoRoot + path.sep, "").replaceAll(repoRoot, ".")
-    .replaceAll(backupsDir, "<backup>");
+    .replaceAll(backupsDir, "[backup]");
   return sanitizeChangeText(/(?:^|[\s"'(>])(?:[A-Za-z]:)?[\\/]/.test(relative)
     ? "A filesystem error occurred while processing the change set."
     : relative);
