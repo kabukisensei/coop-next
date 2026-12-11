@@ -110,8 +110,9 @@ const recursesOn = (v: string | undefined): boolean =>
  * `--dereference-recursive`, `-d recurse`, `--directories=recurse`, any unambiguous abbreviation, before
  * or after the pattern), or undefined when no option recurses. grep permutes options, so every word up to
  * `--` may be one. `"unsure"` when an option's parse differs between GNU and BSD grep or is unknown
- * (an unknown or ambiguous long option, `--context` without `=`): then which word is the pattern, and
- * whether any operand is left, cannot be told.
+ * (an unknown or ambiguous long option, `--context` without `=`), or when an option takes its value from
+ * the next word after a positional word (a non-permuting grep reads that word as an operand): then which
+ * word is the pattern, and whether any operand is left, cannot be told.
  */
 function recursiveGrepOperands(args: readonly string[]): string[] | "unsure" | undefined {
   let recursive = false;
@@ -137,6 +138,9 @@ function recursiveGrepOperands(args: readonly string[]): string[] | "unsure" | u
       }
       const [option, takesValue] = matches[0]!;
       if (option === "context" && eq < 0) unsure = true;
+      // A non-permuting grep (BusyBox, OpenBSD, POSIXLY_CORRECT) reads options only before the first
+      // positional word, so there the next word is an operand, not this option's value.
+      if (takesValue && eq < 0 && positional.length > 0) unsure = true;
       const value = eq >= 0 ? w.slice(eq + 1) : takesValue ? args[++i] : undefined;
       if (option === "recursive" || option === "dereference-recursive" || (option === "directories" && recursesOn(value))) recursive = true;
       if (option === "regexp" || option === "file") patternGiven = true;
@@ -145,6 +149,7 @@ function recursiveGrepOperands(args: readonly string[]): string[] | "unsure" | u
         const c = w[k]!;
         if (c === "r" || c === "R") recursive = true;
         if (GREP_SHORT_WITH_VALUE.has(c)) {
+          if (k + 1 === w.length && positional.length > 0) unsure = true; // as for a long option above
           const value = k + 1 < w.length ? w.slice(k + 1) : args[++i];
           if (c === "d" && recursesOn(value)) recursive = true;
           if (c === "e" || c === "f") patternGiven = true;
@@ -168,7 +173,8 @@ const PRIVATE_DIR = /^\.(?:coop|git)$/i;
  * repository and clear of secrets, judged by its text alone, or undefined. Refused: no operand or an
  * empty one, `-` (stdin), a glob or `~`, the root itself (`.`, `./`, an absolute path equal to it),
  * any `..` component (it can climb back to the root or out, and on POSIX `link/..` follows the link
- * first), an absolute path outside the repository root (`roots[0]`) or with no root known, a UNC or
+ * first), a component of only dots and spaces (Win32 reads `. ` or `...` as `.` or `..`), an absolute
+ * path outside the repository root (`roots[0]`) or with no root known, a UNC or
  * drive-relative spelling, a `:` (alternate stream), and a path that names or passes through a secret
  * (`isSecretFile` on every leading part) or a `.coop` / `.git` directory. Symlinks are not followed.
  */
@@ -187,6 +193,9 @@ function recursiveGrepOperandProblem(operand: string, roots: readonly string[]):
     return "has a rooted operand that is not a plain absolute path";
   }
   const parts = rel.split(/[\\/]+/).filter((c) => c !== "" && c !== ".");
+  // Win32 path canonicalisation strips trailing dots and spaces, so a native Win32 grep reads `. `,
+  // `.. `, `...` or ` ` as `.` or `..`: judged on every OS, since the text is all the classifier sees.
+  if (parts.some((c) => /^[. ]+$/.test(c))) return "has a component of only dots and spaces, which Windows reads as `.` or `..`";
   if (parts.length === 0) return "searches the repository root";
   if (parts.some((c) => c.includes(":"))) return "has an operand with ':' (a drive-relative path or stream)";
   for (let i = 1; i <= parts.length; i++) {

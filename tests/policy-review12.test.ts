@@ -189,6 +189,57 @@ test("an absolute operand is judged against the repository root; no root known m
   assert.equal(classifyShellCommand("grep -r = docs", rootless).effectiveCapability, "read");
 });
 
+test("a recursive grep operand component of only dots and spaces needs a person: Win32 reads it as `.` or `..` (#10 item 1)", () => {
+  const scope = makeScope();
+  const cls = (cmd: string) => classifyShellCommand(cmd, scope);
+  // Win32 path canonicalisation strips trailing dots and spaces, so a native Win32 grep would search the
+  // root or its parent for each of these.
+  for (const ops of ["'. '", "'.. '", "'docs/.. '", "' '", "...", "'... '", "'.. .'", "'docs/. '", "'docs/ /api'", "docs '. '"]) {
+    for (const spell of RECURSIVE_SPELLINGS) {
+      const cmd = spell(ops);
+      const res = cls(cmd);
+      assert.notEqual(res.effectiveCapability, "read", `${cmd}: ${res.reason}`);
+      assert.ok(res.reason.includes(cmd), `the person sees the raw command: ${res.reason}`);
+    }
+  }
+  // A name that only ends in a dot or a space is still a named subfolder.
+  for (const cmd of ["grep -r = 'docs. '", "grep -r = .github", "grep -r = docs/.well-known"]) {
+    assert.equal(cls(cmd).effectiveCapability, "read", `${cmd}: ${cls(cmd).reason}`);
+  }
+});
+
+test("a value-taking grep option after a positional word needs a person: a non-permuting grep takes its value as an operand (#10 item 2)", () => {
+  const scope = makeScope();
+  const cls = (cmd: string) => classifyShellCommand(cmd, scope);
+  // BusyBox, OpenBSD and POSIXLY_CORRECT grep stop reading options at the first operand, so `.` below
+  // is searched there, while a permuting grep takes it as the option's value.
+  for (const cmd of [
+    "grep -r = docs --include .",
+    "grep -r = docs --exclude-dir .",
+    "grep -r = docs -m .",
+    "grep -r = docs -e .",
+    "grep -r = docs -A .",
+    "grep -r -e KEY docs -f .",
+    "grep = -r docs --include .",
+    "grep = docs -r --include .",
+    "grep -r KEY --include notes.md docs",
+  ]) {
+    const res = cls(cmd);
+    assert.notEqual(res.effectiveCapability, "read", `${cmd}: ${res.reason}`);
+    assert.ok(res.reason.includes(cmd), `the person sees the raw command: ${res.reason}`);
+  }
+  // A value in the same word consumes nothing, and options before the first positional word are unchanged.
+  for (const cmd of [
+    "grep -r = docs --include=notes.md",
+    "grep -r = docs -m5",
+    "grep -r --include notes.md = docs",
+    "grep -r -m 5 KEY docs",
+    "grep -r = docs -n",
+  ]) {
+    assert.equal(cls(cmd).effectiveCapability, "read", `${cmd}: ${cls(cmd).reason}`);
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 // Neon fix11 minor 1: read CLI wrappers refuse a network path before the subprocess starts
 // ---------------------------------------------------------------------------------------------
