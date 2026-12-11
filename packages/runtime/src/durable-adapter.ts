@@ -859,7 +859,9 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
       const target = await env.resolveChangePath(p, context);
       const ignoreCase = await env.changePathsIgnoreCase(target);
       const prior = files.get(changePathKey(target, ignoreCase));
-      return prior && new StagingEnv(env, new Map(), p, target, ignoreCase, prior.hop.afterBytes, "read");
+      // As in run(): the overlay matches the requested path in its absolute form, as a tool opens it.
+      const requested = getOrThrow(await env.absolutePath(p, context));
+      return prior && new StagingEnv(env, new Map(), requested, target, ignoreCase, prior.hop.afterBytes, "read");
     },
     retain(set: ChangeSet) {
       const kept = new Set(set.hops.map((hop) => changePathKey(hop.path, hop.ignorePathCase)));

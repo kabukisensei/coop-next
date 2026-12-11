@@ -244,7 +244,9 @@ test("staging a 2 MiB file of newlines stays exact and bounded in time and memor
   const elapsed = performance.now() - started;
   const grownKiB = process.resourceUsage().maxRSS - peakBefore;
   // Before R2-1 a deep copy per changeSet() made this 3.3 s and 627 MiB here; now about 0.8 s and 260-290 MiB.
-  assert.ok(elapsed < 3_000, `took ${Math.round(elapsed)} ms`);
+  // The memory bound and the hunk checks catch that regression. The time bound is loose so that a
+  // loaded machine cannot fail it (#50: 4.2 s once in a full-suite run).
+  assert.ok(elapsed < 10_000, `took ${Math.round(elapsed)} ms`);
   assert.ok(grownKiB < 448 * 1024, `peak resident memory grew ${Math.round(grownKiB / 1024)} MiB`);
   assert.equal(hop!.hunks.length, 1);
   assert.equal(hop!.hunks[0]!.approximate, undefined);
@@ -419,6 +421,55 @@ test("every execution-env method is classified, and no staging mutator reaches t
   // The call's own target is staged in memory only.
   assert.equal((await staging.writeFile(target, "staged\n", context)).ok, true);
   assert.equal(Buffer.from(staging.pending!.hop.afterBytes).toString(), "staged\n");
+  assert.deepEqual(await snapshot(root), before);
+});
+
+test("overlayForRead serves the staged bytes at the absolute spelling of a relative linked path (#39)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, context } = await codingFixture(t, root);
+  await fs.writeFile(path.join(cwd, doc), "old\n");
+  try {
+    await fs.symlink(path.join(cwd, doc), path.join(cwd, "link.txt"));
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("filesystem does not allow file symlinks");
+      return;
+    }
+    throw error;
+  }
+  const session = openStaging(env);
+  await session.run("edit", edit(doc, "old", "new").args);
+  // A direct caller passes the path as written; the read tool then opens its absolute form.
+  const overlay = await session.overlayForRead("link.txt");
+  assert.ok(overlay);
+  const read = await overlay.readTextFile(path.join(cwd, "link.txt"), context);
+  assert.deepEqual(read.ok && read.value, "new\n");
+  assert.equal(await fs.readFile(path.join(cwd, doc), "utf8"), "old\n");
+});
+
+test("a read-only overlay refuses writes and directories; an edit or write overlay opens no binary reader (#40)", async (t) => {
+  const root = await tempTree(t);
+  const { cwd, env, context } = await codingFixture(t, root);
+  // A staged new file in a new directory: without the read-only guard both calls below would succeed.
+  const target = path.join(cwd, "new", doc);
+  const staged = Buffer.from("staged\n");
+  const before = await snapshot(root);
+  const reader = new runtime.StagingEnv(env, new Map(), target, target, false, staged, "read");
+  assert.equal((await reader.writeFile(target, "changed\n", context)).ok, false);
+  // Refused before any staging check runs, not merely by the directory step after them.
+  assert.equal((await reader.writeFile(target, "x".repeat(2 * 1024 * 1024 + 1), context)).ok, false);
+  assert.equal((await reader.createDir(path.dirname(target), { recursive: true }, context)).ok, false);
+  assert.equal(reader.pending, undefined);
+  const opened = await reader.openBinaryReader(target, undefined, context);
+  assert.ok(opened.ok);
+  const bytes = await opened.value.read(0, 64);
+  assert.deepEqual(bytes.ok && Buffer.from(bytes.value), staged);
+  for (const tool of ["edit", "write"] as const) {
+    const writer = new runtime.StagingEnv(env, new Map(), target, target, false, staged, tool);
+    const refused = await writer.openBinaryReader(target, undefined, context);
+    assert.equal(refused.ok, false, `${tool} overlay must not open a binary reader`);
+    assert.match(!refused.ok ? refused.error.message : "", /staging supports edit and write only/);
+  }
   assert.deepEqual(await snapshot(root), before);
 });
 
