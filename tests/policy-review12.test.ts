@@ -208,7 +208,7 @@ const NETWORK_SPELLINGS = [
 const READ_WRAPPERS: Array<{ tool: string; base: Record<string, unknown>; keys: string[] }> = [
   { tool: "te_bpa_check", base: { modelPath: "pbi/model.bim", rulesPath: "pbi/rules.json" }, keys: ["modelPath", "rulesPath"] },
   { tool: "pbi_report_read", base: { subcommand: "validate", reportPath: "reports/sales.pbir" }, keys: ["reportPath"] },
-  { tool: "data_doc", base: { subcommand: "scan", target: "sql/silver/orders.sql" }, keys: ["target"] },
+  { tool: "data_doc", base: { subcommand: "lineage", target: "sql/silver/orders.sql" }, keys: ["target"] },
   { tool: "sqlsc_read", base: { subcommand: "diff", target: "sql/silver" }, keys: ["target"] },
   { tool: "lineage_impact", base: { object: "sql/silver/orders.sql", autoRefresh: false }, keys: ["object"] },
   { tool: "schema_compare", base: { source: "dev", target: "prod" }, keys: ["source", "target"] },
