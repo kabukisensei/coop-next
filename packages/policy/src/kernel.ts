@@ -6,6 +6,7 @@ import {
   isPbiReloadCommand,
   isSecretFile,
   matchesProductionTarget,
+  productionDestinationsIn,
   requiresLineageTarget,
 } from "./classifiers.ts";
 import { CoopToolRegistry, maxCapability } from "./registry.ts";
@@ -128,6 +129,7 @@ export class PolicyKernel {
       let reason = `Tool "${toolName}" evaluated under capability "${capability}".`;
       let targets: string[] | undefined = pathArg ? pathNames : undefined;
       let environment: "nonprod" | "production" | undefined;
+      let destinations: string[] | undefined;
 
       if (contract.classifyArgs) {
         const res = contract.classifyArgs(args, ctx.scope);
@@ -138,6 +140,7 @@ export class PolicyKernel {
         // The real files behind the arguments (ctx.pathAliases) are shown beside the classifier's spelling.
         if (res.targetPaths) targets = [...res.targetPaths, ...(ctx.pathAliases ?? []).filter((a) => !res.targetPaths!.includes(a))];
         if (res.environment) environment = res.environment;
+        if (res.destinations) destinations = res.destinations;
         if (res.action === "deny" || effectiveCapability === APPLY_CHANGE_SET) {
           return await this.finalize(toolName, ctx, {
             action: "deny",
@@ -288,8 +291,21 @@ export class PolicyKernel {
             reason: "Production mutations are never allowed headless or remotely (at-desk only).",
           });
         }
-        const targetLabel =
-          matchesProductionTarget(JSON.stringify(args), ctx.scope) ?? "production";
+        // The permit names one destination: the one the classifier read from the destination
+        // arguments, or else the one the whole call names. A call that names two is refused, so
+        // unrelated text can never pick another destination's permit.
+        const named = productionDestinationsIn(destinations ?? [JSON.stringify(args)], ctx.scope);
+        if (named.length > 1) {
+          return await this.finalize(toolName, ctx, {
+            action: "deny",
+            effectiveCapability: "prod_mutation",
+            replay: contract.replay,
+            environment: "production",
+            reason: `The call names more than one production destination (${named.join(", ")}); name one destination.`,
+            ...(targets ? { targets } : {}),
+          });
+        }
+        const targetLabel = named[0] ?? "production";
         if (!this.hasValidProdPermit(ctx.workflow.activeProdPermits, targetLabel, nowMs)) {
           return await this.finalize(toolName, ctx, {
             action: "require_prod_permit",

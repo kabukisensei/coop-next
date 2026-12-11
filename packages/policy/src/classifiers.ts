@@ -369,6 +369,33 @@ export function matchesProductionTarget(text: string, scope: ResolvedScope): str
 }
 
 /**
+ * The configured production destinations that `texts` name, each once (case ignored, spelled as
+ * configured). Within one text, an occurrence that lies inside a longer occurrence of another
+ * destination counts as the longer one: an environment key `east` inside its workspace `Acme-East`
+ * names `Acme-East` only. More than one result means the texts name more than one destination.
+ */
+export function productionDestinationsIn(texts: readonly string[], scope: ResolvedScope): string[] {
+  const named = new Map<string, string>();
+  for (const text of texts) {
+    const lower = text.toLowerCase();
+    const spans: { start: number; end: number; target: string }[] = [];
+    for (const target of scope.guardrails.productionTargets) {
+      const needle = target.toLowerCase();
+      if (!needle) continue;
+      for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) {
+        spans.push({ start: at, end: at + needle.length, target });
+      }
+    }
+    for (const span of spans) {
+      const inside = spans.some((other) =>
+        other.end - other.start > span.end - span.start && other.start <= span.start && span.end <= other.end);
+      if (!inside && !named.has(span.target.toLowerCase())) named.set(span.target.toLowerCase(), span.target);
+    }
+  }
+  return [...named.values()];
+}
+
+/**
  * Checks if a repo-relative path is allowed to be committed by the agent.
  * .coop/project.yml is NEVER agent-committable.
  */

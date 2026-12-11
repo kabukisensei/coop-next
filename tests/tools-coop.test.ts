@@ -7,7 +7,7 @@ import os from "node:os";
 import { resolveScope } from "../packages/config/src/index.ts";
 import { CoopToolRegistry, PolicyKernel } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv, WorkflowState } from "../packages/policy/src/types.ts";
-import { registerAllCoopCliTools } from "../packages/tools-coop/src/index.ts";
+import { buildMicrosoftMcpContract, registerAllCoopCliTools } from "../packages/tools-coop/src/index.ts";
 import { containmentRoots } from "../packages/policy/src/index.ts";
 import { dirWithinRoots } from "../packages/tools-coop/src/validate.ts";
 
@@ -403,6 +403,119 @@ test("sqlsc deploy classifies both environment and target: production in either 
     assert.equal(decision.action, "require_approval", JSON.stringify(args));
     assert.equal(decision.environment, "nonprod", JSON.stringify(args));
   }
+});
+
+test("a production permit binds to the destination the SQL classifier read, and two production destinations are refused (#3)", async () => {
+  const scope = resolveScope({
+    repoRoot: "/tmp/acme-repo",
+    clientBaseDir: "/tmp/coop-clients",
+    project: {
+      schema_version: 1,
+      client_id: "acme",
+      repositories: [{ name: "warehouse", path: "./sql", role: "tsql" }],
+      guardrails: { production_targets: ["Acme-East", "Acme-West"] },
+    },
+  });
+  const registry = new CoopToolRegistry();
+  registerAllCoopCliTools(registry);
+  registry.register(buildMicrosoftMcpContract({ server: "fabric-sqlendpoint", toolName: "run_query" }));
+  const kernel = new PolicyKernel(registry);
+  const nowMs = 1_000;
+  // A live permit for the first destination only.
+  const workflow: WorkflowState = {
+    phase: "execute",
+    approvedPlanId: "plan-1",
+    lineageCheckedTargets: ["pbi/model.tmdl"],
+    activeProdPermits: [{ target: "Acme-East", issuedAtMs: nowMs, expiresAtMs: nowMs + 60_000, confirmedAtDesk: true }],
+    isAtDeskSession: true,
+  };
+  const evaluate = (args: Record<string, unknown>) =>
+    kernel.evaluate("sqlsc_mutate", { subcommand: "deploy", ...args }, { sessionId: "s3", turnId: JSON.stringify(args), scope, workflow }, nowMs);
+
+  // The CLI deploys to the second destination; unrelated text names the first. The first's permit does not apply.
+  for (const args of [
+    { environment: "Acme-West", target: "warehouse", message: "same release as Acme-East" },
+    { target: "Acme-West", message: "Acme-East" },
+  ]) {
+    const decision = await evaluate(args);
+    assert.equal(decision.action, "require_prod_permit", JSON.stringify(args));
+    assert.equal(decision.environment, "production", JSON.stringify(args));
+    assert.doesNotMatch(decision.reason, /East/, JSON.stringify(args));
+  }
+  // The same for the other classifiers that read a destination from named fields.
+  const other = (tool: string, args: Record<string, unknown>) =>
+    kernel.evaluate(tool, args, { sessionId: "s3", turnId: tool, scope, workflow }, nowMs);
+  const te = await other("te_mutate", {
+    mode: "deploy", modelPath: "pbi/model.tmdl", scriptPath: "fixes/Acme-East.csx", targetServer: "Acme-West", targetDatabase: "Sales",
+  });
+  assert.equal(te.action, "require_prod_permit");
+  assert.match(te.reason, /"Acme-West"/);
+  const query = await other("mcp__fabric-sqlendpoint__run_query", {
+    workspace: "Acme-West", sql: "INSERT INTO dbo.sales SELECT * FROM [Acme-East].dbo.sales",
+  });
+  assert.equal(query.action, "require_prod_permit");
+  assert.match(query.reason, /"Acme-West"/);
+  // The destination with the permit still gets the per-write confirmation, whatever the message says.
+  for (const args of [{ environment: "Acme-East", target: "warehouse" }, { environment: "Acme-East", message: "not Acme-West" }]) {
+    const decision = await evaluate(args);
+    assert.equal(decision.action, "require_approval", JSON.stringify(args));
+    assert.match(decision.reason, /Valid permit found for "Acme-East"/);
+  }
+  // The destination fields name both: ambiguous, refused outright either way round.
+  for (const args of [{ environment: "Acme-East", target: "Acme-West" }, { environment: "Acme-West", target: "Acme-East" }, { target: "Acme-East and Acme-West" }]) {
+    const decision = await evaluate(args);
+    assert.equal(decision.action, "deny", JSON.stringify(args));
+    assert.equal(decision.environment, "production", JSON.stringify(args));
+    assert.match(decision.reason, /more than one production destination/, JSON.stringify(args));
+  }
+  // A configured name inside a longer one is the longer one: an environment key "east" inside the
+  // workspace "Acme-East" is that one destination, not a second one or the permit's label.
+  const keyed = resolveScope({
+    repoRoot: "/tmp/acme-repo",
+    clientBaseDir: "/tmp/coop-clients",
+    project: {
+      schema_version: 1,
+      client_id: "acme",
+      repositories: [],
+      fabric: { environments: { east: { workspace: "Acme-East", tier: "production" } } },
+    },
+  });
+  const deploy = (args: Record<string, unknown>) =>
+    kernel.evaluate("sqlsc_mutate", { subcommand: "deploy", ...args }, { sessionId: "s3", turnId: "keyed", scope: keyed, workflow }, nowMs);
+  assert.deepEqual(keyed.guardrails.productionTargets, ["east", "Acme-East"]);
+  assert.equal((await deploy({ environment: "Acme-East" })).action, "require_approval");
+  assert.equal((await deploy({ environment: "east" })).action, "require_prod_permit");
+});
+
+test("a production call with no classified destination is refused when its arguments name two production destinations (#3)", async () => {
+  const scope = resolveScope({
+    repoRoot: "/tmp/acme-repo",
+    clientBaseDir: "/tmp/coop-clients",
+    project: {
+      schema_version: 1,
+      client_id: "acme",
+      repositories: [],
+      guardrails: { production_targets: ["Acme-East", "Acme-West"] },
+    },
+  });
+  const registry = new CoopToolRegistry();
+  registry.register({ name: "deploy", capability: "prod_mutation", replay: "unsafe" });
+  const kernel = new PolicyKernel(registry);
+  const nowMs = 1_000;
+  const workflow: WorkflowState = {
+    phase: "execute",
+    approvedPlanId: "plan-1",
+    lineageCheckedTargets: [],
+    activeProdPermits: [{ target: "Acme-East", issuedAtMs: nowMs, expiresAtMs: nowMs + 60_000, confirmedAtDesk: true }],
+    isAtDeskSession: true,
+  };
+  const evaluate = (args: Record<string, unknown>) =>
+    kernel.evaluate("deploy", args, { sessionId: "s3b", turnId: "t", scope, workflow }, nowMs);
+  const both = await evaluate({ target: "Acme-West", note: "Acme-East" });
+  assert.equal(both.action, "deny");
+  assert.match(both.reason, /more than one production destination/);
+  assert.equal((await evaluate({ target: "Acme-East" })).action, "require_approval");
+  assert.equal((await evaluate({ target: "Acme-West" })).action, "require_prod_permit");
 });
 
 test("dirWithinRoots: a declared repository subdirectory replaced by a link is no root of its own; the enclosing repository decides (finding 6)", async () => {
