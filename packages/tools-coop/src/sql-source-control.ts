@@ -1,7 +1,7 @@
 import { matchesProductionTarget } from "@coop/policy";
 import { runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { optCliArg, optLocalCliArg, oneOf } from "./validate.ts";
+import { CoopToolArgsError, optCliArg, optLocalCliArg, oneOf } from "./validate.ts";
 
 export const SQLSC_READ_SUBCOMMANDS = ["status", "diff"] as const;
 export const SQLSC_MUTATE_SUBCOMMANDS = ["checkout", "checkin", "commit", "data-add", "deploy"] as const;
@@ -21,6 +21,16 @@ export interface SqlscMutateArgs {
   message?: string;
 }
 
+/**
+ * sqlsc's `--json` is an option of the `sqlsc` group itself, so it comes before the subcommand
+ * (`sqlsc --json status`); after it, click refuses it as an unknown option.
+ */
+const JSON_FLAG = "--json";
+
+function refuse(message: string): never {
+  throw new CoopToolArgsError(message);
+}
+
 /** Read-only sqlsc commands (replay-safe). */
 export function createSqlscReadTool(): RegisteredCoopTool<SqlscReadArgs, unknown> {
   return {
@@ -30,10 +40,15 @@ export function createSqlscReadTool(): RegisteredCoopTool<SqlscReadArgs, unknown
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs: string[] = [oneOf(args.subcommand, SQLSC_READ_SUBCOMMANDS, "subcommand"), "--json"];
-      // A read runs without asking anyone: a target (a file or folder to diff) must be a local path.
+      const subcommand = oneOf(args.subcommand, SQLSC_READ_SUBCOMMANDS, "subcommand");
+      // A read runs without asking anyone: a target (an object to diff) must be a local path by its text.
       const target = optLocalCliArg(args.target, "target");
-      if (target) cliArgs.push(target);
+      const cliArgs: string[] = [JSON_FLAG, subcommand];
+      if (target) {
+        // `sqlsc status` compares everything and takes no object; `sqlsc diff` takes the objects to show.
+        if (subcommand === "status") refuse("sqlsc status takes no target: it compares every object. Use subcommand diff for one object.");
+        cliArgs.push(target);
+      }
       return runJsonCli(ctx.env, "sqlsc", cliArgs, ctx.cwd);
     },
   };
@@ -49,8 +64,8 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
       requiresLineageCheck: true,
       classifyArgs(args, scope) {
         if (args.subcommand === "deploy") {
-          // The executor passes both `target` and `--env`, so both name where the deploy goes: each
-          // is classified, and production in either one decides.
+          // Either `environment` or `target` names the database the executor passes as `--target`
+          // (it refuses two different names), so each is classified and production in either decides.
           const fields = [args.environment, args.target].filter((v): v is string => typeof v === "string" && v !== "");
           const matches = fields.map((text) => matchesProductionTarget(text, scope));
           const prodMatch = matches.find((m) => m !== undefined);
@@ -92,15 +107,33 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
     },
     async execute(args, ctx) {
       const subcommand = oneOf(args.subcommand, SQLSC_MUTATE_SUBCOMMANDS, "subcommand");
-      const cliArgs: string[] =
-        subcommand === "data-add" ? ["data", "add", "--json"] : [subcommand, "--json"];
       const target = optCliArg(args.target, "target");
       const environment = optCliArg(args.environment, "environment");
+      if (args.message !== undefined && typeof args.message !== "string") throw new TypeError("message must be a string.");
+      const message = args.message;
+      const cliArgs: string[] = [JSON_FLAG, ...(subcommand === "data-add" ? ["data", "add"] : [subcommand])];
+      if (subcommand === "deploy") {
+        // `sqlsc deploy` takes no object: it releases the committed repo to the database its
+        // `--target` names (a target in sqlsc.yml). Both fields were classified; they must agree.
+        if (target !== undefined && environment !== undefined && target.toLowerCase() !== environment.toLowerCase()) {
+          refuse("sqlsc deploy releases to one database (--target); environment and target name different ones. Name one.");
+        }
+        const destination = environment ?? target;
+        if (destination === undefined) refuse("sqlsc deploy needs the database to release to: set environment (a target in sqlsc.yml).");
+        if (message !== undefined) refuse("sqlsc deploy takes no message; leave message out.");
+        cliArgs.push("--target", destination);
+        return runJsonCli(ctx.env, "sqlsc", cliArgs, ctx.cwd);
+      }
+      // checkout, checkin, commit and data add name objects (tables for data add) as arguments, and
+      // the database they work against with --target.
+      if (target === undefined && (subcommand === "checkout" || subcommand === "data-add")) {
+        refuse(`sqlsc ${subcommand === "data-add" ? "data add" : subcommand} needs a target: the ${subcommand === "data-add" ? "table" : "object"} to name (for example dbo.Customer).`);
+      }
       if (target) cliArgs.push(target);
-      if (environment) cliArgs.push("--env", environment);
-      if (args.message !== undefined) {
-        if (typeof args.message !== "string") throw new TypeError("message must be a string.");
-        cliArgs.push("-m", args.message);
+      if (environment) cliArgs.push("--target", environment);
+      if (message !== undefined) {
+        if (subcommand === "data-add") refuse("sqlsc data add takes no message; leave message out.");
+        cliArgs.push("-m", message);
       }
       return runJsonCli(ctx.env, "sqlsc", cliArgs, ctx.cwd);
     },

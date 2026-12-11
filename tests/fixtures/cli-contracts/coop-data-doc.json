@@ -1,0 +1,29 @@
+{
+  "cli": "coop-data-doc",
+  "version": "1.6.7",
+  "parser": "click",
+  "note": "Recorded from the click definitions in src/coop_data_doc/cli.py at v1.6.7. globalOptions go before the subcommand. positionals is [min, max]; max null means any number. An option is a flag, takes a value, or takes one of the listed choices.",
+  "globalOptions": {"--log-file": "value", "--quiet": "flag", "--verbose": "flag", "--version": "flag", "-q": "flag", "-v": "flag"},
+  "commands": {
+    "build": {"defined": "src/coop_data_doc/cli.py:1740", "positionals": [0, 0], "options": {"--config": "value", "--jobs": "value", "--no-parse-cache": "flag", "--non-interactive": "flag", "--serve": "flag", "--skip-html": "flag", "--strict": "flag"}},
+    "check": {"defined": "src/coop_data_doc/cli.py:1904", "positionals": [0, 0], "options": {"--config": "value", "--lenient": "flag", "--no-parse-cache": "flag"}},
+    "config-set": {"defined": "src/coop_data_doc/cli.py:1481", "positionals": [0, 0], "options": {"--config": "value", "--from-json": "value"}},
+    "export": {"defined": "src/coop_data_doc/cli.py:2037", "positionals": [0, 0], "options": {"--config": "value", "--out": "value"}},
+    "findings": {"defined": "src/coop_data_doc/cli.py:2058", "positionals": [0, 0], "options": {"--config": "value", "--no-parse-cache": "flag", "--out": "value"}},
+    "folders": {"defined": "src/coop_data_doc/cli.py:967", "positionals": [0, 0], "options": {"--config": "value"}},
+    "help": {"defined": "src/coop_data_doc/cli.py:660", "positionals": [0, 1], "options": {}},
+    "impact": {"defined": "src/coop_data_doc/cli.py:2073", "positionals": [0, 0], "options": {"--baseline": "value", "--config": "value", "--evidence": "flag", "--files": "value", "--format": ["json", "markdown"], "--git": "value"}},
+    "init": {"defined": "src/coop_data_doc/cli.py:891", "positionals": [0, 1], "options": {"--force": "flag"}},
+    "lineage": {"defined": "src/coop_data_doc/cli.py:1164", "positionals": [1, 1], "options": {"--column": "value", "--config": "value", "--depth": "value"}},
+    "resolve": {"defined": "src/coop_data_doc/cli.py:1534", "positionals": [0, 0], "options": {"--config": "value"}},
+    "resolve-apply": {"defined": "src/coop_data_doc/cli.py:1549", "positionals": [0, 0], "options": {"--config": "value", "--from-json": "value"}},
+    "scan": {"defined": "src/coop_data_doc/cli.py:1623", "positionals": [0, 0], "options": {"--config": "value", "--jobs": "value", "--no-parse-cache": "flag", "--non-interactive": "flag", "--strict": "flag"}},
+    "set-folders": {"defined": "src/coop_data_doc/cli.py:998", "positionals": [0, 0], "options": {"--config": "value", "--include": "value", "--repo": "value"}, "required": ["--repo"]},
+    "setup": {"defined": "src/coop_data_doc/cli.py:767", "positionals": [0, 1], "options": {"--transport": ["terminal", "jsonl"]}},
+    "show-config": {"defined": "src/coop_data_doc/cli.py:1460", "positionals": [0, 0], "options": {"--config": "value"}},
+    "snapshot": {"defined": "src/coop_data_doc/cli.py:1785", "positionals": [0, null], "options": {"--build": "flag", "--config": "value", "--if-older-than": "value", "--json": "flag"}},
+    "status": {"defined": "src/coop_data_doc/cli.py:679", "positionals": [0, 0], "options": {"--config": "value"}},
+    "update": {"defined": "src/coop_data_doc/cli.py:1757", "positionals": [0, 0], "options": {"--config": "value", "--jobs": "value", "--no-parse-cache": "flag", "--non-interactive": "flag", "--serve": "flag", "--skip-html": "flag", "--strict": "flag"}},
+    "upgrade": {"defined": "src/coop_data_doc/cli.py:1870", "positionals": [0, 0], "options": {}}
+  }
+}

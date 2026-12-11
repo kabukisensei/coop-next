@@ -1,12 +1,16 @@
 import path from "node:path";
-import type { ExecutionEnv } from "@coop/policy";
+import { requiresLineageTarget, type ExecutionEnv } from "@coop/policy";
 import { runCli, runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { dirWithinRoots, localCliArg, oneOf, optLocalCliArg } from "./validate.ts";
+import { CoopToolArgsError, dirWithinRoots, localCliArg, oneOf, optLocalCliArg } from "./validate.ts";
 
 /**
  * Subcommands the read-only `data_doc` tool runs. `build` writes the docs tree, so it is not one of
- * them; `lineage_impact` refreshes docs itself, into an output directory inside the repository.
+ * them; `lineage_impact` refreshes the docs itself (`coop-data-doc build`).
+ *
+ * coop-data-doc takes its output folder from its own config file (`output.dir` in the
+ * coop-data-doc config it discovers from the working directory): no subcommand has a flag for it, so
+ * an `outputDir` argument is refused rather than passed.
  */
 export const DATA_DOC_READ_SUBCOMMANDS = ["scan", "check", "lineage", "impact"] as const;
 export const LINEAGE_DIRECTIONS = ["downstream", "upstream", "both"] as const;
@@ -34,6 +38,8 @@ export interface StalenessStatus {
 
 export interface LineageImpactResult {
   object: string;
+  /** Graph node ids coop-data-doc matched for `object` (the object itself, or the objects a file defines). */
+  seeds: string[];
   direction: "downstream" | "upstream" | "both";
   refreshed: boolean;
   staleness: StalenessStatus;
@@ -47,6 +53,8 @@ export interface LineageImpactResult {
     other: string[];
   };
   rawCount: number;
+  /** Set when the result needs a caveat, such as a file no documented object comes from. */
+  note?: string;
 }
 
 const TRACKED_EXT_RE = /\.(sql|tmdl|dax|bim|pbir)$/i;
@@ -109,21 +117,101 @@ export async function checkDataDocStaleness(
   }
 }
 
-function bucketizeNode(
-  node: { name: string; kind?: string },
-  buckets: LineageImpactResult["impacted"],
-): void {
-  const kind = (node.kind ?? "").toLowerCase();
-  if (kind.includes("proc")) buckets.stored_procs.push(node.name);
-  else if (kind.includes("gold") || kind.includes("table")) buckets.gold_tables.push(node.name);
-  else if (kind.includes("view")) buckets.views.push(node.name);
-  else if (kind.includes("semantic") || kind.includes("tmdl")) buckets.semantic_tables.push(node.name);
-  else if (kind.includes("measure")) buckets.measures.push(node.name);
-  else if (kind.includes("report") || kind.includes("page")) buckets.report_pages.push(node.name);
-  else buckets.other.push(node.name);
+type ImpactBuckets = LineageImpactResult["impacted"];
+
+/** Buckets one impacted node by its coop-data-doc node type (`NodeType` in its graph model). */
+function bucketizeNode(name: string, type: string, buckets: ImpactBuckets): void {
+  switch (type) {
+    case "stored_proc":
+      buckets.stored_procs.push(name);
+      break;
+    case "gold_table":
+      buckets.gold_tables.push(name);
+      break;
+    case "view":
+      buckets.views.push(name);
+      break;
+    case "pbi_table":
+    case "semantic_model":
+      buckets.semantic_tables.push(name);
+      break;
+    case "measure":
+      buckets.measures.push(name);
+      break;
+    case "report":
+    case "report_page":
+      buckets.report_pages.push(name);
+      break;
+    default:
+      buckets.other.push(name);
+  }
 }
 
-/** Wraps standalone coop-data-doc CLI (scan|build|check|lineage|impact). */
+function emptyBuckets(): ImpactBuckets {
+  return { stored_procs: [], gold_tables: [], views: [], semantic_tables: [], measures: [], report_pages: [], other: [] };
+}
+
+/** A node reference as `coop-data-doc lineage` prints it (`_node_ref`). */
+interface DataDocNodeRef {
+  id: string;
+  name: string;
+  type: string;
+}
+
+/** `coop-data-doc lineage OBJECT` output: one object, an ambiguous name, or an undocumented source. */
+interface DataDocLineageOutput {
+  object?: DataDocNodeRef | null;
+  ambiguous?: boolean;
+  matches?: DataDocNodeRef[];
+  undocumented_source?: boolean;
+  upstream?: Array<DataDocNodeRef | string>;
+  downstream?: Array<DataDocNodeRef | string>;
+}
+
+function refFields(ref: DataDocNodeRef | string): { id: string; name: string; type: string } {
+  // An undocumented source lists the Power BI tables that load it by name only.
+  if (typeof ref === "string") return { id: ref, name: ref, type: "pbi_table" };
+  return { id: ref.id, name: ref.name, type: ref.type };
+}
+
+/** A node id is `<type>:<schema.name>` (`Node.make_id` in coop-data-doc). */
+function idFields(id: string): { id: string; name: string; type: string } {
+  const colon = id.indexOf(":");
+  return colon < 0 ? { id, name: id, type: "" } : { id, name: id.slice(colon + 1), type: id.slice(0, colon) };
+}
+
+/**
+ * The spellings of `file` that coop-data-doc may record as a node's `source_file`: the path relative to
+ * the working directory and to each repository root that holds it (coop-data-doc records paths relative
+ * to the root of the source repository it crawled), POSIX-separated.
+ */
+function sourceFileCandidates(file: string, cwd: string, roots: readonly string[]): string[] {
+  const absolute = path.resolve(cwd, file);
+  const out: string[] = [];
+  for (const root of [cwd, ...roots]) {
+    const rel = path.relative(path.resolve(cwd, root), absolute);
+    if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    const posix = rel.split(path.sep).join("/");
+    if (!out.includes(posix)) out.push(posix);
+  }
+  return out;
+}
+
+function refuse(message: string): never {
+  throw new CoopToolArgsError(message);
+}
+
+/**
+ * coop-data-doc has no output-folder flag, so an `outputDir` is refused. It is still judged as a local
+ * path by its text first, so a network spelling gets the same refusal as everywhere else.
+ */
+function refuseOutputDir(outputDir: unknown): void {
+  if (outputDir === undefined) return;
+  localCliArg(outputDir, "outputDir");
+  refuse("coop-data-doc has no output-folder flag: it writes where its config's output.dir says. Leave outputDir out.");
+}
+
+/** Wraps standalone coop-data-doc CLI (scan|check|lineage|impact). */
 export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: string }> {
   return {
     contract: {
@@ -132,12 +220,27 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
       replay: "safe",
     },
     async execute(args, ctx) {
-      const cliArgs: string[] = [oneOf(args.subcommand, DATA_DOC_READ_SUBCOMMANDS, "subcommand")];
+      const subcommand = oneOf(args.subcommand, DATA_DOC_READ_SUBCOMMANDS, "subcommand");
       // A read runs without asking anyone: a target must be a local path before the CLI starts.
       const target = optLocalCliArg(args.target, "target");
-      if (target) cliArgs.push(target);
-      if (args.outputDir !== undefined) {
-        cliArgs.push("--output", await dirWithinRoots(args.outputDir, ctx.cwd, ctx.scope.allowedWriteRoots, "outputDir", ctx.scope.writeAuthority));
+      refuseOutputDir(args.outputDir);
+      let cliArgs: string[];
+      switch (subcommand) {
+        case "scan":
+        case "check":
+          if (target !== undefined) refuse(`coop-data-doc ${subcommand} takes no target: it reads every source its config names.`);
+          // scan would prompt for unresolved references at a terminal; a tool call never answers one.
+          cliArgs = subcommand === "scan" ? ["scan", "--non-interactive"] : ["check"];
+          break;
+        case "lineage":
+          if (target === undefined) refuse("coop-data-doc lineage needs a target: the object to trace (for example dbo.Orders).");
+          cliArgs = ["lineage", target];
+          break;
+        case "impact":
+          // impact diffs the built graph against a baseline; the committed graph at HEAD is the one
+          // baseline this tool can name. A target seeds the impact from that changed source file.
+          cliArgs = ["impact", "--git", "HEAD", ...(target !== undefined ? ["--files", target] : [])];
+          break;
       }
       const { stdout } = await runCli(ctx.env, "coop-data-doc", cliArgs, ctx.cwd);
       return { stdout };
@@ -149,6 +252,12 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
  * Structured lineage impact tool backed by coop-data-doc.
  * Automatically checks staleness, refreshes docs if needed, and marks the
  * target verified for the PolicyKernel's pre-plan lineage gate.
+ *
+ * An object name (`dbo.Orders`, `Sales[Total]`, a graph node id) is traced with
+ * `coop-data-doc lineage OBJECT --depth N`, which reports both directions. A SQL/TMDL/DAX/BIM file,
+ * which is what the lineage gate names, is traced with `coop-data-doc impact --git HEAD --files FILE`:
+ * the CLI's only lookup by source file, downstream only and to any depth, with the committed
+ * graph.json at HEAD as its baseline.
  */
 export function createLineageImpactTool(): RegisteredCoopTool<
   LineageImpactArgs,
@@ -168,55 +277,78 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 50) {
         throw new TypeError("maxDepth must be an integer from 1 to 50.");
       }
-      // Docs may be rebuilt into outputDir (autoRefresh), so it must be inside the repository.
-      const outputDir = await dirWithinRoots(
-        // The default is relative, so only a model-supplied directory is judged by its text.
-        args.outputDir ?? path.join("docs", "data-doc"),
+      refuseOutputDir(args.outputDir);
+      const isFile = requiresLineageTarget(object);
+      if (isFile && direction !== "downstream") {
+        refuse(`coop-data-doc traces a file downstream only (impact --files); for ${direction} lineage pass the object's name, not its file.`);
+      }
+      if (isFile && args.maxDepth !== undefined) {
+        refuse("coop-data-doc traces a file to any depth (impact --files has no depth limit); leave maxDepth out for a file.");
+      }
+      // The staleness marker is read from the default docs folder inside the repository.
+      const markerDir = await dirWithinRoots(
+        path.join("docs", "data-doc"),
         ctx.cwd,
         ctx.scope.allowedWriteRoots,
         "outputDir",
         ctx.scope.writeAuthority,
       );
 
-      const staleness = await checkDataDocStaleness(ctx.env, ctx.cwd, outputDir);
+      const staleness = await checkDataDocStaleness(ctx.env, ctx.cwd, markerDir);
       let refreshed = false;
       if (staleness.stale && args.autoRefresh !== false) {
-        await runCli(ctx.env, "coop-data-doc", ["build", "--output", outputDir], ctx.cwd);
+        await runCli(ctx.env, "coop-data-doc", ["build", "--non-interactive"], ctx.cwd);
         refreshed = true;
       }
 
-      const raw = await runJsonCli<{
-        nodes?: Array<{ name: string; kind?: string }>;
-      }>(
-        ctx.env,
-        "coop-data-doc",
-        [
-          "impact",
-          object,
-          "--direction",
-          direction,
-          "--max-depth",
-          String(maxDepth),
-          "--output",
-          outputDir,
-          "--json",
-        ],
-        ctx.cwd,
-      );
-
-      const impacted: LineageImpactResult["impacted"] = {
-        stored_procs: [],
-        gold_tables: [],
-        views: [],
-        semantic_tables: [],
-        measures: [],
-        report_pages: [],
-        other: [],
+      const impacted = emptyBuckets();
+      const seen = new Set<string>();
+      const add = (node: { id: string; name: string; type: string }) => {
+        if (seen.has(node.id)) return;
+        seen.add(node.id);
+        bucketizeNode(node.name, node.type, impacted);
       };
+      let seeds: string[];
+      let note: string | undefined;
 
-      const nodes = raw.nodes ?? [];
-      for (const node of nodes) {
-        bucketizeNode(node, impacted);
+      if (isFile) {
+        const files = sourceFileCandidates(object, ctx.cwd, ctx.scope.allowedWriteRoots);
+        if (files.length === 0) refuse(`object ${object} is outside the repository roots.`);
+        const raw = await runJsonCli<Record<string, unknown>>(
+          ctx.env,
+          "coop-data-doc",
+          ["impact", "--git", "HEAD", ...files.flatMap((f) => ["--files", f]), "--format", "json"],
+          ctx.cwd,
+        );
+        // `{seed id: [downstream ids]}`; `impacts` holds that map in the --evidence envelope.
+        const map = (typeof raw.impacts === "object" && raw.impacts !== null ? raw.impacts : raw) as Record<string, unknown>;
+        seeds = Object.keys(map).sort();
+        for (const seed of seeds) {
+          const down = map[seed];
+          if (!Array.isArray(down)) continue;
+          for (const id of down) if (typeof id === "string" && !seeds.includes(id)) add(idFields(id));
+        }
+        if (seeds.length === 0) {
+          note = `coop-data-doc's docs hold no object from ${object} (a new file, or one its config does not crawl): no impact was found, which does not prove there is none.`;
+        }
+      } else {
+        const raw = await runJsonCli<DataDocLineageOutput>(
+          ctx.env,
+          "coop-data-doc",
+          ["lineage", object, "--depth", String(maxDepth)],
+          ctx.cwd,
+        );
+        if (raw.ambiguous) {
+          const names = (raw.matches ?? []).map((m) => m.name).join(", ");
+          refuse(`object ${object} matches more than one documented object (${names}); name one.`);
+        }
+        seeds = raw.object ? [raw.object.id] : [];
+        if (raw.undocumented_source) {
+          note = `${object} is not documented itself; the Power BI tables listed load it.`;
+        }
+        const lists =
+          direction === "downstream" ? [raw.downstream] : direction === "upstream" ? [raw.upstream] : [raw.downstream, raw.upstream];
+        for (const list of lists) for (const ref of list ?? []) add(refFields(ref));
       }
 
       // Notify workflow state so PolicyKernel unlocks PLAN approval for this target
@@ -224,11 +356,13 @@ export function createLineageImpactTool(): RegisteredCoopTool<
 
       return {
         object,
+        seeds,
         direction,
         refreshed,
         staleness,
         impacted,
-        rawCount: nodes.length,
+        rawCount: seen.size,
+        ...(note !== undefined ? { note } : {}),
       };
     },
   };

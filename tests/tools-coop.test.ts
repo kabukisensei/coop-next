@@ -62,18 +62,19 @@ test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact
       if (command.startsWith("git status")) {
         return { exitCode: 0, stdout: " M sql/silver/orders.sql\n", stderr: "" };
       }
-      if (command.startsWith("coop-data-doc build")) {
+      if (command === "coop-data-doc build --non-interactive") {
         return { exitCode: 0, stdout: "built\n", stderr: "" };
       }
       if (command.startsWith("coop-data-doc impact")) {
+        // `coop-data-doc impact --format json`: each seed node id with its downstream node ids.
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            nodes: [
-              { name: "dbo.usp_load_orders", kind: "stored_proc" },
-              { name: "gold.fact_orders", kind: "gold_table" },
-              { name: "Sales[Total Revenue]", kind: "measure" },
-              { name: "Executive Summary", kind: "report_page" },
+            "silver_table:silver.orders": [
+              "stored_proc:dbo.usp_load_orders",
+              "gold_table:gold.fact_orders",
+              "measure:sales.total revenue",
+              "report_page:executive summary",
             ],
           }),
           stderr: "",
@@ -97,11 +98,109 @@ test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact
 
   assert.equal(result.refreshed, true);
   assert.equal(result.staleness.stale, true);
+  assert.deepEqual(result.seeds, ["silver_table:silver.orders"]);
   assert.deepEqual(result.impacted.stored_procs, ["dbo.usp_load_orders"]);
   assert.deepEqual(result.impacted.gold_tables, ["gold.fact_orders"]);
-  assert.deepEqual(result.impacted.measures, ["Sales[Total Revenue]"]);
+  assert.deepEqual(result.impacted.measures, ["sales.total revenue"]);
+  assert.deepEqual(result.impacted.report_pages, ["executive summary"]);
+  assert.equal(result.rawCount, 4);
   assert.deepEqual(verifiedTargets, ["sql/silver/orders.sql"]);
-  assert.ok(executedCommands.some((c) => c.startsWith("coop-data-doc build")));
+  // A file is looked up by its source path, relative to the repository and to the repository that holds it.
+  assert.ok(
+    executedCommands.includes(
+      "coop-data-doc impact --git HEAD --files sql/silver/orders.sql --files silver/orders.sql --format json",
+    ),
+    JSON.stringify(executedCommands),
+  );
+  assert.ok(executedCommands.includes("coop-data-doc build --non-interactive"));
+});
+
+test("lineage_impact traces an object name with coop-data-doc lineage, by direction, and refuses an ambiguous name", async () => {
+  const scope = makeScope();
+  const handlers = registerAllCoopCliTools(new CoopToolRegistry());
+  const executed: string[] = [];
+  let lineageOutput: unknown = {
+    object: { id: "view:gold.vw_orders", name: "gold.vw_orders", type: "view", doc: "gold/vw_orders.md", source_file: "gold/vw_orders.sql", metadata: {} },
+    schema: "gold",
+    layer: "gold",
+    source_file: "gold/vw_orders.sql",
+    upstream: [{ id: "silver_table:silver.orders", name: "silver.Orders", type: "silver_table", doc: "", source_file: "", metadata: {} }],
+    downstream: [
+      { id: "pbi_table:sales.orders", name: "Sales.Orders", type: "pbi_table", doc: "", source_file: "", metadata: {} },
+      { id: "measure:sales.total", name: "Sales.Total", type: "measure", doc: "", source_file: "", metadata: {} },
+    ],
+    relationships: [],
+    loaded_by: [],
+    evidence: {},
+  };
+  const env: ExecutionEnv = {
+    readFile: async () => {
+      throw new Error("ENOENT");
+    },
+    writeFile: async () => {},
+    exec: async (command) => {
+      executed.push(command);
+      if (command.startsWith("git")) return { exitCode: 0, stdout: "", stderr: "" };
+      if (command.startsWith("coop-data-doc lineage")) return { exitCode: 0, stdout: JSON.stringify(lineageOutput), stderr: "" };
+      return { exitCode: 1, stdout: "", stderr: `unexpected command: ${command}` };
+    },
+  };
+  const verified: string[] = [];
+  const ctx = { scope, env, cwd: "/tmp/acme-repo", onLineageVerified: (t: string) => verified.push(t) };
+  const tool = handlers.get("lineage_impact")!;
+
+  const down = await tool.execute({ object: "gold.vw_orders", autoRefresh: false }, ctx);
+  assert.deepEqual(down.seeds, ["view:gold.vw_orders"]);
+  assert.deepEqual(down.impacted.semantic_tables, ["Sales.Orders"]);
+  assert.deepEqual(down.impacted.measures, ["Sales.Total"]);
+  assert.deepEqual(down.impacted.other, []);
+  assert.equal(executed.at(-1), "coop-data-doc lineage gold.vw_orders --depth 6");
+
+  const both = await tool.execute({ object: "gold.vw_orders", direction: "both", maxDepth: 2, autoRefresh: false }, ctx);
+  assert.equal(both.rawCount, 3);
+  assert.deepEqual(both.impacted.other, ["silver.Orders"]);
+  assert.equal(executed.at(-1), "coop-data-doc lineage gold.vw_orders --depth 2");
+  assert.deepEqual(verified, ["gold.vw_orders", "gold.vw_orders"]);
+
+  lineageOutput = {
+    query: "orders",
+    ambiguous: true,
+    matches: [
+      { id: "view:gold.vw_orders", name: "gold.vw_orders", type: "view" },
+      { id: "silver_table:silver.orders", name: "silver.Orders", type: "silver_table" },
+    ],
+    loaded_by: [],
+  };
+  await assert.rejects(tool.execute({ object: "orders", autoRefresh: false }, ctx), /matches more than one documented object \(gold\.vw_orders, silver\.Orders\)/);
+  assert.equal(verified.length, 2, "an ambiguous name verifies nothing");
+
+  // What coop-data-doc cannot do is refused before anything runs.
+  executed.length = 0;
+  await assert.rejects(tool.execute({ object: "sql/x.sql", direction: "upstream" }, ctx), /downstream only/);
+  await assert.rejects(tool.execute({ object: "sql/x.sql", maxDepth: 2 }, ctx), /any depth/);
+  await assert.rejects(tool.execute({ object: "x", outputDir: "docs/out" }, ctx), /no output-folder flag/);
+  assert.deepEqual(executed, []);
+});
+
+test("lineage_impact on a file no documented object comes from still records the check, with a note that no impact was found", async () => {
+  const scope = makeScope();
+  const handlers = registerAllCoopCliTools(new CoopToolRegistry());
+  const env: ExecutionEnv = {
+    readFile: async () => {
+      throw new Error("ENOENT");
+    },
+    writeFile: async () => {},
+    exec: async (command) => ({ exitCode: 0, stdout: command.startsWith("coop-data-doc impact") ? "{}" : "", stderr: "" }),
+  };
+  const verified: string[] = [];
+  const result = await handlers.get("lineage_impact")!.execute(
+    { object: "sql/gold/new_view.sql", autoRefresh: false },
+    { scope, env, cwd: "/tmp/acme-repo", onLineageVerified: (t) => verified.push(t) },
+  );
+  assert.deepEqual(result.seeds, []);
+  assert.equal(result.rawCount, 0);
+  assert.match(result.note ?? "", /does not prove there is none/);
+  assert.deepEqual(verified, ["sql/gold/new_view.sql"]);
 });
 
 test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escalate prod deploys", async () => {
@@ -140,17 +239,28 @@ test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escala
   assert.equal(teProd.action, "require_prod_permit");
 
   // schema_compare extracts destructive changes cleanly
+  const readPaths: string[] = [];
+  const commands: string[] = [];
   const fakeEnv: ExecutionEnv = {
-    readFile: async () => "",
+    readFile: async (p) => {
+      readPaths.push(p);
+      return "DROP TABLE gold.old_fact;\n";
+    },
     writeFile: async () => {},
-    exec: async () => ({
+    exec: async (command) => (commands.push(command), {
       exitCode: 0,
+      // `coop-schema-compare compare SOURCE TARGET --json`
       stdout: JSON.stringify({
+        ok: true,
+        state: "ok",
+        complete: true,
+        path: "schema-compare/dev-to-prod",
+        counts: { total: 3, add: 0, alter: 1, drop: 1, unknown: 0, destructive: 2, cosmetic: 0 },
         changes: [
-          { schema: "gold", object: "dim_customer", changeType: "alter", destructive: false },
-          { schema: "gold", object: "old_fact", changeType: "drop", destructive: true },
+          { kind: "table", schema: "gold", name: "dim_customer", action: "alter", detail: "column city added" },
+          { kind: "table", schema: "gold", name: "old_fact", action: "drop", destructive: true },
+          { kind: "view", schema: "gold", name: "vw_sales", action: "replace", destructive: true },
         ],
-        promotion_script: "DROP TABLE gold.old_fact;",
       }),
       stderr: "",
     }),
@@ -160,7 +270,23 @@ test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escala
     { source: "dev", target: "prod" },
     { scope, env: fakeEnv, cwd: path.resolve("/tmp/acme-repo") },
   );
-  assert.deepEqual(compare.destructiveChanges, ["gold.old_fact (drop)"]);
+  assert.deepEqual(compare.destructiveChanges, ["gold.old_fact (drop)", "gold.vw_sales (replace)"]);
+  assert.equal(compare.complete, true);
+  assert.deepEqual(compare.changes[0], { schema: "gold", object: "dim_customer", kind: "table", changeType: "alter", destructive: false, detail: "column city added" });
+  assert.deepEqual(commands, ["coop-schema-compare compare dev prod --json"]);
+  // The promotion script is the deploy.sql the CLI wrote to its report folder.
+  assert.equal(compare.promotionScript, "DROP TABLE gold.old_fact;\n");
+  assert.deepEqual(readPaths, [path.resolve("/tmp/acme-repo", "schema-compare/dev-to-prod", "deploy.sql")]);
+
+  commands.length = 0;
+  readPaths.length = 0;
+  const filtered = await handlers.get("schema_compare")!.execute(
+    { source: "dev", target: "prod", schemas: ["gold", "silver"], includePromotionScript: false },
+    { scope, env: fakeEnv, cwd: path.resolve("/tmp/acme-repo") },
+  );
+  assert.deepEqual(commands, ["coop-schema-compare compare dev prod --json --schema gold --schema silver"]);
+  assert.equal(filtered.promotionScript, undefined);
+  assert.deepEqual(readPaths, []);
 });
 
 test("coop tool handlers re-validate model arguments at runtime and never run a disallowed command", async () => {
@@ -185,8 +311,16 @@ test("coop tool handlers re-validate model arguments at runtime and never run a 
   await assert.rejects(call("sqlsc_read", { subcommand: "status", target: "--force" }), /Invalid target/);
   await assert.rejects(call("pbi_report_read", { subcommand: "pack", reportPath: "r" }), /Invalid subcommand "pack"/);
   await assert.rejects(call("data_doc", { subcommand: "build", outputDir: "/outside" }), /Invalid subcommand "build"/);
-  await assert.rejects(call("data_doc", { subcommand: "scan", outputDir: "/outside/repo" }), /inside the repository roots/);
-  await assert.rejects(call("lineage_impact", { object: "x.sql", outputDir: "/outside/repo" }), /inside the repository roots/);
+  await assert.rejects(call("data_doc", { subcommand: "scan", outputDir: "/outside/repo" }), /no output-folder flag/);
+  await assert.rejects(call("data_doc", { subcommand: "scan", target: "sql/x.sql" }), /scan takes no target/);
+  await assert.rejects(call("data_doc", { subcommand: "lineage" }), /lineage needs a target/);
+  await assert.rejects(call("lineage_impact", { object: "x.sql", outputDir: "/outside/repo" }), /no output-folder flag/);
+  await assert.rejects(call("sqlsc_read", { subcommand: "status", target: "dbo.Customer" }), /status takes no target/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "checkout" }), /checkout needs a target/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "data-add", target: "dbo.T", message: "m" }), /data add takes no message/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "deploy" }), /deploy needs the database/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "deploy", environment: "test", message: "m" }), /deploy takes no message/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "deploy", environment: "test", target: "uat" }), /name different ones/);
   await assert.rejects(call("sqlsc_mutate", { subcommand: "drop-everything" }), /Invalid subcommand/);
   await assert.rejects(call("te_mutate", { mode: "shell", modelPath: "m" }), /Invalid mode/);
   assert.deepEqual(executed, [], "no rejected call may reach a subprocess");
@@ -227,7 +361,7 @@ test("pbi_report_mutate takes no free-form extraArgs; the service host is only r
   assert.match(executed[0]!, /preview reports\/sales --host desktop$/);
 });
 
-test("data_doc and lineage_impact refuse an outputDir that is a symlinked directory pointing outside the repository (N5)", async (t) => {
+test("dirWithinRoots refuses a symlinked directory pointing outside the repository, and data_doc / lineage_impact pass no outputDir at all (N5)", async (t) => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-n5-"));
   try {
     const repoRoot = path.join(tmpRoot, "acme-repo");
@@ -258,30 +392,30 @@ test("data_doc and lineage_impact refuse an outputDir that is a symlinked direct
     };
     const handlers = registerAllCoopCliTools(new CoopToolRegistry());
     const ctx = { scope, env, cwd: repoRoot };
+    const within = (dir: string) => dirWithinRoots(dir, repoRoot, scope.allowedWriteRoots, "outputDir", scope.writeAuthority);
     for (const outputDir of ["docs/out", "docs/out/nested", path.join(repoRoot, "docs", "out")]) {
-      await assert.rejects(
+      await assert.rejects(within(outputDir), /inside the repository roots/, outputDir);
+      // coop-data-doc has no output-folder flag (its config names the folder): any outputDir is refused.
+      for (const call of [
         handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir }, ctx),
-        /inside the repository roots/,
-        `data_doc ${outputDir}`,
-      );
-      await assert.rejects(
         handlers.get("lineage_impact")!.execute({ object: "silver.orders", outputDir }, ctx),
-        /inside the repository roots/,
-        `lineage_impact ${outputDir}`,
-      );
+      ]) {
+        await assert.rejects(call, /no output-folder flag/, outputDir);
+      }
     }
     assert.deepEqual(executed, [], "nothing may run against the outside directory");
 
-    // A real directory inside the repository is still accepted.
-    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/real-out" }, ctx);
-    assert.equal(executed.length, 1);
-    assert.match(executed[0]!, /real-out/);
+    // A real directory inside the repository is still accepted by the check, and refused as an argument.
+    assert.equal(await within("docs/real-out"), path.join(repoRoot, "docs", "real-out"));
+    await assert.rejects(handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/real-out" }, ctx), /no output-folder flag/);
+    await handlers.get("data_doc")!.execute({ subcommand: "scan" }, ctx);
+    assert.deepEqual(executed, ["coop-data-doc scan --non-interactive"]);
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
 
-test("data_doc and lineage_impact judge `..` in a dangling outputDir link after following the link before it (R1)", async (t) => {
+test("dirWithinRoots judges `..` in a dangling outputDir link after following the link before it (R1)", async (t) => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-r1-out-"));
   try {
     const repoRoot = path.join(tmpRoot, "acme-repo");
@@ -314,24 +448,16 @@ test("data_doc and lineage_impact judge `..` in a dangling outputDir link after 
     };
     const handlers = registerAllCoopCliTools(new CoopToolRegistry());
     const ctx = { scope, env, cwd: repoRoot };
+    const within = (dir: string) => dirWithinRoots(dir, repoRoot, scope.allowedWriteRoots, "outputDir", scope.writeAuthority);
     for (const outputDir of ["docs/evil", "docs/evil/nested"]) {
-      await assert.rejects(
-        handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir }, ctx),
-        /inside the repository roots/,
-        `data_doc ${outputDir}`,
-      );
-      await assert.rejects(
-        handlers.get("lineage_impact")!.execute({ object: "silver.orders", outputDir }, ctx),
-        /inside the repository roots/,
-        `lineage_impact ${outputDir}`,
-      );
+      await assert.rejects(within(outputDir), /inside the repository roots/, outputDir);
+      await assert.rejects(handlers.get("lineage_impact")!.execute({ object: "silver.orders", outputDir }, ctx), /no output-folder flag/);
     }
     assert.deepEqual(executed, [], "nothing may run against the outside directory");
 
     // a/../b inside the repository is still accepted, through a link and as a plain path.
-    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/fine" }, ctx);
-    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/sub/../plain-out" }, ctx);
-    assert.equal(executed.length, 2);
+    assert.equal(await within("docs/fine"), path.join(repoRoot, "docs", "fine"));
+    assert.equal(await within("docs/sub/../plain-out"), path.join(repoRoot, "docs", "plain-out"));
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

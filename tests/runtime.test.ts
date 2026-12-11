@@ -72,11 +72,12 @@ test("CoopSessionRuntime enforces lineage_impact -> approvePlan -> GuardedEnv ba
     exec: async (cmd) => {
       if (cmd.startsWith("git rev-parse")) return { exitCode: 0, stdout: "aaa111\n", stderr: "" };
       if (cmd.startsWith("git status")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (cmd.startsWith("coop-data-doc build")) return { exitCode: 0, stdout: "ok", stderr: "" };
-      if (cmd.startsWith("coop-data-doc impact")) {
+      if (cmd === "coop-data-doc build --non-interactive") return { exitCode: 0, stdout: "ok", stderr: "" };
+      // A file is traced by coop-data-doc's lookup by source file: `impact --git HEAD --files ...`.
+      if (cmd.startsWith("coop-data-doc impact --git HEAD --files ")) {
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ nodes: [{ name: "gold.fact_orders", kind: "gold_table" }] }),
+          stdout: JSON.stringify({ "silver_table:silver.orders": ["gold_table:gold.fact_orders"] }),
           stderr: "",
         };
       }
@@ -119,6 +120,7 @@ test("CoopSessionRuntime enforces lineage_impact -> approvePlan -> GuardedEnv ba
   // 3. Run lineage_impact (read-only) -> unlocks target
   const lineage = await rt.invokeTool("t3", "lineage_impact", { object: sqlFile });
   assert.equal(lineage.executed, true);
+  assert.deepEqual((lineage.result as { seeds: string[] }).seeds, ["silver_table:silver.orders"]);
 
   // 4. Now edit succeeds and GuardedEnv writes an out-of-repo backup
   const ok = await rt.invokeTool("t4", "edit", { path: sqlFile, content: "SELECT 2;" });
