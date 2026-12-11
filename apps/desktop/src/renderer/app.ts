@@ -97,6 +97,8 @@ function fitTopBar(): void {
   if (topBarSmoke) topBarSmoke.fitCount++;
   delete topBar.dataset.compact;
   delete topBar.dataset.tight;
+  delete topBar.dataset.spent;
+  for (const item of [modelNote, $("client")]) delete item.dataset.spent;
   const available = topBar.clientWidth;
   const rightEdge = available - parseFloat(getComputedStyle(topBar).paddingRight);
   const fits = () => topBar.scrollWidth <= available && themeChip.getBoundingClientRect().right <= rightEdge + 1 / 64;
@@ -126,6 +128,15 @@ function fitTopBar(): void {
       delete topBar.dataset.tight;
       topBar.dataset.compact = "";
       if (!fits()) tighten();
+    }
+  }
+  // At the narrowest widths the model note and the client chips can shrink to nothing and still keep
+  // their flex gaps, which push the theme chip into the right padding. Take those empty items out.
+  if (!fits() && topBar.dataset.tight !== undefined) {
+    const spent = [modelNote, $("client")].filter((item) => width(item) < 1);
+    if (spent.length > 0) {
+      topBar.dataset.spent = "";
+      for (const item of spent) item.dataset.spent = "";
     }
   }
   if (topBar.dataset.tight === undefined && topBar.hasAttribute("style")) {

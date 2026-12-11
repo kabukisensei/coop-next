@@ -210,6 +210,8 @@ button, textarea, input, kbd { font: inherit; }
   overflow: clip;
 }
 .top[data-tight] .chips .chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Set by the renderer when a tightened item has shrunk to nothing: drop it so its gap goes too. */
+.top[data-spent] > [data-spent] { display: none; }
 
 .top:where([data-compact]) { position: relative; gap: 8px; }
 .top[data-compact] .tabs { margin-left: 0; }
