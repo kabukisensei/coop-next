@@ -29,7 +29,11 @@ jobs:
           cache: "pnpm"
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile || pnpm install
+        run: pnpm install --frozen-lockfile
+
+      # The sync CLI imports workspace packages through their dist/, so build comes first.
+      - name: Build packages
+        run: pnpm build
 
       - name: Check & update upstreams.lock.json
         id: sync
@@ -39,7 +43,6 @@ jobs:
 
       - name: Run typecheck & tests
         run: |
-          pnpm build
           pnpm typecheck
           pnpm test
 
