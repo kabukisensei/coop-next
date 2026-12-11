@@ -95,6 +95,7 @@ test("the window IPC refuses malformed or oversized change-set decision fields",
     [{ rejectedHopIds: Array(101).fill("hop") }, /rejectedHopIds must/],
     [{ rejectedHopIds: ["h".repeat(129)] }, /rejectedHopIds must/],
     [{ comment: 42 }, /comment must/],
+    [{ comment: "a".repeat(2_001) }, /comment must/],
     [{ comment: "a".repeat(200 * 1024) }, /comment must/],
     [{ Extra: true }, /may not carry "Extra"/],
   ] as const) {
