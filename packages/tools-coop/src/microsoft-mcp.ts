@@ -68,7 +68,8 @@ export function buildMicrosoftMcpContract(
         const sql = String(args.sql ?? args.query ?? "");
         const envText = `${String(args.workspace ?? "")} ${String(args.database ?? "")} ${String(args.environment ?? "")}`;
         const isProd = Boolean(matchesProductionTarget(envText, scope));
-        return classifySqlQuery(sql, isProd ? "production" : "nonprod");
+        // Where the query runs is named by these fields, never by the SQL text.
+        return { ...classifySqlQuery(sql, isProd ? "production" : "nonprod"), ...(isProd ? { destinations: [envText] } : {}) };
       },
     };
   }

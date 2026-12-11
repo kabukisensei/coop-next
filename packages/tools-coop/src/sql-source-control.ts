@@ -74,6 +74,7 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
             return {
               effectiveCapability: "prod_mutation",
               environment: "production",
+              destinations: fields,
               reason: `sqlsc deploy targeting production (${prodMatch}) requires typed permit.`,
             };
           }
