@@ -133,7 +133,9 @@ test('runCoopSync widens an existing checkout when paths change from ["skills/"]
     assert.deepEqual(report.updatedRepos, ["coop-standards"]);
     assert.equal(git(checkout, "rev-parse", "HEAD").trim(), git(up.dir, "rev-parse", "HEAD").trim());
     assert.equal(await exists(nested), true);
-    assert.equal(await fs.readFile(path.join(checkout, "README.md"), "utf8"), "readme v2\n");
+    // Git for Windows checks text out with CRLF (core.autocrlf), so compare the content, not the line ends.
+    const readme = (await fs.readFile(path.join(checkout, "README.md"), "utf8")).replace(/\r\n/g, "\n");
+    assert.equal(readme, "readme v2\n");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
