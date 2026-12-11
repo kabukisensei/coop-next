@@ -5,3 +5,4 @@ export * from "./upstream-sync.ts";
 export * from "./project-file.ts";
 export * from "./root.ts";
 export * from "./models-config.ts";
+export * from "./script-entry.ts";
