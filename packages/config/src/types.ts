@@ -68,6 +68,11 @@ export interface ProjectConfig {
   };
   /** Model settings a team sets for this client: they may only narrow what a person can pick. */
   models?: ModelsSettings;
+  /**
+   * The source systems this client's data comes from (`d365_fo`, `d365_dataverse`, ...): which
+   * source-system standards articles the agent is given. Absent: the D365 default. `[]` or `none`: none.
+   */
+  source_systems?: string[];
 }
 
 export interface ThreePlacesPaths {
@@ -109,4 +114,6 @@ export interface ResolvedScope {
   charterAdditions?: string[];
   /** The pack's `models:` section, as validated (absent: the pack sets none). */
   models?: ModelsSettings;
+  /** The pack's `source_systems`, as written (absent: the pack names none, so the D365 default applies). */
+  sourceSystems?: string[];
 }

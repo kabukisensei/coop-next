@@ -63,7 +63,8 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools, type createEditTool, type createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { localPathProblem, type ResolvedScope } from "@coop/config";
+import { buildClientMaterial, loadSessionStandards } from "./client-material.ts";
+import { localPathProblem, type ResolvedScope, type StandardsLibrary } from "@coop/config";
 import { renderCharter } from "./charter.ts";
 import { sanitizeChangeText } from "./change-text.ts";
 import {
@@ -96,6 +97,7 @@ import {
   PBI_REPORT_HOSTS,
   PBI_REPORT_MUTATE_SUBCOMMANDS,
   PBI_REPORT_READ_SUBCOMMANDS,
+  createStandardsLookupTool,
   registerAllCoopCliTools,
   SQLSC_MUTATE_SUBCOMMANDS,
   SQLSC_READ_SUBCOMMANDS,
@@ -1153,6 +1155,13 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     host: opt(oneOf(PBI_REPORT_HOSTS)),
   }),
   web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
+  standards_lookup: obj({
+    ids: opt(arr(str(), { description: "Article ids from the standards index." })),
+    domain: opt(str({ description: "sql, dax, semantic_model, source, or powerbi for both Power BI domains." })),
+    layer: opt(str()),
+    artifact: opt(str()),
+    technology: opt(str()),
+  }),
   // The charter form only (slice 1d, fix round 1): `kind` required; no first-form fields. A first-form
   // call fails here (invalid arguments) unless the harness opted into the legacy form
   // (`requestUserDecision`), which takes ASK_USER_LEGACY_PARAMETERS instead.
@@ -1414,7 +1423,7 @@ export interface OpenCoopHarnessOptions {
   workflow?: CoopWorkflowSource;
   isAtDeskSession?: boolean;
   probes?: PolicyEvaluationContext["probes"];
-  /** Coop tools to install; default every tool from `registerAllCoopCliTools()`. */
+  /** Coop tools to install; default every tool from `registerAllCoopCliTools()`. `standards_lookup` is added when absent. */
   coopTools?: RegisteredCoopTool<any, any>[];
   /** Additional coop tools installed after `coopTools`. */
   extraTools?: RegisteredCoopTool<any, any>[];
@@ -1439,6 +1448,18 @@ export interface OpenCoopHarnessOptions {
    * Default `renderCharter(scope.charterAdditions)`: the core rules plus the pack's additions.
    */
   charter?: string;
+  /**
+   * The team's standards library, read once when the harness opens. Default: the coop-standards
+   * checkout `coop sync` keeps under `scope.paths.machineDir`, filtered by the pack's source systems.
+   * `null`: no library (every `standards_lookup` answers unavailable).
+   */
+  standards?: StandardsLibrary | null;
+  /**
+   * The text of the system prompt section `coop_client_material` (team standards, the pack's
+   * architecture and modeling rules, approved memory). Default `buildClientMaterial(scope, standards)`.
+   * `null`: no such section.
+   */
+  clientMaterial?: string | null;
   /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
@@ -1686,10 +1707,20 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     ? renderCharter(scope.charterAdditions, stagingRule)
     : [stagingRule, opts.charter].filter((line) => line !== undefined).join("\n");
 
+  // Read once, before anything opens: the model sees the same standards for the whole session, so
+  // the provider's prompt cache stays warm, and the lookup answers from the same library.
+  const standards = opts.standards === undefined ? await loadSessionStandards(scope) : (opts.standards ?? undefined);
+  const clientMaterialText = opts.clientMaterial === undefined ? await buildClientMaterial(scope, standards) : opts.clientMaterial;
+
   // --- coop tool registry + kernel ---------------------------------------------------------
   const registry = new CoopToolRegistry();
   const coopTools = opts.coopTools ?? [...registerAllCoopCliTools(new CoopToolRegistry()).values()];
-  const allCoopTools = [...coopTools, ...(opts.extraTools ?? [])];
+  const givenTools = [...coopTools, ...(opts.extraTools ?? [])];
+  // The lookup answers from the library pinned above (the same one the section indexes), whichever
+  // tool set the host passed.
+  const allCoopTools = givenTools.some((t) => t.contract.name === "standards_lookup")
+    ? givenTools
+    : [...givenTools, createStandardsLookupTool(standards)];
   const includeCoding = opts.codingTools ?? true;
   const stagedTools = new Set(opts.stageFileEdits && includeCoding
     ? ["edit", "write"].filter((name) => !allCoopTools.some((tool) => tool.contract.name === name))
@@ -1815,7 +1846,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     name: "coop",
     tools: durableTools,
     // Same text on every request, so the provider's prompt cache stays warm.
-    sections: [section("coop_charter", () => charterText)],
+    sections: [
+      section("coop_charter", () => charterText),
+      ...(clientMaterialText === null ? [] : [section("coop_client_material", () => clientMaterialText)]),
+    ],
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api) => {

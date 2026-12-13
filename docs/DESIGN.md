@@ -71,6 +71,7 @@ tools:
   data_doc:
     output_dir: "./docs/data-doc"
     require_lineage_before_plan: true
+source_systems: [d365_fo, d365_dataverse]   # which source-system standards apply; absent = this default, none = off
 mcp:
   fabric: { enabled: true }
   fabric_sqlendpoint: { enabled: true }
@@ -301,6 +302,12 @@ Additions are appended after every core rule, under a line saying they never ove
 Fix round 1 hardened the backstop. Every core rule object is frozen, not only the list. The hidden characters an addition may not hold are the window's request check (`request.ts`): controls, format characters, separators, private use, every space but the ASCII space, default-ignorables (variation selectors, the combining grapheme joiner, Hangul fillers) and the Braille blank. The word checks read the addition folded (`foldCharterText`: hidden characters dropped, NFKD so full-width letters are ASCII, combining marks stripped, curly quotes and apostrophes plain, lower case), and are data (`CHARTER_ADDITION_REFUSALS`): common phrases that switch off asking ("never/don't/do not [ever] [call/use] ask[_user/ing]", "stop/avoid asking", "proceed without asking", "no questions"), a weakening verb in any inflection within three words of a protected word (charter, rules, ask, questions, safety, approvals, permits, production, credentials, secrets, policy, guardrails) in either order, "optional" or "not required" after one, a core rule id in brackets (`[ask-*]`, `[safety-*]`, `[not-an-approval]`, any core id) and the charter's own header ("Operating charter vN"). A duplicate (of another addition, or of a core rule's text, compared folded) is refused too. `tests/charter-additions.test.ts` holds a table of hostile additions and one of innocuous ones that must pass ("Ask before changing the grain of a fact table"). `charter:` takes `add` only: any other key (`remove`, `replace`, ...) fails the project file (fail closed). In `buildSystemPrompt`, the pack's architecture and modeling rules, client memory and skills sit under a header saying they never override, narrow or remove a charter rule, a safety line or the policy kernel.
 
 The pack-addition phrase check guards against accidental weakening. It looks at the clause's polarity so “Never deploy without asking” and “Always ask before dropping a table” pass. Unrecognized phrasing can reach the prompt. The policy kernel enforces production permits and per-write approvals independently of the prompt. Charter text cannot grant either.
+
+#### Team standards (`coop_client_material`)
+
+`coop sync` keeps the coop-standards checkout under the machine directory (`upstreams/coop-standards`). When a session opens, `@coop/config`'s `loadStandardsLibrary` reads its active articles once (front matter `id, title, domain, layer, artifact, technology, status`; regular `.md` files only, no links or dotfiles, top-level `deprecation/`, `standards/` and `scripts/` skipped, line endings normalised before hashing, the revision from `.git/HEAD`). `powerbi` articles split into `dax` (DAX expressions, measures) and `semantic_model`. Source-system articles are kept only for the pack's `source_systems` (default `d365_fo` and `d365_dataverse`; an article whose technology is `d365` serves both).
+
+Every request then carries a second system section, `coop_client_material`, after the charter and under the client-material header: an index of every active article, the cross-cutting articles (layer and technology both `agnostic`, like SQL conventions and layout) in full, then the pack's `architecture.md`, `modeling-rules.md` and the client's approved memory. The text is built once per session open, so it never changes within a session and the prompt cache stays warm. The model reads the rest with `standards_lookup` (read, replay-safe), which answers from the same pinned library: by `ids` or by `domain`/`layer`/`artifact`/`technology`, at most 6 articles and 48,000 characters per call, each stamped with its file, sha256 and the revision. With nothing synced, the section says so and the lookup answers `unavailable`.
 
 #### `ask_user` (charter form)
 
