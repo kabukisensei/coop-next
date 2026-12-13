@@ -422,6 +422,8 @@ export async function clipboardImage(
     // Only a PNG can be made smaller (re-encoded as JPEG): any other type is not read past the image limit.
     if (blob.size > (type === "image/png" ? MAX_CLIPBOARD_READ : MAX_IMAGE_BYTES)) return { name, size: blob.size };
     const bytes = Buffer.from(await blob.arrayBuffer());
+    // Again after the read: a window that started over meanwhile gets no re-encoding either.
+    if (!live()) return undefined;
     if (bytes.length > MAX_IMAGE_BYTES && type === "image/png") {
       const jpeg = toJpeg(bytes);
       if (jpeg && jpeg.length <= MAX_IMAGE_BYTES) return { name: `screenshot-${stamp}.jpg`, size: jpeg.length, bytes: jpeg };
@@ -455,6 +457,8 @@ export class AttachmentStore {
   private stalled = 0;
   /** Settled by `clear()`: intakes waiting in the queue stop waiting (and, being stale, end at once). */
   private cleared = settler();
+  /** The running `fsInTime` operations, each by its give-up: `clear()` gives them all up (`MAX_STALLED_FS`). */
+  private readonly fsRunning = new Set<() => void>();
   private readonly deniedDirs: () => readonly string[];
   /** Room reserved for drops whose bytes have not arrived yet, by ticket. Each one holds a pending place. */
   private readonly reservations = new Map<string, Reservation>();
@@ -747,6 +751,10 @@ export class AttachmentStore {
   clear(): void {
     this.generation++;
     this.held.clear();
+    // A running file operation is given up now, not at its deadline: its native call is counted as
+    // stalled until it ends, so the new window cannot start a second one beside it.
+    for (const giveUp of [...this.fsRunning]) giveUp();
+    this.fsRunning.clear();
     for (const ticket of [...this.reservations.keys()]) this.endReservation(ticket);
     // Queued intakes stop waiting; the new window's intakes do not queue behind a stale one still running.
     this.cleared.settle();
@@ -852,7 +860,8 @@ export class AttachmentStore {
     let link: Awaited<ReturnType<IntakeFs["lstat"]>>;
     try {
       link = await fs.lstat(p);
-    } catch {
+    } catch (error) {
+      if (error instanceof Refusal) throw error; // given up on (`live`): not a file that cannot be read
       throw new Refusal("attachment_unreadable", "This file cannot be attached: it is not there, or it cannot be read.");
     }
     if (link.isDirectory()) throw new Refusal("attachment_not_file", "This is a folder: attach the files in it one by one.");
@@ -865,13 +874,18 @@ export class AttachmentStore {
       // differ only in case (a case-sensitive NTFS folder may hold both).
       const id = await fs.stat(realParent, { bigint: true });
       folder = { path: realParent, dev: BigInt(id.dev), ino: BigInt(id.ino) };
-    } catch {
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
       throw new Refusal("attachment_unreadable", "This file cannot be attached: the place it links to cannot be read.");
     }
     // A place the app keeps to itself (its profile, the client store, the machine folder): one plain
     // reason, whatever is there. The places are compared as they are named and as they really are.
     for (const dir of this.deniedDirs()) {
-      const realDir = await fs.realpath(dir).catch(() => dir);
+      // A place that cannot be resolved is compared by its name; an operation given up on stops here.
+      const realDir = await fs.realpath(dir).catch((error: unknown) => {
+        if (error instanceof Refusal) throw error;
+        return dir;
+      });
       if (insideDir(dir, real, this.platform) || insideDir(realDir, real, this.platform)) throw unavailable();
     }
     // The canonical path is kept as realpath gives it (on Windows the long name, not an 8.3 alias).
@@ -922,8 +936,9 @@ export class AttachmentStore {
   /**
    * One file's filesystem operation (`op`), given up after `readTimeoutMs` in all. A native call cannot
    * be cancelled: the one that stalled is counted (`stalled`) until it ends, and while `MAX_STALLED_FS`
-   * are out no path is looked at. `op` gets the filesystem guarded by `live`, which fails once the
-   * operation was given up on or the window started over, so it makes no further call after that.
+   * are out no path is looked at. A `clear()` gives it up too, at once: the intake ends and its call is
+   * counted the same way. `op` gets the filesystem guarded by `live`, which fails once the operation was
+   * given up on or the window started over, so it makes no further call after that.
    */
   private async fsInTime<T>(gen: number, op: (fs: IntakeFs, live: () => void) => Promise<T>): Promise<T> {
     if (this.stalled >= MAX_STALLED_FS) throw fsPaused();
@@ -933,23 +948,29 @@ export class AttachmentStore {
     };
     const running = op(guardedFs(this.fs, live), live);
     let timer: NodeJS.Timeout | undefined;
+    let stop: (() => void) | undefined;
     try {
       return await Promise.race([
         running,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
+          const giveUp = (why: Refusal) => {
+            if (abandoned) return;
             abandoned = true;
             this.stalled++;
             const ended = () => {
               this.stalled--;
             };
             running.then(ended, ended);
-            reject(tooSlow());
-          }, this.readTimeoutMs);
+            reject(why);
+          };
+          timer = setTimeout(() => giveUp(tooSlow()), this.readTimeoutMs);
+          stop = () => giveUp(changed());
+          this.fsRunning.add(stop);
         }),
       ]);
     } finally {
       clearTimeout(timer);
+      if (stop) this.fsRunning.delete(stop);
     }
   }
 

@@ -112,9 +112,12 @@ function routes(sid: string): Route[] {
         if (typeof changeSetHash !== "string" || changeSetHash.length > 128) {
           throw new IpcRefusal("changeSetHash must be a string of at most 128 characters.");
         }
-        if (rejectedHopIds !== undefined && (!Array.isArray(rejectedHopIds) ||
-            rejectedHopIds.length > MAX_CHANGE_SET_HOPS ||
-            !Array.from(rejectedHopIds).every((id) => typeof id === "string" && id.length <= 128))) {
+        // The copy that was checked is the one forwarded, so the window's array is never reused.
+        const hopIds = Array.isArray(rejectedHopIds) && rejectedHopIds.length <= MAX_CHANGE_SET_HOPS
+          ? Array.from(rejectedHopIds as unknown[])
+          : undefined;
+        if (rejectedHopIds !== undefined &&
+            (hopIds === undefined || !hopIds.every((id) => typeof id === "string" && id.length <= 128))) {
           throw new IpcRefusal(`rejectedHopIds must be a list of at most ${MAX_CHANGE_SET_HOPS} strings of at most 128 characters.`);
         }
         if (comment !== undefined && (typeof comment !== "string" || comment.length > 2_000)) {
@@ -123,7 +126,7 @@ function routes(sid: string): Route[] {
         // The daemon checks the hash and hop IDs against the held approval and returns 409 or 400.
         return {
           approved, changeSetHash,
-          ...(rejectedHopIds !== undefined ? { rejectedHopIds } : {}),
+          ...(hopIds !== undefined ? { rejectedHopIds: hopIds } : {}),
           ...(comment !== undefined ? { comment } : {}),
         };
       },

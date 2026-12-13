@@ -91,6 +91,8 @@ const bridge: CoopBridge = {
   // person really dropped), and the host opens nothing for it. The path is asked for here only to tell a
   // file on this computer from one the page made ("") or one on a network share, and never leaves here.
   attachDropped: async (files: ArrayLike<unknown>, draft: string[]) => {
+    // The draft's ids first: a draft that cannot be read fails here, before any room is reserved.
+    const draftIds = ids(draft);
     type Item = { name: string; bytes?: Uint8Array; problem?: "not_local" | "unreadable" };
     // At most MAX_LIST_LENGTH entries, and the bytes of the first MAX_FILES_PER_CALL (main/attach.ts);
     // each read stops at the image limit plus one byte. The host checks all of it again.
@@ -130,7 +132,7 @@ const bridge: CoopBridge = {
         p.item.problem = "unreadable"; // a folder, or a file gone or changed since the drop
       }
     }
-    return ipcRenderer.invoke("attach:drop", room.ticket, plan.map((p) => p.item), ids(draft));
+    return ipcRenderer.invoke("attach:drop", room.ticket, plan.map((p) => p.item), draftIds);
   },
   attachClipboard: (draft: string[]) => ipcRenderer.invoke("attach:paste", ids(draft)),
   releaseAttachments: (list: string[]) => ipcRenderer.invoke("attach:release", ids(list)),

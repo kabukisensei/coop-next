@@ -63,6 +63,12 @@ test("the window IPC forwards a hash-bound review and leaves decision validation
   const changeSetHash = "a".repeat(64);
   const revised = { approved: true, changeSetHash, rejectedHopIds: ["hop_b"], comment: "keep the view" };
   assert.deepEqual(request(revised).body, revised);
+  // The forwarded hop list is the copy that was checked: a later change to the window's array cannot reach it.
+  const windowIds = ["hop_a"];
+  const forwardedIds = request({ ...revised, rejectedHopIds: windowIds }).body?.rejectedHopIds;
+  assert.notEqual(forwardedIds, windowIds);
+  windowIds.push("a".repeat(500));
+  assert.deepEqual(forwardedIds, ["hop_a"]);
   const invalid = { ...revised, rejectedHopIds: ["unknown-hop"] };
   assert.deepEqual(request(invalid).body, invalid, "the daemon decides whether hop IDs belong to the hash");
   assert.deepEqual(request({ approved: false }).body, { approved: false });
@@ -89,6 +95,7 @@ test("the window IPC refuses malformed or oversized change-set decision fields",
     [{ rejectedHopIds: Array(101).fill("hop") }, /rejectedHopIds must/],
     [{ rejectedHopIds: ["h".repeat(129)] }, /rejectedHopIds must/],
     [{ comment: 42 }, /comment must/],
+    [{ comment: "a".repeat(2_001) }, /comment must/],
     [{ comment: "a".repeat(200 * 1024) }, /comment must/],
     [{ Extra: true }, /may not carry "Extra"/],
   ] as const) {

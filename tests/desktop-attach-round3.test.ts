@@ -304,6 +304,24 @@ test("desktop attach: a clear() while the clipboard is being read (read, getType
   }
 });
 
+test("desktop attach: a screenshot too large to send as PNG is not re-encoded once the window started over during its read", async () => {
+  const { clipboardImage } = await import("../apps/desktop/src/main/attach.ts");
+  const big = Buffer.alloc(6 * 1024 * 1024); // over the image limit: a PNG this size is re-encoded as JPEG
+  pngHeader(8, 8).copy(big);
+  let live = true;
+  let encoded = 0;
+  const blob = {
+    size: big.length,
+    arrayBuffer: async () => {
+      live = false; // a clear() while the bytes were read
+      return big.buffer.slice(big.byteOffset, big.byteOffset + big.length);
+    },
+  };
+  const image = await clipboardImage([{ types: ["image/png"], getType: async () => blob }], () => (encoded++, Buffer.alloc(900_000)), new Date(), () => live);
+  assert.ok(image === undefined, "a paste from before the clear() came back"); // not assert.equal: its diff would print the bytes
+  assert.equal(encoded, 0, "the stale paste was re-encoded");
+});
+
 test("desktop attach: a clear() while the file picker is open leaves the new store empty and uncharged", async () => {
   const { createFilePicker } = await import("../apps/desktop/src/main/attach.ts");
   const store = new AttachmentStore({ platform: "linux", fs: oneFileFs() });
@@ -423,7 +441,8 @@ test("desktop attach: clear() lets go of intakes waiting behind a stalled call: 
   store.clear();
   await until("the waiting intakes to end after clear()", () => ended === 3, 1000);
   for (const chips of await Promise.all(waiting)) assert.ok(chips.every((c) => c.refused), "an intake from before clear() was accepted");
-  assert.equal(store.pendingCount, 1, "only the stalled call is still out");
+  // The running intake ends too (its native call is counted as stalled instead: the next test).
+  await until("the running intake to end after clear()", () => store.pendingCount === 0, 1000);
   // The new window's drop goes through now, not after the stalled call's deadline.
   const fresh = store.addDropped([{ name: "fresh.md", bytes: new Uint8Array(Buffer.from("# fresh\n")) }], []);
   let freshDone = false;
@@ -449,6 +468,66 @@ test("desktop attach: clear() lets go of intakes waiting behind a stalled call: 
   assert.deepEqual(codes(await next), ["ok"]);
   alone.release();
   assert.ok((await stuckAlone).every((c) => c.refused));
+});
+
+test("desktop attach: clear() during a running file call ends that intake at once and counts its call as stalled: the new window looks at no path until the call ends", { timeout: 20_000 }, async () => {
+  const slow = stallingFs("lstat");
+  const store = new AttachmentStore({ platform: "linux", fs: slow.fs, readTimeoutMs: 10_000 });
+  const stuck = store.addPaths(["/home/p/slow/slow.md"], []);
+  await until("the stalled lstat", () => slow.calls() === 1);
+  let stuckDone = false;
+  void stuck.then(() => (stuckDone = true), () => (stuckDone = true));
+  store.clear();
+  // Not at the 10 s deadline: the window that asked is gone.
+  await until("the intake from before clear() to end", () => stuckDone, 1000);
+  assert.ok((await stuck).every((c) => c.refused), "an intake from before clear() was accepted");
+  assert.equal(store.pendingCount, 0, "the stale intake keeps no pending place");
+
+  // Its native call is still out: the new window's path is refused before any filesystem call.
+  const before = slow.calls();
+  const [paused] = await store.addPaths(["/home/p/work/notes.md"], []);
+  assert.equal(paused!.refused?.code, "attachment_unreadable");
+  assert.match(paused!.refused!.message, /drop|paste/i);
+  assert.equal(slow.calls(), before, "a second file call started beside the stalled one");
+  // Drops carry their bytes and go on.
+  assert.deepEqual(codes(await store.addDropped([{ name: "dropped.md", bytes: new Uint8Array(Buffer.from("# dropped\n")) }], [])), ["ok"]);
+
+  // Once the call ends, paths are taken again, and the stale operation made no further call for its file.
+  const slowBefore = slow.slowCalls();
+  slow.release();
+  let again: AttachmentView | undefined;
+  for (let i = 0; i < 200 && (again === undefined || again.refused); i++) {
+    [again] = await store.addPaths(["/home/p/work/notes.md"], []);
+    if (again!.refused) await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(again!.refused, undefined, "the intake did not recover");
+  assert.equal(store.count, 2);
+  assert.equal(slow.slowCalls(), slowBefore, "the operation given up on went on calling the filesystem");
+});
+
+test("desktop attach: a drop whose draft list cannot be read fails in the preload before it reserves room, so a page cannot strand the host's intake places", async () => {
+  const store = new AttachmentStore({ fs: untouchable, reservationMs: 60_000 });
+  const seen: string[] = [];
+  const bridge = loadPreload(
+    {
+      "attach:reserve": (count, bytes) => store.reserve(count, bytes),
+      "attach:drop": (ticket, items, draft) => store.addReserved(ticket, items, draft),
+    },
+    (channel) => seen.push(channel),
+  );
+  const file = () => droppedFile("notes.md", () => Buffer.from("# notes\n"), () => undefined);
+  const unreadable = [
+    [{ toString: () => assert.fail("an id that throws when read") }],
+    new Proxy([], { get: () => assert.fail("read") }),
+    new Proxy(["att_0000000000000000"], { get: (t, k) => (k === "slice" ? () => { throw new Error("no"); } : Reflect.get(t, k)) }),
+  ];
+  // More bad drops than the host has intake places (MAX_PENDING_INTAKES).
+  for (let i = 0; i < 2; i++) for (const draft of unreadable) await assert.rejects(bridge.attachDropped([file()], draft as never));
+  assert.deepEqual(seen, [], "a bad draft reached the host");
+  assert.equal(store.pendingCount, 0, "a place was reserved for a drop that could not be sent");
+  assert.equal(store.reservedBytes, 0);
+  // A real drop right after still has room.
+  assert.deepEqual(codes(await bridge.attachDropped([file()], [])), ["ok"]);
 });
 
 // ---------------------------------------------------------------- Minor 4: the picker's close, told apart from the read after it

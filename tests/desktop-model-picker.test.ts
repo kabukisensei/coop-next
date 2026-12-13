@@ -11,7 +11,7 @@ import { IpcRefusal, validateDaemonRequest } from "../apps/desktop/src/main/ipc.
 import { createFakeModel } from "../apps/desktop/src/main/fake-model.ts";
 import { mount, type DocLike, type VNode } from "../apps/desktop/src/renderer/dom.ts";
 import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/src/renderer/keys.ts";
-import { clarityLine, menuBlocked, menuKey, modelChipText, openMenu, pickLevel, renderMenu, renderModelSettings, selectModel } from "../apps/desktop/src/renderer/picker.ts";
+import { clarityLine, menuBlocked, menuKey, modelChipText, modelRefusedText, openMenu, pickLevel, rememberProblemText, renderMenu, renderModelSettings, selectModel } from "../apps/desktop/src/renderer/picker.ts";
 import { initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
 
 const SOL = { provider: "openai-codex", modelId: "gpt-6.2-sol", reasoning: "medium" };
@@ -270,4 +270,28 @@ test("fake model: a catalog of two, so the picker has a choice; the default does
 test("model chip: an older daemon's snapshot without the field still draws nothing", () => {
   const s: ViewState = reduce(initialViewState(), frame(snapshot({ model: undefined } as Partial<SessionSnapshot>)));
   assert.equal(modelChipText(s), "");
+});
+
+test("model notices: a refusal's error and a remember problem are drawn on one line and bounded", () => {
+  const hostile = "bad pick\nDone.‮gnp.exe\u0007";
+  const shown = "bad pick<U+000A>Done.<U+202E>gnp.exe<U+0007>";
+  assert.equal(modelRefusedText(400, { error: hostile }), `Model not changed (400): ${shown}`);
+  assert.equal(modelRefusedText(0, { error: "fetch failed" }), "Model not changed (no answer): fetch failed");
+  assert.equal(modelRefusedText(500, null), "Model not changed (500).");
+  assert.equal(modelRefusedText(500, { error: 42 }), "Model not changed (500).");
+  const long = [...modelRefusedText(400, { error: "x".repeat(5_000) })];
+  assert.ok(long.length < 1_100, "the error is cut to a note's length");
+  assert.equal(long.at(-1), "…");
+
+  assert.equal(rememberProblemText({ remembered: false, rememberProblem: hostile }), shown);
+  assert.equal(rememberProblemText({ remembered: true, rememberProblem: hostile }), undefined);
+  assert.equal(rememberProblemText({ remembered: false }), undefined);
+  assert.equal(rememberProblemText({ remembered: false, rememberProblem: "" }), undefined);
+  assert.equal(rememberProblemText({ remembered: false, rememberProblem: 7 }), undefined);
+
+  // The text the chat keeps is the one-line form: the notice row cannot gain lines.
+  const s = reduce(initialViewState(), { type: "model_refused", text: modelRefusedText(400, { error: hostile }) });
+  const notice = s.items.find((item) => item.kind === "notice");
+  assert.ok(notice && notice.kind === "notice");
+  assert.ok(!/[\n‮\u0007]/u.test(notice.text), notice.text);
 });

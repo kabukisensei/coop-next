@@ -121,58 +121,67 @@ test("desktop paste: a clipboard that cannot be read (locked by another program 
   assert.equal(store.count, 0);
 });
 
-// ---------------------------------------------------------------- Fix round 2, Minor 3: macOS Paste menu & blur/minimize clear
+// ---------------------------------------------------------------- macOS Edit > Paste (the smoke clicks it by its id)
 
-test("desktop paste: macOS Edit > Paste custom item arms PasteGate and triggers webContents.paste(); unfocused/minimized/destroyed does neither", async () => {
-  const { appMenuTemplate } = await import("../apps/desktop/src/main/window.ts");
-  let now = 1_000;
-  const gate = new PasteGate({ platform: "darwin", now: () => now });
-  let pasted = 0;
+/** The fake window with a `webContents.paste()` that counts, and DevTools that may have the keys. */
+function pasteWindow() {
   const base = fakeWindow();
+  const counts = { pastedInPage: 0, devToolsFocused: false };
   const win = Object.assign(base, {
-    webContents: { ...base.webContents, paste: () => (pasted++, undefined) },
+    webContents: { ...base.webContents, paste: () => void counts.pastedInPage++, isDevToolsFocused: () => counts.devToolsFocused },
   });
-  const menu = appMenuTemplate("darwin", () => gate.pasteFromMenu(win));
-  assert.ok(menu);
-  assert.equal(appMenuTemplate("win32", () => gate.pasteFromMenu(win)), null);
-  assert.equal(appMenuTemplate("linux", () => gate.pasteFromMenu(win)), null);
+  return { win, counts };
+}
 
-  const items = menu.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : []));
-  const pasteItem = items.find((i) => i.label === "Paste");
-  assert.ok(pasteItem, "macOS Edit menu must include a custom Paste item");
-  assert.equal(pasteItem.accelerator, "CmdOrCtrl+V");
-  assert.equal(pasteItem.role, undefined);
-  assert.equal(typeof pasteItem.click, "function");
+test("desktop paste: the macOS menu has exactly one custom Paste item, with an id the menu finds; Windows and Linux have no menu", async () => {
+  const { appMenuTemplate, PASTE_MENU_ID } = await import("../apps/desktop/src/main/window.ts");
+  assert.equal(appMenuTemplate("win32", () => undefined), null);
+  assert.equal(appMenuTemplate("linux", () => undefined), null);
+  assert.equal(appMenuTemplate("darwin")!.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : [])).some((i) => i.id === PASTE_MENU_ID), false, "no id without our own Paste action");
+
+  const template = appMenuTemplate("darwin", () => undefined)!;
+  // A stand-in for Menu.buildFromTemplate(template).getMenuItemById(id): every item of every submenu, by id.
+  const items = template.flatMap((m) => [m, ...(Array.isArray(m.submenu) ? m.submenu : [])]);
+  assert.equal(items.filter((i) => i.id === PASTE_MENU_ID).length, 1, "exactly one item carries the Paste id");
+  const item = items.find((i) => i.id === PASTE_MENU_ID)!;
+  assert.equal(item.label, "Paste");
+  assert.equal(item.accelerator, "CmdOrCtrl+V");
+  assert.equal(item.role, undefined, "our own action, not the built-in paste role");
+  assert.equal(typeof item.click, "function");
   assert.ok(
-    items.filter((i) => i !== pasteItem).every((i) => i.click === undefined && i.accelerator === undefined),
+    items.filter((i) => i !== item).every((i) => i.click === undefined && i.accelerator === undefined),
     "only the Paste item may carry a click/accelerator",
   );
+});
 
-  // Focused window: menu click (Cmd+V or Edit > Paste) arms gate and calls webContents.paste().
-  (pasteItem.click as () => void)();
-  assert.equal(pasted, 1);
-  now += 500;
-  assert.equal(gate.take(win), true, "Paste menu click must arm the gate");
-  assert.equal(gate.take(win), false, "single-use allowance");
+test("desktop paste: the macOS Paste click arms the gate once and pastes once; the page's own calls never arm it", async () => {
+  const { appMenuTemplate, PASTE_MENU_ID } = await import("../apps/desktop/src/main/window.ts");
+  let now = 1_000;
+  const gate = new PasteGate({ platform: "darwin", now: () => now });
+  const { win, counts } = pasteWindow();
+  gate.watch(win);
+  const template = appMenuTemplate("darwin", () => gate.pasteFromMenu(win))!;
+  const item = template.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : [])).find((i) => i.id === PASTE_MENU_ID)!;
 
-  // Unfocused, minimized, or destroyed window: neither arms nor calls paste().
-  win.focused = false;
-  (pasteItem.click as () => void)();
-  win.focused = true;
-  assert.equal(pasted, 1);
-  assert.equal(gate.take(win), false);
+  // The page's bridge (attach:paste) only ever calls take(): however often, it neither reads nor arms.
+  for (let i = 0; i < 3; i++) assert.equal(gate.take(win), false, "the page's call with no paste");
+  assert.deepEqual(gate.tally(), { armed: 0, asked: 3, granted: 0 });
+  assert.equal(counts.pastedInPage, 0);
 
-  win.minimized = true;
-  (pasteItem.click as () => void)();
-  win.minimized = false;
-  assert.equal(pasted, 1);
-  assert.equal(gate.take(win), false);
+  // The menu's click (Cmd+V on macOS, or Edit > Paste) arms once and pastes once.
+  (item.click as () => void)();
+  assert.equal(counts.pastedInPage, 1, "webContents.paste() once");
+  assert.deepEqual(gate.tally(), { armed: 1, asked: 3, granted: 0 });
+  now += 300;
+  assert.equal(gate.take(win), true, "the paste the click made may read the clipboard");
+  assert.equal(gate.take(win), false, "and only once");
+  assert.deepEqual(gate.tally(), { armed: 1, asked: 5, granted: 1 });
 
-  win.destroyed = true;
-  (pasteItem.click as () => void)();
-  win.destroyed = false;
-  assert.equal(pasted, 1);
-  assert.equal(gate.take(win), false);
+  // The tally is a copy: a caller cannot change what the gate counts.
+  const copy = gate.tally();
+  copy.armed = 99;
+  copy.granted = 99;
+  assert.deepEqual(gate.tally(), { armed: 1, asked: 5, granted: 1 });
 });
 
 test("desktop paste: window blur and minimize clear an unused paste allowance so a later refocus cannot consume it", () => {
@@ -207,62 +216,6 @@ test("desktop paste: window blur and minimize clear an unused paste allowance so
   assert.equal(gate.take(win), false, "minimize must clear any unused paste allowance");
 });
 
-// ---------------------------------------------------------------- macOS CI: the smoke clicks Edit > Paste by its id
-
-test("desktop paste: the macOS Paste item has an id the menu finds; its click arms the gate once and pastes once; the page's own calls never arm it", async () => {
-  const { appMenuTemplate, PASTE_MENU_ID } = await import("../apps/desktop/src/main/window.ts");
-  let now = 1_000;
-  const gate = new PasteGate({ platform: "darwin", now: () => now });
-  let pasted = 0;
-  const base = fakeWindow();
-  const win = Object.assign(base, {
-    webContents: { ...base.webContents, paste: () => (pasted++, undefined) },
-  });
-  gate.watch(win);
-  const template = appMenuTemplate("darwin", () => gate.pasteFromMenu(win))!;
-  assert.equal(appMenuTemplate("darwin")!.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : [])).some((i) => i.id === PASTE_MENU_ID), false, "no id without our own Paste action");
-
-  // A stand-in for Menu.buildFromTemplate(template).getMenuItemById(id): every item of every submenu, by id.
-  const items = template.flatMap((m) => [m, ...(Array.isArray(m.submenu) ? m.submenu : [])]);
-  const withId = items.filter((i) => i.id === PASTE_MENU_ID);
-  assert.equal(withId.length, 1, "exactly one item carries the Paste id");
-  const menu = { getMenuItemById: (id: string) => items.find((i) => i.id === id) ?? null };
-  const item = menu.getMenuItemById(PASTE_MENU_ID);
-  assert.ok(item);
-  assert.equal(item.label, "Paste");
-  assert.equal(item.accelerator, "CmdOrCtrl+V");
-  assert.equal(item.role, undefined, "our own action, not the built-in paste role");
-
-  // The page's bridge (attach:paste) only ever calls take(): however often, it neither reads nor arms.
-  for (let i = 0; i < 3; i++) assert.equal(gate.take(win), false, "the page's call with no paste");
-  assert.deepEqual(gate.tally(), { armed: 0, asked: 3, granted: 0 });
-  assert.equal(pasted, 0);
-
-  // The menu's click (Cmd+V on macOS, or Edit > Paste) arms once and pastes once.
-  (item.click as () => void)();
-  assert.equal(pasted, 1, "webContents.paste() once");
-  assert.deepEqual(gate.tally(), { armed: 1, asked: 3, granted: 0 });
-  now += 300;
-  assert.equal(gate.take(win), true, "the paste the click made may read the clipboard");
-  assert.equal(gate.take(win), false, "and only once");
-  assert.deepEqual(gate.tally(), { armed: 1, asked: 5, granted: 1 });
-
-  // Unfocused: the click neither arms nor pastes, and the tally says so.
-  win.focused = false;
-  (item.click as () => void)();
-  win.focused = true;
-  assert.equal(pasted, 1);
-  assert.equal(gate.tally().armed, 1);
-  assert.equal(gate.take(win), false);
-
-  // The tally is a copy: a caller cannot change what the gate counts.
-  const copy = gate.tally();
-  copy.armed = 99;
-  copy.granted = 99;
-  assert.equal(gate.tally().armed, 1);
-  assert.equal(gate.tally().granted, 1);
-});
-
 test("desktop paste: a paste key also counts in the tally (Windows, Linux)", () => {
   const gate = new PasteGate({ platform: "linux", now: () => 0 });
   const win = fakeWindow();
@@ -275,17 +228,13 @@ test("desktop paste: a paste key also counts in the tally (Windows, Linux)", () 
   assert.deepEqual(gate.tally(), { armed: 1, asked: 1, granted: 1 });
 });
 
-test("desktop paste: macOS Paste with our window not focused (a file picker sheet, DevTools) is the ordinary paste there, and the gate stays shut", async () => {
+test("desktop paste: macOS Paste with our page not the one with the keys (a file picker sheet, DevTools docked or not) is the ordinary paste there, and the gate stays shut", async () => {
   const { appMenuTemplate, PASTE_MENU_ID } = await import("../apps/desktop/src/main/window.ts");
   const { menuPaste } = await import("../apps/desktop/src/main/paste-gate.ts");
   let now = 1_000;
   const gate = new PasteGate({ platform: "darwin", now: () => now });
-  let pastedInPage = 0;
   let pastedElsewhere = 0;
-  const base = fakeWindow();
-  const win = Object.assign(base, {
-    webContents: { ...base.webContents, paste: () => (pastedInPage++, undefined) },
-  });
+  const { win, counts } = pasteWindow();
   let target: typeof win | undefined = win;
   const template = appMenuTemplate("darwin", () => menuPaste(gate, target, () => pastedElsewhere++))!;
   const item = template.flatMap((m) => (Array.isArray(m.submenu) ? m.submenu : [])).find((i) => i.id === PASTE_MENU_ID)!;
@@ -293,12 +242,13 @@ test("desktop paste: macOS Paste with our window not focused (a file picker shee
 
   // Our focused window: through the gate, never the first responder's paste.
   click();
-  assert.deepEqual([pastedInPage, pastedElsewhere, gate.tally().armed], [1, 0, 1]);
+  assert.deepEqual([counts.pastedInPage, pastedElsewhere, gate.tally().armed], [1, 0, 1]);
   assert.equal(gate.take(win), true);
 
-  // A sheet or DevTools has focus: AppKit's paste goes there; nothing is armed for the page.
+  // A sheet or DevTools has the keys: AppKit's paste goes there; nothing is armed for the page.
   for (const [what, set, unset] of [
-    ["unfocused", () => (win.focused = false), () => (win.focused = true)],
+    ["unfocused (a sheet, undocked DevTools)", () => (win.focused = false), () => (win.focused = true)],
+    ["docked DevTools (the window stays focused)", () => (counts.devToolsFocused = true), () => (counts.devToolsFocused = false)],
     ["minimized", () => (win.minimized = true), () => (win.minimized = false)],
     ["destroyed", () => (win.destroyed = true), () => (win.destroyed = false)],
     ["no window yet", () => (target = undefined), () => (target = win)],
@@ -309,8 +259,15 @@ test("desktop paste: macOS Paste with our window not focused (a file picker shee
     unset();
     now += 100;
     assert.equal(pastedElsewhere, elsewhereBefore + 1, `${what}: the ordinary paste`);
-    assert.equal(pastedInPage, 1, `${what}: nothing pasted into the page`);
+    assert.equal(counts.pastedInPage, 1, `${what}: nothing pasted into the page`);
     assert.equal(gate.tally().armed, 1, `${what}: the gate is not armed`);
     assert.equal(gate.take(win), false, `${what}: and back in focus the page still cannot read`);
   }
+
+  // A window whose contents cannot say where DevTools is (no isDevToolsFocused) still pastes into the page.
+  const plain = fakeWindow();
+  let plainPasted = 0;
+  const bare = Object.assign(plain, { webContents: { ...plain.webContents, paste: () => void plainPasted++ } });
+  assert.equal(gate.pasteFromMenu(bare), true);
+  assert.equal(plainPasted, 1);
 });

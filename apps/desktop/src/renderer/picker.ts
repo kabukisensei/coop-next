@@ -144,6 +144,23 @@ export function modelNoteText(info: SessionModelsInfo | undefined): string {
   return info?.fallback ? displayText(info.fallback) : "";
 }
 
+/**
+ * The chat notice for a pick the daemon refused (`POST /model` answered `status`, or 0 for no answer).
+ * The daemon's error is drawn on one line through `displayText`, like every other daemon string here:
+ * the notice keeps line breaks (`white-space: pre-wrap`), so raw newlines, direction overrides or control
+ * characters from a non-standard daemon would otherwise reach the page as they are.
+ */
+export function modelRefusedText(status: number, body: unknown): string {
+  const error = typeof body === "object" && body !== null ? (body as { error?: unknown }).error : undefined;
+  return `Model not changed (${status || "no answer"})${typeof error === "string" ? `: ${displayText(error, NOTE_TEXT_MAX)}` : "."}`;
+}
+
+/** The chat notice for an accepted pick that could not be saved as the person's choice, or undefined when there is none. */
+export function rememberProblemText(reply: { remembered?: unknown; rememberProblem?: unknown }): string | undefined {
+  if (reply.remembered || typeof reply.rememberProblem !== "string" || reply.rememberProblem === "") return undefined;
+  return displayText(reply.rememberProblem, NOTE_TEXT_MAX);
+}
+
 /** The levels part of a clarity line; never an empty list (a model without a level is not offered). */
 function levelsLine(levels: readonly string[]): string {
   if (levels.length === 0) return "no reasoning level within the cap";
