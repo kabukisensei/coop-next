@@ -371,6 +371,42 @@ test("rollback failure reports use review paths throughout the frame, HTTP resul
   withoutRepoRoot(note);
 });
 
+test("apply failure reasons hide out-of-repo paths and show a backup path only by its placeholder (#40)", async (t) => {
+  const f = await fixture(t);
+  const a = await f.stage(2);
+  const { backupsDir } = f.d.hub["requireSession"](f.sessionId).runtime.scope.paths;
+  const outside = path.join(f.fx.tmp, "elsewhere", "target.txt");
+  const backup = path.join(backupsDir, "stamp", "docs", "hop-1.txt");
+  const write = GuardedDurableEnv.prototype.writeFile;
+  const remove = GuardedDurableEnv.prototype.remove;
+  t.mock.method(GuardedDurableEnv.prototype, "writeFile", async function (this: GuardedDurableEnv, ...args: Parameters<typeof write>) {
+    if (args[0] === f.file(2)) throw new Error(`Write failed through a link to ${outside}`);
+    return write.apply(this, args);
+  });
+  t.mock.method(GuardedDurableEnv.prototype, "remove", async function (this: GuardedDurableEnv, ...args: Parameters<typeof remove>) {
+    if (args[0] === f.file(1)) throw new Error(`Rollback blocked reading ${backup}`);
+    return remove.apply(this, args);
+  });
+  let note = "";
+  f.fx.faux.setResponses([(ctx) => {
+    note = textOf(ctx.messages.at(-1)?.content);
+    return fauxAssistantMessage(fauxText("Acknowledged."));
+  }]);
+  const res = await f.decide(a);
+  assert.equal(res.json.result.outcome, "write_failed");
+  assert.deepEqual(res.json.result.reason, { text: "A filesystem error occurred while processing the change set." });
+  assert.deepEqual(res.json.result.rollbackFailures, [{
+    path: { text: path.join("docs", "hop-1.txt") },
+    reason: { text: `Rollback blocked reading ${path.join("[backup]", "stamp", "docs", "hop-1.txt")}` },
+  }]);
+  await f.idle();
+  for (const value of [JSON.stringify(f.stream.frames), JSON.stringify(res.json), note]) {
+    for (const hidden of [outside, backupsDir, f.fx.tmp]) {
+      assert.ok(!value.includes(hidden) && !value.includes(JSON.stringify(hidden).slice(1, -1)), "an out-of-repo path reached the wire");
+    }
+  }
+});
+
 test("M10: duplicate and unknown rejected hop IDs return 400 and leave the same review and overlay", async (t) => {
   const f = await fixture(t);
   const a = await f.stage(2);
