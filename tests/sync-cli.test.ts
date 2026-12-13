@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import type { ExecutionEnv } from "../packages/policy/src/types.ts";
+import type { SyncEnv, SyncFetch } from "../apps/cli/src/sync-env.ts";
 import {
   parseLsRemoteSha,
   runCoopSync,
@@ -48,10 +48,9 @@ test("runCoopSync --lock-only updates upstreams.lock.json without running git cl
   );
 
   const commands: string[] = [];
-  const fakeEnv: ExecutionEnv = {
-    readFile: (p) => fs.readFile(p, "utf8"),
-    writeFile: (p, c) => fs.writeFile(p, c, "utf8"),
-    exec: async (cmd) => {
+  const fakeEnv: SyncEnv = {
+    run: async (bin, args) => {
+      const cmd = [bin, ...args].join(" ");
       commands.push(cmd);
       if (cmd.startsWith("git ls-remote")) {
         return {
@@ -83,4 +82,64 @@ test("runCoopSync --lock-only updates upstreams.lock.json without running git cl
   );
 
   await fs.rm(tmpRoot, { recursive: true, force: true });
+});
+
+test("runCoopSync --check reads the latest pipx package version from PyPI with fetch, not python3", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "coop-sync-pypi-"));
+  try {
+    const manifestPath = path.join(tmpRoot, "upstreams.yml");
+    await fs.writeFile(
+      manifestPath,
+      [
+        "schema_version: 1",
+        "skill_repos: []",
+        "cli_packages:",
+        "  - id: fab",
+        '    manager: "pipx"',
+        '    package: "ms-fabric-cli"',
+        '    channel: "latest"',
+        '    verify_cmd: "fab --version"',
+        "  - id: offline-tool",
+        '    manager: "pipx"',
+        '    package: "offline-tool"',
+        '    channel: "latest"',
+        '    verify_cmd: "offline-tool --version"',
+      ].join("\n"),
+      "utf8",
+    );
+    const runs: Array<[string, string[]]> = [];
+    const env: SyncEnv = {
+      run: async (bin, args) => {
+        runs.push([bin, args]);
+        return { exitCode: 0, stdout: `${bin} 1.0.0\n`, stderr: "" };
+      },
+    };
+    const urls: string[] = [];
+    const fetchImpl: SyncFetch = async (url) => {
+      urls.push(url);
+      if (url.includes("offline-tool")) throw new Error("getaddrinfo ENOTFOUND pypi.org");
+      return { ok: true, status: 200, json: async () => ({ info: { version: "1.2.0" } }) };
+    };
+
+    const report = await runCoopSync({
+      manifestPath,
+      lockfilePath: path.join(tmpRoot, "upstreams.lock.json"),
+      checkOnly: true,
+      env,
+      fetch: fetchImpl,
+      cwd: tmpRoot,
+    });
+
+    assert.deepEqual(urls, ["https://pypi.org/pypi/ms-fabric-cli/json", "https://pypi.org/pypi/offline-tool/json"]);
+    assert.deepEqual(runs, [["fab", ["--version"]], ["offline-tool", ["--version"]]]);
+    const [fab, offline] = report.cliChecks;
+    assert.equal(fab?.installedVersion, "fab 1.0.0");
+    assert.equal(fab?.latestVersion, "1.2.0");
+    assert.equal(fab?.updateAvailable, true);
+    // A failed lookup is reported, not silently read as "up to date".
+    assert.equal(offline?.updateAvailable, false);
+    assert.match(offline?.latestVersionError ?? "", /ENOTFOUND/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });

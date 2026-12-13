@@ -14,10 +14,11 @@
  *   --scenarios <dir>         default evals/charter
  *   --expect-fail             exit 0 only if the thresholds are missed (for the negative controls)
  */
-import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { scriptEntry } from "../packages/config/src/script-entry.ts";
 
 import {
   DEFAULT_THRESHOLDS,
@@ -116,30 +117,8 @@ export async function main(argv: string[], print: (text: string) => void = conso
   }
 }
 
-/**
- * Whether this module is the script being run (`argv1` is `process.argv[1]`): "run"; imported by
- * another script: "imported"; or a script of this file's name was run but its path does not match
- * (fix round 1): "unrecognised", which must never pass as an empty run. Paths are compared after
- * following links and, on win32, ignoring case (a drive letter typed `c:` against `C:`, a directory
- * typed in another case).
- */
-export function scriptEntry(argv1: string | undefined, moduleUrl: string, platform: NodeJS.Platform = process.platform): "run" | "imported" | "unrecognised" {
-  if (!argv1) return "imported";
-  const win = platform === "win32";
-  const paths = win ? path.win32 : path.posix;
-  const real = (p: string) => {
-    try {
-      return realpathSync.native(p);
-    } catch {
-      return p;
-    }
-  };
-  const fold = (p: string) => (win ? p.toLowerCase() : p);
-  const self = fileURLToPath(moduleUrl, { windows: win });
-  const ran = paths.resolve(argv1);
-  if (fold(real(ran)) === fold(real(self))) return "run";
-  return fold(paths.basename(ran)) === fold(paths.basename(self)) ? "unrecognised" : "imported";
-}
+// Shared with the coop-sync bin (packages/config/src/script-entry.ts); re-exported for callers of this module.
+export { scriptEntry };
 
 const entry = scriptEntry(process.argv[1], import.meta.url);
 if (entry === "run") {
