@@ -362,21 +362,21 @@ test("durable harness: sqlsc_read with a subcommand outside its allowlist is an 
     scriptOneCall(faux, "sqlsc_read", { subcommand: "status" }, seenOk);
     await coop.prompt("status please");
     assert.equal(seenOk[0]?.isError, false, textOf(seenOk[0]));
-    assert.equal((await fs.readFile(log, "utf8")).trim(), "status --json");
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "--json status");
 
     // The model tries to smuggle a mutation through the read tool.
     const seen: ToolResultMessage[] = [];
     scriptOneCall(faux, "sqlsc_read", { subcommand: "deploy", target: "Acme-Prod" }, seen);
     await coop.prompt("deploy it");
     assert.equal(seen[0]?.isError, true, textOf(seen[0]));
-    assert.equal((await fs.readFile(log, "utf8")).trim(), "status --json", "deploy must never reach sqlsc");
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "--json status", "deploy must never reach sqlsc");
 
     // te_bpa_check no longer takes a model-supplied binary.
     const seenTe: ToolResultMessage[] = [];
     scriptOneCall(faux, "te_bpa_check", { modelPath: "m.tmdl", executablePath: "sqlsc" }, seenTe);
     await coop.prompt("bpa");
     assert.equal(seenTe[0]?.isError, true, textOf(seenTe[0]));
-    assert.equal((await fs.readFile(log, "utf8")).trim(), "status --json", "executablePath must not pick the binary");
+    assert.equal((await fs.readFile(log, "utf8")).trim(), "--json status", "executablePath must not pick the binary");
   } finally {
     restorePath();
     await coop.close();

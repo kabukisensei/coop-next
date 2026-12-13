@@ -288,7 +288,9 @@ test("data_doc / lineage_impact outputDir: a UNC, device or stream spelling is r
 
     // Ordinary output directories still resolve: relative and absolute.
     assert.equal(await dirWithinRoots(path.join(repo, "docs", "out"), repo, scope.allowedWriteRoots, "outputDir", scope.writeAuthority), path.join(repo, "docs", "out"));
-    await handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/out" }, ctx);
+    // coop-data-doc has no output-folder flag: a local outputDir is refused too, and scan runs without one.
+    await assert.rejects(handlers.get("data_doc")!.execute({ subcommand: "scan", outputDir: "docs/out" }, ctx), /no output-folder flag/);
+    await handlers.get("data_doc")!.execute({ subcommand: "scan" }, ctx);
     assert.equal(executed.length, 1);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

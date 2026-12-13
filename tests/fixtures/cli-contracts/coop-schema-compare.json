@@ -1,0 +1,12 @@
+{
+  "cli": "coop-schema-compare",
+  "version": "0.1.20",
+  "parser": "argparse",
+  "note": "Subcommand and flag names only, recorded from the CLI's argparse parser at v0.1.20. positionals is [min, max]. An option is a flag or takes a value.",
+  "globalOptions": {"--version": "flag"},
+  "commands": {
+    "compare": {"positionals": [2, 2], "options": {"--connect-timeout": "value", "--destructive": "value", "--exclude-schema": "value", "--fabric-token-env": "value", "--fail-on-destructive": "flag", "--fail-on-diff": "flag", "--json": "flag", "--out": "value", "--read-only-intent": "flag", "--rebuild-tables-in": "value", "--schema": "value", "--source-environment": "value", "--target-environment": "value", "--target-kind": "value", "--tenant": "value", "--token-env": "value"}},
+    "diff": {"positionals": [2, 2], "options": {"--connect-timeout": "value", "--destructive": "value", "--exclude-schema": "value", "--fabric-token-env": "value", "--fail-on-destructive": "flag", "--fail-on-diff": "flag", "--json": "flag", "--out": "value", "--read-only-intent": "flag", "--rebuild-tables-in": "value", "--schema": "value", "--source-environment": "value", "--target-environment": "value", "--target-kind": "value", "--tenant": "value", "--token-env": "value"}},
+    "snapshot": {"positionals": [1, 1], "options": {"--connect-timeout": "value", "--environment": "value", "--fabric-token-env": "value", "--json": "flag", "--out": "value", "--read-only-intent": "flag", "--tenant": "value", "--token-env": "value"}, "required": ["--out"]}
+  }
+}

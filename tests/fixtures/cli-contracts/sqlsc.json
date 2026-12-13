@@ -1,0 +1,30 @@
+{
+  "cli": "sqlsc",
+  "version": "1.0.22",
+  "parser": "click",
+  "note": "Hand-written from the click definitions in src/coop_sqlsc/cli.py and src/coop_sqlsc/cli_release.py of coop-sql-source-control v1.0.22 (console scripts sqlsc and coop-sqlsc). globalOptions go before the subcommand: --json is an option of the sqlsc group. positionals is [min, max]; max null means any number. An option is a flag or takes a value.",
+  "globalOptions": {"--config": "value", "--help": "flag", "--json": "flag", "--version": "flag", "-h": "flag"},
+  "commands": {
+    "checkin": {"defined": "src/coop_sqlsc/cli.py:1204", "positionals": [0, null], "options": {"--as": "value", "--message": "value", "--no-commit": "flag", "--no-pull": "flag", "--prepared-by": "value", "--push": "flag", "--target": "value", "-m": "value", "-t": "value"}},
+    "checkout": {"defined": "src/coop_sqlsc/cli.py:1155", "positionals": [1, null], "options": {"--as": "value", "--message": "value", "--target": "value", "--type": "value", "-m": "value", "-t": "value"}},
+    "commit": {"defined": "src/coop_sqlsc/cli.py:540", "positionals": [0, null], "options": {"--as": "value", "--force": "flag", "--message": "value", "--no-pull": "flag", "--prepared-by": "value", "--push": "flag", "--target": "value", "-m": "value", "-t": "value"}},
+    "data": {"defined": "src/coop_sqlsc/cli_release.py:46", "group": true, "positionals": [0, 0], "options": {}},
+    "data add": {"defined": "src/coop_sqlsc/cli_release.py:57", "positionals": [1, null], "options": {"--target": "value", "-t": "value"}},
+    "data remove": {"defined": "src/coop_sqlsc/cli_release.py:152", "positionals": [1, null], "options": {}},
+    "dependencies": {"defined": "src/coop_sqlsc/cli_release.py:104", "positionals": [0, 0], "options": {"--target": "value", "-t": "value"}},
+    "deploy": {"defined": "src/coop_sqlsc/cli_release.py:201", "positionals": [0, 0], "options": {"--allow-drops": "flag", "--as": "value", "--confirm": "value", "--dry-run": "flag", "--output": "value", "--ref": "value", "--target": "value", "-o": "value", "-t": "value"}},
+    "diff": {"defined": "src/coop_sqlsc/cli.py:460", "positionals": [0, null], "options": {"--context": "value", "--target": "value", "-t": "value"}},
+    "get-latest": {"defined": "src/coop_sqlsc/cli.py:836", "positionals": [0, null], "options": {"--allow-drops": "flag", "--dry-run": "flag", "--force": "flag", "--output": "value", "--target": "value", "-o": "value", "-t": "value"}},
+    "guard": {"defined": "src/coop_sqlsc/cli.py:1413", "positionals": [1, 1], "options": {"--target": "value", "-t": "value"}},
+    "history": {"defined": "src/coop_sqlsc/cli_release.py:378", "positionals": [0, 0], "options": {"--limit": "value", "--target": "value", "-t": "value"}},
+    "init": {"defined": "src/coop_sqlsc/cli.py:153", "positionals": [0, 0], "options": {"--auth": "value", "--database": "value", "--exclude-schema": "value", "--folder": "value", "--force": "flag", "--kind": "value", "--layout": "value", "--schema": "value", "--server": "value", "--sqlproj": "flag", "--target": "value", "--trust-server-certificate": "flag", "--user": "value"}},
+    "locks": {"defined": "src/coop_sqlsc/cli.py:1337", "positionals": [0, 0], "options": {"--all-repos": "flag", "--as": "value", "--mine": "flag", "--target": "value", "-t": "value"}},
+    "migrations": {"defined": "src/coop_sqlsc/cli_release.py:303", "group": true, "positionals": [0, 0], "options": {"--target": "value", "-t": "value"}},
+    "migrations add": {"defined": "src/coop_sqlsc/cli_release.py:361", "positionals": [1, 1], "options": {"--before": "flag"}},
+    "script": {"defined": "src/coop_sqlsc/cli.py:491", "positionals": [0, null], "options": {"--dry-run": "flag", "--target": "value", "-t": "value"}},
+    "sqlproj": {"defined": "src/coop_sqlsc/cli.py:257", "positionals": [0, 0], "options": {"--force": "flag", "--name": "value", "--target": "value", "-t": "value"}},
+    "status": {"defined": "src/coop_sqlsc/cli.py:361", "positionals": [0, 0], "options": {"--as": "value", "--exit-code": "flag", "--target": "value", "-t": "value"}},
+    "targets": {"defined": "src/coop_sqlsc/cli.py:308", "positionals": [0, 0], "options": {}},
+    "unlock": {"defined": "src/coop_sqlsc/cli.py:1373", "positionals": [1, null], "options": {"--as": "value", "--force": "flag", "--target": "value", "-t": "value"}}
+  }
+}
