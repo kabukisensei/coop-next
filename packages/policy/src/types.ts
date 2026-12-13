@@ -18,6 +18,12 @@ export interface ClassificationResult {
   action?: PolicyAction;
   targetPaths?: string[];
   environment?: "nonprod" | "production";
+  /**
+   * The argument values that name where the call goes, as the tool passes them on. For a production
+   * mutation the kernel takes the permit's destination from these alone (not from the other
+   * arguments) and refuses the call when they name more than one production destination.
+   */
+  destinations?: string[];
   reason: string;
 }
 

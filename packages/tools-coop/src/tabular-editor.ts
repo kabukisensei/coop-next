@@ -97,6 +97,7 @@ export function createTabularEditorMutateTool(
             return {
               effectiveCapability: "prod_mutation",
               environment: "production",
+              destinations: [targetDesc],
               targetPaths: [args.modelPath],
               reason: `Tabular Editor deploy targeting production (${prodMatch}) requires typed permit.`,
             };

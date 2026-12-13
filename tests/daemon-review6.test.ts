@@ -21,7 +21,7 @@ import {
 } from "@earendil-works/pi-ai";
 
 import { loadProjectConfig, ProjectConfigError, resolveScope, verifyRepositoryRoot } from "../packages/config/src/index.ts";
-import { GuardedEnv, matchesProductionTarget, namesIgnoreCase, rootContainment } from "../packages/policy/src/index.ts";
+import { GuardedEnv, namesIgnoreCase, productionDestinationsIn, rootContainment } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
 import { CoopSessionRuntime, realPathTargets } from "../packages/runtime/src/index.ts";
 import {
@@ -246,8 +246,8 @@ test("an approval given after the production authorization expired is refused wi
       body: JSON.stringify(body),
     });
   try {
-    // The production target the kernel names for this call (its own matcher, not a guess).
-    const target = matchesProductionTarget(JSON.stringify({ subcommand: "deploy", environment: "Acme-Prod" }), scope) ?? "production";
+    // The production target the kernel names for this call (its own matcher over the classified destination, not a guess).
+    const target = productionDestinationsIn(["Acme-Prod"], scope)[0] ?? "production";
     // A valid authorization exists when the call is made: the kernel asks for an ordinary confirmation.
     const permit = rt.grantProdPermit(target, 300);
     const req = await hub.requestToolExecution("sess_expiry", "turn_1", "sqlsc_mutate", {
