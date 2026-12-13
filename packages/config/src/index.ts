@@ -7,3 +7,4 @@ export * from "./root.ts";
 export * from "./models-config.ts";
 export * from "./script-entry.ts";
 export * from "./catalog.ts";
+export * from "./standards.ts";

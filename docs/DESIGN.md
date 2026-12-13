@@ -71,6 +71,7 @@ tools:
   data_doc:
     output_dir: "./docs/data-doc"
     require_lineage_before_plan: true
+source_systems: [d365_fo, d365_dataverse]   # which source-system standards apply; absent = this default, none = off
 mcp:
   fabric: { enabled: true }
   fabric_sqlendpoint: { enabled: true }
@@ -315,6 +316,12 @@ coop catalog import --columns columns.csv --targets TargetMetadata.csv \
 - The other three: `SELECT * FROM` the metadata tables of the same name. Each is optional. Where a label exists in several languages, English (1033) wins.
 
 The harness reads the snapshot once per session open. `catalog_describe` (read, replay-safe) returns tables' columns, types, lookups and option values, or searches table and column names. `catalog_check_sql` (read, replay-safe) reads a script, given as text or as a repository file, with a tolerant T-SQL name reader (`sql-names.ts`, not a parser). It reports a column a catalog table does not have, and a table missing from a schema the catalog holds, as errors with suggestions. A one-part name it cannot find, or one found in several schemas, is a warning. Schemas the catalog does not hold (Gold, staging), CTEs, derived tables and objects the script creates are left unchecked and counted. With no snapshot both tools answer `unavailable`. A damaged snapshot does not stop the session: the tools say why it could not be read.
+
+#### Team standards (`coop_client_material`)
+
+`coop sync` keeps the coop-standards checkout under the machine directory (`upstreams/coop-standards`). When a session opens, `@coop/config`'s `loadStandardsLibrary` reads its active articles once (front matter `id, title, domain, layer, artifact, technology, status`; regular `.md` files only, no links or dotfiles, top-level `deprecation/`, `standards/` and `scripts/` skipped, line endings normalised before hashing, the revision from `.git/HEAD`). `powerbi` articles split into `dax` (DAX expressions, measures) and `semantic_model`. Source-system articles are kept only for the pack's `source_systems` (default `d365_fo` and `d365_dataverse`; an article whose technology is `d365` serves both).
+
+Every request then carries a second system section, `coop_client_material`, after the charter and under the client-material header: an index of every active article, the cross-cutting articles (layer and technology both `agnostic`, like SQL conventions and layout) in full, then the pack's `architecture.md`, `modeling-rules.md` and the client's approved memory. The text is built once per session open, so it never changes within a session and the prompt cache stays warm. The model reads the rest with `standards_lookup` (read, replay-safe), which answers from the same pinned library: by `ids` or by `domain`/`layer`/`artifact`/`technology`, at most 6 articles and 48,000 characters per call, each stamped with its file, sha256 and the revision. With nothing synced, the section says so and the lookup answers `unavailable`.
 
 #### `ask_user` (charter form)
 

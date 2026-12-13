@@ -13,3 +13,4 @@ export {
 } from "./change-set.ts";
 export type { ChangeSet, ChangeSetPart, Hop, Hunk, HunkGap, HunkLine, TextFormat } from "./change-set.ts";
 export * from "./change-text.ts";
+export * from "./client-material.ts";
