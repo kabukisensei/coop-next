@@ -79,6 +79,21 @@ jobs:
           name: upstreams-lock
           path: config
 
+      - name: Validate the downloaded lockfile
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const file = "config/upstreams.lock.json";
+            const limit = 2 * 1024 * 1024;
+            const stat = fs.lstatSync(file);
+            if (!stat.isFile() || stat.size >= limit) {
+              throw new Error("Expected a regular upstreams.lock.json file under 2 MiB");
+            }
+            const bytes = fs.readFileSync(file);
+            if (bytes.length >= limit) throw new Error("upstreams.lock.json exceeds the size limit");
+            JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+          '
+
       - name: Create Pull Request if upstreams changed
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:

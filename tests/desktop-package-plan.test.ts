@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
@@ -270,6 +271,65 @@ test("CI workflow: the token is read-only for every job (least privilege)", () =
     assert.ok(job.permissions === undefined || JSON.stringify(job.permissions) === JSON.stringify({ contents: "read" }), `${name} widens nothing`);
   }
   assert.ok(Object.values(ci.jobs).some((j) => j.steps.some((s) => s.uses?.startsWith("actions/upload-artifact@"))), "the artifact upload is still there (it needs no token permission)");
+});
+
+function syncWorkflow() {
+  return parseYaml(fs.readFileSync(path.join(repo, ".github", "workflows", "sync-upstreams.yml"), "utf8")) as {
+    permissions?: Record<string, string> | string;
+    jobs: Record<string, {
+      permissions?: Record<string, string> | string;
+      steps: Array<{ uses?: string; run?: string; with?: Record<string, unknown> }>;
+    }>;
+  };
+}
+
+test("F9 sync workflow keeps install and tests away from its write permissions", () => {
+  const workflow = syncWorkflow();
+  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.deepEqual(workflow.jobs["sync-upstreams"]?.permissions, { contents: "read" });
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    if (name === "open-pull-request") continue;
+    assert.notEqual(job.permissions, "write-all", name);
+    if (typeof job.permissions === "object") assert.notEqual(job.permissions["pull-requests"], "write", name);
+  }
+  for (const name of ["sync-upstreams", "open-pull-request"]) {
+    const checkouts = workflow.jobs[name]!.steps.filter((step) => step.uses?.startsWith("actions/checkout@"));
+    assert.equal(checkouts.length, 1, name);
+    assert.equal(checkouts[0]?.with?.["persist-credentials"], false, name);
+  }
+  const { steps } = workflow.jobs["open-pull-request"]!;
+  for (const step of steps) {
+    assert.doesNotMatch(step.run ?? "", /\b(?:pnpm|install|build|test)\b/i);
+    assert.doesNotMatch(step.uses ?? "", /\bpnpm\b/i);
+  }
+});
+
+test("F9 sync pull-request job validates the downloaded lockfile before creating the PR", (t) => {
+  const { steps } = syncWorkflow().jobs["open-pull-request"]!;
+  const download = steps.findIndex((step) => step.uses?.startsWith("actions/download-artifact@"));
+  const createPR = steps.findIndex((step) => step.uses?.startsWith("peter-evans/create-pull-request@"));
+  assert.ok(download >= 0 && createPR > download);
+  const script = steps.slice(download + 1, createPR)
+    .map((step) => /^node -e '([\s\S]*)'$/.exec(step.run?.trim() ?? "")?.[1])
+    .find((code) => code !== undefined);
+  assert.ok(script, "lockfile validation must run after download and before creating the PR");
+
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "coop-sync-workflow-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(cwd, "config"));
+  const lockfile = path.join(cwd, "config", "upstreams.lock.json");
+  const run = () => spawnSync(process.execPath, ["-e", script], { cwd, encoding: "utf8" });
+  assert.notEqual(run().status, 0, "missing file");
+  fs.mkdirSync(lockfile);
+  assert.notEqual(run().status, 0, "directory");
+  fs.rmdirSync(lockfile);
+  fs.writeFileSync(lockfile, "{");
+  assert.notEqual(run().status, 0, "invalid JSON");
+  fs.writeFileSync(lockfile, '"' + "x".repeat(2 * 1024 * 1024 - 2) + '"');
+  assert.notEqual(run().status, 0, "exactly 2 MiB");
+  fs.writeFileSync(lockfile, '{"schema_version":1,"skill_repos":{}}');
+  const valid = run();
+  assert.equal(valid.status, 0, valid.stderr);
 });
 
 test("desktop package: the build-directory check finds the checkout in JSON on Windows (escaped, slashed, long-path, any case), not a sibling", () => {
