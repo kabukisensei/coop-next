@@ -398,6 +398,13 @@ Does an agent write the SQL views and DAX measures the team would write, against
 - **Real model** (costs money; never in CI): `pnpm eval:codegen --adapter pi-ai --provider <provider> --model <model id> [--reasoning <level>] --min-pass-rate 0 --record evals/baselines/<name>.json`. Each scenario is one request: the team's standards as the system prompt; the task, the listed tables with their columns and choices, their joins and the files there now as the user message. Files are read from fenced blocks whose info string names them (`file=<path>`). This measures what a model writes when handed the right material in one shot; it does not run the agent's loop (looking names up with `catalog_describe`, the verify step's findings, a fix round). A record holds the scores and the failed checks, not the generated code.
 - **Rerun before a change:** record a run on the current model and reasoning level, record one on the candidate, and compare pass rates by group before switching.
 
+#### Comparing models (`pnpm eval:compare`)
+
+Sessions stay on ChatGPT Business (`openai-codex`); the evals may also run a second provider, so a change of model, provider or reasoning level is measured before it is made. `pnpm eval:compare <baseline.json> <candidate.json>` reads two records of the same eval (`--record` from `eval:charter` or `eval:codegen`) and prints both scores, every scenario that broke or was fixed (with what happened on each side), and the scenarios only one side ran. The headline it gates on is taken over the shared scenarios only (codegen: pass rate; charter: the share of scenarios that asked or proceeded as expected, with the right kind). It exits 1 when more scenarios broke than `--max-regressions` (default 0) or the headline dropped (unless `--allow-lower-score`), 2 on a usage or file error. Charter records now keep `kindOk`; an older record without it counts an expected ask as right.
+
+- **What a second provider may see:** a provider other than `openai-codex` runs only the synthetic scenarios under `evals/` (`evals/providers.ts`); the runners refuse a `--scenarios` folder anywhere else before loading a model, because it could hold material from a client's project, which must not reach a provider without the Business terms.
+- **Not built:** running `openai-codex` itself from the eval CLI. pi-ai's built-in providers take keys from environment variables, and the Business sign-in is stored by the desktop app, which the CLI does not read; a custom adapter module (`--adapter ./my-adapter.ts`) can supply one.
+
 #### Known limits (Slice 1d)
 
 - **Open questions and the anti-nag store are memory only.** A restart loses the open question (above), the answered questions the anti-nag rule compares against, and the answers' requestIds.

@@ -9,6 +9,7 @@
  *   --adapter pi-ai --provider <id> --model <id> [--reasoning <level>]
  *                             a real model through pi-ai's built-in providers; the key comes from the
  *                             provider's usual environment variable. Costs money; never in CI.
+ *                             A provider other than the one sessions use runs only the scenarios under evals/.
  *   --adapter ./my-adapter.ts a module whose default export is a CodegenEvalAdapter
  *   --min-pass-rate 1         share of scenarios that must pass every check
  *   --only <id,id>            run only these scenarios
@@ -37,6 +38,7 @@ import {
   type CodegenEvalAdapter,
   type CodegenThresholds,
 } from "./codegen-eval.ts";
+import { assertScenariosAllowedFor } from "./providers.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTED = path.join(HERE, "codegen", "scripted");
@@ -91,6 +93,7 @@ export async function resolveCodegenAdapter(opts: CodegenCliOptions): Promise<Co
     case "misspell": return mutatingAdapter(scriptedCodegenAdapter(SCRIPTED), "misspell", misspellFirstColumn);
     case "pi-ai": {
       if (!opts.provider || !opts.model) throw new Error("--adapter pi-ai needs --provider and --model.");
+      assertScenariosAllowedFor(opts.provider, opts.scenarios);
       const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
       const { piAiCodegenAdapter } = await import("./adapters/pi-ai-codegen.ts");
       return piAiCodegenAdapter(builtinModels(), { provider: opts.provider, modelId: opts.model, ...(opts.reasoning ? { reasoning: opts.reasoning } : {}) });
