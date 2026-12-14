@@ -368,7 +368,7 @@ export async function runCodegenEval(
       error = (e as Error).message;
     }
     // Checks read LF text, whatever a Windows checkout or a model's answer used.
-    const lf = (t: string) => t.replace(/\r\n/g, "\n");
+    const lf = (t: string) => t.replace(/\r+\n/g, "\n");
     const files = new Map(Object.entries(scenario.files ?? {}).map(([p, t]) => [p, lf(t)]));
     for (const f of generated) files.set(f.path, lf(f.text));
     const checks: CheckResult[] = [];
