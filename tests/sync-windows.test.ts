@@ -170,3 +170,28 @@ test("R3-3 Windows batch shims fall back to cmd.exe when ComSpec is empty", asyn
   await env.run("demo", ["version"]);
   assert.deepEqual(calls, ["cmd.exe"]);
 });
+
+for (const [label, spellings, expected] of [
+  ["whitespace only", { ComSpec: "   " }, "cmd.exe"],
+  ["empty preferred spelling", { ComSpec: "", COMSPEC: "C:\\Custom\\cmd.exe" }, "C:\\Custom\\cmd.exe"],
+  ["lowercase spelling", { comspec: "C:\\Custom\\CMD.EXE" }, "C:\\Custom\\CMD.EXE"],
+  ["normal value", { ComSpec: "C:\\Windows\\system32\\cmd.exe" }, "C:\\Windows\\system32\\cmd.exe"],
+  ["non-blank value with spaces", { ComSpec: " C:\\Custom\\cmd.exe " }, " C:\\Custom\\cmd.exe "],
+  ["blank alias followed by a value", { COMSPEC: "\t", comspec: "C:\\Custom\\cmd.exe" }, "C:\\Custom\\cmd.exe"],
+] as const) {
+  test(`#69 Windows batch shims select ComSpec with ${label}`, async () => {
+    const shim = "C:\\Tools\\demo.cmd";
+    const calls: string[] = [];
+    const env = createNodeSyncEnv({
+      platform: "win32",
+      env: { Path: "C:\\Tools", ...spellings },
+      isFile: (p) => p === shim,
+      execFile: async (file) => {
+        calls.push(file);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    await env.run("demo", ["version"]);
+    assert.deepEqual(calls, [expected]);
+  });
+}
