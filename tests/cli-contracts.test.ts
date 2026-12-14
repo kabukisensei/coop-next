@@ -139,6 +139,10 @@ function contractProblems(contract: CliContract, argv: readonly string[]): strin
 function realOutput(bin: string, argv: readonly string[]): string {
   if (bin === "coop-data-doc") {
     const sub = argv[0];
+    if (sub === "show-config") return JSON.stringify({
+      exists: true, path: path.resolve("/tmp/acme-contract-repo/coop-data-doc.yml"),
+      output: { dir: "docs/data-doc", site_dir: "docs/site" },
+    });
     if (sub === "lineage") {
       return JSON.stringify({
         object: { id: "view:gold.vw_orders", name: "gold.vw_orders", type: "view", doc: "", source_file: "gold/vw_orders.sql", metadata: {} },

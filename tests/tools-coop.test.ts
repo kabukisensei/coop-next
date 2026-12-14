@@ -32,6 +32,12 @@ function makeScope() {
   });
 }
 
+const configPathForTools = path.resolve("/tmp/acme-repo/coop-data-doc.yml");
+
+function lineageConfig() {
+  return JSON.stringify({ exists: true, path: configPathForTools, output: { dir: "docs/data-doc", site_dir: "docs/site" } });
+}
+
 test("registerAllCoopCliTools registers all 11 Phase 2 contracts with valid replay policies", () => {
   const registry = new CoopToolRegistry();
   const handlers = registerAllCoopCliTools(registry);
@@ -56,13 +62,16 @@ test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact
     writeFile: async () => {},
     exec: async (command) => {
       executedCommands.push(command);
+      if (command === "coop-data-doc show-config") {
+        return { exitCode: 0, stdout: lineageConfig(), stderr: "" };
+      }
       if (command.startsWith("git rev-parse")) {
         return { exitCode: 0, stdout: "abc123\n", stderr: "" };
       }
       if (command.startsWith("git status")) {
         return { exitCode: 0, stdout: " M sql/silver/orders.sql\n", stderr: "" };
       }
-      if (command === "coop-data-doc build --non-interactive") {
+      if (command.startsWith("coop-data-doc build --non-interactive --config ")) {
         return { exitCode: 0, stdout: "built\n", stderr: "" };
       }
       if (command.startsWith("coop-data-doc impact")) {
@@ -112,7 +121,7 @@ test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact
     ),
     JSON.stringify(executedCommands),
   );
-  assert.ok(executedCommands.includes("coop-data-doc build --non-interactive"));
+  assert.match(executedCommands.find((cmd) => cmd.startsWith("coop-data-doc build ")) ?? "", /--non-interactive --config .*coop-data-doc\.yml/);
 });
 
 test("lineage_impact traces an object name with coop-data-doc lineage, by direction, and refuses an ambiguous name", async () => {
@@ -140,6 +149,9 @@ test("lineage_impact traces an object name with coop-data-doc lineage, by direct
     writeFile: async () => {},
     exec: async (command) => {
       executed.push(command);
+      if (command === "coop-data-doc show-config") {
+        return { exitCode: 0, stdout: lineageConfig(), stderr: "" };
+      }
       if (command.startsWith("git")) return { exitCode: 0, stdout: "", stderr: "" };
       if (command.startsWith("coop-data-doc lineage")) return { exitCode: 0, stdout: JSON.stringify(lineageOutput), stderr: "" };
       return { exitCode: 1, stdout: "", stderr: `unexpected command: ${command}` };
@@ -190,7 +202,12 @@ test("lineage_impact on a file no documented object comes from still records the
       throw new Error("ENOENT");
     },
     writeFile: async () => {},
-    exec: async (command) => ({ exitCode: 0, stdout: command.startsWith("coop-data-doc impact") ? "{}" : "", stderr: "" }),
+    exec: async (command) => {
+      if (command === "coop-data-doc show-config") {
+        return { exitCode: 0, stdout: lineageConfig(), stderr: "" };
+      }
+      return { exitCode: 0, stdout: command.startsWith("coop-data-doc impact") ? "{}" : "", stderr: "" };
+    },
   };
   const verified: string[] = [];
   const result = await handlers.get("lineage_impact")!.execute(
@@ -664,3 +681,94 @@ test("dirWithinRoots: a declared repository subdirectory replaced by a link is n
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("F2 lineage refresh refuses generated file links that lead outside the write roots", async (t) => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-lineage-escape-"));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const repoRoot = path.join(temp, "repo");
+  const outputDir = path.join(repoRoot, "generated");
+  await fs.mkdir(outputDir, { recursive: true });
+  const outside = path.join(temp, "outside");
+  await fs.mkdir(outside);
+  try {
+    await fs.symlink(outside, path.join(outputDir, "gold_table"), process.platform === "win32" ? "junction" : "dir");
+  } catch {
+    t.skip("no symlink support on this machine");
+    return;
+  }
+  const scope = resolveScope({
+    repoRoot, clientBaseDir: path.join(temp, "clients"),
+    project: { schema_version: 1, client_id: "acme", repositories: [] },
+  });
+  const commands: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => { throw new Error("missing marker"); },
+    writeFile: async () => {},
+    exec: async (command) => {
+      commands.push(command);
+      const stdout = command === "coop-data-doc show-config"
+        ? JSON.stringify({ exists: true, path: path.join(repoRoot, "coop-data-doc.yml"), output: { dir: "generated", site_dir: "site" } })
+        : command === "git status --porcelain" ? "" : "{}";
+      return { exitCode: 0, stdout, stderr: "" };
+    },
+  };
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
+  const result = await tool.execute({ object: "dbo.Orders" }, {
+    scope, env, cwd: repoRoot, onLineageVerified: () => assert.fail("escaping output verified the target"),
+  });
+  assert.match(result.staleness.reason, /inside the repository roots/);
+  assert.ok(!commands.some((cmd) => cmd.startsWith("coop-data-doc build")));
+});
+
+for (const [scenario, outputDir, expected] of [
+  ["outside", "../outside", /inside the repository roots/],
+  ["unresolvable", "//example.invalid/out", /local path/],
+  ["missing config", undefined, /config/],
+  ["fresh custom output", "generated/lineage", /match current Git HEAD/],
+] as const) {
+  test(`F2 lineage refresh checks the selected config and marker: ${scenario}`, async (t) => {
+    const temp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-lineage-config-")));
+    t.after(() => fs.rm(temp, { recursive: true, force: true }));
+    const repoRoot = path.join(temp, "repo");
+    await fs.mkdir(repoRoot);
+    const scope = resolveScope({
+      repoRoot, clientBaseDir: path.join(temp, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const commands: string[] = [];
+    const reads: string[] = [];
+    const verified: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async (file) => {
+        reads.push(file);
+        if (file !== path.join(repoRoot, "generated", "lineage", ".coop-doc-meta.json")) throw new Error("ENOENT");
+        return '{"commit":"abc123"}';
+      },
+      writeFile: async () => {},
+      exec: async (command) => {
+        commands.push(command);
+        let stdout = "{}";
+        if (command === "coop-data-doc show-config") {
+          stdout = JSON.stringify({
+            exists: outputDir !== undefined, path: path.join(repoRoot, "coop-data-doc.yml"),
+            output: { dir: outputDir, site_dir: "generated/site" },
+          });
+        } else if (command === "git rev-parse HEAD") stdout = "abc123";
+        else if (command === "git status --porcelain") stdout = "";
+        return { exitCode: 0, stdout, stderr: "" };
+      },
+    };
+    const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
+    const result = await tool.execute({ object: "dbo.Orders" }, {
+      scope, env, cwd: repoRoot, onLineageVerified: (value) => verified.push(value),
+    });
+    const fresh = scenario === "fresh custom output";
+    assert.equal(result.refreshed, false);
+    assert.equal(result.staleness.stale, !fresh);
+    assert.match(result.staleness.reason, expected);
+    assert.equal(commands.some((cmd) => cmd.startsWith("coop-data-doc build")), false);
+    assert.deepEqual(verified, fresh ? ["dbo.Orders"] : []);
+    assert.deepEqual(reads, fresh ? [path.join(repoRoot, "generated", "lineage", ".coop-doc-meta.json")] : []);
+    if (!fresh) assert.deepEqual(commands, ["coop-data-doc show-config"]);
+  });
+}
