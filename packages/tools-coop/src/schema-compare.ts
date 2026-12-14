@@ -64,7 +64,7 @@ export function createSchemaCompareTool(): RegisteredCoopTool<
         // A two-part relative spelling can be a live server/database on either side. Treat it
         // conservatively since the CLI can fall back to a connection if a directory disappears.
         const destinations = [args.source, args.target].filter((side) =>
-          typeof side === "string" && /^\s*[a-z0-9][^/\\]*\/[^/\\]+$/i.test(side));
+          typeof side === "string" && /^\s*(?![A-Za-z]:)[a-z0-9][^/\\]*(?:\\[^/\\]+)?\/[^/\\]+\/?\s*$/i.test(side));
         const production = destinations.find((side) => matchesProductionTarget(side, scope));
         if (production !== undefined) {
           // The kernel has no production-read capability. Use its existing typed permit gate.

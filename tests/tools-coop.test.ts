@@ -1200,3 +1200,72 @@ for (const subcommand of ["checkout", "checkin", "commit", "data-add"] as const)
     ["require_prod_permit", "prod_mutation", "PERMIT PROD Acme-Prod", "allow", "write_local"]);
   });
 }
+
+for (const [side, expected] of [
+  ["prod-sql\\SQLEXPRESS/SalesDB", "require_prod_permit"],
+  ["Acme-Prod\\INST1/SalesDB", "require_prod_permit"],
+  ["prod-sql.database.windows.net/SalesDB/", "require_prod_permit"],
+  ["C:\\snapshots\\Acme-Prod", "allow"],
+  ["C:/Acme-Prod", "allow"],
+] as const) {
+  test(`R2-3 schema compare classifies ${side} on either side`, async () => {
+    const scope = makeScope();
+    const registry = new CoopToolRegistry();
+    registerAllCoopCliTools(registry);
+    const kernel = new PolicyKernel(registry);
+    const workflow: WorkflowState = {
+      phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+      activeProdPermits: [], isAtDeskSession: true,
+    };
+    for (const args of [{ source: side, target: "dev" }, { source: "dev", target: side }]) {
+      const decision = await kernel.evaluate("schema_compare", args, { sessionId: "s", turnId: "t", scope, workflow });
+      assert.equal(decision.action, expected);
+      assert.equal(decision.effectiveCapability, expected === "allow" ? "read" : "prod_mutation");
+    }
+  });
+}
+
+test("R2-3 schema compare refuses an outside deploy.sql link before reading it", async (t) => {
+  const tmp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-compare-")));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const cwd = path.join(tmp, "repo");
+  const report = path.join(cwd, "report");
+  await fs.mkdir(report, { recursive: true });
+  const outside = path.join(tmp, "outside.sql");
+  await fs.writeFile(outside, "-- fixture");
+  if (!await linkFile(t, outside, path.join(report, "deploy.sql"))) return;
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("schema_compare")!;
+  const reads: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async (file) => (reads.push(file), fs.readFile(file, "utf8")),
+    writeFile: async () => {},
+    exec: async () => ({ exitCode: 0, stdout: '{"path":"report"}', stderr: "" }),
+  };
+  await assert.rejects(tool.execute({ source: "dev", target: "test" }, { scope: makeScope(cwd), env, cwd }),
+    /report promotion script must be inside the repository roots/);
+  assert.deepEqual(reads, []);
+});
+
+test("R2-3 schema compare gives each call a unique --out directory and refuses UNC inputs", async (t) => {
+  const cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-compare-")));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("schema_compare")!;
+  const reports: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => "",
+    writeFile: async () => {},
+    exec: async (command) => {
+      const [, out] = / --out (.+)$/.exec(command) ?? [];
+      assert.ok(out, command);
+      assert.equal(path.dirname(out.replace(/^'|'$/g, "")), path.join(cwd, "schema-compare"));
+      reports.push(out);
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  const ctx = { scope: makeScope(cwd), env, cwd };
+  const args = { source: "dev", target: "test" };
+  await assert.rejects(tool.execute({ ...args, source: "\\\\example.invalid\\share" }, ctx), /local path/);
+  assert.deepEqual(reports, []);
+  await Promise.all([tool.execute(args, ctx), tool.execute(args, ctx)]);
+  assert.equal(new Set(reports).size, 2);
+});
