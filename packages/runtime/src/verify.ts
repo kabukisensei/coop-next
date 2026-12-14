@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { Catalog, JoinMap } from "@coop/config";
-import { checkSqlAgainstCatalog, checkSqlJoins } from "@coop/tools-coop";
+import { checkSqlAgainstCatalog, checkSqlJoins, extractSqlNames, normalizeRepoPath, type SpecStore } from "@coop/tools-coop";
 import type { ChangeSet, Hop } from "./change-set.ts";
 
 /**
@@ -154,6 +154,98 @@ export function sqlCatalogVerifier(input: { catalog?: Catalog | undefined; catal
       const counts = errors || warnings ? `${plural(errors, "error")}, ${plural(warnings, "warning")}` : "no problems";
       const missing = !catalog ? "; no metadata catalog, so names were not checked" : !hasJoins ? "; no join map, so joins were not checked" : "";
       return { summary: `${plural(hops.length, "file")}: ${counts}; ${checked} checked${missing}.`, findings };
+    },
+  };
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Whether a hop is the repository file `file` (repository-relative, any slash). */
+function hopIs(hop: Hop, file: string): boolean {
+  const fold = (p: string) => (hop.ignorePathCase ? p.toLowerCase() : p);
+  const want = fold(normalizeRepoPath(file));
+  const have = fold(normalizeRepoPath(hop.display));
+  return have === want || fold(normalizeRepoPath(hop.path)).endsWith(`/${want}`);
+}
+
+/** The names a TMDL file declares as measures. */
+function tmdlMeasures(text: string): Set<string> {
+  const names = new Set<string>();
+  for (const m of text.matchAll(/^\s*measure\s+('(?:[^']|'')+'|[^\s=]+)/gim)) {
+    const raw = m[1]!;
+    names.add((raw.startsWith("'") ? raw.slice(1, -1).replace(/''/g, "'") : raw).toLowerCase());
+  }
+  return names;
+}
+
+/**
+ * The staged change set held against the spec the person approved (the session's latest
+ * `propose_spec`): the spec's file is in the set, it outputs every column (`AS name`) or declares
+ * every measure the spec lists, it reads the spec's sources, and nothing outside the spec's files
+ * changes unseen. Applies only once a spec is recorded.
+ */
+export function specVerifier(store: SpecStore): ChangeSetVerifier {
+  return {
+    id: "spec",
+    label: "Matches the spec",
+    applies: () => store.latest() !== undefined,
+    async run(hops) {
+      const entry = store.latest();
+      if (!entry) return { status: "skipped", summary: "No spec was proposed in this session.", findings: [] };
+      const spec = entry.spec;
+      const findings: CheckFinding[] = [];
+      const main = hops.find((hop) => hopIs(hop, spec.file));
+      if (!main) {
+        findings.push({ path: spec.file, severity: "error", message: `${entry.id} builds ${spec.object} in ${spec.file}, which this change set does not touch.` });
+      } else {
+        const text = afterText(main);
+        if (/\.sql$/i.test(main.path)) {
+          for (const col of spec.columns ?? []) {
+            const name = escapeRe(col.name);
+            if (new RegExp(`\\bas\\s+(?:\\[${name}\\]|"${name}"|${name}(?![\\w$]))`, "i").test(text)) continue;
+            const mentioned = new RegExp(`(?<![\\w$])\\[?${name}\\]?(?![\\w$])`, "i").test(text);
+            findings.push({
+              path: main.display,
+              severity: mentioned ? "warning" : "error",
+              message: mentioned ? `column ${col.name} is not output with an explicit AS ${col.name}` : `the spec's column ${col.name} is not in the script`,
+            });
+          }
+          const objectName = spec.object.split(".").at(-1)!.replace(/[[\]"]/g, "");
+          if (spec.kind !== "measure" && !new RegExp(`(?<![\\w$])\\[?${escapeRe(objectName)}\\]?(?![\\w$])`, "i").test(text)) {
+            findings.push({ path: main.display, severity: "warning", message: `the script does not name ${spec.object}` });
+          }
+          if (spec.sources?.length) {
+            const names = extractSqlNames(text);
+            const read = new Set(names.tables.map((t) => t.parts.at(-1)!.toLowerCase()).filter((t) => !names.local.has(t)));
+            const listed = new Set(spec.sources.map((s) => s.split(".").at(-1)!.replace(/[[\]"]/g, "").toLowerCase()));
+            for (const s of spec.sources) {
+              if (!read.has(s.split(".").at(-1)!.replace(/[[\]"]/g, "").toLowerCase())) findings.push({ path: main.display, severity: "warning", message: `the spec lists ${s} as a source; the script does not read it` });
+            }
+            for (const t of names.tables) {
+              const n = t.parts.at(-1)!.toLowerCase();
+              if (names.local.has(n) || listed.has(n) || n === objectName.toLowerCase()) continue;
+              listed.add(n); // say it once
+              findings.push({ path: main.display, line: t.line, severity: "warning", message: `the script reads ${t.parts.join(".")}, which the spec does not list` });
+            }
+          }
+        }
+        if (spec.measures?.length) {
+          const declared = tmdlMeasures(text);
+          for (const m of spec.measures) {
+            if (!declared.has(m.name.toLowerCase())) findings.push({ path: main.display, severity: "error", message: `the spec's measure ${m.name} is not declared in this file` });
+          }
+        }
+      }
+      const allowed = [spec.file, ...(spec.alsoTouches ?? [])];
+      for (const hop of hops) {
+        if (!allowed.some((f) => hopIs(hop, f))) findings.push({ path: hop.display, severity: "warning", message: `outside ${entry.id}: the spec does not name this file` });
+      }
+      const errors = findings.filter((f) => f.severity === "error").length;
+      const warnings = findings.length - errors;
+      return {
+        summary: `${entry.id} (${spec.kind} ${spec.object}): ${errors || warnings ? `${plural(errors, "error")}, ${plural(warnings, "warning")}` : "the change set matches"}.`,
+        findings,
+      };
     },
   };
 }

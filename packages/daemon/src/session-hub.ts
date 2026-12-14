@@ -37,6 +37,7 @@ import {
   CoopConversationIdleError,
   CoopSessionRuntime,
   createConfiguredModels,
+  expandGuideCommand,
   renderCharter,
   type ChangeSet,
   type ChangeSetChecks,
@@ -405,6 +406,8 @@ interface SessionInput {
   text: string;
   content: CoopInputContent;
   attachments: TranscriptMessage["attachments"] & {};
+  /** The guide command the text started with; the model got the guide, the transcript shows the typed text. */
+  guide?: string;
 }
 
 function publicSteer(steer: TrackedSteer): PendingSteer {
@@ -1187,11 +1190,15 @@ export class SessionHub {
     // event loop between rules, so other sessions keep running; a request without attachments does not wait.
     const attached = req.attachments === undefined ? prepareAttachments(undefined) : await prepareAttachmentsAsync(req.attachments);
     if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+    // A message that starts with a guide's command (`/new-fact ...`) reaches the model as the guide
+    // followed by the person's words; the transcript keeps what they typed.
+    const expanded = expandGuideCommand(req.text);
     const input: SessionInput = {
       requestId: req.requestId,
       text: req.text,
-      content: attached.parts.length > 0 ? [{ type: "text", text: req.text }, ...attached.parts] : req.text,
+      content: attached.parts.length > 0 ? [{ type: "text", text: expanded.text }, ...attached.parts] : expanded.text,
       attachments: attached.chips,
+      ...(expanded.guide ? { guide: expanded.guide.command } : {}),
     };
     const coop = s.coop;
     if (coop) {
@@ -1231,6 +1238,7 @@ export class SessionHub {
       messageId,
       ...(steer ? { steer: true } : {}),
       ...(input.attachments.length > 0 ? { attachments: input.attachments, text: input.text } : {}),
+      ...(input.guide !== undefined ? { text: input.text } : {}),
     };
   }
 

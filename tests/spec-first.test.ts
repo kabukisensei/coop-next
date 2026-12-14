@@ -1,0 +1,260 @@
+/**
+ * Spec-first modeling: `propose_spec` checks a structured spec against the catalog, the join map and
+ * the standards, records a clean one, and the verify step holds the staged change set against it.
+ * The guides reach the model when a message starts with their command. The fixture is the made-up
+ * D365 catalog the codegen evals use.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+
+import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
+
+import { loadFixture } from "../evals/codegen-eval.ts";
+import {
+  checkSpec,
+  createProposeSpecTool,
+  isSafeRepoPath,
+  normalizeRepoPath,
+  readSpec,
+  renderSpec,
+  SpecStore,
+  type ModelingSpec,
+} from "../packages/tools-coop/src/index.ts";
+import { changeSetHash, makeHop, type ChangeSet } from "../packages/runtime/src/change-set.ts";
+import { specVerifier, verifyChangeSet } from "../packages/runtime/src/verify.ts";
+import { COOP_TOOL_PARAMETERS } from "../packages/runtime/src/durable-adapter.ts";
+import { expandGuideCommand, GUIDE_COMMANDS, MODELING_GUIDES } from "../packages/runtime/src/guides.ts";
+import { filterSlashAutocomplete } from "../apps/tui/src/index.ts";
+import { call, cleanup, createSession, makeFixture, openStream, opsOf, startDaemon, textOf, waitFor, type Daemon } from "./daemon-helpers.ts";
+
+const SCRIPTED_DIR = path.join(import.meta.dirname, "..", "evals", "codegen", "scripted");
+const enc = (text: string) => new TextEncoder().encode(text);
+
+function setOf(files: Record<string, string>, root = "/repo"): ChangeSet {
+  const hops = Object.entries(files).map(([rel, text]) => makeHop(path.join(root, rel), rel, false, "create", undefined, enc(text)));
+  return { hops, hash: changeSetHash(hops) };
+}
+
+const CUSTOMER_FILE = "warehouse/gold/vw_dim_customer.sql";
+
+function customerSpec(): ModelingSpec {
+  return readSpec({
+    kind: "dimension",
+    goal: "One row per customer account per company, for slicing sales by customer.",
+    object: "gold.vw_dim_customer",
+    file: CUSTOMER_FILE,
+    grain: "one row per customer account per company",
+    keys: ["company", "customer_account"],
+    sources: ["silver.custtable", "silver.dirpartytable", "silver.custgroup"],
+    columns: [
+      { name: "customer_key", from: "CONCAT(company, account)" },
+      { name: "company", from: "custtable.dataareaid" },
+      { name: "customer_account", from: "custtable.accountnum" },
+      { name: "customer_name", from: "dirpartytable.name" },
+      { name: "customer_group", from: "custtable.custgroup" },
+      { name: "customer_group_name", from: "custgroup.name" },
+      { name: "currency_code", from: "custtable.currency" },
+    ],
+    joins: [
+      { left: "silver.custtable", right: "silver.dirpartytable", on: [{ left: "party", right: "recid" }] },
+      { left: "silver.custtable", right: "silver.custgroup", type: "left", on: [{ left: "custgroup", right: "custgroup" }, { left: "dataareaid", right: "dataareaid" }] },
+    ],
+    standards: ["acme_sql_conventions", "acme_d365_fo_joins"],
+    edgeCases: ["A customer with no group shows a blank group name."],
+    doneWhen: ["The view returns one row per account per company."],
+    tests: ["SELECT company, customer_account, COUNT(*) FROM gold.vw_dim_customer GROUP BY company, customer_account HAVING COUNT(*) > 1 returns no rows."],
+    assumptions: ["Deleted customers are already gone from silver."],
+  });
+}
+
+async function scripted(id: string, file: string): Promise<string> {
+  return fs.readFile(path.join(SCRIPTED_DIR, id, file), "utf8");
+}
+
+test("spec: a clean dimension spec passes every check the fixture can make", async () => {
+  const fx = await loadFixture();
+  const r = checkSpec(customerSpec(), fx);
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.checked, { sources: 3, columns: 6, joins: 2, standards: 2 });
+  assert.deepEqual(r.unchecked, []);
+});
+
+test("spec: wrong names, a join cut short, an unknown standard and a missing section are errors", async () => {
+  const fx = await loadFixture();
+  const spec = customerSpec();
+  spec.sources = ["silver.custtable", "silver.dirpartytable", "silver.custgroups"];
+  spec.columns![2]!.from = "custtable.acountnum";
+  spec.joins![1]!.on = [{ left: "custgroup", right: "custgroup" }];
+  spec.joins!.push({ left: "silver.custtable", right: "silver.vendtable", on: [{ left: "accountnum", right: "accountnum" }] });
+  spec.standards = ["acme_sql_conventions", "acme_naming"];
+  spec.keys = ["customer_number"];
+  delete spec.grain;
+  spec.file = "../outside.sql";
+  const r = checkSpec(spec, fx);
+  const errors = r.problems.filter((p) => p.severity === "error").map((p) => `${p.field}: ${p.message}`);
+  const has = (re: RegExp) => assert.ok(errors.some((e) => re.test(e)), `expected ${re} in\n${errors.join("\n")}`);
+  has(/^file: must be a path inside the repository/);
+  has(/^grain: a dimension states its grain/);
+  has(/^keys\[0\]: customer_number is not one of the spec's columns/);
+  has(/^sources\[2\]: silver\.custgroups is not in the metadata catalog \(did you mean custgroup\b/);
+  has(/^columns\[2\]\.from: silver\.custtable has no column acountnum \(did you mean accountnum/);
+  has(/^joins\[2\]: silver\.vendtable is not one of the spec's sources/);
+  has(/^standards\[1\]: acme_naming is not an article in the standards library/);
+  assert.ok(
+    r.problems.some((p) => p.severity === "warning" && p.field === "joins[1]" && /missing dataareaid: custtable -> custgroup; missing custtable\.dataareaid = custgroup\.dataareaid/.test(p.message)),
+    "the company column left out of a join is flagged",
+  );
+
+  // A composite key cut short is an error, as in a staged script.
+  const fact = readSpec({
+    kind: "fact", goal: "Invoice lines.", object: "gold.vw_fact_invoice_line", file: "warehouse/gold/vw_fact_invoice_line.sql",
+    grain: "one row per invoice line", sources: ["silver.custinvoicetrans", "silver.custinvoicejour"],
+    columns: [{ name: "invoice_id", from: "custinvoicetrans.invoiceid" }],
+    joins: [{ left: "silver.custinvoicetrans", right: "silver.custinvoicejour", on: [{ left: "invoiceid", right: "invoiceid" }, { left: "dataareaid", right: "dataareaid" }] }],
+    standards: ["acme_d365_fo_joins"], doneWhen: ["x"], tests: ["y"],
+  });
+  const cut = checkSpec(fact, fx).problems.filter((p) => p.severity === "error");
+  assert.equal(cut.length, 1, JSON.stringify(cut));
+  assert.match(cut[0]!.message, /^incomplete join: custinvoicetrans -> custinvoicejour; missing /);
+});
+
+test("spec: what each kind needs, and what a machine without a catalog or standards leaves unchecked", () => {
+  const measure = readSpec({ kind: "measure", goal: "Sales totals.", object: "_Measures", file: "model/definition/tables/_Measures.tmdl", doneWhen: [], tests: [] });
+  const r = checkSpec(measure, {});
+  assert.deepEqual(
+    r.problems.map((p) => `${p.severity} ${p.field}`),
+    ["error doneWhen", "error tests", "error measures", "warning standards"],
+  );
+  const bare = customerSpec();
+  const r2 = checkSpec(bare, {});
+  assert.deepEqual(r2.problems.filter((p) => p.severity === "error"), []);
+  assert.deepEqual(r2.unchecked, ["standards ids (no standards synced on this machine)", "source tables and columns (no metadata catalog)", "joins (no join map synced on this machine)"]);
+  const divides = readSpec({ ...measure, measures: [{ name: "Average Price", expression: "[Sales Amount] / [Sales Quantity]" }], doneWhen: ["x"], tests: ["y"], standards: ["s"] });
+  assert.match(checkSpec(divides, {}).problems.map((p) => p.message).join("\n"), /DIVIDE/);
+});
+
+test("spec: arguments of the wrong shape are refused before any check", () => {
+  assert.throws(() => readSpec({}), /kind is required/);
+  assert.throws(() => readSpec({ kind: "cube", goal: "g", object: "o", file: "f" }), /kind must be one of/);
+  assert.throws(() => readSpec({ kind: "fact", goal: "g", object: "o", file: "f", columns: ["a"] }), /columns must be a list of objects/);
+  assert.throws(() => readSpec({ kind: "fact", goal: "g", object: "o", file: "f", joins: [{ left: "a", right: "b" }] }), /joins\[0\]\.on must list/);
+  assert.throws(() => readSpec({ kind: "fact", goal: "g", object: "o", file: "f", joins: [{ left: "a", right: "b", type: "full", on: [{ left: "x", right: "y" }] }] }), /inner or left/);
+  assert.equal(isSafeRepoPath("C:\\temp\\x.sql"), false);
+  assert.equal(isSafeRepoPath("/etc/x.sql"), false);
+  assert.equal(isSafeRepoPath("a\\..\\..\\x.sql"), false);
+  assert.equal(isSafeRepoPath("./warehouse/gold/x.sql"), true);
+  assert.equal(normalizeRepoPath(".\\warehouse\\gold\\x.sql"), "warehouse/gold/x.sql");
+});
+
+test("propose_spec: errors are not recorded; a clean spec is recorded and comes back as the plan to approve", async () => {
+  const fx = await loadFixture();
+  const store = new SpecStore();
+  const tool = createProposeSpecTool(store, fx);
+  assert.equal(tool.contract.capability, "read");
+  const bad = (await tool.execute({ ...customerSpec(), sources: ["silver.custtabel"] } as any, {} as any)) as any;
+  assert.equal(bad.recorded, false);
+  assert.equal(store.latest(), undefined);
+  const good = (await tool.execute(customerSpec() as any, {} as any)) as any;
+  assert.equal(good.recorded, true);
+  assert.equal(good.specId, "spec-1");
+  assert.equal(store.latest()?.spec.object, "gold.vw_dim_customer");
+  assert.match(good.plan, /^## Spec spec-1: dimension gold\.vw_dim_customer/);
+  const headings = [...good.plan.matchAll(/^### (.+)$/gm)].map((m: RegExpMatchArray) => m[1]);
+  assert.deepEqual(headings, ["Goal", "Object", "Grain", "Business key", "Sources", "Columns", "Joins", "Standards", "Edge cases", "Done when", "Test and validation plan", "Assumptions"]);
+  assert.match(good.message, /wait for their approval/);
+  assert.match(renderSpec(store.latest()!), /LEFT JOIN silver\.custgroup to silver\.custtable on custgroup = custgroup and dataareaid = dataareaid/);
+  // The model-facing schema lists the same fields the tool reads.
+  const schema = COOP_TOOL_PARAMETERS.propose_spec as { properties: Record<string, unknown>; required?: string[] };
+  assert.deepEqual(Object.keys(schema.properties).sort(), Object.keys({ ...customerSpec(), alsoTouches: [], measures: [] }).sort());
+  assert.deepEqual([...(schema.required ?? [])].sort(), ["doneWhen", "file", "goal", "kind", "object", "tests"]);
+});
+
+test("verify: the change set is held against the latest spec", async () => {
+  const store = new SpecStore();
+  const verifiers = [specVerifier(store)];
+  const sql = await scripted("dim-01-customer", CUSTOMER_FILE);
+  assert.deepEqual((await verifyChangeSet(setOf({ [CUSTOMER_FILE]: sql }), verifiers)).checks, [], "no spec, no check");
+
+  store.record(customerSpec());
+  const pass = (await verifyChangeSet(setOf({ [CUSTOMER_FILE]: sql }), verifiers)).checks[0]!;
+  assert.equal(pass.status, "pass", JSON.stringify(pass.findings));
+  assert.match(pass.summary, /spec-1 \(dimension gold\.vw_dim_customer\): the change set matches/);
+
+  const drifted = sql.replace("c.currency AS currency_code", "c.currency currency_code").replace("    p.name AS customer_name,\n", "");
+  const fail = (await verifyChangeSet(setOf({ [CUSTOMER_FILE]: drifted, "warehouse/gold/scratch.sql": "select 1" }), verifiers)).checks[0]!;
+  assert.equal(fail.status, "fail");
+  assert.deepEqual(
+    fail.findings.map((f) => [f.path, f.severity, f.message]),
+    [
+      [CUSTOMER_FILE, "error", "the spec's column customer_name is not in the script"],
+      [CUSTOMER_FILE, "warning", "column currency_code is not output with an explicit AS currency_code"],
+      ["warehouse/gold/scratch.sql", "warning", "outside spec-1: the spec does not name this file"],
+    ],
+  );
+  const elsewhere = (await verifyChangeSet(setOf({ "warehouse/gold/vw_dim_vendor.sql": sql }), verifiers)).checks[0]!;
+  assert.equal(elsewhere.status, "fail");
+  assert.match(elsewhere.findings[0]!.message, /builds gold\.vw_dim_customer in warehouse\/gold\/vw_dim_customer\.sql, which this change set does not touch/);
+
+  const extraRead = sql.replace("FROM silver.custtable AS c", "FROM silver.custtable AS c\nJOIN silver.vendtable AS v ON v.party = c.party");
+  const warn = (await verifyChangeSet(setOf({ [CUSTOMER_FILE]: extraRead }), verifiers)).checks[0]!;
+  assert.equal(warn.status, "warn");
+  assert.match(warn.findings[0]!.message, /reads silver\.vendtable, which the spec does not list/);
+});
+
+test("verify: a measure spec checks the TMDL file declares every measure", async () => {
+  const store = new SpecStore();
+  const file = "definition/tables/_Measures.tmdl";
+  store.record(readSpec({
+    kind: "measure", goal: "Sales basics.", object: "_Measures", file, doneWhen: ["x"], tests: ["y"],
+    measures: [{ name: "Order Lines" }, { name: "Sales Amount" }, { name: "Net Sales" }],
+  }));
+  const tmdl = await scripted("measure-01-sales-basics", file);
+  const check = (await verifyChangeSet(setOf({ [file]: tmdl }), [specVerifier(store)])).checks[0]!;
+  assert.equal(check.status, "fail");
+  assert.deepEqual(check.findings.map((f) => f.message), ["the spec's measure Net Sales is not declared in this file"]);
+});
+
+test("guides: a message that starts with a guide's command reaches the model as the guide plus the person's words", () => {
+  assert.deepEqual(GUIDE_COMMANDS, ["/spec", "/new-dimension", "/new-fact", "/dax-measure"]);
+  for (const g of MODELING_GUIDES) assert.match(g.text, /propose_spec/, `${g.command} builds from a spec`);
+  const e = expandGuideCommand("/new-fact open sales lines by site");
+  assert.equal(e.guide?.command, "/new-fact");
+  assert.match(e.text, /^\[\/new-fact: New gold fact\]\n/);
+  assert.match(e.text, /The person's request:\nopen sales lines by site$/);
+  assert.match(expandGuideCommand("/NEW-FACT").text, /The person gave no details yet/);
+  for (const plain of ["/new-factx sales", "please /new-fact", "/learn this", "new-fact"]) assert.deepEqual(expandGuideCommand(plain), { text: plain });
+  assert.deepEqual(filterSlashAutocomplete("/new"), ["/new-dimension", "/new-fact"]);
+});
+
+test("daemon: a guide command expands for the model only; the transcript shows what the person typed", async () => {
+  const fx = await makeFixture("coop-spec-guide-");
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx);
+    await createSession(d, fx, "s_guide");
+    const stream = await openStream(d, "s_guide");
+    const seen: string[] = [];
+    const tools: string[][] = [];
+    fx.faux.setResponses([
+      (context) => {
+        const last = [...context.messages].reverse().find((m) => m.role === "user");
+        seen.push(textOf(last?.content));
+        // pi-durable offers tools in a system message's `toolsAdded`.
+        const added = context.messages.flatMap((m) => ((m.role as string) === "system" ? ((m as { toolsAdded?: { name: string; parameters?: unknown }[] }).toolsAdded ?? []) : []));
+        tools.push([...added, ...(context.tools ?? [])].map((t) => t.name));
+        return fauxAssistantMessage(fauxText("Which site grain do you want?"));
+      },
+    ]);
+    const typed = "/new-fact open sales lines by site";
+    assert.equal((await call(d, "POST", "/v1/sessions/s_guide/turns", { requestId: "t1", text: typed })).status, 200);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.match(seen[0]!, /^\[\/new-fact: New gold fact\][\s\S]*propose_spec[\s\S]*The person's request:\nopen sales lines by site$/);
+    assert.ok(tools[0]!.includes("propose_spec"), `the tool is offered: ${tools[0]!.join(", ")}`);
+    const shown = opsOf(stream, "message_added").map((op) => op.message).find((m) => m.role === "user");
+    assert.equal(shown?.text, typed);
+  } finally {
+    await cleanup(d, fx);
+  }
+});

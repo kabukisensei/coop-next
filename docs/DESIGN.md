@@ -335,8 +335,15 @@ When a turn ends with staged edits, the daemon runs `CoopHarness.verifyChangeSet
 
 - **`sql_catalog`** (built in): every staged `.sql` file through the catalog check and the join check, from the catalog and join map read when the session opened. It is `skipped`, with the reason, when neither exists.
 - **`tabular_editor_bpa`** (`tabularEditorBpaVerifier`, opt-in): copies each touched semantic model folder (`*.SemanticModel` or a `definition.pbism` folder; at most 5,000 files and 64 MiB) to a scratch directory, lays the staged files over it and runs the analyzer the way `te_bpa_check` does. A host passes it through `SessionHubOptions.verifiers` with the analyzer's path from machine configuration.
+- **`spec`** (built in, once a spec is recorded): the change set held against the session's latest `propose_spec`. The spec's file must be in the set (error otherwise); a SQL file outputs every spec column with an explicit `AS` (error when the column is missing, warning when it is there without `AS`), reads every listed source and no unlisted one (warnings); a TMDL file declares every spec measure (error). A file the spec does not name is a warning.
 
 The desktop card lists the checks above the files. Checks of another change set (a stale result) are never shown.
+
+#### Spec-first modeling (`propose_spec`, guides)
+
+Before it builds a gold dimension, fact, measure or a change to one, the agent writes the work down as a structured spec and calls `propose_spec`: kind, goal, object, file (and `alsoTouches`), grain, business key, sources, every output column with where it comes from, joins as column pairs, measures, standards ids, edge cases, done-when, the test plan and assumptions. The tool reads the shape strictly, then checks what the session can check for sure: what each kind needs (a dimension's grain and key, a fact's grain, sources and columns, a measure spec's measures, always done-when and tests), a path inside the repository, keys among the columns, sources and `table.column` sources against the catalog (with did-you-mean), each join written out as SQL and put through the catalog and join-map checks, standards ids against the library, and `/` in a DAX expression. What it cannot check (no catalog, no join map, no standards) it names. A spec with errors is not recorded; a clean one is recorded in the session's `SpecStore` (memory only: a restarted session proposes again) and comes back as Markdown, the plan the person approves through `ask_user` before anything is written. The verify step's `spec` check then holds the staged change set against it.
+
+Guides: a message that starts with `/spec`, `/new-dimension`, `/new-fact` or `/dax-measure` reaches the model as the guide (look first, settle what the sources settle, propose the spec and wait for approval, build exactly that, check it) followed by the person's words; the transcript shows what they typed. The guides defer to the team's standards for names and layers. The TUI completes the commands.
 
 #### Team standards (`coop_client_material`)
 

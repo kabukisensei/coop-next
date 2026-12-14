@@ -15,3 +15,4 @@ export type { ChangeSet, ChangeSetPart, Hop, Hunk, HunkGap, HunkLine, TextFormat
 export * from "./change-text.ts";
 export * from "./client-material.ts";
 export * from "./verify.ts";
+export * from "./guides.ts";

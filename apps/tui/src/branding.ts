@@ -9,6 +9,10 @@ export const KNOWN_SLASH_COMMANDS = [
   "/deploy-brief",
   "/runbook",
   "/learn",
+  "/spec",
+  "/new-dimension",
+  "/new-fact",
+  "/dax-measure",
   "/coop-vibe",
   "/exit",
 ] as const;
