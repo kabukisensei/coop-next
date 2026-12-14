@@ -392,6 +392,8 @@ interface LineageImpactInput {
 2. **Compact graph return:** Returns structured JSON listing impacted objects grouped by layer (`stored_procs`, `gold_tables`, `views`, `semantic_tables`, `measures`, `report_pages`) plus file paths—so the model gets complete blast-radius visibility in under 1,000 tokens.
 3. **Policy coupling:** The Policy Kernel checks that every SQL/TMDL/DAX target in an edit `PLAN` has a corresponding `lineage_impact` call in the active turn before unlocking edit approval.
 
+**Accepted limit.** The tool checks the config reported by `show-config` and passes its real path to `build --config`. Someone who can swap the config between those calls already has write access to the repository. The build writes to the locations specified by the config it reads at startup.
+
 ## 6. Enforced 6-Phase Analytics Workflow
 
 Encode the delivery workflow in Chord session state so the harness—not prompt memory—enforces phase transitions:

@@ -239,12 +239,17 @@ async function lineageOutput(
   if (config?.exists !== true) refuse("No readable coop-data-doc config was found.");
   const within = (value: string, base: string, field: string) =>
     dirWithinRoots(value, base, ctx.scope.allowedWriteRoots, field, ctx.scope.writeAuthority);
-  const configPath = await within(localCliArg(config.path, "coop-data-doc config path"), ctx.cwd, "coop-data-doc config path");
-  const base = path.dirname(configPath);
+  const configSpelling = localCliArg(config.path, "coop-data-doc config path");
+  const printed = await within(configSpelling, ctx.cwd, "coop-data-doc config path");
+  const configPath = await realPathAsOpened(configSpelling, ctx.cwd);
+  await within(configPath, ctx.cwd, "coop-data-doc config path");
   const statIfPresent = (value: string) => stat(value).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
-  const outputDir = async (value: unknown, field: string) => {
+  if (!(await statIfPresent(configPath))?.isFile()) {
+    refuse("The coop-data-doc config must be an existing regular file.");
+  }
+  const outputDir = async (value: unknown, base: string, field: string) => {
     const spelling = localCliArg(value, field);
     const resolved = await realPathAsOpened(spelling, base);
     await within(resolved, base, field);
@@ -255,10 +260,15 @@ async function lineageOutput(
     }
     return resolved;
   };
-  const markerDir = await outputDir(config.output?.dir, "output.dir");
-  const siteDir = await outputDir(config.output?.site_dir, "output.site_dir");
-  await within(".coop-doc-meta.json", markerDir, "data-doc staleness marker");
-  const staleness = await checkDataDocStaleness(ctx.env, ctx.cwd, markerDir);
+  const realBase = path.dirname(configPath);
+  const folders = new Map<string, { markerDir: string; siteDir: string }>();
+  for (const base of new Set([realBase, path.dirname(printed)])) {
+    const markerDir = await outputDir(config.output?.dir, base, "output.dir");
+    const siteDir = await outputDir(config.output?.site_dir, base, "output.site_dir");
+    await within(".coop-doc-meta.json", markerDir, "data-doc staleness marker");
+    folders.set(base, { markerDir, siteDir });
+  }
+  const staleness = await checkDataDocStaleness(ctx.env, ctx.cwd, folders.get(realBase)!.markerDir);
   if (staleness.stale && autoRefresh) {
     // The build rewrites descendants of both folders, including generated files already on disk.
     const visited = new Set<string>();
@@ -279,11 +289,13 @@ async function lineageOutput(
         }
       }
     };
-    await checkTree(markerDir);
-    await checkTree(siteDir);
-    // The build can also update these caches beside the config.
-    await within(".lineage-cache.json", base, "lineage cache");
-    await within(".coop-data-doc-parse-cache.json", base, "parse cache");
+    for (const [base, { markerDir, siteDir }] of folders) {
+      await checkTree(markerDir);
+      await checkTree(siteDir);
+      // The build can also update these caches beside the config.
+      await within(".lineage-cache.json", base, "lineage cache");
+      await within(".coop-data-doc-parse-cache.json", base, "parse cache");
+    }
   }
   return { configPath, staleness };
 }

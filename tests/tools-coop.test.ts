@@ -11,9 +11,9 @@ import { buildMicrosoftMcpContract, registerAllCoopCliTools } from "../packages/
 import { containmentRoots } from "../packages/policy/src/index.ts";
 import { dirWithinRoots } from "../packages/tools-coop/src/validate.ts";
 
-function makeScope() {
+function makeScope(repoRoot = "/tmp/acme-repo") {
   return resolveScope({
-    repoRoot: "/tmp/acme-repo",
+    repoRoot,
     clientBaseDir: "/tmp/coop-clients",
     project: {
       schema_version: 1,
@@ -32,10 +32,15 @@ function makeScope() {
   });
 }
 
-const configPathForTools = path.resolve("/tmp/acme-repo/coop-data-doc.yml");
+async function lineageRepo(t: import("node:test").TestContext): Promise<string> {
+  const repoRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-lineage-")));
+  t.after(() => fs.rm(repoRoot, { recursive: true, force: true }));
+  await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
+  return repoRoot;
+}
 
 function lineageConfig() {
-  return JSON.stringify({ exists: true, path: configPathForTools, output: { dir: "docs/data-doc", site_dir: "docs/site" } });
+  return JSON.stringify({ exists: true, path: "coop-data-doc.yml", output: { dir: "docs/data-doc", site_dir: "docs/site" } });
 }
 
 test("registerAllCoopCliTools registers all 11 Phase 2 contracts with valid replay policies", () => {
@@ -49,8 +54,9 @@ test("registerAllCoopCliTools registers all 11 Phase 2 contracts with valid repl
   assert.equal(registry.get("te_mutate")?.replay, "unsafe");
 });
 
-test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact, and unlocks PolicyKernel", async () => {
-  const scope = makeScope();
+test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact, and unlocks PolicyKernel", async (t) => {
+  const repoRoot = await lineageRepo(t);
+  const scope = makeScope(repoRoot);
   const registry = new CoopToolRegistry();
   const handlers = registerAllCoopCliTools(registry);
 
@@ -100,7 +106,7 @@ test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact
     {
       scope,
       env: fakeEnv,
-      cwd: "/tmp/acme-repo",
+      cwd: repoRoot,
       onLineageVerified: (t) => verifiedTargets.push(t),
     },
   );
@@ -124,8 +130,9 @@ test("lineage_impact detects stale docs, refreshes coop-data-doc, buckets impact
   assert.match(executedCommands.find((cmd) => cmd.startsWith("coop-data-doc build ")) ?? "", /--non-interactive --config .*coop-data-doc\.yml/);
 });
 
-test("lineage_impact traces an object name with coop-data-doc lineage, by direction, and refuses an ambiguous name", async () => {
-  const scope = makeScope();
+test("lineage_impact traces an object name with coop-data-doc lineage, by direction, and refuses an ambiguous name", async (t) => {
+  const repoRoot = await lineageRepo(t);
+  const scope = makeScope(repoRoot);
   const handlers = registerAllCoopCliTools(new CoopToolRegistry());
   const executed: string[] = [];
   let lineageOutput: unknown = {
@@ -158,7 +165,7 @@ test("lineage_impact traces an object name with coop-data-doc lineage, by direct
     },
   };
   const verified: string[] = [];
-  const ctx = { scope, env, cwd: "/tmp/acme-repo", onLineageVerified: (t: string) => verified.push(t) };
+  const ctx = { scope, env, cwd: repoRoot, onLineageVerified: (t: string) => verified.push(t) };
   const tool = handlers.get("lineage_impact")!;
 
   const down = await tool.execute({ object: "gold.vw_orders", autoRefresh: false }, ctx);
@@ -194,8 +201,9 @@ test("lineage_impact traces an object name with coop-data-doc lineage, by direct
   assert.deepEqual(executed, []);
 });
 
-test("lineage_impact on a file no documented object comes from still records the check, with a note that no impact was found", async () => {
-  const scope = makeScope();
+test("lineage_impact on a file no documented object comes from still records the check, with a note that no impact was found", async (t) => {
+  const repoRoot = await lineageRepo(t);
+  const scope = makeScope(repoRoot);
   const handlers = registerAllCoopCliTools(new CoopToolRegistry());
   const env: ExecutionEnv = {
     readFile: async () => {
@@ -212,7 +220,7 @@ test("lineage_impact on a file no documented object comes from still records the
   const verified: string[] = [];
   const result = await handlers.get("lineage_impact")!.execute(
     { object: "sql/gold/new_view.sql", autoRefresh: false },
-    { scope, env, cwd: "/tmp/acme-repo", onLineageVerified: (t) => verified.push(t) },
+    { scope, env, cwd: repoRoot, onLineageVerified: (t) => verified.push(t) },
   );
   assert.deepEqual(result.seeds, []);
   assert.equal(result.rawCount, 0);
@@ -441,6 +449,7 @@ test("dirWithinRoots judges `..` in a dangling outputDir link after following th
     const repoRoot = path.join(tmpRoot, "acme-repo");
     const outside = path.join(tmpRoot, "outside");
     await fs.mkdir(path.join(repoRoot, "docs", "sub"), { recursive: true });
+  await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
     await fs.mkdir(path.join(outside, "sub"), { recursive: true });
     try {
       await fs.symlink(path.join(outside, "sub"), path.join(repoRoot, "docs", "dirlink"), process.platform === "win32" ? "junction" : "dir");
@@ -691,6 +700,7 @@ test("F2 lineage refresh refuses generated file links that lead outside the writ
   const repoRoot = path.join(temp, "repo");
   const outputDir = path.join(repoRoot, "generated");
   await fs.mkdir(outputDir, { recursive: true });
+  await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
   const outside = path.join(temp, "outside");
   await fs.mkdir(outside);
   try {
@@ -734,6 +744,7 @@ for (const [scenario, outputDir, expected] of [
     t.after(() => fs.rm(temp, { recursive: true, force: true }));
     const repoRoot = path.join(temp, "repo");
     await fs.mkdir(repoRoot);
+    await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
     const scope = resolveScope({
       repoRoot, clientBaseDir: path.join(temp, "clients"),
       project: { schema_version: 1, client_id: "acme", repositories: [] },
@@ -879,8 +890,9 @@ test("F5 live schema compare sides require a destination permit in production", 
 });
 
 for (const name of ["data_doc", "lineage_impact"]) {
-  test(`F6 ${name} accepts graph IDs only in its lineage argument`, async () => {
-    const scope = makeScope();
+  test(`F6 ${name} accepts graph IDs only in its lineage argument`, async (t) => {
+    const repoRoot = await lineageRepo(t);
+    const scope = makeScope(repoRoot);
     const commands: string[] = [];
     const env: ExecutionEnv = {
       readFile: async () => '{"commit":"abc123"}',
@@ -895,7 +907,7 @@ for (const name of ["data_doc", "lineage_impact"]) {
     const tool = registerAllCoopCliTools(new CoopToolRegistry()).get(name)!;
     const execute = (value: string) => tool.execute(
       name === "data_doc" ? { subcommand: "lineage", target: value } : { object: value, autoRefresh: false },
-      { scope, env, cwd: path.resolve("/tmp/acme-repo") },
+      { scope, env, cwd: repoRoot },
     );
     for (const value of ["gold_table:dbo.Orders", "measure:sales.total revenue", "view:dbo.example.sql", "C:\\x", "C:/x"]) {
       await execute(value);
@@ -911,7 +923,7 @@ for (const name of ["data_doc", "lineage_impact"]) {
     }
     if (name === "data_doc") {
       await assert.rejects(tool.execute({ subcommand: "impact", target: "gold_table:dbo.Orders" }, {
-        scope, env, cwd: path.resolve("/tmp/acme-repo"),
+        scope, env, cwd: repoRoot,
       }), /local path/);
     }
     assert.deepEqual(commands, []);
@@ -924,6 +936,7 @@ test("configured data-doc output folders follow the write jail through links, wi
   const repoRoot = path.join(temp, "repo");
   const outside = path.join(temp, "outside");
   await fs.mkdir(path.join(repoRoot, "docs", "sub"), { recursive: true });
+  await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
   await fs.mkdir(path.join(outside, "sub"), { recursive: true });
   try {
     await fs.symlink(path.join(outside, "sub"), path.join(repoRoot, "docs", "out"), process.platform === "win32" ? "junction" : "dir");
@@ -1023,8 +1036,9 @@ test("F11 both production matchers normalize NFC and fold the query and configur
   }
 });
 
-test("F12 lineage impact never emits an option-looking source file candidate", async () => {
-  const scope = makeScope();
+test("F12 lineage impact never emits an option-looking source file candidate", async (t) => {
+  const repoRoot = await lineageRepo(t);
+  const scope = makeScope(repoRoot);
   const commands: string[] = [];
   const env: ExecutionEnv = {
     readFile: async () => '{"commit":"abc123"}',
@@ -1037,9 +1051,102 @@ test("F12 lineage impact never emits an option-looking source file candidate", a
     },
   };
   const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
-  const ctx = { scope, env, cwd: path.resolve("/tmp/acme-repo") };
+  const ctx = { scope, env, cwd: repoRoot };
   await tool.execute({ object: "sql/-demo.sql", autoRefresh: false }, ctx);
   assert.match(commands.at(-1)!, /--files sql\/-demo\.sql --format json$/);
   await assert.rejects(tool.execute({ object: "./-demo.sql", autoRefresh: false }, ctx), /option-looking/);
   assert.ok(!commands.some((cmd) => cmd.includes("--files -demo.sql")));
 });
+
+async function linkFile(t: import("node:test").TestContext, target: string, link: string): Promise<boolean> {
+  try {
+    await fs.symlink(target, link, "file");
+    return true;
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.skip("creating file symlinks requires Windows Developer Mode or elevated privileges");
+    return false;
+  }
+}
+
+for (const scenario of [
+  "missing config", "config directory", "real config", "real output.dir", "real output.site_dir",
+  "printed output.dir", "real output tree", "printed output tree", "staleness marker",
+  "lineage cache", "parse cache", "output file",
+]) {
+  test(`R2-1 lineage refresh checks ${scenario}`, async (t) => {
+    const tmp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-lineage-config-")));
+    t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+    const repoRoot = path.join(tmp, "repo");
+    const sub = path.join(repoRoot, "sub");
+    await fs.mkdir(sub, { recursive: true });
+    const outside = path.join(tmp, "outside");
+    await fs.writeFile(outside, "{}");
+    let config = path.join(repoRoot, "coop-data-doc.yml");
+    if (scenario === "config directory") config = sub;
+    if (scenario === "printed output.dir") config = path.join(sub, "coop-data-doc.yml");
+    if (scenario !== "missing config" && scenario !== "config directory") await fs.writeFile(config, "");
+    let printed = config;
+    const output = { dir: "docs", site_dir: "site" };
+    const usesLink = ["real config", "real output.dir", "real output.site_dir", "printed output.dir",
+      "real output tree", "printed output tree", "lineage cache", "parse cache"].includes(scenario);
+    if (usesLink) {
+      printed = path.join(scenario === "printed output.dir" ? repoRoot : sub, "linked.yml");
+      if (!await linkFile(t, config, printed)) return;
+    }
+    if (scenario === "real output.dir" || scenario === "printed output.dir") output.dir = "../outside";
+    if (scenario === "real output.site_dir") output.site_dir = "../outside";
+    if (scenario === "output file") await fs.writeFile(path.join(repoRoot, "docs"), "");
+    if (scenario.endsWith("output tree") || scenario === "staleness marker") {
+      const docs = path.join(scenario === "printed output tree" ? sub : repoRoot, "docs");
+      await fs.mkdir(docs);
+      const name = scenario === "staleness marker" ? ".coop-doc-meta.json" : "generated.md";
+      if (!await linkFile(t, outside, path.join(docs, name))) return;
+    }
+    if (scenario === "lineage cache" || scenario === "parse cache") {
+      const name = scenario === "lineage cache" ? ".lineage-cache.json" : ".coop-data-doc-parse-cache.json";
+      const base = scenario === "lineage cache" ? repoRoot : sub;
+      if (!await linkFile(t, outside, path.join(base, name))) return;
+    }
+
+    const scope = resolveScope({
+      repoRoot, clientBaseDir: path.join(tmp, "clients"),
+      project: { schema_version: 1, client_id: "acme", repositories: [] },
+    });
+    const commands: string[] = [];
+    const verified: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => {
+        if (scenario === "staleness marker") return '{"commit":"abc123"}';
+        throw new Error("no marker");
+      },
+      writeFile: async () => {},
+      exec: async (command) => {
+        commands.push(command);
+        const stdout = command === "coop-data-doc show-config"
+          ? JSON.stringify({ exists: true, path: printed, output })
+          : command === "git status --porcelain" ? "" : command === "git rev-parse HEAD" ? "abc123" : "{}";
+        return { exitCode: 0, stdout, stderr: "" };
+      },
+    };
+    const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
+    const result = await tool.execute({ object: "dbo.Orders" }, {
+      scope, env, cwd: repoRoot, onLineageVerified: (object) => verified.push(object),
+    });
+    const builds = commands.filter((command) => command.startsWith("coop-data-doc build "));
+    if (scenario === "real config") {
+      assert.equal(result.refreshed, true);
+      assert.equal(builds.length, 1);
+      assert.ok(builds[0]!.includes(config), builds[0]);
+      assert.deepEqual(verified, ["dbo.Orders"]);
+    } else {
+      assert.deepEqual(builds, []);
+      assert.deepEqual(verified, []);
+      assert.equal(result.staleness.stale, true);
+      assert.equal(result.refreshed, false);
+      assert.match(result.staleness.reason,
+        scenario === "missing config" || scenario === "config directory" ? /config.*regular file/
+          : scenario === "output file" ? /output.dir must be a directory/ : /inside the repository roots/);
+    }
+  });
+}

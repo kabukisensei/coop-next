@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import os from "node:os";
 import fs from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -140,7 +141,7 @@ function realOutput(bin: string, argv: readonly string[]): string {
   if (bin === "coop-data-doc") {
     const sub = argv[0];
     if (sub === "show-config") return JSON.stringify({
-      exists: true, path: path.resolve("/tmp/acme-contract-repo/coop-data-doc.yml"),
+      exists: true, path: "coop-data-doc.yml",
       output: { dir: "docs/data-doc", site_dir: "docs/site" },
     });
     if (sub === "lineage") {
@@ -214,9 +215,11 @@ const ACCEPTED_CALLS: Array<[tool: string, args: Record<string, unknown>]> = [
   ["schema_compare", { source: "snapshots/dev", target: "snapshots/prod", schemas: ["gold", "silver"], includePromotionScript: false }],
 ];
 
-test("every argv the coop CLI adapters build uses only subcommands and options the real CLI defines (contract fixtures)", async () => {
+test("every argv the coop CLI adapters build uses only subcommands and options the real CLI defines (contract fixtures)", async (t) => {
   const contracts = await loadContracts();
-  const repoRoot = path.resolve("/tmp/acme-contract-repo");
+  const repoRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-contract-")));
+  t.after(() => fs.rm(repoRoot, { recursive: true, force: true }));
+  await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
   const scope = makeScope(repoRoot);
   const handlers = registerAllCoopCliTools(new CoopToolRegistry());
   let launches: Array<{ bin: string; argv: string[] }> = [];

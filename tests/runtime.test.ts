@@ -55,6 +55,7 @@ test("CoopSessionRuntime enforces lineage_impact -> approvePlan -> GuardedEnv ba
   const sqlFile = path.join(repoRoot, "sql", "silver", "orders.sql");
   await fs.mkdir(path.dirname(sqlFile), { recursive: true });
   await fs.writeFile(sqlFile, "SELECT 1;", "utf8");
+  await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
 
   const scope = resolveScope({
     repoRoot,
