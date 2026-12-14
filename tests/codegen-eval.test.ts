@@ -43,8 +43,8 @@ test("codegen evals: 20 or more scenarios across every group, each with a script
   assert.equal(run.passRate, 1);
   assert.deepEqual(run.failures, []);
   assert.match(run.table, /PASS$/);
-  // A Windows checkout (CRLF) scores the same.
-  const crlf = await runCodegenEval(mutatingAdapter(scriptedCodegenAdapter(SCRIPTED), "crlf", (f) => f.text.replace(/\n/g, "\r\n")), scenarios, await loadFixture());
+  // A Windows checkout (CRLF) scores the same. The files may already be CRLF there, so never double the \r.
+  const crlf = await runCodegenEval(mutatingAdapter(scriptedCodegenAdapter(SCRIPTED), "crlf", (f) => f.text.replace(/\r?\n/g, "\r\n")), scenarios, await loadFixture());
   assert.equal(crlf.passRate, 1, crlf.table);
 });
 
