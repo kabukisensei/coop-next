@@ -1,0 +1,181 @@
+/**
+ * The verify step: deterministic checks run on every staged change set before its review card is
+ * shown, and the card carries what they found. Fixtures use standard D365 table names only.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+
+import { buildCatalog, loadProjectConfig, parseJoinArticle, resolveScope, saveCatalog, type Catalog } from "../packages/config/src/index.ts";
+import { changeSetHash, makeHop, type ChangeSet } from "../packages/runtime/src/change-set.ts";
+import {
+  MAX_CHECK_FINDINGS,
+  sqlCatalogVerifier,
+  tabularEditorBpaVerifier,
+  verifyChangeSet,
+  type ChangeSetVerifier,
+} from "../packages/runtime/src/verify.ts";
+import { previewChangeSet } from "../packages/daemon/src/change-set-preview.ts";
+import { checkRows } from "../apps/desktop/src/renderer/change-set-card.ts";
+import { call, cleanup, createSession, makeFixture, openStream, opsOf, startDaemon, waitFor, type Daemon } from "./daemon-helpers.ts";
+
+const enc = (text: string) => new TextEncoder().encode(text);
+
+function setOf(files: Record<string, string>, root = "/repo"): ChangeSet {
+  const hops = Object.entries(files).map(([rel, text]) => makeHop(path.join(root, rel), rel, false, "create", undefined, enc(text)));
+  return { hops, hash: changeSetHash(hops) };
+}
+
+function catalog(): Catalog {
+  const rows = [
+    "TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH,NUMERIC_PRECISION,NUMERIC_SCALE",
+    ...["invoiceid", "invoicedate", "salesid", "numbersequencegroup", "dataareaid"].map((c) => `dbo,custinvoicetrans,${c},nvarchar,NO,20,,`),
+    ...["invoiceid", "invoicedate", "salesid", "numbersequencegroup", "dataareaid", "invoiceamountmst"].map((c) => `dbo,custinvoicejour,${c},nvarchar,NO,20,,`),
+  ].join("\n");
+  return buildCatalog({ columns: rows }, { capturedAt: "2026-01-01T00:00:00.000Z" });
+}
+
+const JOINS = parseJoinArticle(
+  "source_d365_fo_joins",
+  "| From | To |\n|---|---|\n| `custinvoicetrans` (`salesid`, `invoiceid`, `invoicedate`, `numbersequencegroup`) | `custinvoicejour`, same four columns |\n",
+);
+
+const BAD_SQL = "SELECT j.invoiceamount\nFROM dbo.custinvoicetrans t\nJOIN dbo.custinvoicejour j ON j.invoiceid = t.invoiceid AND j.dataareaid = t.dataareaid\n";
+
+test("verify: each check runs on the files it applies to; a throw or a timeout is an error check, not a failed turn", async () => {
+  const set = setOf({ "a.sql": "select 1", "b.tmdl": "table x", "c.md": "# notes" });
+  const seen: string[] = [];
+  const verifiers: ChangeSetVerifier[] = [
+    { id: "sql", label: "SQL", applies: (h) => h.path.endsWith(".sql"), run: async (hops) => (seen.push(...hops.map((h) => h.display)), { summary: "ok", findings: [] }) },
+    { id: "none", label: "None", applies: () => false, run: async () => ({ summary: "never", findings: [] }) },
+    { id: "boom", label: "Boom", applies: () => true, run: async () => { throw new Error("no analyzer"); } },
+    { id: "slow", label: "Slow", applies: () => true, run: () => new Promise(() => undefined) },
+    {
+      id: "many", label: "Many", applies: () => true,
+      run: async () => ({ summary: "lots", findings: Array.from({ length: MAX_CHECK_FINDINGS + 5 }, (_, i) => ({ path: "a.sql", line: i, severity: "warning" as const, message: "w" })) }),
+    },
+  ];
+  const r = await verifyChangeSet(set, verifiers, { timeoutMs: 50 });
+  assert.equal(r.hash, set.hash);
+  assert.deepEqual(seen, ["a.sql"]);
+  assert.deepEqual(r.checks.map((c) => [c.id, c.status]), [["sql", "pass"], ["boom", "error"], ["slow", "error"], ["many", "warn"]], "a check that applies to nothing is left out");
+  assert.match(r.checks[1]!.summary, /could not run: no analyzer/);
+  assert.match(r.checks[2]!.summary, /did not finish/);
+  assert.equal(r.checks[3]!.findings.length, MAX_CHECK_FINDINGS);
+  assert.equal(r.checks[3]!.omittedFindings, 5);
+});
+
+test("verify: the SQL check finds a wrong column and a cut-short key in a staged file; with nothing to check against it is skipped", async () => {
+  const set = setOf({ "gold/invoices.sql": BAD_SQL, "notes.md": "x" });
+  const [check] = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalog: catalog(), joins: JOINS })])).checks;
+  assert.equal(check!.status, "fail");
+  assert.deepEqual(check!.findings.map((f) => [f.path, f.line, f.severity, f.message.split(":")[0]]), [
+    ["gold/invoices.sql", 1, "error", "unknown column"],
+    ["gold/invoices.sql", 3, "error", "incomplete join"],
+  ]);
+  assert.match(check!.findings[0]!.message, /did you mean invoiceamountmst/);
+  assert.match(check!.findings[1]!.message, /missing custinvoicetrans.salesid = custinvoicejour.salesid/);
+  assert.match(check!.summary, /^1 file: 2 errors, 0 warnings; 2 tables, \d+ columns and 1 join checked\.$/);
+
+  const namesOnly = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalog: catalog() })])).checks[0]!;
+  assert.match(namesOnly.summary, /no join map, so joins were not checked/);
+  const nothing = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalogProblem: "bad JSON" })])).checks[0]!;
+  assert.equal(nothing.status, "skipped");
+  assert.match(nothing.summary, /could not be read \(bad JSON\)/);
+});
+
+test("verify: the analyzer sees the staged model in a scratch copy; the repository is never written", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-repo-")));
+  try {
+    const model = path.join(repo, "Sales.SemanticModel");
+    await fs.mkdir(path.join(model, "definition", "tables"), { recursive: true });
+    await fs.writeFile(path.join(model, "definition.pbism"), "{}");
+    await fs.writeFile(path.join(model, "definition", "model.tmdl"), "model Model\n");
+    const table = path.join(model, "definition", "tables", "Sales.tmdl");
+    await fs.writeFile(table, "table Sales\n");
+    const after = "table Sales\n\tmeasure Total = SUM(Sales[Amount])\n";
+    const hop = makeHop(table, "Sales.SemanticModel/definition/tables/Sales.tmdl", false, "edit", enc("table Sales\n"), enc(after));
+    const loose = makeHop(path.join(repo, "loose.tmdl"), "loose.tmdl", false, "create", undefined, enc("table X\n"));
+    const set = { hops: [hop, loose], hash: changeSetHash([hop, loose]) };
+    let scratch = "";
+    const calls: string[][] = [];
+    const verifier = tabularEditorBpaVerifier({
+      executablePath: "te",
+      repoRoot: repo,
+      run: async (bin, args, cwd) => {
+        calls.push([bin, ...args]);
+        scratch = cwd;
+        assert.equal(await fs.readFile(path.join(args[0]!, "tables", "Sales.tmdl"), "utf8"), after, "the staged text is laid over the copy");
+        assert.equal(await fs.readFile(path.join(args[0]!, "model.tmdl"), "utf8"), "model Model\n", "the rest of the model is copied");
+        return { stdout: JSON.stringify({ findings: [{ rule: "Use DIVIDE", severity: "Warning", object: "Sales[Total]", message: "Avoid /" }, { rule: "Format string", severity: "Error", object: "Sales[Total]", message: "Missing" }] }) };
+      },
+    });
+    const [check] = (await verifyChangeSet(set, [verifier])).checks;
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0]!.slice(2), ["-A", "--json"]);
+    assert.ok(calls[0]![1]!.endsWith(path.join("Sales.SemanticModel", "definition")));
+    assert.equal(check!.status, "fail");
+    assert.deepEqual(check!.findings.map((f) => [f.path, f.severity]), [["loose.tmdl", "info"], ["Sales.SemanticModel", "warning"], ["Sales.SemanticModel", "error"]]);
+    assert.equal(check!.summary, "1 model analyzed: 1 error, 1 warning.");
+    assert.equal(await fs.readFile(table, "utf8"), "table Sales\n", "the repository file is unchanged");
+    await assert.rejects(fs.access(scratch), "the scratch copy is removed");
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("review card: checks travel as wire text with the preview; another set's checks are dropped; the desktop card lists them", async () => {
+  const set = setOf({ "gold/invoices.sql": BAD_SQL });
+  const checks = await verifyChangeSet(set, [sqlCatalogVerifier({ catalog: catalog(), joins: JOINS })]);
+  checks.checks[0]!.findings[0]!.message += "‮";
+  const preview = previewChangeSet(set, checks);
+  assert.equal(preview.checks?.[0]?.status, "fail");
+  assert.match(preview.checks![0]!.findings[0]!.message.text, /<U\+202E>$/, "hidden characters are written out");
+  assert.equal(previewChangeSet(set, { ...checks, hash: "other" }).checks, undefined);
+  assert.equal(previewChangeSet(set).checks, undefined);
+
+  const rows = checkRows(preview);
+  assert.equal(rows[0]!.heading, "SQL names and joins: failed");
+  assert.deepEqual(rows[0]!.findings.map((f) => f.where), ["gold/invoices.sql:1", "gold/invoices.sql:3"]);
+});
+
+test("daemon: the review card for a staged change set carries the checks, run before the card is shown; the SQL check is built in", async () => {
+  const fx = await makeFixture("coop-verify-daemon-");
+  let d: Daemon | undefined;
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    await saveCatalog(scope.paths.clientDir, catalog());
+    const docsCheck: ChangeSetVerifier = {
+      id: "docs_style",
+      label: "Docs style",
+      applies: (hop) => hop.path.endsWith(".md"),
+      run: async (hops) => ({ summary: `${hops.length} file read`, findings: [{ path: hops[0]!.display, line: 1, severity: "warning", message: "headings are sentence case" }] }),
+    };
+    d = await startDaemon(fx, { hub: { stageFileEdits: true, verifiers: () => [docsCheck] } });
+    await createSession(d, fx, "s_verify");
+    const stream = await openStream(d, "s_verify");
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: "docs/notes.md", content: "# Invoice Notes\n" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Staged.")),
+    ]);
+    assert.equal((await call(d, "POST", "/v1/sessions/s_verify/turns", { requestId: "t1", text: "Write the notes" })).status, 200);
+    const approval = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    assert.deepEqual(approval.changeSet?.checks?.map((c) => [c.id, c.status, c.findings[0]?.message.text]), [["docs_style", "warn", "headings are sentence case"]]);
+    assert.equal(d.hub.getSnapshot("s_verify")?.pendingApprovals[0]?.changeSet?.checks?.[0]?.id, "docs_style", "a reconnect sees the same checks");
+
+    // The built-in check is the session's own, reading the catalog the session opened with.
+    const coop = (d.hub as any).sessions.get("s_verify").coop;
+    const sqlSet = setOf({ "gold/invoices.sql": BAD_SQL }, fx.repoRoot);
+    const checks = await coop.verifyChangeSet(sqlSet);
+    const sql = checks.checks.find((c: any) => c.id === "sql_catalog");
+    assert.equal(sql?.status, "fail");
+    assert.match(sql.findings[0].message, /unknown column: dbo.custinvoicejour.invoiceamount/);
+    assert.match(sql.summary, /no join map, so joins were not checked/, "nothing is synced here, so only the catalog half runs");
+  } finally {
+    await cleanup(d, fx);
+  }
+});

@@ -64,6 +64,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createCodingTools, type createEditTool, type createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { buildClientMaterial, loadSessionStandards } from "./client-material.ts";
+import { sqlCatalogVerifier, verifyChangeSet, type ChangeSetChecks, type ChangeSetVerifier } from "./verify.ts";
 import { buildJoinMap, loadCatalog, localPathProblem, type Catalog, type ResolvedScope, type StandardsLibrary } from "@coop/config";
 import { renderCharter } from "./charter.ts";
 import { sanitizeChangeText } from "./change-text.ts";
@@ -1441,6 +1442,12 @@ export interface OpenCoopHarnessOptions {
   codingTools?: boolean;
   /** Enable the overlay for a host that owns turn groups and reviews their change sets. */
   stageFileEdits?: boolean;
+  /**
+   * The checks `verifyChangeSet` runs on a staged change set. Default: the SQL names-and-joins check
+   * (from the catalog and join map read at open). `extraVerifiers` are added after the defaults.
+   */
+  verifiers?: ChangeSetVerifier[];
+  extraVerifiers?: ChangeSetVerifier[];
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
   /**
@@ -1645,6 +1652,8 @@ export interface CoopHarness {
   discardChangeSet(): void;
   retainChangeSet(set: ChangeSet): void;
   reviewChangeSet(set: ChangeSet): PolicyDecision;
+  /** The verify step: deterministic checks on a staged change set, for its review card. Writes nothing. */
+  verifyChangeSet(set: ChangeSet): Promise<ChangeSetChecks>;
   applyApprovedChangeSet(turnId: string, set: ChangeSet, approvedHash: string): Promise<ApplyChangeSetResult>;
   root(): Promise<Conversation>;
   /**
@@ -1742,6 +1751,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   } else catalog = opts.catalog ?? undefined;
   // Known joins: the join-map articles of the pinned standards, plus the catalog's D365 lookups.
   const joinMap = buildJoinMap(standards, catalog?.lookups ?? []);
+  const verifiers = [
+    ...(opts.verifiers ?? [sqlCatalogVerifier({ catalog, catalogProblem, joins: joinMap })]),
+    ...(opts.extraVerifiers ?? []),
+  ];
 
   const coopTools = opts.coopTools ?? [...registerAllCoopCliTools(new CoopToolRegistry()).values()];
   const givenTools = [...coopTools, ...(opts.extraTools ?? [])];
@@ -2062,6 +2075,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     discardChangeSet: discardStaging,
     retainChangeSet: (set) => staging?.retain(set),
     reviewChangeSet: (set) => kernel.reviewChangeSet(set.hash, set.hops.map((hop) => hop.path), scope),
+    verifyChangeSet: (set) => verifyChangeSet(set, verifiers),
     async applyApprovedChangeSet(turnId, set, approvedHash) {
       if (!stagedEnv) return { ok: false, stage: "preflight", failedHop: null, reason: "Staging is disabled." };
       const decision = await kernel.evaluateChangeSet(set.hash, set.hops.map((hop) => hop.path), {

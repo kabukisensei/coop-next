@@ -329,6 +329,15 @@ The team's join maps live in coop-standards as articles with `artifact: join_map
 
 `dataareaid` and `partition` pairs are never required by a relation (the third check covers the company); a relation's own company column such as `itemdataareaid` is. Joins with a CTE, a derived table or a table outside the map are counted as unchecked. The join half runs without a catalog; with neither a catalog nor a join map the tool answers `unavailable`.
 
+#### Verify step (checks on the review card)
+
+When a turn ends with staged edits, the daemon runs `CoopHarness.verifyChangeSet` on the change set before it shows the review card, and the card's `changeSet.checks` carries the results (`ChangeSetCheckPreview`: id, label, `pass | warn | fail | skipped | error`, a one-line summary, findings with file, line and message, at most 100 each). The turn holds while the checks run, each bounded at 60 seconds; a check that throws or times out is an `error` check, never a failed turn. The rest of a partly rejected set is checked again before its new card. Checks never write to the repository and never block a decision: the person sees them and decides.
+
+- **`sql_catalog`** (built in): every staged `.sql` file through the catalog check and the join check, from the catalog and join map read when the session opened. It is `skipped`, with the reason, when neither exists.
+- **`tabular_editor_bpa`** (`tabularEditorBpaVerifier`, opt-in): copies each touched semantic model folder (`*.SemanticModel` or a `definition.pbism` folder; at most 5,000 files and 64 MiB) to a scratch directory, lays the staged files over it and runs the analyzer the way `te_bpa_check` does. A host passes it through `SessionHubOptions.verifiers` with the analyzer's path from machine configuration.
+
+The desktop card lists the checks above the files. Checks of another change set (a stale result) are never shown.
+
 #### Team standards (`coop_client_material`)
 
 `coop sync` keeps the coop-standards checkout under the machine directory (`upstreams/coop-standards`). When a session opens, `@coop/config`'s `loadStandardsLibrary` reads its active articles once (front matter `id, title, domain, layer, artifact, technology, status`; regular `.md` files only, no links or dotfiles, top-level `deprecation/`, `standards/` and `scripts/` skipped, line endings normalised before hashing, the revision from `.git/HEAD`). `powerbi` articles split into `dax` (DAX expressions, measures) and `semantic_model`. Source-system articles are kept only for the pack's `source_systems` (default `d365_fo` and `d365_dataverse`; an article whose technology is `d365` serves both).
@@ -431,7 +440,7 @@ Encode the delivery workflow in Chord session state so the harness—not prompt 
 2. **Plan (`phase: "plan"`):** Agent emits a structured `PLAN` object to Chord state: goal, target files/objects, downstream lineage impact, applicable `coop-standards` rules, and destructive-change flags.
 3. **Approve (`phase: "awaiting_approval"`):** Durable pause until the user approves in TUI/Desktop (or provides a typed permit for production).
 4. **Backup & Execute (`phase: "execute"`):** `GuardedEnv` snapshots targets to `<client>/backups/`, then executes approved edits and CLI mutations.
-5. **Verify (`phase: "verify"`):** Deterministic checks run automatically before handoff:
+5. **Verify (`phase: "verify"`):** Deterministic checks run automatically before handoff (built so far: the checks on every staged change set's review card, below):
    - `te` Best Practice Analyzer on touched TMDL/semantic models
    - `coop-data-doc` regeneration + lineage diff check
    - `sqlsc status` / `diff` verification

@@ -1,5 +1,5 @@
-import { changeSetHash, partsOf, sanitizeChangeText, type ChangeSet, type Hop } from "@coop/runtime";
-import type { ChangeSetPreview } from "./protocol.ts";
+import { changeSetHash, partsOf, sanitizeChangeText, type ChangeSet, type ChangeSetChecks, type Hop } from "@coop/runtime";
+import type { ChangeSetCheckPreview, ChangeSetPreview } from "./protocol.ts";
 
 // Total hunk lines per approval, including context.
 export const MAX_CHANGE_FRAME_LINES = 3_000;
@@ -9,7 +9,7 @@ export const CHANGE_PART_SOFT_LINES = 200;
 export const CHANGE_PART_HARD_LINES = 400;
 
 /** Build a bounded wire object before splitting presentation parts or escaping text. */
-export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
+export function previewChangeSet(set: ChangeSet, checks?: ChangeSetChecks): ChangeSetPreview {
   let remaining = MAX_CHANGE_FRAME_LINES;
   let omittedLines = 0;
   let hasGap = false;
@@ -58,8 +58,11 @@ export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
       lines: hunk.lines.map((line) => ({ ...line, ...wireText(line.text, true) })),
     })),
   }));
+  // Checks of another set (a stale result) are never shown on this one.
+  const wireChecks = checks && checks.hash === set.hash && checks.checks.length ? checks.checks.map(checkPreview) : undefined;
   const preview = {
     hash: set.hash, omittedLines,
+    ...(wireChecks ? { checks: wireChecks } : {}),
     complete: omittedLines === 0 && !hasGap && !truncatedText && set.hops.every((hop) => hop.kind !== "binary"),
     hops, parts,
   };
@@ -67,6 +70,22 @@ export function previewChangeSet(set: ChangeSet): ChangeSetPreview {
     preview.complete = false;
   }
   return preview;
+}
+
+function checkPreview(check: ChangeSetChecks["checks"][number]): ChangeSetCheckPreview {
+  return {
+    id: check.id,
+    label: sanitizeChangeText(check.label).text,
+    status: check.status,
+    summary: sanitizeChangeText(check.summary),
+    findings: check.findings.map((f) => ({
+      path: sanitizeChangeText(f.path),
+      ...(f.line !== undefined ? { line: f.line } : {}),
+      severity: f.severity,
+      message: sanitizeChangeText(f.message),
+    })),
+    ...(check.omittedFindings ? { omittedFindings: check.omittedFindings } : {}),
+  };
 }
 
 export function hopId(hop: Hop): string {
