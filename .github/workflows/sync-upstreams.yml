@@ -91,7 +91,12 @@ jobs:
             }
             const bytes = fs.readFileSync(file);
             if (bytes.length >= limit) throw new Error("upstreams.lock.json exceeds the size limit");
-            JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+            const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+            const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+            if (!isObject(data) || data.schema_version !== 1 || !isObject(data.skill_repos)
+                || !Object.values(data.skill_repos).every((entry) => isObject(entry) && typeof entry.commitSha === "string")) {
+              throw new Error("upstreams.lock.json has an invalid schema");
+            }
           '
 
       - name: Create Pull Request if upstreams changed

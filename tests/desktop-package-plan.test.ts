@@ -364,3 +364,84 @@ test("desktop package: the build-directory check finds the checkout in JSON on W
   // A root that is a drive (ends in its separator) holds whatever follows.
   assert.equal(hit(json("D:\\anything"), "D:\\"), true);
 });
+
+function lockfileValidator(t: import("node:test").TestContext) {
+  const { steps } = syncWorkflow().jobs["open-pull-request"]!;
+  const step = steps.find((candidate) => "name" in candidate && candidate.name === "Validate the downloaded lockfile");
+  const script = /^node -e '([\s\S]*)'$/.exec(step?.run?.trim() ?? "")?.[1];
+  assert.ok(script);
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "coop-sync-workflow-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(cwd, "config"));
+  return {
+    cwd,
+    file: path.join(cwd, "config", "upstreams.lock.json"),
+    run: () => {
+      const run = spawnSync(process.execPath, ["-e", script], { cwd, encoding: "utf8" });
+      assert.ifError(run.error);
+      assert.equal(run.signal, null);
+      return run;
+    },
+  };
+}
+
+const validUpstreamLock = {
+  schema_version: 1,
+  skill_repos: {
+    demo: { id: "demo", repo: "https://example.invalid/demo.git", ref: "main",
+      commitSha: "a".repeat(40), syncedAt: "2026-01-01T00:00:00.000Z" },
+  },
+};
+
+for (const [label, input] of [
+  ["null", null], ["number", 123], ["string", "hello"], ["array", []], ["empty object", {}],
+  ["unexpected object", { evil: true }], ["wrong version", { schema_version: 2, skill_repos: {} }],
+  ["missing skill_repos", { schema_version: 1 }], ["array skill_repos", { schema_version: 1, skill_repos: [] }],
+  ["null skill_repos", { schema_version: 1, skill_repos: null }],
+  ["bad entry type", { schema_version: 1, skill_repos: { demo: "abc" } }],
+  ["bad entry commitSha", { schema_version: 1, skill_repos: { demo: { commitSha: 123 } } }],
+  ["missing entry commitSha", { schema_version: 1, skill_repos: { demo: {} } }],
+] as const) {
+  test(`R2-4 workflow lockfile validator refuses ${label}`, (t) => {
+    const fixture = lockfileValidator(t);
+    fs.writeFileSync(fixture.file, JSON.stringify(input));
+    const result = fixture.run();
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /upstreams.lock.json.*schema/);
+  });
+}
+
+test("R2-4 workflow lockfile validator accepts the checked-in lock and a lock with one entry", (t) => {
+  const fixture = lockfileValidator(t);
+  fs.copyFileSync(path.join(repo, "config", "upstreams.lock.json"), fixture.file);
+  const checkedIn = fixture.run();
+  assert.equal(checkedIn.status, 0, checkedIn.stderr);
+  fs.writeFileSync(fixture.file, JSON.stringify(validUpstreamLock));
+  const populated = fixture.run();
+  assert.equal(populated.status, 0, populated.stderr);
+});
+
+test("R2-4 workflow lockfile validator refuses a symlink to a valid lock", (t) => {
+  const fixture = lockfileValidator(t);
+  const target = path.join(fixture.cwd, "valid-lock.json");
+  fs.writeFileSync(target, JSON.stringify(validUpstreamLock));
+  try {
+    fs.symlinkSync(target, fixture.file, "file");
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.skip("creating file symlinks requires Windows Developer Mode or elevated privileges");
+    return;
+  }
+  const result = fixture.run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Expected a regular upstreams.lock.json/);
+});
+
+test("R2-4 workflow lockfile validator refuses an otherwise valid 2 MiB lock", (t) => {
+  const fixture = lockfileValidator(t);
+  const valid = JSON.stringify(validUpstreamLock);
+  fs.writeFileSync(fixture.file, valid.padEnd(2 * 1024 * 1024, " "));
+  const result = fixture.run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /under 2 MiB/);
+});
