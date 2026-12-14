@@ -918,6 +918,7 @@ for (const name of ["data_doc", "lineage_impact"]) {
     }
     commands.length = 0;
     for (const value of [
+      "gold_table:   ",
       "GOLD_TABLE:dbo.Orders", "gold_table:", "file:", "file:graph", "http:", "http://example.invalid",
       "\\\\example.invalid\\share", "C:relative", "orders.sql:stream", "orders:stream", "view:orders:stream",
     ]) {

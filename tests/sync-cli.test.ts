@@ -279,3 +279,14 @@ for (const field of ["skill_repos", "cli_packages"] as const) {
     });
   }
 }
+
+test("R2 gaps: the PyPI lookup refuses invalid UTF-8 in otherwise usable JSON", async () => {
+  const { latestPypiVersion } = await import("../apps/cli/src/sync.ts");
+  const body = Buffer.concat([
+    Buffer.from('{"info":{"version":"2.0.0"},"description":"'),
+    Buffer.from([0xff]),
+    Buffer.from('"}'),
+  ]);
+  const result = await latestPypiVersion(async () => new Response(body), "demo");
+  assert.match("error" in result ? result.error : "", /UTF-8/i);
+});
