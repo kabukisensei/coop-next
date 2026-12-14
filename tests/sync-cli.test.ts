@@ -260,3 +260,22 @@ test("F10 the PyPI lookup caps streamed bytes without relying on Content-Length"
     }
   }
 });
+
+for (const field of ["skill_repos", "cli_packages"] as const) {
+  for (const id of ["-evil", "../../escape", "", "Demo_1.2-x"]) {
+    test(`R2-5 loads ${field}[0].id ${JSON.stringify(id)} only if valid`, async (t) => {
+      const { loadUpstreamsManifest } = await import("../apps/cli/src/sync.ts");
+      const fixture = await syncArgvFixture(t);
+      await fixture.write(
+        [{ ...fixture.repo, ...(field === "skill_repos" ? { id } : {}) }],
+        [{ ...fixture.cli, ...(field === "cli_packages" ? { id } : {}) }],
+      );
+      const load = () => loadUpstreamsManifest(fixture.manifestPath);
+      if (id === "Demo_1.2-x") {
+        assert.equal((await load())[field]?.[0]?.id, id);
+      } else {
+        await assert.rejects(load, new RegExp(`${field}\\[0\\]\\.id`));
+      }
+    });
+  }
+}

@@ -86,6 +86,12 @@ function rejectOptionOperand(value: unknown, field: string): void {
   }
 }
 
+function requireManifestId(value: unknown, field: string): void {
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) {
+    throw new Error(`Invalid upstreams manifest: ${field} must start with a letter or digit and contain only letters, digits, dots, underscores or hyphens.`);
+  }
+}
+
 export async function loadUpstreamsManifest(manifestPath: string): Promise<UpstreamsManifest> {
   const raw = await fs.readFile(manifestPath, "utf8");
   const parsed = parseYaml(raw) as UpstreamsManifest;
@@ -93,11 +99,13 @@ export async function loadUpstreamsManifest(manifestPath: string): Promise<Upstr
     throw new Error(`Invalid upstreams manifest at ${manifestPath}`);
   }
   for (const [i, source] of parsed.skill_repos.entries()) {
+    requireManifestId(source.id, `skill_repos[${i}].id`);
     rejectOptionOperand(source.repo, `skill_repos[${i}].repo`);
     rejectOptionOperand(source.ref, `skill_repos[${i}].ref`);
     source.paths.forEach((value, j) => rejectOptionOperand(value, `skill_repos[${i}].paths[${j}]`));
   }
   for (const [i, pkg] of (parsed.cli_packages ?? []).entries()) {
+    requireManifestId(pkg.id, `cli_packages[${i}].id`);
     rejectOptionOperand(pkg.package, `cli_packages[${i}].package`);
     rejectOptionOperand(pkg.channel, `cli_packages[${i}].channel`);
   }
