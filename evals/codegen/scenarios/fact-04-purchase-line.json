@@ -1,0 +1,40 @@
+{
+  "id": "fact-04-purchase-line",
+  "group": "fact",
+  "task": "Add the silver purchase order line fact, vw_fact_purchase_line: one row per purchase line, with the order and line number, the vendor key (from the header's order account), product key, order date (from the header's created date), quantity, line amount and currency.",
+  "tables": [
+    "purchline",
+    "purchtable"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/silver/vw_fact_purchase_line.sql",
+      "name": "silver.vw_fact_purchase_line"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/silver/vw_fact_purchase_line.sql",
+      "all": [
+        "purchline",
+        "purchtable"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/silver/vw_fact_purchase_line.sql",
+      "all": [
+        "company",
+        "purchase_order",
+        "line_number",
+        "vendor_key",
+        "product_key",
+        "order_date",
+        "quantity",
+        "line_amount",
+        "currency_code"
+      ]
+    }
+  ],
+  "why": "Purchasing names its columns differently from sales (linenumber, orderaccount): a check on reading the catalog, not guessing."
+}

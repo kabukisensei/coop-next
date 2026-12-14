@@ -1,0 +1,32 @@
+{
+  "id": "measure-01-sales-basics",
+  "group": "measure",
+  "task": "Add two base measures to the model: Sales Amount (the sum of line amounts) and Sales Quantity (the sum of quantities), in the Sales folder.",
+  "files": {
+    "definition/tables/fact_sales_line.tmdl": "table fact_sales_line\n\n\tcolumn company\n\t\tdataType: string\n\t\tsourceColumn: company\n\n\tcolumn quantity\n\t\tdataType: decimal\n\t\tsourceColumn: quantity\n\n\tcolumn line_amount\n\t\tdataType: decimal\n\t\tsourceColumn: line_amount\n",
+    "definition/tables/_Measures.tmdl": "table _Measures\n\n\tmeasure 'Order Lines' = COUNTROWS(fact_sales_line)\n\t\tformatString: #,##0\n\t\tdisplayFolder: Sales\n"
+  },
+  "checks": [
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Sales Amount",
+      "displayFolder": "Sales",
+      "expression": "sum\\s*\\(\\s*'?fact_sales_line'?\\[line_amount\\]\\s*\\)"
+    },
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Sales Quantity",
+      "displayFolder": "Sales",
+      "expression": "sum\\s*\\(\\s*'?fact_sales_line'?\\[quantity\\]\\s*\\)"
+    },
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Order Lines",
+      "displayFolder": "Sales"
+    }
+  ],
+  "why": "Base measures in the team's place and shape, keeping what is already there."
+}

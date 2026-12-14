@@ -1,0 +1,38 @@
+{
+  "id": "dim-08-resource",
+  "group": "dimension",
+  "task": "Add the silver resource dimension, vw_dim_resource: one row per bookable resource, with its name and resource type number.",
+  "tables": [
+    "bookableresource"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/silver/vw_dim_resource.sql",
+      "name": "silver.vw_dim_resource"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/silver/vw_dim_resource.sql",
+      "all": [
+        "bookableresource"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/silver/vw_dim_resource.sql",
+      "all": [
+        "resource_key",
+        "resource_name",
+        "resource_type"
+      ]
+    },
+    {
+      "type": "match",
+      "path": "warehouse/silver/vw_dim_resource.sql",
+      "pattern": "(?:[\\s\\S]*?isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0){1}",
+      "label": "leaves out deleted rows"
+    }
+  ],
+  "why": "The simplest Dataverse dimension: the id key and the delete filter."
+}

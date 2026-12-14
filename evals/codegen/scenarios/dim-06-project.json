@@ -1,0 +1,52 @@
+{
+  "id": "dim-06-project",
+  "group": "dimension",
+  "task": "Add the silver project dimension, vw_dim_project, from Project Operations: one row per project, with its name, its customer's key and name, start and finish dates, and its status label.",
+  "tables": [
+    "msdyn_project",
+    "account",
+    "OptionsetMetadata"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/silver/vw_dim_project.sql",
+      "name": "silver.vw_dim_project"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/silver/vw_dim_project.sql",
+      "all": [
+        "msdyn_project",
+        "account",
+        "OptionsetMetadata"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/silver/vw_dim_project.sql",
+      "all": [
+        "project_key",
+        "project_name",
+        "customer_key",
+        "customer_name",
+        "start_date",
+        "finish_date",
+        "status"
+      ]
+    },
+    {
+      "type": "match",
+      "path": "warehouse/silver/vw_dim_project.sql",
+      "pattern": "(?:[\\s\\S]*?isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0){2}",
+      "label": "leaves out deleted rows on all 2 Dataverse tables"
+    },
+    {
+      "type": "match",
+      "path": "warehouse/silver/vw_dim_project.sql",
+      "pattern": "(?:[\\s\\S]*?optionsetmetadata){1}[\\s\\S]*1033",
+      "label": "decodes choice labels through OptionsetMetadata in English"
+    }
+  ],
+  "why": "Dataverse through Fabric Link: lookups instead of the join map, deleted rows to leave out, a choice column to decode."
+}

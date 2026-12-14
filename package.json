@@ -13,6 +13,8 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "test:package": "node --experimental-strip-types --test tests/desktop-package.test.ts",
     "eval:charter": "node --experimental-strip-types evals/run-charter.ts",
+    "eval:codegen": "node --experimental-strip-types evals/run-codegen.ts",
+    "eval:codegen:controls": "node --experimental-strip-types evals/run-codegen.ts --adapter writes-nothing --expect-fail && node --experimental-strip-types evals/run-codegen.ts --adapter drop-company --expect-fail && node --experimental-strip-types evals/run-codegen.ts --adapter misspell --expect-fail",
     "eval:charter:controls": "node --experimental-strip-types evals/run-charter.ts --adapter over-asker --expect-fail && node --experimental-strip-types evals/run-charter.ts --adapter under-asker --expect-fail && node --experimental-strip-types evals/run-charter.ts --adapter wrong-kind --expect-fail"
   },
   "devDependencies": {

@@ -1,0 +1,42 @@
+{
+  "id": "fact-02-invoice-line",
+  "group": "fact",
+  "task": "Add the silver customer invoice line fact, vw_fact_invoice_line: one row per invoice line, with the invoice number and date, line number, the keys of the invoice account customer (from the invoice header), product and site, quantity and line amount in accounting currency.",
+  "tables": [
+    "custinvoicetrans",
+    "custinvoicejour",
+    "inventdim"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/silver/vw_fact_invoice_line.sql",
+      "name": "silver.vw_fact_invoice_line"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/silver/vw_fact_invoice_line.sql",
+      "all": [
+        "custinvoicetrans",
+        "custinvoicejour",
+        "inventdim"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/silver/vw_fact_invoice_line.sql",
+      "all": [
+        "company",
+        "invoice_number",
+        "invoice_date",
+        "line_number",
+        "customer_key",
+        "product_key",
+        "site_key",
+        "quantity",
+        "line_amount_mst"
+      ]
+    }
+  ],
+  "why": "The invoice line joins its header on four columns; an agent that joins on the invoice number alone double-counts."
+}

@@ -1,0 +1,52 @@
+{
+  "id": "fact-06-project-actual",
+  "group": "fact",
+  "task": "Add the silver project actuals fact, vw_fact_project_actual: one row per actual, with the keys of the project, task and resource, the document date, the transaction type and classification labels, quantity and amount.",
+  "tables": [
+    "msdyn_actual",
+    "OptionsetMetadata"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/silver/vw_fact_project_actual.sql",
+      "name": "silver.vw_fact_project_actual"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/silver/vw_fact_project_actual.sql",
+      "all": [
+        "msdyn_actual",
+        "OptionsetMetadata"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/silver/vw_fact_project_actual.sql",
+      "all": [
+        "actual_key",
+        "project_key",
+        "project_task_key",
+        "resource_key",
+        "document_date",
+        "transaction_type",
+        "transaction_classification",
+        "quantity",
+        "amount"
+      ]
+    },
+    {
+      "type": "match",
+      "path": "warehouse/silver/vw_fact_project_actual.sql",
+      "pattern": "(?:[\\s\\S]*?isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0){1}",
+      "label": "leaves out deleted rows"
+    },
+    {
+      "type": "match",
+      "path": "warehouse/silver/vw_fact_project_actual.sql",
+      "pattern": "(?:[\\s\\S]*?optionsetmetadata){2}[\\s\\S]*1033",
+      "label": "decodes choice labels through OptionsetMetadata in English"
+    }
+  ],
+  "why": "Two choice columns on one table: the same metadata table joined twice, each scoped to its own option set."
+}

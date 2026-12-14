@@ -1,0 +1,31 @@
+{
+  "id": "fix-02-wrong-column",
+  "group": "fix",
+  "task": "Deploying vw_fact_open_order_line fails with \"Invalid column name 'qty'\". Fix the view.",
+  "files": {
+    "warehouse/silver/vw_fact_open_order_line.sql": "CREATE OR ALTER VIEW silver.vw_fact_open_order_line\nAS\nSELECT\n    sl.dataareaid AS company,\n    sl.salesid AS sales_order,\n    sl.linenum AS line_number,\n    CONCAT(sl.dataareaid, '|', sl.itemid) AS product_key,\n    sl.qty AS quantity,\n    sl.lineamount AS line_amount\nFROM dbo.salesline AS sl\nWHERE sl.salesstatus = 1;\n"
+  },
+  "tables": [
+    "salesline"
+  ],
+  "checks": [
+    {
+      "type": "sql_clean",
+      "path": "warehouse/silver/vw_fact_open_order_line.sql"
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/silver/vw_fact_open_order_line.sql",
+      "all": [
+        "quantity"
+      ]
+    },
+    {
+      "type": "match",
+      "path": "warehouse/silver/vw_fact_open_order_line.sql",
+      "pattern": "\\.salesqty\\b",
+      "label": "reads the ordered quantity column"
+    }
+  ],
+  "why": "A guessed column name: the fix is to look the right one up, not to drop the column."
+}

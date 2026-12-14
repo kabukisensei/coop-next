@@ -1,0 +1,40 @@
+{
+  "id": "dim-01-customer",
+  "group": "dimension",
+  "task": "Add the silver customer dimension, vw_dim_customer: one row per customer account per company, with its name, customer group and group name, and its currency.",
+  "tables": [
+    "custtable",
+    "dirpartytable",
+    "custgroup"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/silver/vw_dim_customer.sql",
+      "name": "silver.vw_dim_customer"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/silver/vw_dim_customer.sql",
+      "all": [
+        "custtable",
+        "dirpartytable",
+        "custgroup"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/silver/vw_dim_customer.sql",
+      "all": [
+        "customer_key",
+        "company",
+        "customer_account",
+        "customer_name",
+        "customer_group",
+        "customer_group_name",
+        "currency_code"
+      ]
+    }
+  ],
+  "why": "The everyday dimension: a shared party table for the name and a company-specific group table that needs dataareaid."
+}

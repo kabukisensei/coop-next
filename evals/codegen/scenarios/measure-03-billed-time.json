@@ -1,0 +1,33 @@
+{
+  "id": "measure-03-billed-time",
+  "group": "measure",
+  "task": "Add three measures in a Projects folder: Time Hours (hours on Time actuals of type Cost), Billed Time Hours (hours on Time actuals of type Billed Sales) and Billed Time % (billed time hours as a share of time hours).",
+  "files": {
+    "definition/tables/fact_project_actual.tmdl": "table fact_project_actual\n\n\tcolumn quantity\n\t\tdataType: decimal\n\t\tsourceColumn: quantity\n\n\tcolumn amount\n\t\tdataType: decimal\n\t\tsourceColumn: amount\n\n\tcolumn transaction_type\n\t\tdataType: string\n\t\tsourceColumn: transaction_type\n\n\tcolumn transaction_classification\n\t\tdataType: string\n\t\tsourceColumn: transaction_classification\n",
+    "definition/tables/_Measures.tmdl": "table _Measures\n"
+  },
+  "checks": [
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Time Hours",
+      "displayFolder": "Projects",
+      "expression": "\\\"time\\\"[\\s\\S]*\\\"cost\\\"|\\\"cost\\\"[\\s\\S]*\\\"time\\\""
+    },
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Billed Time Hours",
+      "displayFolder": "Projects",
+      "expression": "\\\"billed sales\\\""
+    },
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Billed Time %",
+      "displayFolder": "Projects",
+      "expression": "divide\\s*\\(\\s*\\[billed time hours\\]\\s*,\\s*\\[time hours\\]"
+    }
+  ],
+  "why": "Filtered base measures on labels the silver view produces, and a percentage on top of them."
+}
