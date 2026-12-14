@@ -130,7 +130,7 @@ export function createNodeSyncEnv(opts: NodeSyncEnvOptions = {}): SyncEnv {
         } catch (error) {
           return { exitCode: 1, stdout: "", stderr: (error as Error).message };
         }
-        return execFile(envValue(env, "ComSpec") ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
+        return execFile(envValue(env, "ComSpec") || "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
           ...base,
           windowsVerbatimArguments: true,
         });

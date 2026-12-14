@@ -154,3 +154,19 @@ test("R3-1b Windows batch quoting handles a long backslash run in under 250 ms",
   assert.equal(commandLine, `"${shim}" "${run}x" "${run}${run}"`);
   assert.ok(elapsed < 250, `batch quoting took ${elapsed.toFixed(1)} ms`);
 });
+
+test("R3-3 Windows batch shims fall back to cmd.exe when ComSpec is empty", async () => {
+  const shim = "C:\\Tools\\demo.cmd";
+  const calls: string[] = [];
+  const env = createNodeSyncEnv({
+    platform: "win32",
+    env: { Path: "C:\\Tools", ComSpec: "" },
+    isFile: (p) => p === shim,
+    execFile: async (file) => {
+      calls.push(file);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  await env.run("demo", ["version"]);
+  assert.deepEqual(calls, ["cmd.exe"]);
+});

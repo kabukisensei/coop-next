@@ -1386,3 +1386,13 @@ for (const scenario of [
     assert.deepEqual(verified, []);
   });
 }
+
+test("R3-3 sqlsc classifies whitespace-only environments as denied", () => {
+  const scope = makeScope();
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("sqlsc_mutate")!;
+  for (const subcommand of ["checkout", "checkin", "commit", "data-add"]) {
+    const decision = tool.contract.classifyArgs!({ subcommand, target: "dbo.Orders", environment: "   " }, scope);
+    assert.equal(decision.action, "deny", subcommand);
+    assert.match(decision.reason ?? "", /needs the database it works against/, subcommand);
+  }
+});
