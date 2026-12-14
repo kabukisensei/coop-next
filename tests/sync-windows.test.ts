@@ -144,3 +144,13 @@ test("R2-6 Windows batch shims use uppercase COMSPEC in a plain environment obje
   await env.run("demo", ["version"]);
   assert.deepEqual(calls, [shell]);
 });
+
+test("R3-1b Windows batch quoting handles a long backslash run in under 250 ms", () => {
+  const shim = "C:\\Tools\\demo.cmd";
+  const run = "\\".repeat(100_000);
+  const started = performance.now();
+  const commandLine = win32BatchCommandLine(shim, [run + "x", run]);
+  const elapsed = performance.now() - started;
+  assert.equal(commandLine, `"${shim}" "${run}x" "${run}${run}"`);
+  assert.ok(elapsed < 250, `batch quoting took ${elapsed.toFixed(1)} ms`);
+});

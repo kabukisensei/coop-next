@@ -87,7 +87,8 @@ export function win32BatchCommandLine(file: string, args: string[]): string {
       if (/["%!&|<>()^\r\n\0]/.test(word)) {
         throw new Error(`refusing to pass ${JSON.stringify(word)} through cmd.exe: it holds a character cmd.exe would expand`);
       }
-      return `"${word.replace(/(\\+)$/, "$1$1")}"`;
+      // Try the suffix match only at the start of each backslash run.
+      return `"${word.replace(/(?<!\\)\\+$/, "$&$&")}"`;
     })
     .join(" ");
 }
