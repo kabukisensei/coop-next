@@ -1270,3 +1270,44 @@ test("R2-3 schema compare gives each call a unique --out directory and refuses U
   await Promise.all([tool.execute(args, ctx), tool.execute(args, ctx)]);
   assert.equal(new Set(reports).size, 2);
 });
+
+for (const [label, side, expected, productionTarget] of [
+  ["accepts multiple trailing slashes", "prod-sql.database.windows.net/SalesDB//", "require_prod_permit", undefined],
+  ["refuses a whitespace-only database name as live", "a/   ", "allow", "a"],
+] as const) {
+  test(`R3-1 schema compare ${label}`, async () => {
+    const scope = makeScope();
+    if (productionTarget) scope.guardrails.productionTargets.push(productionTarget);
+    const registry = new CoopToolRegistry();
+    registerAllCoopCliTools(registry);
+    const kernel = new PolicyKernel(registry);
+    const workflow: WorkflowState = {
+      phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+      activeProdPermits: [], isAtDeskSession: true,
+    };
+    for (const args of [{ source: side, target: "dev" }, { source: "dev", target: side }]) {
+      const decision = await kernel.evaluate("schema_compare", args, { sessionId: "s", turnId: "t", scope, workflow });
+      assert.equal(decision.action, expected);
+    }
+  });
+}
+
+test("R3-1 schema compare classifies long space-padded sides in under 250 ms total", async () => {
+  const scope = makeScope();
+  const registry = new CoopToolRegistry();
+  registerAllCoopCliTools(registry);
+  const kernel = new PolicyKernel(registry);
+  const workflow: WorkflowState = {
+    phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+    activeProdPermits: [], isAtDeskSession: true,
+  };
+  const ctx = { sessionId: "s", turnId: "t", scope, workflow };
+  const padded = "a/" + " ".repeat(100_000);
+  const started = performance.now();
+  const plain = await kernel.evaluate("schema_compare", { source: padded, target: "dev" }, ctx);
+  const backslash = await kernel.evaluate("schema_compare", { source: padded + "\\", target: "dev" }, ctx);
+  const elapsed = performance.now() - started;
+  assert.equal(plain.action, "allow");
+  assert.equal(backslash.action, "allow");
+  assert.ok(elapsed < 250, `classification took ${elapsed.toFixed(1)} ms`);
+});
