@@ -69,8 +69,9 @@ function customerSpec(): ModelingSpec {
   });
 }
 
+/** The scripted file as LF, whatever the checkout used (a Windows checkout is CRLF), so the edits below match. */
 async function scripted(id: string, file: string): Promise<string> {
-  return fs.readFile(path.join(SCRIPTED_DIR, id, file), "utf8");
+  return (await fs.readFile(path.join(SCRIPTED_DIR, id, file), "utf8")).replace(/\r\n/g, "\n");
 }
 
 test("spec: a clean dimension spec passes every check the fixture can make", async () => {
@@ -181,6 +182,8 @@ test("verify: the change set is held against the latest spec", async () => {
   const pass = (await verifyChangeSet(setOf({ [CUSTOMER_FILE]: sql }), verifiers)).checks[0]!;
   assert.equal(pass.status, "pass", JSON.stringify(pass.findings));
   assert.match(pass.summary, /spec-1 \(dimension gold\.vw_dim_customer\): the change set matches/);
+  const crlf = (await verifyChangeSet(setOf({ [CUSTOMER_FILE]: sql.replace(/\n/g, "\r\n") }), verifiers)).checks[0]!;
+  assert.equal(crlf.status, "pass", `a CRLF script matches too: ${JSON.stringify(crlf.findings)}`);
 
   const drifted = sql.replace("c.currency AS currency_code", "c.currency currency_code").replace("    p.name AS customer_name,\n", "");
   const fail = (await verifyChangeSet(setOf({ [CUSTOMER_FILE]: drifted, "warehouse/gold/scratch.sql": "select 1" }), verifiers)).checks[0]!;
