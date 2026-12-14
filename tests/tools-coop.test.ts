@@ -977,3 +977,48 @@ test("configured data-doc output folders follow the write jail through links, wi
   }
   assert.deepEqual(verified, ["dbo.Orders", "dbo.Orders", "dbo.Orders"]);
 });
+
+function productionScope() {
+  return resolveScope({
+    repoRoot: path.resolve("/tmp/acme-repo"), clientBaseDir: path.resolve("/tmp/coop-clients"),
+    project: {
+      schema_version: 1, client_id: "acme", repositories: [],
+      guardrails: { production_targets: ["Acme-West", "Acme-East", "Caf\u00e9", "Re\u0301sume\u0301"] },
+    },
+  });
+}
+
+test("F4 case-insensitive destination binding names the configured database and refuses two mixed-case destinations", async () => {
+  const scope = productionScope();
+  const { matchesProductionTarget, productionDestinationsIn } = await import("../packages/policy/src/index.ts");
+  assert.equal(matchesProductionTarget("acme-west", scope), "Acme-West");
+  assert.deepEqual(productionDestinationsIn(["acme-west", "ACME-WEST"], scope), ["Acme-West"]);
+  assert.deepEqual(productionDestinationsIn(["acme-west", "ACME-east"], scope), ["Acme-West", "Acme-East"]);
+
+  const registry = new CoopToolRegistry();
+  registerAllCoopCliTools(registry);
+  const kernel = new PolicyKernel(registry);
+  const workflow: WorkflowState = {
+    phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+    activeProdPermits: [], isAtDeskSession: true,
+  };
+  const ctx = { sessionId: "s-case", turnId: "t-case", scope, workflow };
+  const one = await kernel.evaluate("sqlsc_mutate", { subcommand: "deploy", environment: "acme-west" }, ctx);
+  assert.equal(one.requiredPermitPhrase, "PERMIT PROD Acme-West");
+  const two = await kernel.evaluate("sqlsc_mutate", { subcommand: "deploy", environment: "acme-west", target: "ACME-east" }, ctx);
+  assert.equal(two.action, "deny");
+  assert.match(two.reason, /more than one production destination/);
+});
+
+test("F11 both production matchers normalize NFC and fold the query and configured names", async () => {
+  const scope = productionScope();
+  const { matchesProductionTarget, productionDestinationsIn } = await import("../packages/policy/src/index.ts");
+  for (const [query, configured] of [
+    ["Cafe\u0301", "Caf\u00e9"],
+    ["CAFÉ", "Caf\u00e9"],
+    ["RÉSUMÉ", "Re\u0301sume\u0301"],
+  ] as const) {
+    assert.equal(matchesProductionTarget(query, scope), configured);
+    assert.deepEqual(productionDestinationsIn([query], scope), [configured]);
+  }
+});

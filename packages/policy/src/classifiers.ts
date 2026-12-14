@@ -364,14 +364,18 @@ function secretWord(words: readonly string[]): string | undefined {
   });
 }
 
+function foldProductionName(text: string): string {
+  return text.normalize("NFC").toLowerCase();
+}
+
 export function matchesProductionTarget(text: string, scope: ResolvedScope): string | undefined {
-  const lower = text.toLowerCase();
+  const lower = foldProductionName(text);
   for (const target of scope.guardrails.productionTargets) {
-    if (target && lower.includes(target.toLowerCase())) {
+    if (target && lower.includes(foldProductionName(target))) {
       return target;
     }
   }
-  if (/\b(prod|production)\b/i.test(text)) {
+  if (/\b(prod|production)\b/.test(lower)) {
     return "production";
   }
   return undefined;
@@ -386,10 +390,10 @@ export function matchesProductionTarget(text: string, scope: ResolvedScope): str
 export function productionDestinationsIn(texts: readonly string[], scope: ResolvedScope): string[] {
   const named = new Map<string, string>();
   for (const text of texts) {
-    const lower = text.toLowerCase();
+    const lower = foldProductionName(text);
     const spans: { start: number; end: number; target: string }[] = [];
     for (const target of scope.guardrails.productionTargets) {
-      const needle = target.toLowerCase();
+      const needle = foldProductionName(target);
       if (!needle) continue;
       for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) {
         spans.push({ start: at, end: at + needle.length, target });
@@ -398,7 +402,8 @@ export function productionDestinationsIn(texts: readonly string[], scope: Resolv
     for (const span of spans) {
       const inside = spans.some((other) =>
         other.end - other.start > span.end - span.start && other.start <= span.start && span.end <= other.end);
-      if (!inside && !named.has(span.target.toLowerCase())) named.set(span.target.toLowerCase(), span.target);
+      const key = foldProductionName(span.target);
+      if (!inside && !named.has(key)) named.set(key, span.target);
     }
   }
   return [...named.values()];
