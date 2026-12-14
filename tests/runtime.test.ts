@@ -55,6 +55,7 @@ test("CoopSessionRuntime enforces lineage_impact -> approvePlan -> GuardedEnv ba
   const sqlFile = path.join(repoRoot, "sql", "silver", "orders.sql");
   await fs.mkdir(path.dirname(sqlFile), { recursive: true });
   await fs.writeFile(sqlFile, "SELECT 1;", "utf8");
+  await fs.writeFile(path.join(repoRoot, "coop-data-doc.yml"), "");
 
   const scope = resolveScope({
     repoRoot,
@@ -72,7 +73,14 @@ test("CoopSessionRuntime enforces lineage_impact -> approvePlan -> GuardedEnv ba
     exec: async (cmd) => {
       if (cmd.startsWith("git rev-parse")) return { exitCode: 0, stdout: "aaa111\n", stderr: "" };
       if (cmd.startsWith("git status")) return { exitCode: 0, stdout: "", stderr: "" };
-      if (cmd === "coop-data-doc build --non-interactive") return { exitCode: 0, stdout: "ok", stderr: "" };
+      if (cmd === "coop-data-doc show-config") return {
+        exitCode: 0, stderr: "",
+        stdout: JSON.stringify({
+          exists: true, path: path.join(repoRoot, "coop-data-doc.yml"),
+          output: { dir: "docs/data-doc", site_dir: "docs/site" },
+        }),
+      };
+      if (cmd.startsWith("coop-data-doc build --non-interactive --config ")) return { exitCode: 0, stdout: "ok", stderr: "" };
       // A file is traced by coop-data-doc's lookup by source file: `impact --git HEAD --files ...`.
       if (cmd.startsWith("coop-data-doc impact --git HEAD --files ")) {
         return {

@@ -100,3 +100,73 @@ test("sync on linux: programs run by argv with no shell and no quoting", async (
   await env.run("git", ["-C", "/home/dev/my repo", "status"]);
   assert.deepEqual(calls, [{ file: "git", args: ["-C", "/home/dev/my repo", "status"] }]);
 });
+
+test("F7 batch shims refuse every command metacharacter before starting cmd.exe", async () => {
+  const { env, calls } = recordingEnv();
+  for (const char of "&|<>()^") {
+    const word = `acme${char}demo`;
+    assert.throws(() => win32BatchCommandLine("C:\\npm\\npm.cmd", [word]), /cmd\.exe/, word);
+    assert.throws(() => win32BatchCommandLine(`C:\\${word}\\npm.cmd`, []), /cmd\.exe/, word);
+    assert.notEqual((await env.run("npm", ["view", word, "version"])).exitCode, 0, word);
+  }
+  assert.deepEqual(calls, []);
+});
+
+for (const [label, bin, env, expected] of [
+  ["quoted PATH directory", "git", { PATH: '"C:\\Program Files\\Git\\cmd"' }, "C:\\Program Files\\Git\\cmd\\git.exe"],
+  ["dotted binary name", "python3.12", { PATH: "C:\\Tools", PATHEXT: ".CMD;.EXE" }, "C:\\Tools\\python3.12.exe"],
+  ["lowercase PATH key", "git", { path: "C:\\Program Files\\Git\\cmd" }, "C:\\Program Files\\Git\\cmd\\git.exe"],
+  ["explicit PATHEXT suffix", "git.EXE", { PATH: "C:\\Program Files\\Git\\cmd" }, "C:\\Program Files\\Git\\cmd\\git.EXE"],
+] as const) {
+  test(`F7 Windows command resolution handles ${label}`, () => {
+    assert.equal(resolveWin32Command(bin, env, (candidate) => candidate === expected), expected);
+  });
+}
+
+test("R2-6 Windows command resolution skips an undefined PATH key", () => {
+  const git = "C:\\Git\\cmd\\git.exe";
+  assert.equal(resolveWin32Command("git", { PATH: undefined, Path: "C:\\Git\\cmd" }, (p) => p === git), git);
+});
+
+test("R2-6 Windows batch shims use uppercase COMSPEC in a plain environment object", async () => {
+  const shell = "C:\\Custom\\cmd.exe";
+  const shim = "C:\\Tools\\demo.cmd";
+  const calls: string[] = [];
+  const env = createNodeSyncEnv({
+    platform: "win32",
+    env: { Path: "C:\\Tools", COMSPEC: shell },
+    isFile: (p) => p === shim,
+    execFile: async (file) => {
+      calls.push(file);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  await env.run("demo", ["version"]);
+  assert.deepEqual(calls, [shell]);
+});
+
+test("R3-1b Windows batch quoting handles a long backslash run in under 250 ms", () => {
+  const shim = "C:\\Tools\\demo.cmd";
+  const run = "\\".repeat(100_000);
+  const started = performance.now();
+  const commandLine = win32BatchCommandLine(shim, [run + "x", run]);
+  const elapsed = performance.now() - started;
+  assert.equal(commandLine, `"${shim}" "${run}x" "${run}${run}"`);
+  assert.ok(elapsed < 250, `batch quoting took ${elapsed.toFixed(1)} ms`);
+});
+
+test("R3-3 Windows batch shims fall back to cmd.exe when ComSpec is empty", async () => {
+  const shim = "C:\\Tools\\demo.cmd";
+  const calls: string[] = [];
+  const env = createNodeSyncEnv({
+    platform: "win32",
+    env: { Path: "C:\\Tools", ComSpec: "" },
+    isFile: (p) => p === shim,
+    execFile: async (file) => {
+      calls.push(file);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  await env.run("demo", ["version"]);
+  assert.deepEqual(calls, ["cmd.exe"]);
+});

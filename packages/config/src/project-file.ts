@@ -301,8 +301,12 @@ const WINDOWS_DEVICE_COMPONENT = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹
 export function localPathProblem(p: string): string | undefined {
   if (/^[\\/]{2}/.test(p)) return "is a network (UNC) or device path";
   if (/:/.test(p.replace(/^[A-Za-z]:(?=[\\/])/, ""))) return "may hold ':' only after a leading drive letter";
+  const components = p.split(/[\\/]/);
+  if (components.some((c) => c !== "." && c !== ".." && /^[. ]+$/.test(c))) {
+    return "has a component of only dots and spaces, which Windows reads as '.' or '..'";
+  }
   // Windows opens a device for such a name in any directory, with any extension (CON.txt, nul, COM1.log).
-  if (p.split(/[\\/]/).some((c) => WINDOWS_DEVICE_COMPONENT.test(c.replace(/[. ]+$/, "").split(".")[0]!.trimEnd()))) {
+  if (components.some((c) => WINDOWS_DEVICE_COMPONENT.test(c.replace(/[. ]+$/, "").split(".")[0]!.trimEnd()))) {
     return "names a Windows device (CON, NUL, COM1, ...)";
   }
   return undefined;

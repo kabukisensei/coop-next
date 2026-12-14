@@ -80,11 +80,34 @@ export function validateSkillFrontmatter(content: string): string | null {
   return null;
 }
 
+function rejectOptionOperand(value: unknown, field: string): void {
+  if (typeof value === "string" && value.startsWith("-")) {
+    throw new Error(`Invalid upstreams manifest: ${field} must not start with "-".`);
+  }
+}
+
+function requireManifestId(value: unknown, field: string): void {
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) {
+    throw new Error(`Invalid upstreams manifest: ${field} must start with a letter or digit and contain only letters, digits, dots, underscores or hyphens.`);
+  }
+}
+
 export async function loadUpstreamsManifest(manifestPath: string): Promise<UpstreamsManifest> {
   const raw = await fs.readFile(manifestPath, "utf8");
   const parsed = parseYaml(raw) as UpstreamsManifest;
   if (!parsed || parsed.schema_version !== 1 || !Array.isArray(parsed.skill_repos)) {
     throw new Error(`Invalid upstreams manifest at ${manifestPath}`);
+  }
+  for (const [i, source] of parsed.skill_repos.entries()) {
+    requireManifestId(source.id, `skill_repos[${i}].id`);
+    rejectOptionOperand(source.repo, `skill_repos[${i}].repo`);
+    rejectOptionOperand(source.ref, `skill_repos[${i}].ref`);
+    source.paths.forEach((value, j) => rejectOptionOperand(value, `skill_repos[${i}].paths[${j}]`));
+  }
+  for (const [i, pkg] of (parsed.cli_packages ?? []).entries()) {
+    requireManifestId(pkg.id, `cli_packages[${i}].id`);
+    rejectOptionOperand(pkg.package, `cli_packages[${i}].package`);
+    rejectOptionOperand(pkg.channel, `cli_packages[${i}].channel`);
   }
   return parsed;
 }
@@ -104,7 +127,7 @@ async function queryRemoteSha(
   ref: string,
   cwd: string,
 ): Promise<string> {
-  const res = await env.run("git", ["ls-remote", repo, ref], { cwd });
+  const res = await env.run("git", ["ls-remote", "--", repo, ref], { cwd });
   if (res.exitCode !== 0) {
     throw new Error(`git ls-remote failed for ${repo} (${ref}): ${res.stderr.trim()}`);
   }
@@ -130,7 +153,7 @@ async function sparseCheckoutRepo(
   if (!exists) {
     const r = await env.run(
       "git",
-      ["clone", "--filter=blob:none", "--no-checkout", "--sparse", src.repo, targetDir],
+      ["clone", "--filter=blob:none", "--no-checkout", "--sparse", "--", src.repo, targetDir],
       { cwd },
     );
     if (r.exitCode !== 0) {
@@ -147,7 +170,7 @@ async function sparseCheckoutRepo(
   // patterns an earlier one set. So the whole repository (`"/"`, or no paths) needs an explicit
   // `disable`, never a skipped step.
   const sparsePaths = src.paths.filter((p) => p && p !== "/");
-  const sparseArgs = sparsePaths.length > 0 ? ["set", ...sparsePaths] : ["disable"];
+  const sparseArgs = sparsePaths.length > 0 ? ["set", "--", ...sparsePaths] : ["disable"];
   const sp = await env.run("git", ["-C", targetDir, "sparse-checkout", ...sparseArgs], { cwd });
   if (sp.exitCode !== 0) {
     throw new Error(`git sparse-checkout failed for ${src.id}: ${sp.stderr.trim()}`);
@@ -159,6 +182,7 @@ async function sparseCheckoutRepo(
   }
 }
 
+const PYPI_MAX_BYTES = 2 * 1024 * 1024;
 const VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z.+!_-]{0,63}$/;
 
 /** Latest release from PyPI's JSON API (`info.version`), read with Node's fetch: no python3 needed. */
@@ -169,10 +193,30 @@ export async function latestPypiVersion(
   try {
     const res = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`, {
       signal: AbortSignal.timeout(10_000),
+      redirect: "error",
       headers: { accept: "application/json" },
     });
     if (!res.ok) return { error: `PyPI answered HTTP ${res.status}` };
-    const body = (await res.json()) as { info?: { version?: unknown } } | null;
+    if (!res.body) return { error: "PyPI answer has no body" };
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > PYPI_MAX_BYTES) {
+          void reader.cancel().catch(() => {});
+          return { error: "PyPI answer exceeds 2 MiB" };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+    const body = JSON.parse(json) as { info?: { version?: unknown } } | null;
     const version = body?.info?.version;
     if (typeof version !== "string" || !VERSION_PATTERN.test(version)) {
       return { error: "PyPI answer has no usable info.version" };
@@ -183,9 +227,13 @@ export async function latestPypiVersion(
   }
 }
 
-/** `verify_cmd` is a plain program and its arguments separated by spaces; it never runs in a shell. */
+/** Double quotes group text within an argv word. Backslashes are literal, including on Windows. */
 function verifyArgv(verifyCmd: string): [string, string[]] {
-  const [bin = "", ...args] = verifyCmd.trim().split(/\s+/);
+  if (verifyCmd.split('"').length % 2 === 0) {
+    throw new Error("Invalid verify_cmd: unterminated double quote.");
+  }
+  const words = verifyCmd.match(/(?:[^\s"]+|"[^"]*")+/g) ?? [];
+  const [bin = "", ...args] = words.map((word) => word.replaceAll('"', ""));
   return [bin, args];
 }
 
@@ -205,7 +253,7 @@ async function checkCliPackage(
   let latestVersion: string | undefined;
   let latestVersionError: string | undefined;
   if (pkg.manager === "npm") {
-    const res = await env.run("npm", ["view", pkg.package, "version"], { cwd });
+    const res = await env.run("npm", ["view", "--", pkg.package, "version"], { cwd });
     if (res.exitCode === 0) latestVersion = res.stdout.trim();
     else latestVersionError = `npm view failed: ${res.stderr.trim()}`;
   } else {
@@ -290,8 +338,8 @@ export async function runCoopSync(opts: SyncRunOptions): Promise<SyncRunReport> 
       if (!opts.checkOnly && opts.installTools && status.updateAvailable) {
         const up =
           pkg.manager === "npm"
-            ? await opts.env.run("npm", ["install", "-g", `${pkg.package}@${pkg.channel}`], { cwd: opts.cwd })
-            : await opts.env.run("pipx", ["upgrade", pkg.package], { cwd: opts.cwd });
+            ? await opts.env.run("npm", ["install", "-g", "--", `${pkg.package}@${pkg.channel}`], { cwd: opts.cwd })
+            : await opts.env.run("pipx", ["upgrade", "--", pkg.package], { cwd: opts.cwd });
         if (up.exitCode === 0) {
           updatedClis.push(pkg.id);
         } else {

@@ -364,8 +364,8 @@ The pack-addition phrase check guards against accidental weakening. It looks at 
 | :--- | :--- | :--- | :--- | :--- |
 | **Core CodingTools** (`read`, `write`, `edit`, `bash`) | Built-in `pi-durable` | `read` = read; `write`/`edit` = `write_local`; `bash` = classified per command | `read`: safe; others: unsafe | Routed through `GuardedEnv` |
 | [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc) | Python CLI (`--json` / Markdown) | `lineage_impact`, `data_doc_generate` = `read` (or `write_local` to docs dir) | safe | Powers mandatory pre-plan impact checks |
-| [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control) (`sqlsc`) | Python CLI (`--json`) | `status`/`diff` = `read`; `checkout`/`checkin`/`commit` = `write_local`; `deploy` = `write_external`/`prod_mutation` | read: safe; mutations: unsafe | Parses deterministic `--json` output |
-| [`coop-schema-compare`](https://pypi.org/user/kabukisensei/) | Python CLI | `compare` / promotion script generation = `read` (reads only; applies nothing) | safe | Feeds `/schema-compare` and `/deploy-brief` |
+| [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control) (`sqlsc`) | Python CLI (`--json`) | `status`/`diff` = `read`; `checkout`/`checkin`/`commit`/`data-add` = `write_local`; `deploy` = `write_external`; any named production database = `prod_mutation` with a permit for that destination | read: safe; mutations: unsafe | Parses deterministic `--json` output. Checkout, checkin, commit and data-add require `environment`, the database target in `sqlsc.yml`. Their `target` argument names a SQL object. |
+| [`coop-schema-compare`](https://pypi.org/user/kabukisensei/) | Python CLI | `compare` uses read-only database intent and requires a destination permit for production | unsafe | Writes reports and promotion scripts under the repository’s `schema-compare` folder |
 | **Tabular Editor CLI (`te`)** | Local CLI | `te_bpa_check` = `read`; `te_script` = `write_local`; `te_deploy` = `destructive`/`prod_mutation` | BPA: safe; mutations: unsafe | Auto-runs BPA in Verification phase |
 | **Microsoft Fabric CLI (`fab`)** | Local CLI | Metadata/list/get = `read`; create/import/deploy = `write_external`/`destructive` | read: safe; mutations: unsafe | Uses active `az` login |
 | **Microsoft Learn MCP** | `@earendil-works/pi-mcp` | All tools = `read` | safe | Up-to-date Fabric/Power BI/Azure docs |
@@ -375,6 +375,8 @@ The pack-addition phrase check guards against accidental weakening. It looks at 
 | **Code-Mode** | `@earendil-works/pi-durable/codemode` | Sandboxed JS calling only injected read-only tools | safe | Collapses multi-step lineage/metadata queries into one turn |
 
 ### 5.2 Teaching Lineage & Impact Analysis via `coop-data-doc`
+
+Both `lineage_impact` and `data_doc lineage` accept graph node IDs such as `gold_table:dbo.Orders` as well as object names.
 
 Expose a dedicated `lineage_impact` tool over [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc)'s machine-readable output:
 
@@ -386,9 +388,11 @@ interface LineageImpactInput {
 }
 ```
 
-1. **Staleness detection:** Compares the Git HEAD + dirty SQL/TMDL/PBIR file mtimes against the last `coop-data-doc` build timestamp. If stale, automatically runs `coop-data-doc` in read-only/docs-only mode before answering.
+1. **Staleness detection:** Compares Git HEAD and dirty model files with the marker under the CLI config’s `output.dir`. Automatic refresh requires a readable CLI config and output and site directories inside the write roots. If that check fails, the result is stale and the lineage target stays unverified. The tool does not know whether the CLI resolves relative output and cache paths against the config directory or the working directory, so it checks the printed and real config directories and also checks the working directory when it is inside the write roots.
 2. **Compact graph return:** Returns structured JSON listing impacted objects grouped by layer (`stored_procs`, `gold_tables`, `views`, `semantic_tables`, `measures`, `report_pages`) plus file paths—so the model gets complete blast-radius visibility in under 1,000 tokens.
 3. **Policy coupling:** The Policy Kernel checks that every SQL/TMDL/DAX target in an edit `PLAN` has a corresponding `lineage_impact` call in the active turn before unlocking edit approval.
+
+**Accepted limit.** The tool checks the config reported by `show-config` and passes its real path to `build --config`. Someone who can swap the config between those calls already has write access to the repository. The build writes to the locations specified by the config it reads at startup.
 
 ## 6. Enforced 6-Phase Analytics Workflow
 
