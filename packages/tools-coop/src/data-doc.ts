@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, readdir, stat } from "node:fs/promises";
 import path from "node:path";
-import { insideWriteRoots, realPathAsOpened, realPathOfNearestAncestor, requiresLineageTarget, type ExecutionEnv } from "@coop/policy";
+import { realPathAsOpened, requiresLineageTarget, type ExecutionEnv } from "@coop/policy";
 import { runCli, runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool, ToolExecContext } from "./types.ts";
 import { CoopToolArgsError, dirWithinRoots, localCliArg, oneOf, optLocalCliArg } from "./validate.ts";
@@ -261,14 +261,13 @@ async function lineageOutput(
     return resolved;
   };
   const realBase = path.dirname(configPath);
-  const bases = new Set([realBase, path.dirname(printed)]);
-  if (!bases.has(ctx.cwd) && await insideWriteRoots(
-    await realPathOfNearestAncestor(ctx.cwd), ctx.scope.allowedWriteRoots, ctx.scope.writeAuthority,
-  )) {
-    bases.add(ctx.cwd);
-  }
+  const bases = new Set([realBase, path.dirname(printed), ctx.cwd]);
   const folders = new Map<string, { markerDir: string; siteDir: string }>();
   for (const base of bases) {
+    if (base === ctx.cwd) {
+      const realCwd = await realPathAsOpened(base, ".");
+      await within(realCwd, base, "coop-data-doc working directory");
+    }
     const markerDir = await outputDir(config.output?.dir, base, "output.dir");
     const siteDir = await outputDir(config.output?.site_dir, base, "output.site_dir");
     await within(".coop-doc-meta.json", markerDir, "data-doc staleness marker");

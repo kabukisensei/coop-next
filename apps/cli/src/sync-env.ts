@@ -130,7 +130,10 @@ export function createNodeSyncEnv(opts: NodeSyncEnvOptions = {}): SyncEnv {
         } catch (error) {
           return { exitCode: 1, stdout: "", stderr: (error as Error).message };
         }
-        return execFile(envValue(env, "ComSpec") || "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
+        const exactComSpec = env.ComSpec;
+        const comSpec = exactComSpec?.trim() ? exactComSpec : Object.entries(env)
+          .find(([key, value]) => key.toUpperCase() === "COMSPEC" && value?.trim())?.[1];
+        return execFile(comSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
           ...base,
           windowsVerbatimArguments: true,
         });

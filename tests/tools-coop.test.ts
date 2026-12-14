@@ -1396,3 +1396,50 @@ test("R3-3 sqlsc classifies whitespace-only environments as denied", () => {
     assert.match(decision.reason ?? "", /needs the database it works against/, subcommand);
   }
 });
+
+for (const scenario of ["repository root", "outside directory", "outside directory link", "outside with absolute outputs"] as const) {
+  test(`#68 lineage refresh checks its working directory: ${scenario}`, async (t) => {
+    const repoRoot = await lineageRepo(t);
+    const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-lineage-outside-")));
+    t.after(() => fs.rm(outside, { recursive: true, force: true }));
+    let cwd = scenario === "repository root" ? repoRoot : outside;
+    if (scenario === "outside directory link") {
+      cwd = path.join(repoRoot, "outside-link");
+      await fs.symlink(outside, cwd, "junction");
+    }
+    const absoluteOutputs = scenario === "outside with absolute outputs";
+    const output = absoluteOutputs
+      ? { dir: path.join(repoRoot, "docs"), site_dir: path.join(repoRoot, "site") }
+      : { dir: "docs", site_dir: "site" };
+    const config = JSON.stringify({ exists: true, path: path.join(repoRoot, "coop-data-doc.yml"), output });
+    const builds: Array<string | undefined> = [];
+    const verified: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => {
+        if (absoluteOutputs) return '{"commit":"abc123"}';
+        throw new Error("no marker");
+      },
+      writeFile: async () => {},
+      exec: async (command, options) => {
+        if (command.startsWith("coop-data-doc build ")) builds.push(options?.cwd);
+        const stdout = command === "coop-data-doc show-config" ? config
+          : command === "git rev-parse HEAD" ? "abc123"
+          : command === "git status --porcelain" ? "" : "{}";
+        return { exitCode: 0, stdout, stderr: "" };
+      },
+    };
+    const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
+    const result = await tool.execute({ object: "dbo.Orders" }, {
+      scope: makeScope(repoRoot), env, cwd, onLineageVerified: (object) => verified.push(object),
+    });
+    if (scenario === "repository root") {
+      assert.deepEqual(builds, [repoRoot]);
+      assert.equal(result.refreshed, true);
+      assert.deepEqual(verified, ["dbo.Orders"]);
+    } else {
+      assert.deepEqual({ builds, verified, refreshed: result.refreshed, stale: result.staleness.stale },
+        { builds: [], verified: [], refreshed: false, stale: true });
+      assert.match(result.staleness.reason, /working directory must be inside the repository roots/);
+    }
+  });
+}

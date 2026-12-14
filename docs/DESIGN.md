@@ -388,7 +388,7 @@ interface LineageImpactInput {
 }
 ```
 
-1. **Staleness detection:** Compares Git HEAD and dirty model files with the marker under the CLI config’s `output.dir`. Automatic refresh requires a readable CLI config and output and site directories inside the write roots. If that check fails, the result is stale and the lineage target stays unverified. The tool does not know whether the CLI resolves relative output and cache paths against the config directory or the working directory, so it checks the printed and real config directories and also checks the working directory when it is inside the write roots.
+1. **Staleness detection:** Compares Git HEAD and dirty model files with the marker under the CLI config’s `output.dir`. Automatic refresh requires a readable CLI config and checks that the working directory, output directory and site directory are inside the write roots. If that check fails, the result is stale and the lineage target stays unverified. The tool does not know whether the CLI resolves relative output and cache paths against the config directory or the working directory, so it checks those paths relative to the printed config directory, the real config directory, and the working directory.
 2. **Compact graph return:** Returns structured JSON listing impacted objects grouped by layer (`stored_procs`, `gold_tables`, `views`, `semantic_tables`, `measures`, `report_pages`) plus file paths—so the model gets complete blast-radius visibility in under 1,000 tokens.
 3. **Policy coupling:** The Policy Kernel checks that every SQL/TMDL/DAX target in an edit `PLAN` has a corresponding `lineage_impact` call in the active turn before unlocking edit approval.
 

@@ -306,7 +306,8 @@ export function localPathProblem(p: string): string | undefined {
     return "has a component of only dots and spaces, which Windows reads as '.' or '..'";
   }
   // Windows opens a device for such a name in any directory, with any extension (CON.txt, nul, COM1.log).
-  if (components.some((c) => WINDOWS_DEVICE_COMPONENT.test(c.replace(/[. ]+$/, "").split(".")[0]!.trimEnd()))) {
+  // Try the suffix match only at the start of each run of dots and spaces.
+  if (components.some((c) => WINDOWS_DEVICE_COMPONENT.test(c.replace(/(?<![. ])[. ]+$/, "").split(".")[0]!.trimEnd()))) {
     return "names a Windows device (CON, NUL, COM1, ...)";
   }
   return undefined;
