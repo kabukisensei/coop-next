@@ -63,7 +63,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools, type createEditTool, type createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { localPathProblem, type ResolvedScope } from "@coop/config";
+import { loadCatalog, localPathProblem, type Catalog, type ResolvedScope } from "@coop/config";
 import { renderCharter } from "./charter.ts";
 import { sanitizeChangeText } from "./change-text.ts";
 import {
@@ -96,6 +96,8 @@ import {
   PBI_REPORT_HOSTS,
   PBI_REPORT_MUTATE_SUBCOMMANDS,
   PBI_REPORT_READ_SUBCOMMANDS,
+  createCatalogCheckTool,
+  createCatalogDescribeTool,
   registerAllCoopCliTools,
   SQLSC_MUTATE_SUBCOMMANDS,
   SQLSC_READ_SUBCOMMANDS,
@@ -1153,6 +1155,14 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     host: opt(oneOf(PBI_REPORT_HOSTS)),
   }),
   web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
+  catalog_describe: obj({
+    tables: opt(arr(str(), { description: "Table names, optionally schema-qualified (dbo.custtable)." })),
+    search: opt(str({ description: "Part of a table or column name." })),
+  }),
+  catalog_check_sql: obj({
+    sql: opt(str({ description: "The script's text." })),
+    path: opt(str({ description: "A .sql file in the repository." })),
+  }),
   // The charter form only (slice 1d, fix round 1): `kind` required; no first-form fields. A first-form
   // call fails here (invalid arguments) unless the harness opted into the legacy form
   // (`requestUserDecision`), which takes ASK_USER_LEGACY_PARAMETERS instead.
@@ -1414,7 +1424,7 @@ export interface OpenCoopHarnessOptions {
   workflow?: CoopWorkflowSource;
   isAtDeskSession?: boolean;
   probes?: PolicyEvaluationContext["probes"];
-  /** Coop tools to install; default every tool from `registerAllCoopCliTools()`. */
+  /** Coop tools to install; default every tool from `registerAllCoopCliTools()`. The catalog tools are added when absent. */
   coopTools?: RegisteredCoopTool<any, any>[];
   /** Additional coop tools installed after `coopTools`. */
   extraTools?: RegisteredCoopTool<any, any>[];
@@ -1439,6 +1449,11 @@ export interface OpenCoopHarnessOptions {
    * Default `renderCharter(scope.charterAdditions)`: the core rules plus the pack's additions.
    */
   charter?: string;
+  /**
+   * The client's metadata catalog, read once when the harness opens. Default: the snapshot in
+   * `scope.paths.clientDir` (`coop catalog import`). `null`: none (the catalog tools answer unavailable).
+   */
+  catalog?: Catalog | null;
   /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
@@ -1688,8 +1703,26 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
 
   // --- coop tool registry + kernel ---------------------------------------------------------
   const registry = new CoopToolRegistry();
+  // The catalog is read once per open, like the charter: every catalog answer in a session comes from
+  // the same snapshot. A damaged snapshot does not stop the session; the catalog tools say why.
+  let catalog: Catalog | undefined;
+  let catalogProblem: string | undefined;
+  if (opts.catalog === undefined) {
+    try {
+      catalog = await loadCatalog(scope.paths.clientDir);
+    } catch (error) {
+      catalogProblem = error instanceof Error ? error.message : String(error);
+    }
+  } else catalog = opts.catalog ?? undefined;
+
   const coopTools = opts.coopTools ?? [...registerAllCoopCliTools(new CoopToolRegistry()).values()];
-  const allCoopTools = [...coopTools, ...(opts.extraTools ?? [])];
+  const givenTools = [...coopTools, ...(opts.extraTools ?? [])];
+  const has = (name: string) => givenTools.some((t) => t.contract.name === name);
+  const allCoopTools: RegisteredCoopTool<any, any>[] = [
+    ...givenTools,
+    ...(has("catalog_describe") ? [] : [createCatalogDescribeTool(catalog, catalogProblem)]),
+    ...(has("catalog_check_sql") ? [] : [createCatalogCheckTool(catalog, catalogProblem)]),
+  ];
   const includeCoding = opts.codingTools ?? true;
   const stagedTools = new Set(opts.stageFileEdits && includeCoding
     ? ["edit", "write"].filter((name) => !allCoopTools.some((tool) => tool.contract.name === name))

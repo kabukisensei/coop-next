@@ -302,6 +302,20 @@ Fix round 1 hardened the backstop. Every core rule object is frozen, not only th
 
 The pack-addition phrase check guards against accidental weakening. It looks at the clause's polarity so “Never deploy without asking” and “Always ask before dropping a table” pass. Unrecognized phrasing can reach the prompt. The policy kernel enforces production permits and per-write approvals independently of the prompt. Charter text cannot grant either.
 
+#### Metadata catalog (`catalog_describe`, `catalog_check_sql`)
+
+A client's metadata catalog is a snapshot of the source tables and columns that really exist, with the D365 lookups and option sets Synapse Link and Fabric Link export beside them. It is client metadata, so it lives on the machine at `<clientDir>/catalog/catalog.json` and never in a repository. `coop catalog import` builds it from CSV exports, run from the client repository:
+
+```
+coop catalog import --columns columns.csv --targets TargetMetadata.csv \
+  --optionsets OptionsetMetadata.csv --global-optionsets GlobalOptionsetMetadata.csv
+```
+
+- `columns.csv`: `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE FROM INFORMATION_SCHEMA.COLUMNS` on the source's SQL endpoint.
+- The other three: `SELECT * FROM` the metadata tables of the same name. Each is optional. Where a label exists in several languages, English (1033) wins.
+
+The harness reads the snapshot once per session open. `catalog_describe` (read, replay-safe) returns tables' columns, types, lookups and option values, or searches table and column names. `catalog_check_sql` (read, replay-safe) reads a script, given as text or as a repository file, with a tolerant T-SQL name reader (`sql-names.ts`, not a parser). It reports a column a catalog table does not have, and a table missing from a schema the catalog holds, as errors with suggestions. A one-part name it cannot find, or one found in several schemas, is a warning. Schemas the catalog does not hold (Gold, staging), CTEs, derived tables and objects the script creates are left unchecked and counted. With no snapshot both tools answer `unavailable`. A damaged snapshot does not stop the session: the tools say why it could not be read.
+
 #### `ask_user` (charter form)
 
 ```text

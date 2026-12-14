@@ -24,6 +24,8 @@ export * from "./microsoft-mcp.ts";
 export * from "./web-fetch.ts";
 export * from "./ask-user.ts";
 export * from "./research-guidance.ts";
+export * from "./catalog-tools.ts";
+export * from "./sql-names.ts";
 
 /**
  * Registers all coop, Microsoft CLI, research, and decision tools into CoopToolRegistry

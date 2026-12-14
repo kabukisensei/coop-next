@@ -1,0 +1,230 @@
+/**
+ * The metadata catalog: a snapshot of the client's real source tables, columns, D365 lookups and
+ * option sets, imported from CSV exports, read once per session, and used by `catalog_describe` and
+ * `catalog_check_sql` so the agent checks a name instead of guessing it. Fixtures use standard D365
+ * table names only.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+
+import {
+  buildCatalog,
+  catalogPath,
+  CatalogIndex,
+  editDistance,
+  loadCatalog,
+  loadProjectConfig,
+  parseCsv,
+  resolveScope,
+  saveCatalog,
+  validateCatalog,
+  type Catalog,
+} from "../packages/config/src/index.ts";
+import { checkSqlAgainstCatalog, createCatalogCheckTool, createCatalogDescribeTool, extractSqlNames } from "../packages/tools-coop/src/index.ts";
+import { runCatalogImport } from "../apps/cli/src/catalog.ts";
+import { call, cleanup, createSession, makeFixture, openStream, opsOf, startDaemon, waitFor, type Daemon } from "./daemon-helpers.ts";
+
+const COLUMNS = [
+  "TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH,NUMERIC_PRECISION,NUMERIC_SCALE",
+  "dbo,custtable,accountnum,nvarchar,NO,20,,",
+  "dbo,custtable,custgroup,nvarchar,YES,10,,",
+  "dbo,custtable,dataareaid,nvarchar,NO,4,,",
+  "dbo,custtable,partition,bigint,NO,,19,0",
+  "dbo,custinvoicejour,invoiceid,nvarchar,NO,20,,",
+  "dbo,custinvoicejour,invoiceaccount,nvarchar,NO,20,,",
+  "dbo,custinvoicejour,invoiceamountmst,decimal,YES,,32,6",
+  "dbo,custinvoicejour,dataareaid,nvarchar,NO,4,,",
+  "dbo,account,accountid,uniqueidentifier,NO,,,",
+  "dbo,account,name,nvarchar,YES,-1,,",
+  "dbo,account,statecode,int,YES,,10,0",
+  "dbo,account,parentaccountid,uniqueidentifier,YES,,,",
+  'silver,"cust, table",x,int,YES,,,',
+].join("\r\n");
+const TARGETS = ["EntityName,AttributeName,ReferencedEntity,ReferencedAttribute", "account,parentaccountid,account,accountid"].join("\n");
+const OPTIONSETS = [
+  "EntityName,OptionSetName,Option,IsUserLocalizedLabel,LocalizedLabelLanguageCode,LocalizedLabel",
+  "account,statecode,1,False,1036,Inactif",
+  "account,statecode,0,False,1033,Active",
+  "account,statecode,1,False,1033,Inactive",
+].join("\n");
+const GLOBALS = [
+  "OptionSetName,Option,IsUserLocalizedLabel,LocalizedLabelLanguageCode,LocalizedLabel,GlobalOptionSetName,EntityName",
+  'custgroup,0,False,1033,"Retail, ""A""",CustGroupEnum,custtable',
+].join("\n");
+
+function sampleCatalog(): Catalog {
+  return buildCatalog({ columns: COLUMNS, targets: TARGETS, optionSets: OPTIONSETS, globalOptionSets: GLOBALS }, { capturedAt: "2026-01-01T00:00:00.000Z" });
+}
+
+test("catalog: CSV parsing handles quotes, doubled quotes, CRLF and a BOM", () => {
+  assert.deepEqual(parseCsv('﻿a,b\r\n"x, y","say ""hi"""\n\n1,'), [["a", "b"], ["x, y", 'say "hi"'], ["1", ""]]);
+});
+
+test("catalog: built from CSV exports with types, nullability, lookups and English option labels", () => {
+  const c = sampleCatalog();
+  assert.deepEqual(c.tables.map((t) => `${t.schema}.${t.name}`), ["dbo.account", "dbo.custinvoicejour", "dbo.custtable", "silver.cust, table"]);
+  const cust = c.tables.find((t) => t.name === "custtable")!;
+  assert.deepEqual(cust.columns[0], { name: "accountnum", type: "nvarchar(20)", nullable: false });
+  assert.equal(c.tables.find((t) => t.name === "custinvoicejour")!.columns[2]!.type, "decimal(32,6)");
+  assert.equal(c.tables.find((t) => t.name === "account")!.columns[1]!.type, "nvarchar(max)");
+  assert.deepEqual(c.lookups, [{ table: "account", column: "parentaccountid", referencedTable: "account", referencedColumn: "accountid" }]);
+  const state = c.optionSets.find((s) => s.column === "statecode")!;
+  assert.deepEqual(state.options, [{ value: 0, label: "Active" }, { value: 1, label: "Inactive" }], "the English label wins over the first one seen");
+  assert.deepEqual(c.optionSets.find((s) => s.column === "custgroup"), { table: "custtable", column: "custgroup", globalName: "CustGroupEnum", options: [{ value: 0, label: 'Retail, "A"' }] });
+  assert.throws(() => buildCatalog({ columns: "TABLE_NAME,COLUMN_NAME\nx,y" }), /missing columns table_schema, data_type/);
+});
+
+test("catalog: saved under the client directory and read back; a damaged snapshot is an error, none is undefined", async () => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-cat-")));
+  try {
+    assert.equal(await loadCatalog(dir), undefined);
+    const file = await saveCatalog(dir, sampleCatalog());
+    assert.equal(file, catalogPath(dir));
+    assert.deepEqual(await loadCatalog(dir), sampleCatalog());
+    await fs.writeFile(file, JSON.stringify({ version: 1, tables: [{ schema: "dbo" }] }), "utf8");
+    await assert.rejects(() => loadCatalog(dir), /tables\[0\]\.name must be a string/);
+    assert.throws(() => validateCatalog({ version: 2, tables: [] }), /version must be 1/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("catalog: suggestions come from edit distance or containment", () => {
+  const idx = new CatalogIndex(sampleCatalog());
+  assert.equal(editDistance("custtabel", "custtable"), 2);
+  assert.deepEqual(idx.suggest("custtabel", ["custtable", "custinvoicejour", "account"]), ["custtable"]);
+  assert.deepEqual(idx.suggest("invoice", ["custinvoicejour", "account"]), ["custinvoicejour"]);
+  assert.equal(idx.find("CUSTTABLE").length, 1, "names compare case-insensitively");
+  assert.equal(idx.find("custtable", "silver").length, 0);
+});
+
+test("sql names: tables with aliases, CTEs, derived tables, created objects, and alias.column references", () => {
+  const sql = `
+    -- a comment naming dbo.nothing
+    CREATE VIEW gold.vw_customer AS
+    WITH latest AS (SELECT invoiceaccount, MAX(invoiceid) AS last_id FROM [dbo].[custinvoicejour] GROUP BY invoiceaccount)
+    SELECT c.accountnum, l.last_id, x.n, 'from dbo.fake f' AS note
+    FROM dbo.custtable AS c
+    LEFT JOIN latest l ON l.invoiceaccount = c.accountnum
+    CROSS APPLY OPENJSON(c.custgroup) j
+    JOIN (SELECT 1 AS n) x ON 1 = 1, dbo.account a
+    WHERE c.dataareaid = @company;`;
+  const names = extractSqlNames(sql);
+  assert.deepEqual(names.tables.map((t) => [t.parts.join("."), t.alias ?? null, t.line]), [
+    ["dbo.custinvoicejour", null, 4],
+    ["dbo.custtable", "c", 6],
+    ["latest", "l", 7],
+    ["dbo.account", "a", 9],
+  ]);
+  assert.ok(names.local.has("latest") && names.local.has("x") && names.local.has("vw_customer"));
+  assert.deepEqual(
+    names.columns.map((c) => `${c.qualifier}.${c.column}`),
+    ["c.accountnum", "l.last_id", "x.n", "l.invoiceaccount", "c.accountnum", "c.custgroup", "c.dataareaid"],
+  );
+});
+
+test("catalog check: a wrong column and a misspelt table are errors with suggestions; unknown schemas and CTEs are left alone", () => {
+  const sql = [
+    "SELECT c.accountnum, c.custgroupid, i.invoiceamountmst, g.anything",
+    "FROM dbo.custtable c",
+    "JOIN dbo.custinvoicejor i ON i.invoiceaccount = c.accountnum AND i.dataareaid = c.dataareaid",
+    "JOIN gold.dim_customer g ON g.customer_key = c.accountnum",
+  ].join("\n");
+  const r = checkSqlAgainstCatalog(sql, sampleCatalog());
+  assert.deepEqual(r.problems, [
+    { severity: "error", kind: "unknown_table", name: "dbo.custinvoicejor", line: 3, didYouMean: ["custinvoicejour"] },
+    { severity: "error", kind: "unknown_column", name: "dbo.custtable.custgroupid", line: 1, didYouMean: ["custgroup"] },
+  ]);
+  assert.equal(r.checkedTables, 1);
+  assert.ok(r.checkedColumns >= 3);
+  assert.ok(r.unchecked >= 1, "gold.dim_customer is a schema the catalog does not hold");
+
+  const clean = checkSqlAgainstCatalog(
+    "WITH t AS (SELECT accountnum FROM dbo.custtable) UPDATE x SET name = t.accountnum FROM dbo.account x JOIN t ON t.accountnum = x.name",
+    sampleCatalog(),
+  );
+  assert.deepEqual(clean.problems, [], "an UPDATE through an alias and a CTE raise nothing");
+  const oneP = checkSqlAgainstCatalog("SELECT * FROM custtabel", sampleCatalog());
+  assert.deepEqual(oneP.problems, [{ severity: "warning", kind: "unknown_table", name: "custtabel", line: 1, didYouMean: ["custtable"] }]);
+});
+
+test("catalog tools: describe and search answer from the snapshot; with none they answer unavailable", async () => {
+  const scope = resolveScope({ repoRoot: path.join(os.tmpdir(), "acme-repo"), clientBaseDir: path.join(os.tmpdir(), "coop-clients"), project: { schema_version: 1, client_id: "acme", repositories: [] } });
+  const ctx = { scope, env: undefined as never, cwd: os.tmpdir() };
+  const describe = createCatalogDescribeTool(sampleCatalog());
+  const res = (await describe.execute({ tables: ["dbo.account", "custtabel"], search: "invoice" }, ctx)) as any;
+  assert.equal(res.capturedAt, "2026-01-01T00:00:00.000Z");
+  assert.equal(res.tables[0].table, "dbo.account");
+  assert.deepEqual(res.tables[0].lookups, [{ column: "parentaccountid", references: "account.accountid" }]);
+  assert.deepEqual(res.tables[0].optionSets[0].options, [{ value: 0, label: "Active" }, { value: 1, label: "Inactive" }]);
+  assert.deepEqual(res.notFound, [{ name: "custtabel", didYouMean: ["custtable"] }]);
+  assert.deepEqual(res.search.hits.map((h: any) => h.column ?? h.table), ["dbo.custinvoicejour", "invoiceid", "invoiceaccount", "invoiceamountmst"]);
+  await assert.rejects(() => describe.execute({}, ctx), /Give tables, or a search/);
+
+  assert.equal(((await createCatalogDescribeTool(undefined).execute({ search: "x" }, ctx)) as any).unavailable, true);
+  const damaged = (await createCatalogCheckTool(undefined, "bad json").execute({ sql: "select 1" }, ctx)) as any;
+  assert.match(damaged.message, /could not be read \(bad json\)/);
+  await assert.rejects(() => createCatalogCheckTool(sampleCatalog()).execute({ sql: "x", path: "y" }, ctx), /exactly one of sql or path/);
+});
+
+test("coop catalog import: writes the snapshot to the client's directory, never the repository", async () => {
+  const fx = await makeFixture("coop-cat-import-");
+  try {
+    const csv = (name: string, text: string) => {
+      const f = path.join(fx.tmp, name);
+      return fs.writeFile(f, text, "utf8").then(() => f);
+    };
+    const report = await runCatalogImport({
+      repoRoot: fx.repoRoot,
+      columns: await csv("cols.csv", COLUMNS),
+      targets: await csv("targets.csv", TARGETS),
+      optionSets: await csv("os.csv", OPTIONSETS),
+      clientBaseDir: fx.clientBaseDir,
+      now: () => new Date("2026-02-02T00:00:00Z"),
+    });
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    assert.equal(report.file, catalogPath(scope.paths.clientDir));
+    assert.ok(!report.file.startsWith(fx.repoRoot));
+    assert.deepEqual({ ...report, file: "" }, { file: "", tables: 4, columns: 13, lookups: 1, optionSets: 1 });
+    assert.equal((await loadCatalog(scope.paths.clientDir))!.capturedAt, "2026-02-02T00:00:00.000Z");
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("daemon: the model's catalog_check_sql call reads a repository file and finds the wrong column", async () => {
+  const fx = await makeFixture("coop-cat-daemon-");
+  let d: Daemon | undefined;
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    await saveCatalog(scope.paths.clientDir, sampleCatalog());
+    await fs.writeFile(path.join(fx.repoRoot, "customer.sql"), "SELECT c.accountnum, c.custgroupid\nFROM dbo.custtable c\n", "utf8");
+    d = await startDaemon(fx);
+    await createSession(d, fx, "s_cat");
+    const stream = await openStream(d, "s_cat");
+    const results: string[] = [];
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("catalog_check_sql", { path: "customer.sql" }), { stopReason: "toolUse" }),
+      (context) => {
+        results.push(JSON.stringify(context.messages.filter((m) => m.role === "toolResult").at(-1)?.content ?? null));
+        return fauxAssistantMessage(fauxToolCall("catalog_describe", { tables: ["custtable"] }), { stopReason: "toolUse" });
+      },
+      (context) => {
+        results.push(JSON.stringify(context.messages.filter((m) => m.role === "toolResult").at(-1)?.content ?? null));
+        return fauxAssistantMessage(fauxText("Fixed."));
+      },
+    ]);
+    assert.equal((await call(d, "POST", "/v1/sessions/s_cat/turns", { requestId: "t1", text: "Check customer.sql" })).status, 200);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.match(results[0]!, /dbo.custtable.custgroupid/, results[0]);
+    assert.match(results[0]!, /\\"ok\\":false/);
+    assert.match(results[1]!, /nvarchar\(20\)/, results[1]);
+  } finally {
+    await cleanup(d, fx);
+  }
+});
