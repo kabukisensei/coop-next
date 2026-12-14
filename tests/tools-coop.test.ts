@@ -1311,3 +1311,78 @@ test("R3-1 schema compare classifies long space-padded sides in under 250 ms tot
   assert.equal(backslash.action, "allow");
   assert.ok(elapsed < 250, `classification took ${elapsed.toFixed(1)} ms`);
 });
+
+for (const scenario of [
+  "output.dir relative to cwd", "output.site_dir relative to cwd", "lineage cache in cwd",
+  "parse cache in cwd", "config through a directory link and parent", "dot-space components",
+  "three-dot component", "space-only component",
+] as const) {
+  test(`R3-2 lineage refresh checks ${scenario}`, async (t) => {
+    const repoRoot = await lineageRepo(t);
+    const cwd = path.join(repoRoot, "sub");
+    const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-lineage-outside-")));
+    t.after(() => fs.rm(outside, { recursive: true, force: true }));
+    await fs.mkdir(path.join(cwd, "nested"), { recursive: true });
+    let configPath = path.join(repoRoot, "coop-data-doc.yml");
+    const output = { dir: "docs", site_dir: "site" };
+    let expected = /inside the repository roots/;
+    if (scenario === "output.dir relative to cwd") {
+      configPath = path.join(cwd, "nested", "coop-data-doc.yml");
+      await fs.writeFile(configPath, "");
+      // From the config this stays in the repo. From cwd the final '..' leaves it.
+      output.dir = "../..";
+    }
+    if (scenario === "output.site_dir relative to cwd") {
+      await fs.symlink(outside, path.join(cwd, "site"), "junction");
+    }
+    if (scenario === "lineage cache in cwd" || scenario === "parse cache in cwd") {
+      const name = scenario === "lineage cache in cwd" ? ".lineage-cache.json" : ".coop-data-doc-parse-cache.json";
+      await fs.symlink(outside, path.join(cwd, name), "junction");
+    }
+    if (scenario === "config through a directory link and parent") {
+      const child = path.join(outside, "child");
+      await fs.mkdir(child);
+      await fs.writeFile(path.join(outside, "coop-data-doc.yml"), "");
+      await fs.symlink(child, path.join(repoRoot, "dirlink"), "junction");
+      configPath = "../dirlink/../coop-data-doc.yml";
+      output.dir = path.join(repoRoot, "docs");
+      output.site_dir = path.join(repoRoot, "site");
+    }
+    if (scenario === "dot-space components" || scenario === "three-dot component" || scenario === "space-only component") {
+      output.dir = scenario === "dot-space components" ? "newdir/.. /.. /outside" :
+        scenario === "three-dot component" ? "newdir/.../outside" : "newdir/ /outside";
+      expected = /component of only dots and spaces/;
+    }
+    const builds: string[] = [];
+    const verified: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => {
+        if (scenario === "config through a directory link and parent") return '{"commit":"abc123"}';
+        throw new Error("no marker");
+      },
+      writeFile: async () => {},
+      exec: async (command) => {
+        if (command.startsWith("coop-data-doc build ")) builds.push(command);
+        const stdout = command === "coop-data-doc show-config"
+          ? JSON.stringify({ exists: true, path: configPath, output })
+          : command === "git status --porcelain" ? "" : command === "git rev-parse HEAD" ? "abc123" : "{}";
+        return { exitCode: 0, stdout, stderr: "" };
+      },
+    };
+    const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
+    const result = await tool.execute({ object: "dbo.Orders" }, {
+      scope: makeScope(repoRoot), env, cwd, onLineageVerified: (object) => verified.push(object),
+    });
+    // Windows normalizes the literal '..' before opening the junction.
+    if (scenario === "config through a directory link and parent" && process.platform === "win32") {
+      assert.equal(result.staleness.stale, false);
+      assert.deepEqual(builds, []);
+      assert.deepEqual(verified, ["dbo.Orders"]);
+      return;
+    }
+    assert.equal(result.refreshed, false);
+    assert.match(result.staleness.reason, expected);
+    assert.deepEqual(builds, []);
+    assert.deepEqual(verified, []);
+  });
+}
