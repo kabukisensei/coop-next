@@ -100,3 +100,25 @@ test("sync on linux: programs run by argv with no shell and no quoting", async (
   await env.run("git", ["-C", "/home/dev/my repo", "status"]);
   assert.deepEqual(calls, [{ file: "git", args: ["-C", "/home/dev/my repo", "status"] }]);
 });
+
+test("F7 batch shims refuse every command metacharacter before starting cmd.exe", async () => {
+  const { env, calls } = recordingEnv();
+  for (const char of "&|<>()^") {
+    const word = `acme${char}demo`;
+    assert.throws(() => win32BatchCommandLine("C:\\npm\\npm.cmd", [word]), /cmd\.exe/, word);
+    assert.throws(() => win32BatchCommandLine(`C:\\${word}\\npm.cmd`, []), /cmd\.exe/, word);
+    assert.notEqual((await env.run("npm", ["view", word, "version"])).exitCode, 0, word);
+  }
+  assert.deepEqual(calls, []);
+});
+
+for (const [label, bin, env, expected] of [
+  ["quoted PATH directory", "git", { PATH: '"C:\\Program Files\\Git\\cmd"' }, "C:\\Program Files\\Git\\cmd\\git.exe"],
+  ["dotted binary name", "python3.12", { PATH: "C:\\Tools", PATHEXT: ".CMD;.EXE" }, "C:\\Tools\\python3.12.exe"],
+  ["lowercase PATH key", "git", { path: "C:\\Program Files\\Git\\cmd" }, "C:\\Program Files\\Git\\cmd\\git.exe"],
+  ["explicit PATHEXT suffix", "git.EXE", { PATH: "C:\\Program Files\\Git\\cmd" }, "C:\\Program Files\\Git\\cmd\\git.EXE"],
+] as const) {
+  test(`F7 Windows command resolution handles ${label}`, () => {
+    assert.equal(resolveWin32Command(bin, env, (candidate) => candidate === expected), expected);
+  });
+}

@@ -47,21 +47,24 @@ function nodeExecFile(file: string, args: string[], options: ExecFileOptions): P
 
 /**
  * Finds `bin` the way `cmd.exe` would: through each PATH directory with each PATHEXT extension, or
- * as given when it already names a directory or an extension. Undefined when nothing matches.
+ * from an explicit directory. A suffix is an extension only if PATHEXT lists it.
  */
 export function resolveWin32Command(
   bin: string,
   env: Record<string, string | undefined>,
   isFile: (p: string) => boolean,
 ): string | undefined {
-  const exts = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+  const envValue = (name: string) => env[name] ?? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1];
+  const exts = (envValue("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")
     .split(";")
-    .map((e) => e.trim())
+    .map((ext) => ext.trim().toLowerCase())
     .filter(Boolean);
-  const hasExt = path.win32.extname(bin) !== "";
-  const candidates = (base: string) => (hasExt ? [base] : exts.map((e) => base + e.toLowerCase()));
+  const hasExt = exts.includes(path.win32.extname(bin).toLowerCase());
+  const candidates = (base: string) => (hasExt ? [base] : exts.map((ext) => base + ext));
   if (/[\\/:]/.test(bin)) return candidates(bin).find(isFile);
-  const dirs = (env.PATH ?? env.Path ?? "").split(";").map((d) => d.trim()).filter(Boolean);
+  const dirs = (envValue("PATH") ?? "").split(";")
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
   for (const dir of dirs) {
     const hit = candidates(path.win32.join(dir, bin)).find(isFile);
     if (hit) return hit;
@@ -72,13 +75,12 @@ export function resolveWin32Command(
 /**
  * The command line for `cmd.exe /d /s /c "<line>"` that runs a `.cmd` or `.bat` file (npm's shims
  * are). Every word is double-quoted; backslashes before a closing quote are doubled for the
- * C runtime's argv parser. A word that cmd.exe would still expand or end early inside quotes
- * (`"`, `%`, `!`, a line break, NUL) is refused rather than escaped.
+ * C runtime's argv parser. Words with characters cmd.exe may interpret, including when a shim removes the quotes, are refused.
  */
 export function win32BatchCommandLine(file: string, args: string[]): string {
   return [file, ...args]
     .map((word) => {
-      if (/["%!\r\n\0]/.test(word)) {
+      if (/["%!&|<>()^\r\n\0]/.test(word)) {
         throw new Error(`refusing to pass ${JSON.stringify(word)} through cmd.exe: it holds a character cmd.exe would expand`);
       }
       return `"${word.replace(/(\\+)$/, "$1$1")}"`;
