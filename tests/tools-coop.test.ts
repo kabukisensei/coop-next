@@ -344,8 +344,8 @@ test("coop tool handlers re-validate model arguments at runtime and never run a 
   await assert.rejects(call("data_doc", { subcommand: "lineage" }), /lineage needs a target/);
   await assert.rejects(call("lineage_impact", { object: "x.sql", outputDir: "/outside/repo" }), /no output-folder flag/);
   await assert.rejects(call("sqlsc_read", { subcommand: "status", target: "dbo.Customer" }), /status takes no target/);
-  await assert.rejects(call("sqlsc_mutate", { subcommand: "checkout" }), /checkout needs a target/);
-  await assert.rejects(call("sqlsc_mutate", { subcommand: "data-add", target: "dbo.T", message: "m" }), /data add takes no message/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "checkout", environment: "dev" }), /checkout needs a target/);
+  await assert.rejects(call("sqlsc_mutate", { subcommand: "data-add", target: "dbo.T", environment: "dev", message: "m" }), /data add takes no message/);
   await assert.rejects(call("sqlsc_mutate", { subcommand: "deploy" }), /deploy needs the database/);
   await assert.rejects(call("sqlsc_mutate", { subcommand: "deploy", environment: "test", message: "m" }), /deploy takes no message/);
   await assert.rejects(call("sqlsc_mutate", { subcommand: "deploy", environment: "test", target: "uat" }), /name different ones/);
@@ -813,9 +813,11 @@ for (const subcommand of ["checkout", "checkin", "commit", "data-add", "deploy"]
     assert.equal(namedEnvironment.action, "require_prod_permit");
     assert.equal(namedEnvironment.effectiveCapability, "prod_mutation");
     assert.equal(namedEnvironment.requiredPermitPhrase, "PERMIT PROD Acme-West");
-    assert.equal((await evaluate(undefined, "Acme-West")).requiredPermitPhrase, "PERMIT PROD Acme-West");
-    assert.equal((await evaluate("Acme-West", "Acme-East")).action, "deny");
-    assert.equal((await evaluate("dev", "Acme-West")).action, "deny");
+    if (subcommand === "deploy") {
+      assert.equal((await evaluate(undefined, "Acme-West")).requiredPermitPhrase, "PERMIT PROD Acme-West");
+      assert.equal((await evaluate("Acme-West", "Acme-East")).action, "deny");
+      assert.equal((await evaluate("dev", "Acme-West")).action, "deny");
+    }
     const nonprod = await evaluate("dev", object);
     assert.equal(nonprod.action, subcommand === "deploy" ? "require_approval" : "allow");
     assert.equal(nonprod.effectiveCapability, subcommand === "deploy" ? "write_external" : "write_local");
@@ -1148,5 +1150,53 @@ for (const scenario of [
         scenario === "missing config" || scenario === "config directory" ? /config.*regular file/
           : scenario === "output file" ? /output.dir must be a directory/ : /inside the repository roots/);
     }
+  });
+}
+
+for (const subcommand of ["checkout", "checkin", "commit", "data-add"] as const) {
+  test(`R2-2 sqlsc ${subcommand} denies a missing environment before execution`, async () => {
+    const scope = makeScope();
+    const registry = new CoopToolRegistry();
+    const tool = registerAllCoopCliTools(registry).get("sqlsc_mutate")!;
+    const kernel = new PolicyKernel(registry);
+    const workflow: WorkflowState = {
+      phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+      activeProdPermits: [], isAtDeskSession: true,
+    };
+    const args = { subcommand, target: "dbo.Orders" };
+    const decision = await kernel.evaluate("sqlsc_mutate", args, { sessionId: "s", turnId: "t", scope, workflow });
+    const reason = new RegExp(`sqlsc ${subcommand} needs the database it works against: set environment`);
+    const commands: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => "",
+      writeFile: async () => {},
+      exec: async (command) => (commands.push(command), { exitCode: 0, stdout: "{}", stderr: "" }),
+    };
+    const [execution] = await Promise.allSettled([tool.execute(args, { scope, env, cwd: scope.repoRoot })]);
+    assert.deepEqual(
+      { action: decision.action, reason: reason.test(decision.reason), execution: execution.status, commands },
+      { action: "deny", reason: true, execution: "rejected", commands: [] },
+    );
+    assert.ok(execution.status === "rejected");
+    assert.match(String(execution.reason), reason);
+  });
+
+  test(`R2-2 sqlsc ${subcommand} classifies only the named database`, async () => {
+    const scope = makeScope();
+    const registry = new CoopToolRegistry();
+    registerAllCoopCliTools(registry);
+    const kernel = new PolicyKernel(registry);
+    const workflow: WorkflowState = {
+      phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+      activeProdPermits: [], isAtDeskSession: true,
+    };
+    const ctx = { sessionId: "s", turnId: "t", scope, workflow };
+    const production = await kernel.evaluate("sqlsc_mutate",
+      { subcommand, target: "dev.Orders", environment: "Acme-Prod" }, ctx);
+    const nonprod = await kernel.evaluate("sqlsc_mutate",
+      { subcommand, target: "prod.Orders", environment: "dev" }, ctx);
+    assert.deepEqual([production.action, production.effectiveCapability, production.requiredPermitPhrase,
+      nonprod.action, nonprod.effectiveCapability],
+    ["require_prod_permit", "prod_mutation", "PERMIT PROD Acme-Prod", "allow", "write_local"]);
   });
 }

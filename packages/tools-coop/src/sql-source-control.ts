@@ -54,6 +54,10 @@ export function createSqlscReadTool(): RegisteredCoopTool<SqlscReadArgs, unknown
   };
 }
 
+function missingEnvironment(subcommand: string): string {
+  return `sqlsc ${subcommand} needs the database it works against: set environment (a target in sqlsc.yml).`;
+}
+
 /** Mutating sqlsc commands (always replay: unsafe; any production destination escalates). */
 export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unknown> {
   return {
@@ -63,9 +67,13 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
       replay: "unsafe",
       requiresLineageCheck: true,
       classifyArgs(args, scope) {
-        // Deliberately strict: a production database named in any call needs the typed permit,
-        // even when target is an object operand rather than the database passed as --target.
-        const fields = [args.environment, args.target].filter((v): v is string => typeof v === "string" && v !== "");
+        const deploy = args.subcommand === "deploy";
+        if (!deploy && (typeof args.environment !== "string" || !args.environment.trim())) {
+          return { action: "deny", effectiveCapability: "write_local", reason: missingEnvironment(args.subcommand) };
+        }
+        // For the object commands, only environment names the database passed as --target.
+        const fields = (deploy ? [args.environment, args.target] : [args.environment])
+          .filter((v): v is string => typeof v === "string" && v !== "");
         const matches = fields.map((text) => matchesProductionTarget(text, scope));
         const prodMatch = matches.find((m) => m !== undefined);
         // One field names production and the other names a non-production environment: the
@@ -92,7 +100,7 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
             reason: `sqlsc ${args.subcommand} targeting production (${prodMatch}) requires typed permit.`,
           };
         }
-        if (args.subcommand === "deploy") {
+        if (deploy) {
           return {
             effectiveCapability: "write_external",
             environment: "nonprod",
@@ -109,6 +117,9 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
     async execute(args, ctx) {
       const subcommand = oneOf(args.subcommand, SQLSC_MUTATE_SUBCOMMANDS, "subcommand");
       const target = optCliArg(args.target, "target");
+      if (subcommand !== "deploy" && (args.environment === undefined || (typeof args.environment === "string" && !args.environment.trim()))) {
+        refuse(missingEnvironment(subcommand));
+      }
       const environment = optCliArg(args.environment, "environment");
       if (args.message !== undefined && typeof args.message !== "string") throw new TypeError("message must be a string.");
       const message = args.message;
