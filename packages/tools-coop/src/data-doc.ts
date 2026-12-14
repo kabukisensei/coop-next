@@ -194,7 +194,7 @@ function sourceFileCandidates(file: string, cwd: string, roots: readonly string[
     const rel = path.relative(path.resolve(cwd, root), absolute);
     if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) continue;
     const posix = rel.split(path.sep).join("/");
-    if (!out.includes(posix)) out.push(posix);
+    if (!posix.startsWith("-") && !out.includes(posix)) out.push(posix);
   }
   return out;
 }
@@ -395,7 +395,9 @@ export function createLineageImpactTool(): RegisteredCoopTool<
 
       if (isFile) {
         const files = sourceFileCandidates(object, ctx.cwd, ctx.scope.allowedWriteRoots);
-        if (files.length === 0) refuse(`object ${object} is outside the repository roots.`);
+        if (files.length === 0) {
+          refuse(`object ${object} is outside the repository roots or has only option-looking source paths.`);
+        }
         const raw = await runJsonCli<Record<string, unknown>>(
           ctx.env,
           "coop-data-doc",

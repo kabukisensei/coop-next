@@ -174,6 +174,7 @@ async function sparseCheckoutRepo(
   }
 }
 
+const PYPI_MAX_BYTES = 2 * 1024 * 1024;
 const VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z.+!_-]{0,63}$/;
 
 /** Latest release from PyPI's JSON API (`info.version`), read with Node's fetch: no python3 needed. */
@@ -184,10 +185,30 @@ export async function latestPypiVersion(
   try {
     const res = await fetchImpl(`https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`, {
       signal: AbortSignal.timeout(10_000),
+      redirect: "error",
       headers: { accept: "application/json" },
     });
     if (!res.ok) return { error: `PyPI answered HTTP ${res.status}` };
-    const body = (await res.json()) as { info?: { version?: unknown } } | null;
+    if (!res.body) return { error: "PyPI answer has no body" };
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > PYPI_MAX_BYTES) {
+          void reader.cancel().catch(() => {});
+          return { error: "PyPI answer exceeds 2 MiB" };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+    const body = JSON.parse(json) as { info?: { version?: unknown } } | null;
     const version = body?.info?.version;
     if (typeof version !== "string" || !VERSION_PATTERN.test(version)) {
       return { error: "PyPI answer has no usable info.version" };

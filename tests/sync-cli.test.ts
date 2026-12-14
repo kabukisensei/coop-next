@@ -118,7 +118,7 @@ test("runCoopSync --check reads the latest pipx package version from PyPI with f
     const fetchImpl: SyncFetch = async (url) => {
       urls.push(url);
       if (url.includes("offline-tool")) throw new Error("getaddrinfo ENOTFOUND pypi.org");
-      return { ok: true, status: 200, json: async () => ({ info: { version: "1.2.0" } }) };
+      return Response.json({ info: { version: "1.2.0" } });
     };
 
     const report = await runCoopSync({
@@ -217,4 +217,46 @@ test("F8 every manifest operand goes after the git, npm or pipx option terminato
     ["npm", ["install", "-g", "--", "demo-cli@latest"]],
     ["pipx", ["upgrade", "--", "demo-python"]],
   ]);
+});
+
+test("F10 the PyPI lookup refuses redirects", async () => {
+  const { latestPypiVersion } = await import("../apps/cli/src/sync.ts");
+  const result = await latestPypiVersion(async (url, init) => {
+    assert.equal(url, "https://pypi.org/pypi/demo/json");
+    if (init.redirect === "error") throw new Error("redirect refused");
+    return Response.json({ info: { version: "2.0.0" } });
+  }, "demo");
+  assert.match("error" in result ? result.error : "", /redirect refused/);
+});
+
+test("F10 the PyPI lookup caps streamed bytes without relying on Content-Length", async () => {
+  const { latestPypiVersion } = await import("../apps/cli/src/sync.ts");
+  const limit = 2 * 1024 * 1024;
+  const prefix = '{"info":{"version":"2.0.0"},"padding":"';
+  const suffix = '"}';
+  for (const extra of [0, 1]) {
+    let cancelled = false;
+    const chunks = [
+      Buffer.from(prefix),
+      Buffer.from("é".repeat(100)),
+      Buffer.alloc(limit - prefix.length - suffix.length - 200 + extra, "x"),
+      Buffer.from(suffix),
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks.shift();
+        if (chunk) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    const result = await latestPypiVersion(async () => new Response(stream), "demo");
+    if (extra === 0) {
+      assert.deepEqual(result, { version: "2.0.0" });
+      assert.equal(cancelled, false);
+    } else {
+      assert.match("error" in result ? result.error : "", /2 MiB/);
+      assert.equal(cancelled, true);
+    }
+  }
 });

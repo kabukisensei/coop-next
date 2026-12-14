@@ -1022,3 +1022,24 @@ test("F11 both production matchers normalize NFC and fold the query and configur
     assert.deepEqual(productionDestinationsIn([query], scope), [configured]);
   }
 });
+
+test("F12 lineage impact never emits an option-looking source file candidate", async () => {
+  const scope = makeScope();
+  const commands: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => '{"commit":"abc123"}',
+    writeFile: async () => {},
+    exec: async (command) => {
+      commands.push(command);
+      const stdout = command === "coop-data-doc show-config" ? lineageConfig() :
+        command === "git rev-parse HEAD" ? "abc123" : command === "git status --porcelain" ? "" : "{}";
+      return { exitCode: 0, stdout, stderr: "" };
+    },
+  };
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
+  const ctx = { scope, env, cwd: path.resolve("/tmp/acme-repo") };
+  await tool.execute({ object: "sql/-demo.sql", autoRefresh: false }, ctx);
+  assert.match(commands.at(-1)!, /--files sql\/-demo\.sql --format json$/);
+  await assert.rejects(tool.execute({ object: "./-demo.sql", autoRefresh: false }, ctx), /option-looking/);
+  assert.ok(!commands.some((cmd) => cmd.includes("--files -demo.sql")));
+});

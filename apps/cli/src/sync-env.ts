@@ -19,8 +19,8 @@ export interface SyncEnv {
 /** The part of `fetch` the sync uses; injected so tests need no network. */
 export type SyncFetch = (
   url: string,
-  init: { signal?: AbortSignal; headers?: Record<string, string> },
-) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+  init: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: "error" },
+) => Promise<Pick<Response, "ok" | "status" | "body">>;
 
 type ExecFileFn = (
   file: string,
