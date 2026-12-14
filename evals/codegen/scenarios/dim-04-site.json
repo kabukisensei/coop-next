@@ -1,26 +1,26 @@
 {
   "id": "dim-04-site",
   "group": "dimension",
-  "task": "Add the silver site dimension, vw_dim_site: one row per inventory site per company, with its id and name.",
+  "task": "Add the gold site dimension, vw_dim_site: one row per inventory site per company, with its id and name.",
   "tables": [
     "inventsite"
   ],
   "checks": [
     {
       "type": "view",
-      "path": "warehouse/silver/vw_dim_site.sql",
-      "name": "silver.vw_dim_site"
+      "path": "warehouse/gold/vw_dim_site.sql",
+      "name": "gold.vw_dim_site"
     },
     {
       "type": "tables",
-      "path": "warehouse/silver/vw_dim_site.sql",
+      "path": "warehouse/gold/vw_dim_site.sql",
       "all": [
         "inventsite"
       ]
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_dim_site.sql",
+      "path": "warehouse/gold/vw_dim_site.sql",
       "all": [
         "site_key",
         "company",

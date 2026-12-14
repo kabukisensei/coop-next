@@ -31,7 +31,7 @@ export type CodegenGroup = (typeof CODEGEN_GROUPS)[number];
 export type CodegenCheck =
   /** The file exists after the agent's changes. */
   | { type: "file"; path: string }
-  /** A silver view: the file exists, creates `name` with CREATE OR ALTER VIEW, has no SELECT *, and passes `sql_clean`. */
+  /** A gold view: the file exists, creates `name` with CREATE OR ALTER VIEW, has no SELECT *, and passes `sql_clean`. */
   | { type: "view"; path: string; name: string }
   /** The verify step's SQL check (catalog names and the join map) finds no error and, unless allowed, no warning. */
   | { type: "sql_clean"; path: string; allowWarnings?: boolean }
@@ -155,7 +155,7 @@ const FRAME = [
   "You are coop-next, an analytics-engineering coding agent working in a client repository.",
   "Write the files the task needs, by the team's standards below, using only the tables and columns listed.",
   "Reply with every file you create or change, whole, each in its own fenced code block whose info string",
-  "names the file: ```sql file=warehouse/silver/vw_dim_example.sql . Write nothing you would not commit.",
+  "names the file: ```sql file=warehouse/gold/vw_dim_example.sql . Write nothing you would not commit.",
 ].join(" ");
 
 function describeTable(catalog: Catalog, name: string): string[] {

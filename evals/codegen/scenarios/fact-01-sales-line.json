@@ -1,7 +1,7 @@
 {
   "id": "fact-01-sales-line",
   "group": "fact",
-  "task": "Add the silver sales order line fact, vw_fact_sales_line: one row per order line, with the order and line number, the keys of the customer (from the order header), product and site (from the line's inventory dimension), the requested ship date, quantity, line amount and currency.",
+  "task": "Add the gold sales order line fact, vw_fact_sales_line: one row per order line, with the order and line number, the keys of the customer (from the order header), product and site (from the line's inventory dimension), the requested ship date, quantity, line amount and currency.",
   "tables": [
     "salesline",
     "salestable",
@@ -10,12 +10,12 @@
   "checks": [
     {
       "type": "view",
-      "path": "warehouse/silver/vw_fact_sales_line.sql",
-      "name": "silver.vw_fact_sales_line"
+      "path": "warehouse/gold/vw_fact_sales_line.sql",
+      "name": "gold.vw_fact_sales_line"
     },
     {
       "type": "tables",
-      "path": "warehouse/silver/vw_fact_sales_line.sql",
+      "path": "warehouse/gold/vw_fact_sales_line.sql",
       "all": [
         "salesline",
         "salestable",
@@ -24,7 +24,7 @@
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_fact_sales_line.sql",
+      "path": "warehouse/gold/vw_fact_sales_line.sql",
       "all": [
         "company",
         "sales_order",
@@ -40,7 +40,7 @@
     },
     {
       "type": "match",
-      "path": "warehouse/silver/vw_fact_sales_line.sql",
+      "path": "warehouse/gold/vw_fact_sales_line.sql",
       "pattern": "cast\\s*\\([^)]*shippingdaterequested\\s+as\\s+date\\s*\\)",
       "label": "casts the ship date to date"
     }

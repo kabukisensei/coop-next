@@ -1,7 +1,7 @@
 {
   "id": "fact-02-invoice-line",
   "group": "fact",
-  "task": "Add the silver customer invoice line fact, vw_fact_invoice_line: one row per invoice line, with the invoice number and date, line number, the keys of the invoice account customer (from the invoice header), product and site, quantity and line amount in accounting currency.",
+  "task": "Add the gold customer invoice line fact, vw_fact_invoice_line: one row per invoice line, with the invoice number and date, line number, the keys of the invoice account customer (from the invoice header), product and site, quantity and line amount in accounting currency.",
   "tables": [
     "custinvoicetrans",
     "custinvoicejour",
@@ -10,12 +10,12 @@
   "checks": [
     {
       "type": "view",
-      "path": "warehouse/silver/vw_fact_invoice_line.sql",
-      "name": "silver.vw_fact_invoice_line"
+      "path": "warehouse/gold/vw_fact_invoice_line.sql",
+      "name": "gold.vw_fact_invoice_line"
     },
     {
       "type": "tables",
-      "path": "warehouse/silver/vw_fact_invoice_line.sql",
+      "path": "warehouse/gold/vw_fact_invoice_line.sql",
       "all": [
         "custinvoicetrans",
         "custinvoicejour",
@@ -24,7 +24,7 @@
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_fact_invoice_line.sql",
+      "path": "warehouse/gold/vw_fact_invoice_line.sql",
       "all": [
         "company",
         "invoice_number",

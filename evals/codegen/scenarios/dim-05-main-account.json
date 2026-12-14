@@ -1,26 +1,26 @@
 {
   "id": "dim-05-main-account",
   "group": "dimension",
-  "task": "Add the silver main account dimension, vw_dim_main_account: one row per main account, with its account number, name and type number.",
+  "task": "Add the gold main account dimension, vw_dim_main_account: one row per main account, with its account number, name and type number.",
   "tables": [
     "mainaccount"
   ],
   "checks": [
     {
       "type": "view",
-      "path": "warehouse/silver/vw_dim_main_account.sql",
-      "name": "silver.vw_dim_main_account"
+      "path": "warehouse/gold/vw_dim_main_account.sql",
+      "name": "gold.vw_dim_main_account"
     },
     {
       "type": "tables",
-      "path": "warehouse/silver/vw_dim_main_account.sql",
+      "path": "warehouse/gold/vw_dim_main_account.sql",
       "all": [
         "mainaccount"
       ]
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_dim_main_account.sql",
+      "path": "warehouse/gold/vw_dim_main_account.sql",
       "all": [
         "main_account_key",
         "main_account_id",
@@ -30,7 +30,7 @@
     },
     {
       "type": "no_match",
-      "path": "warehouse/silver/vw_dim_main_account.sql",
+      "path": "warehouse/gold/vw_dim_main_account.sql",
       "pattern": "\\bas\\s+company\\b",
       "label": "no company column on a shared table"
     }

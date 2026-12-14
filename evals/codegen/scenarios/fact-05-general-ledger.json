@@ -1,7 +1,7 @@
 {
   "id": "fact-05-general-ledger",
   "group": "fact",
-  "task": "Add the silver general ledger fact, vw_fact_general_ledger: one row per ledger account entry, with the journal entry key, accounting date, voucher, ledger name, main account key (the main account's recid), amount and accounting currency code.",
+  "task": "Add the gold general ledger fact, vw_fact_general_ledger: one row per ledger account entry, with the journal entry key, accounting date, voucher, ledger name, main account key (the main account's recid), amount and accounting currency code.",
   "tables": [
     "generaljournalaccountentry",
     "generaljournalentry",
@@ -10,12 +10,12 @@
   "checks": [
     {
       "type": "view",
-      "path": "warehouse/silver/vw_fact_general_ledger.sql",
-      "name": "silver.vw_fact_general_ledger"
+      "path": "warehouse/gold/vw_fact_general_ledger.sql",
+      "name": "gold.vw_fact_general_ledger"
     },
     {
       "type": "tables",
-      "path": "warehouse/silver/vw_fact_general_ledger.sql",
+      "path": "warehouse/gold/vw_fact_general_ledger.sql",
       "all": [
         "generaljournalaccountentry",
         "generaljournalentry",
@@ -24,7 +24,7 @@
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_fact_general_ledger.sql",
+      "path": "warehouse/gold/vw_fact_general_ledger.sql",
       "all": [
         "journal_entry_key",
         "accounting_date",

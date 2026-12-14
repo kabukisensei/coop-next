@@ -1,7 +1,7 @@
 {
   "id": "dim-02-vendor",
   "group": "dimension",
-  "task": "Add the silver vendor dimension, vw_dim_vendor: one row per vendor account per company, with its name, vendor group and group name, and whether it is blocked (the number).",
+  "task": "Add the gold vendor dimension, vw_dim_vendor: one row per vendor account per company, with its name, vendor group and group name, and whether it is blocked (the number).",
   "tables": [
     "vendtable",
     "dirpartytable",
@@ -10,12 +10,12 @@
   "checks": [
     {
       "type": "view",
-      "path": "warehouse/silver/vw_dim_vendor.sql",
-      "name": "silver.vw_dim_vendor"
+      "path": "warehouse/gold/vw_dim_vendor.sql",
+      "name": "gold.vw_dim_vendor"
     },
     {
       "type": "tables",
-      "path": "warehouse/silver/vw_dim_vendor.sql",
+      "path": "warehouse/gold/vw_dim_vendor.sql",
       "all": [
         "vendtable",
         "dirpartytable",
@@ -24,7 +24,7 @@
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_dim_vendor.sql",
+      "path": "warehouse/gold/vw_dim_vendor.sql",
       "all": [
         "vendor_key",
         "company",

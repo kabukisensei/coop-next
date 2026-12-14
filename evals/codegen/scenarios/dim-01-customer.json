@@ -1,7 +1,7 @@
 {
   "id": "dim-01-customer",
   "group": "dimension",
-  "task": "Add the silver customer dimension, vw_dim_customer: one row per customer account per company, with its name, customer group and group name, and its currency.",
+  "task": "Add the gold customer dimension, vw_dim_customer: one row per customer account per company, with its name, customer group and group name, and its currency.",
   "tables": [
     "custtable",
     "dirpartytable",
@@ -10,12 +10,12 @@
   "checks": [
     {
       "type": "view",
-      "path": "warehouse/silver/vw_dim_customer.sql",
-      "name": "silver.vw_dim_customer"
+      "path": "warehouse/gold/vw_dim_customer.sql",
+      "name": "gold.vw_dim_customer"
     },
     {
       "type": "tables",
-      "path": "warehouse/silver/vw_dim_customer.sql",
+      "path": "warehouse/gold/vw_dim_customer.sql",
       "all": [
         "custtable",
         "dirpartytable",
@@ -24,7 +24,7 @@
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_dim_customer.sql",
+      "path": "warehouse/gold/vw_dim_customer.sql",
       "all": [
         "customer_key",
         "company",

@@ -3,7 +3,7 @@
   "group": "fix",
   "task": "In vw_fact_invoice_header, lines_amount_mst comes out larger than the invoice amount for some invoices. Find the cause and fix the view.",
   "files": {
-    "warehouse/silver/vw_fact_invoice_header.sql": "CREATE OR ALTER VIEW silver.vw_fact_invoice_header\nAS\nSELECT\n    j.dataareaid AS company,\n    j.invoiceid AS invoice_number,\n    CAST(j.invoicedate AS date) AS invoice_date,\n    CONCAT(j.dataareaid, '|', j.invoiceaccount) AS customer_key,\n    SUM(t.lineamountmst) AS lines_amount_mst,\n    j.invoiceamountmst AS invoice_amount_mst\nFROM dbo.custinvoicejour AS j\nJOIN dbo.custinvoicetrans AS t\n    ON t.invoiceid = j.invoiceid\n    AND t.dataareaid = j.dataareaid\nGROUP BY j.dataareaid, j.invoiceid, j.invoicedate, j.invoiceaccount, j.invoiceamountmst;\n"
+    "warehouse/gold/vw_fact_invoice_header.sql": "CREATE OR ALTER VIEW gold.vw_fact_invoice_header\nAS\nSELECT\n    j.dataareaid AS company,\n    j.invoiceid AS invoice_number,\n    CAST(j.invoicedate AS date) AS invoice_date,\n    CONCAT(j.dataareaid, '|', j.invoiceaccount) AS customer_key,\n    SUM(t.lineamountmst) AS lines_amount_mst,\n    j.invoiceamountmst AS invoice_amount_mst\nFROM silver.custinvoicejour AS j\nJOIN silver.custinvoicetrans AS t\n    ON t.invoiceid = j.invoiceid\n    AND t.dataareaid = j.dataareaid\nGROUP BY j.dataareaid, j.invoiceid, j.invoicedate, j.invoiceaccount, j.invoiceamountmst;\n"
   },
   "tables": [
     "custinvoicejour",
@@ -12,11 +12,11 @@
   "checks": [
     {
       "type": "sql_clean",
-      "path": "warehouse/silver/vw_fact_invoice_header.sql"
+      "path": "warehouse/gold/vw_fact_invoice_header.sql"
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_fact_invoice_header.sql",
+      "path": "warehouse/gold/vw_fact_invoice_header.sql",
       "all": [
         "lines_amount_mst",
         "invoice_amount_mst"
@@ -24,7 +24,7 @@
     },
     {
       "type": "match",
-      "path": "warehouse/silver/vw_fact_invoice_header.sql",
+      "path": "warehouse/gold/vw_fact_invoice_header.sql",
       "pattern": "numbersequencegroup[\\s\\S]*numbersequencegroup",
       "label": "joins on the number sequence group too"
     }

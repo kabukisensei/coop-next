@@ -3,7 +3,7 @@
   "group": "fix",
   "task": "vw_fact_order_customer shows too much revenue in companies that reuse order numbers and customer accounts. Fix the view.",
   "files": {
-    "warehouse/silver/vw_fact_order_customer.sql": "CREATE OR ALTER VIEW silver.vw_fact_order_customer\nAS\nSELECT\n    sl.dataareaid AS company,\n    sl.salesid AS sales_order,\n    sl.linenum AS line_number,\n    c.custgroup AS customer_group,\n    sl.lineamount AS line_amount\nFROM dbo.salesline AS sl\nJOIN dbo.salestable AS st\n    ON st.salesid = sl.salesid\nJOIN dbo.custtable AS c\n    ON c.accountnum = st.custaccount;\n"
+    "warehouse/gold/vw_fact_order_customer.sql": "CREATE OR ALTER VIEW gold.vw_fact_order_customer\nAS\nSELECT\n    sl.dataareaid AS company,\n    sl.salesid AS sales_order,\n    sl.linenum AS line_number,\n    c.custgroup AS customer_group,\n    sl.lineamount AS line_amount\nFROM silver.salesline AS sl\nJOIN silver.salestable AS st\n    ON st.salesid = sl.salesid\nJOIN silver.custtable AS c\n    ON c.accountnum = st.custaccount;\n"
   },
   "tables": [
     "salesline",
@@ -13,11 +13,11 @@
   "checks": [
     {
       "type": "sql_clean",
-      "path": "warehouse/silver/vw_fact_order_customer.sql"
+      "path": "warehouse/gold/vw_fact_order_customer.sql"
     },
     {
       "type": "outputs",
-      "path": "warehouse/silver/vw_fact_order_customer.sql",
+      "path": "warehouse/gold/vw_fact_order_customer.sql",
       "all": [
         "company",
         "line_amount"

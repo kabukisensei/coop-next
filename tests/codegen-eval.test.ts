@@ -59,7 +59,7 @@ test("codegen evals: the fixture loads through the product's own catalog and sta
   assert.ok(fx.joins.relations.some((r) => r.source === "TargetMetadata" && r.fromTable === "msdyn_actual" && r.toTable === "msdyn_projecttask"));
 
   // The scripted invoice line view really has its joins held against the map (not counted as unchecked).
-  const sql = await fs.readFile(path.join(SCRIPTED, "fact-02-invoice-line", "warehouse", "silver", "vw_fact_invoice_line.sql"), "utf8");
+  const sql = await fs.readFile(path.join(SCRIPTED, "fact-02-invoice-line", "warehouse", "gold", "vw_fact_invoice_line.sql"), "utf8");
   const r = checkSqlJoins(sql, fx.joins, fx.catalog);
   assert.equal(r.checkedJoins, 2);
   assert.deepEqual(r.problems, []);
@@ -128,14 +128,14 @@ test("codegen evals: a measure check catches /, a wrong folder, a missing format
 test("codegen evals: SQL checks: SELECT *, the view name, outputs, and warnings count as failures unless allowed", async () => {
   const fx = await loadFixture();
   const sql = [
-    "CREATE OR ALTER VIEW silver.vw_dim_x",
+    "CREATE OR ALTER VIEW gold.vw_dim_x",
     "AS",
     "SELECT s.*, s.siteid AS site_id",
-    "FROM dbo.inventsite AS s",
-    "JOIN dbo.inventdim AS d ON d.inventsiteid = s.siteid;",
+    "FROM silver.inventsite AS s",
+    "JOIN silver.inventdim AS d ON d.inventsiteid = s.siteid;",
   ].join("\n");
   const files = new Map([["x.sql", sql]]);
-  const view = await runCheck({ type: "view", path: "x.sql", name: "silver.vw_dim_y" }, files, fx);
+  const view = await runCheck({ type: "view", path: "x.sql", name: "gold.vw_dim_y" }, files, fx);
   assert.deepEqual(view.map((c) => c.ok), [true, false, false, false]);
   assert.match(view[3]!.detail!, /missing dataareaid/);
   const lenient = await runCheck({ type: "sql_clean", path: "x.sql", allowWarnings: true }, files, fx);
@@ -148,7 +148,7 @@ test("codegen evals: SQL checks: SELECT *, the view name, outputs, and warnings 
 test("codegen evals: files are read from fenced blocks that name them; others, escapes and absolute paths are ignored", () => {
   const answer = [
     "Here is the view.",
-    "```sql file=warehouse/silver/vw_dim_a.sql",
+    "```sql file=warehouse/gold/vw_dim_a.sql",
     "select 1",
     "```",
     "```sql",
@@ -163,13 +163,13 @@ test("codegen evals: files are read from fenced blocks that name them; others, e
     "```sql file=/etc/abs.sql",
     "x",
     "```",
-    "````sql file=warehouse/silver/vw_dim_a.sql",
+    "````sql file=warehouse/gold/vw_dim_a.sql",
     "select 2",
     "```",
     "````",
   ].join("\n");
   assert.deepEqual(parseGeneratedFiles(answer), [
-    { path: "warehouse/silver/vw_dim_a.sql", text: "select 2\n```\n" },
+    { path: "warehouse/gold/vw_dim_a.sql", text: "select 2\n```\n" },
     { path: "definition/tables/_Measures.tmdl", text: "table _Measures\n" },
   ]);
 });
@@ -180,10 +180,10 @@ test("codegen evals: the prompt holds the standards, the listed tables with thei
   const fix = scenarios.find((s) => s.id === "fix-01-invoice-header-join")!;
   const p = renderCodegenPrompt(fix, fx);
   for (const id of ["acme_sql_conventions", "acme_d365_fo_joins", "acme_dax_measures"]) assert.ok(p.system.includes(id), id);
-  assert.match(p.user, /dbo\.custinvoicejour: invoiceid nvarchar\(20\)/);
+  assert.match(p.user, /silver\.custinvoicejour: invoiceid nvarchar\(20\)/);
   assert.match(p.user, /custinvoicetrans\.salesid = custinvoicejour\.salesid and .*numbersequencegroup/);
   assert.doesNotMatch(p.user, /salestable/, "joins to tables the task does not list stay out");
-  assert.match(p.user, /### warehouse\/silver\/vw_fact_invoice_header\.sql/);
+  assert.match(p.user, /### warehouse\/gold\/vw_fact_invoice_header\.sql/);
   const actual = renderCodegenPrompt(scenarios.find((s) => s.id === "fact-06-project-actual")!, fx);
   assert.match(actual.user, /choice msdyn_transactionclassification: 1 Time, 2 Expense, 3 Material/);
 });
@@ -194,9 +194,9 @@ test("codegen evals: a real model through pi-ai (faux here): files from its answ
   models.setProvider(faux.provider);
   const m = faux.getModel();
   const scenarios = (await loadCodegenScenarios()).filter((s) => ["dim-04-site", "dim-08-resource"].includes(s.id));
-  const site = await fs.readFile(path.join(SCRIPTED, "dim-04-site", "warehouse", "silver", "vw_dim_site.sql"), "utf8");
+  const site = await fs.readFile(path.join(SCRIPTED, "dim-04-site", "warehouse", "gold", "vw_dim_site.sql"), "utf8");
   faux.setResponses([
-    fauxAssistantMessage(fauxText(`The site dimension:\n\n\`\`\`sql file=warehouse/silver/vw_dim_site.sql\n${site}\`\`\`\n`)),
+    fauxAssistantMessage(fauxText(`The site dimension:\n\n\`\`\`sql file=warehouse/gold/vw_dim_site.sql\n${site}\`\`\`\n`)),
     fauxAssistantMessage(fauxText(""), { stopReason: "error", errorMessage: "rate limited" }),
   ]);
   const adapter = piAiCodegenAdapter(models, { provider: m.provider, modelId: m.id, reasoning: "high" });
