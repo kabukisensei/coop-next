@@ -1,7 +1,9 @@
+import { constants } from "node:fs";
+import { access, readdir, stat } from "node:fs/promises";
 import path from "node:path";
-import { requiresLineageTarget, type ExecutionEnv } from "@coop/policy";
+import { realPathAsOpened, requiresLineageTarget, type ExecutionEnv } from "@coop/policy";
 import { runCli, runJsonCli } from "./subprocess.ts";
-import type { RegisteredCoopTool } from "./types.ts";
+import type { RegisteredCoopTool, ToolExecContext } from "./types.ts";
 import { CoopToolArgsError, dirWithinRoots, localCliArg, oneOf, optLocalCliArg } from "./validate.ts";
 
 /**
@@ -192,9 +194,21 @@ function sourceFileCandidates(file: string, cwd: string, roots: readonly string[
     const rel = path.relative(path.resolve(cwd, root), absolute);
     if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) continue;
     const posix = rel.split(path.sep).join("/");
-    if (!out.includes(posix)) out.push(posix);
+    if (!posix.startsWith("-") && !out.includes(posix)) out.push(posix);
   }
   return out;
+}
+
+// Only coop-data-doc graph types can introduce a colon here. Arbitrary prefixes could
+// also spell URI schemes, drive-relative paths or alternate data streams.
+const LINEAGE_NODE_ID = /^(?:bronze_table|silver_table|gold_table|view|stored_proc|semantic_model|pbi_table|measure|report|report_page|visual):[^\\/:*?"<>|\x00-\x1f]+$/;
+
+function isLineageNodeId(value: unknown): value is string {
+  return typeof value === "string" && LINEAGE_NODE_ID.test(value) && value.slice(value.indexOf(":") + 1).trim() !== "";
+}
+
+function lineageArg(value: unknown, field: string): string {
+  return isLineageNodeId(value) ? value : localCliArg(value, field);
 }
 
 function refuse(message: string): never {
@@ -211,6 +225,86 @@ function refuseOutputDir(outputDir: unknown): void {
   refuse("coop-data-doc has no output-folder flag: it writes where its config's output.dir says. Leave outputDir out.");
 }
 
+/** Use the CLI's own discovery and YAML loader, then pin the build to the config we checked. */
+async function lineageOutput(
+  ctx: ToolExecContext,
+  autoRefresh: boolean,
+): Promise<{ configPath: string; staleness: StalenessStatus }> {
+  let config: { exists?: boolean; path?: unknown; output?: { dir?: unknown; site_dir?: unknown } };
+  try {
+    config = await runJsonCli(ctx.env, "coop-data-doc", ["show-config"], ctx.cwd);
+  } catch {
+    refuse("Could not read the coop-data-doc config.");
+  }
+  if (config?.exists !== true) refuse("No readable coop-data-doc config was found.");
+  const within = (value: string, base: string, field: string) =>
+    dirWithinRoots(value, base, ctx.scope.allowedWriteRoots, field, ctx.scope.writeAuthority);
+  const configSpelling = localCliArg(config.path, "coop-data-doc config path");
+  const printed = await within(configSpelling, ctx.cwd, "coop-data-doc config path");
+  const configPath = await realPathAsOpened(configSpelling, ctx.cwd);
+  await within(configPath, ctx.cwd, "coop-data-doc config path");
+  const statIfPresent = (value: string) => stat(value).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!(await statIfPresent(configPath))?.isFile()) {
+    refuse("The coop-data-doc config must be an existing regular file.");
+  }
+  const outputDir = async (value: unknown, base: string, field: string) => {
+    const spelling = localCliArg(value, field);
+    const resolved = await realPathAsOpened(spelling, base);
+    await within(resolved, base, field);
+    const info = await statIfPresent(resolved);
+    if (info) {
+      if (!info.isDirectory()) refuse(`${field} must be a directory.`);
+      await access(resolved, constants.R_OK | constants.X_OK);
+    }
+    return resolved;
+  };
+  const realBase = path.dirname(configPath);
+  const bases = new Set([realBase, path.dirname(printed), ctx.cwd]);
+  const folders = new Map<string, { markerDir: string; siteDir: string }>();
+  for (const base of bases) {
+    if (base === ctx.cwd) {
+      const realCwd = await realPathAsOpened(base, ".");
+      await within(realCwd, base, "coop-data-doc working directory");
+    }
+    const markerDir = await outputDir(config.output?.dir, base, "output.dir");
+    const siteDir = await outputDir(config.output?.site_dir, base, "output.site_dir");
+    await within(".coop-doc-meta.json", markerDir, "data-doc staleness marker");
+    folders.set(base, { markerDir, siteDir });
+  }
+  const staleness = await checkDataDocStaleness(ctx.env, ctx.cwd, folders.get(realBase)!.markerDir);
+  if (staleness.stale && autoRefresh) {
+    // The build rewrites descendants of both folders, including generated files already on disk.
+    const visited = new Set<string>();
+    const checkTree = async (dir: string): Promise<void> => {
+      if (visited.has(dir)) return;
+      visited.add(dir);
+      const entries = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return [];
+      });
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) {
+          const link = await within(path.join(dir, entry.name), dir, "data-doc output link");
+          const target = await realPathAsOpened(link, dir);
+          if ((await statIfPresent(target))?.isDirectory()) await checkTree(target);
+        } else if (entry.isDirectory()) {
+          await checkTree(path.join(dir, entry.name));
+        }
+      }
+    };
+    for (const [base, { markerDir, siteDir }] of folders) {
+      await checkTree(markerDir);
+      await checkTree(siteDir);
+      // The build can also update these caches beside the config.
+      await within(".lineage-cache.json", base, "lineage cache");
+      await within(".coop-data-doc-parse-cache.json", base, "parse cache");
+    }
+  }
+  return { configPath, staleness };
+}
+
 /** Wraps standalone coop-data-doc CLI (scan|check|lineage|impact). */
 export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: string }> {
   return {
@@ -221,8 +315,9 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
     },
     async execute(args, ctx) {
       const subcommand = oneOf(args.subcommand, DATA_DOC_READ_SUBCOMMANDS, "subcommand");
-      // A read runs without asking anyone: a target must be a local path before the CLI starts.
-      const target = optLocalCliArg(args.target, "target");
+      const target = subcommand === "lineage" && args.target !== undefined
+        ? lineageArg(args.target, "target")
+        : optLocalCliArg(args.target, "target");
       refuseOutputDir(args.outputDir);
       let cliArgs: string[];
       switch (subcommand) {
@@ -270,34 +365,38 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      // The object may be a file (`sql/orders.sql`): a local path before any CLI starts.
-      const object = localCliArg(args.object, "object");
+      const object = lineageArg(args.object, "object");
       const direction = args.direction === undefined ? "downstream" : oneOf(args.direction, LINEAGE_DIRECTIONS, "direction");
       const maxDepth = args.maxDepth ?? 6;
       if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 50) {
         throw new TypeError("maxDepth must be an integer from 1 to 50.");
       }
       refuseOutputDir(args.outputDir);
-      const isFile = requiresLineageTarget(object);
+      const isFile = !isLineageNodeId(object) && requiresLineageTarget(object);
       if (isFile && direction !== "downstream") {
         refuse(`coop-data-doc traces a file downstream only (impact --files); for ${direction} lineage pass the object's name, not its file.`);
       }
       if (isFile && args.maxDepth !== undefined) {
         refuse("coop-data-doc traces a file to any depth (impact --files has no depth limit); leave maxDepth out for a file.");
       }
-      // The staleness marker is read from the default docs folder inside the repository.
-      const markerDir = await dirWithinRoots(
-        path.join("docs", "data-doc"),
-        ctx.cwd,
-        ctx.scope.allowedWriteRoots,
-        "outputDir",
-        ctx.scope.writeAuthority,
-      );
+      let output: Awaited<ReturnType<typeof lineageOutput>>;
+      try {
+        output = await lineageOutput(ctx, args.autoRefresh !== false);
+      } catch (error) {
+        return {
+          object, seeds: [], direction, refreshed: false, rawCount: 0, impacted: emptyBuckets(),
+          staleness: {
+            stale: true,
+            reason: error instanceof CoopToolArgsError ? error.message : "Could not resolve the coop-data-doc output directory.",
+            dirtyModelFiles: [],
+          },
+        };
+      }
 
-      const staleness = await checkDataDocStaleness(ctx.env, ctx.cwd, markerDir);
+      const { staleness } = output;
       let refreshed = false;
       if (staleness.stale && args.autoRefresh !== false) {
-        await runCli(ctx.env, "coop-data-doc", ["build", "--non-interactive"], ctx.cwd);
+        await runCli(ctx.env, "coop-data-doc", ["build", "--non-interactive", "--config", output.configPath], ctx.cwd);
         refreshed = true;
       }
 
@@ -313,7 +412,9 @@ export function createLineageImpactTool(): RegisteredCoopTool<
 
       if (isFile) {
         const files = sourceFileCandidates(object, ctx.cwd, ctx.scope.allowedWriteRoots);
-        if (files.length === 0) refuse(`object ${object} is outside the repository roots.`);
+        if (files.length === 0) {
+          refuse(`object ${object} is outside the repository roots or has only option-looking source paths.`);
+        }
         const raw = await runJsonCli<Record<string, unknown>>(
           ctx.env,
           "coop-data-doc",
