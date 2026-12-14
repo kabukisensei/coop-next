@@ -376,6 +376,8 @@ The pack-addition phrase check guards against accidental weakening. It looks at 
 
 ### 5.2 Teaching Lineage & Impact Analysis via `coop-data-doc`
 
+Both `lineage_impact` and `data_doc lineage` accept graph node IDs such as `gold_table:dbo.Orders` as well as object names.
+
 Expose a dedicated `lineage_impact` tool over [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc)'s machine-readable output:
 
 ```typescript

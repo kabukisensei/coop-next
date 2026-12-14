@@ -199,6 +199,18 @@ function sourceFileCandidates(file: string, cwd: string, roots: readonly string[
   return out;
 }
 
+// Only coop-data-doc graph types can introduce a colon here. Arbitrary prefixes could
+// also spell URI schemes, drive-relative paths or alternate data streams.
+const LINEAGE_NODE_ID = /^(?:bronze_table|silver_table|gold_table|view|stored_proc|semantic_model|pbi_table|measure|report|report_page|visual):[^\\/:*?"<>|\x00-\x1f]+$/;
+
+function isLineageNodeId(value: unknown): value is string {
+  return typeof value === "string" && LINEAGE_NODE_ID.test(value) && value.slice(value.indexOf(":") + 1).trim() !== "";
+}
+
+function lineageArg(value: unknown, field: string): string {
+  return isLineageNodeId(value) ? value : localCliArg(value, field);
+}
+
 function refuse(message: string): never {
   throw new CoopToolArgsError(message);
 }
@@ -286,8 +298,9 @@ export function createDataDocTool(): RegisteredCoopTool<DataDocArgs, { stdout: s
     },
     async execute(args, ctx) {
       const subcommand = oneOf(args.subcommand, DATA_DOC_READ_SUBCOMMANDS, "subcommand");
-      // A read runs without asking anyone: a target must be a local path before the CLI starts.
-      const target = optLocalCliArg(args.target, "target");
+      const target = subcommand === "lineage" && args.target !== undefined
+        ? lineageArg(args.target, "target")
+        : optLocalCliArg(args.target, "target");
       refuseOutputDir(args.outputDir);
       let cliArgs: string[];
       switch (subcommand) {
@@ -335,15 +348,14 @@ export function createLineageImpactTool(): RegisteredCoopTool<
       replay: "safe",
     },
     async execute(args, ctx) {
-      // The object may be a file (`sql/orders.sql`): a local path before any CLI starts.
-      const object = localCliArg(args.object, "object");
+      const object = lineageArg(args.object, "object");
       const direction = args.direction === undefined ? "downstream" : oneOf(args.direction, LINEAGE_DIRECTIONS, "direction");
       const maxDepth = args.maxDepth ?? 6;
       if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 50) {
         throw new TypeError("maxDepth must be an integer from 1 to 50.");
       }
       refuseOutputDir(args.outputDir);
-      const isFile = requiresLineageTarget(object);
+      const isFile = !isLineageNodeId(object) && requiresLineageTarget(object);
       if (isFile && direction !== "downstream") {
         refuse(`coop-data-doc traces a file downstream only (impact --files); for ${direction} lineage pass the object's name, not its file.`);
       }

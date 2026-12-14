@@ -876,3 +876,43 @@ test("F5 live schema compare sides require a destination permit in production", 
     assert.equal(decision.action, "allow");
   }
 });
+
+for (const name of ["data_doc", "lineage_impact"]) {
+  test(`F6 ${name} accepts graph IDs only in its lineage argument`, async () => {
+    const scope = makeScope();
+    const commands: string[] = [];
+    const env: ExecutionEnv = {
+      readFile: async () => '{"commit":"abc123"}',
+      writeFile: async () => {},
+      exec: async (command) => {
+        commands.push(command);
+        const stdout = command === "coop-data-doc show-config" ? lineageConfig() :
+          command === "git rev-parse HEAD" ? "abc123" : command === "git status --porcelain" ? "" : "{}";
+        return { exitCode: 0, stdout, stderr: "" };
+      },
+    };
+    const tool = registerAllCoopCliTools(new CoopToolRegistry()).get(name)!;
+    const execute = (value: string) => tool.execute(
+      name === "data_doc" ? { subcommand: "lineage", target: value } : { object: value, autoRefresh: false },
+      { scope, env, cwd: path.resolve("/tmp/acme-repo") },
+    );
+    for (const value of ["gold_table:dbo.Orders", "measure:sales.total revenue", "view:dbo.example.sql", "C:\\x", "C:/x"]) {
+      await execute(value);
+      assert.ok(commands.at(-1)?.startsWith("coop-data-doc lineage "), value);
+      assert.ok(commands.at(-1)?.includes(value), value);
+    }
+    commands.length = 0;
+    for (const value of [
+      "GOLD_TABLE:dbo.Orders", "gold_table:", "file:", "file:graph", "http:", "http://example.invalid",
+      "\\\\example.invalid\\share", "C:relative", "orders.sql:stream", "orders:stream", "view:orders:stream",
+    ]) {
+      await assert.rejects(execute(value), /local path/, value);
+    }
+    if (name === "data_doc") {
+      await assert.rejects(tool.execute({ subcommand: "impact", target: "gold_table:dbo.Orders" }, {
+        scope, env, cwd: path.resolve("/tmp/acme-repo"),
+      }), /local path/);
+    }
+    assert.deepEqual(commands, []);
+  });
+}
