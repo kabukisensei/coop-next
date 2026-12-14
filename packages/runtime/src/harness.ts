@@ -29,11 +29,14 @@ import {
   type OpenCoopHarnessOptions,
 } from "./durable-adapter.ts";
 import { buildSystemPrompt } from "./prompt-builder.ts";
+import fs from "node:fs/promises";
+import path from "node:path";
 import {
-  extractCandidateLearnings,
   queueProposedLearnings,
-  type ProposedLearning,
+  reflectSession,
+  type ReflectionResult,
   type ReflectionTurn,
+  type ReflectorComplete,
 } from "./reflection.ts";
 
 export interface CoopRuntimeOptions {
@@ -246,10 +249,21 @@ export class CoopSessionRuntime {
     });
   }
 
-  /** Post-session reflection hook queueing reviewable learnings into proposed-learnings.jsonl. */
-  async runPostSessionReflection(turns: ReflectionTurn[]): Promise<ProposedLearning[]> {
-    const candidates = extractCandidateLearnings(this.sessionId, turns);
-    await queueProposedLearnings(this.scope.paths.proposedLearningsPath, candidates);
-    return candidates;
+  /**
+   * Post-session reflection: the reflector model (when `complete` is given) proposes changes to the
+   * client's modeling rules and memory, checked and queued in proposed-learnings.jsonl for a person to
+   * approve; without a model, the cue-word heuristic queues candidates. Writes no rules file.
+   */
+  async runPostSessionReflection(turns: ReflectionTurn[], options: { complete?: ReflectorComplete } = {}): Promise<ReflectionResult> {
+    const read = (file: string) => fs.readFile(file, "utf8").catch(() => "");
+    const result = await reflectSession({
+      sessionId: this.sessionId,
+      turns,
+      rules: await read(path.join(this.scope.paths.repoDir, "modeling-rules.md")),
+      memory: await read(path.join(this.scope.paths.clientDir, "memory.md")),
+      complete: options.complete,
+    });
+    await queueProposedLearnings(this.scope.paths.proposedLearningsPath, result.learnings);
+    return result;
   }
 }

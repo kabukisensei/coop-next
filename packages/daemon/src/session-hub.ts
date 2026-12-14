@@ -37,6 +37,9 @@ import {
   CoopConversationIdleError,
   CoopSessionRuntime,
   createConfiguredModels,
+  decideLearning,
+  LearningConflictError,
+  listPendingLearnings,
   renderCharter,
   type ChangeSet,
   type CoopCredentialStore,
@@ -50,6 +53,7 @@ import {
   type CoopTranscriptMessage,
   type CoopTurnEvent,
   type OpenCoopHarnessOptions,
+  type ProposedLearning,
   type ReasoningLevel,
 } from "@coop/runtime";
 import { normaliseAskText, type AskQuestion, type AskResult, type UserDecisionRequest, type UserDecisionResponse } from "@coop/tools-coop";
@@ -67,6 +71,8 @@ import type {
   PendingApproval,
   PendingSteer,
   QuestionAnswer,
+  LearningInfo,
+  ReflectSessionResponse,
   QuestionAnswerBody,
   SessionModel,
   SessionQuestion,
@@ -605,6 +611,19 @@ function changeSetReason(reason: string, repoRoot: string, backupsDir: string): 
 interface ChangeSetRefusal {
   message: string;
   binaryFiles?: string[];
+}
+
+/** A queued learning as clients see it. */
+function learningInfo(l: ProposedLearning): LearningInfo {
+  return {
+    id: l.id,
+    targetFile: l.targetFile,
+    action: l.action ?? "add",
+    diff: l.diff ?? `--- ${l.targetFile}\n+++ ${l.targetFile}\n+${l.proposedAddition}`,
+    rationale: l.rationale,
+    status: l.status,
+    ...(l.evidence ? { evidence: l.evidence } : {}),
+  };
 }
 
 interface ManagedSession {
@@ -1154,6 +1173,70 @@ export class SessionHub {
     return () => {
       s.subscribers.delete(listener);
     };
+  }
+
+  /**
+   * Reflection over the session so far: the session's own model, as the reflector, proposes changes to
+   * the client's modeling rules and memory from what the person said; checked proposals are queued for
+   * a person to approve (`coop learn`). Without a usable model the cue-word heuristic runs instead.
+   * Writes no rules file. Refused while a turn runs, so the transcript it reads is settled.
+   */
+  async reflectSession(sessionId: string): Promise<ReflectSessionResponse> {
+    const s = this.requireSession(sessionId);
+    if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
+    const turns = s.messages
+      .filter((m): m is TranscriptMessage & { role: "user" | "assistant" } => m.role === "user" || m.role === "assistant")
+      .map((m) => ({ role: m.role, text: m.text }));
+    const src = s.modelSource;
+    const model = s.model;
+    const complete = src && model && s.noUsableModel === undefined
+      ? async (prompt: { system: string; user: string }) => {
+          const m = src.models.getModel(model.provider, model.modelId);
+          if (!m) throw new Error(`The session's model ${model.provider}/${model.modelId} is not in the catalog.`);
+          const reasoning = model.reasoning && model.reasoning !== "off" ? { reasoning: model.reasoning as Exclude<ReasoningLevel, "off"> } : {};
+          const response = await src.models.completeSimple(m, { systemPrompt: prompt.system, messages: [{ role: "user", content: prompt.user, timestamp: Date.now() }] }, reasoning);
+          if (response.stopReason === "error") throw new Error(`The reflector's model call failed: ${response.errorMessage ?? "unknown error"}`);
+          return response.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+        }
+      : undefined;
+    const result = await s.runtime.runPostSessionReflection(turns, complete ? { complete } : {});
+    return {
+      source: result.source,
+      ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+      proposals: result.learnings.map(learningInfo),
+      rejected: result.rejected.length,
+    };
+  }
+
+  /** The learnings waiting for a person's decision, for this session's client (any session's proposals). */
+  async pendingLearnings(sessionId: string): Promise<{ learnings: LearningInfo[] }> {
+    const s = this.requireSession(sessionId);
+    const pending = await listPendingLearnings(s.runtime.scope.paths.proposedLearningsPath);
+    return { learnings: pending.map(learningInfo) };
+  }
+
+  /**
+   * A person's decision on one proposed learning: approved applies it to `.coop/modeling-rules.md` or
+   * the client's `memory.md`; rejected only records the decision. A learning whose line has changed
+   * since it was proposed is refused (409) and stays pending.
+   */
+  async decideLearning(sessionId: string, learningId: string, body: unknown): Promise<{ learning: LearningInfo; file?: string }> {
+    const s = this.requireSession(sessionId);
+    const decision = (body as { decision?: unknown } | null)?.decision;
+    if (decision !== "approved" && decision !== "rejected") throw new DaemonHttpError(400, 'decision must be "approved" or "rejected".', "decision_invalid");
+    const paths = s.runtime.scope.paths;
+    try {
+      const { learning, file } = await decideLearning(
+        { proposedLearningsPath: paths.proposedLearningsPath, repoDir: paths.repoDir, clientDir: paths.clientDir },
+        learningId,
+        decision,
+      );
+      return { learning: learningInfo(learning), ...(file ? { file: learning.targetFile } : {}) };
+    } catch (error) {
+      if (error instanceof LearningConflictError) throw new DaemonHttpError(409, error.message, "learning_conflict");
+      if (error instanceof Error && error.message.startsWith("No proposed learning")) throw new DaemonHttpError(404, error.message, "learning_unknown");
+      throw error;
+    }
   }
 
   /**

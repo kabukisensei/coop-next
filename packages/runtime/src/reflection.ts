@@ -2,14 +2,39 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+/**
+ * Learning from corrections. After a session, a reflector model reads what the person said and
+ * proposes changes to the client's modeling rules (`.coop/modeling-rules.md`) or approved memory
+ * (`memory.md`): a line to add, change or remove, each tied to the person's own words. The proposals
+ * are checked deterministically, queued in `proposed-learnings.jsonl`, and applied only when a person
+ * approves one. Nothing here writes a rules file on its own. Without a model, a cue-word heuristic
+ * finds candidate corrections instead.
+ */
+
+export type LearningTarget = "memory.md" | ".coop/modeling-rules.md";
+export type LearningAction = "add" | "replace" | "remove";
+
 export interface ProposedLearning {
   id: string;
   ts: string;
   sessionId: string;
-  targetFile: "memory.md" | ".coop/modeling-rules.md";
+  targetFile: LearningTarget;
+  /** The line to add, or the new text of a replaced line, as it would be written (`- ...`). Empty for a removal. */
   proposedAddition: string;
   rationale: string;
   status: "pending" | "approved" | "rejected";
+  /** Default `add` (entries queued before actions existed). */
+  action?: LearningAction | undefined;
+  /** For `replace` and `remove`: the current line, verbatim. */
+  replaces?: string | undefined;
+  /** The person's own words the proposal rests on, verbatim from the session. */
+  evidence?: string | undefined;
+  /** Who proposed it: the reflector model, or the cue-word heuristic. */
+  source?: "model" | "heuristic" | undefined;
+  /** The change as a small diff against the file as it was when proposed. */
+  diff?: string | undefined;
+  /** When it was approved or rejected. */
+  decidedAt?: string | undefined;
 }
 
 export interface ReflectionTurn {
@@ -17,47 +42,246 @@ export interface ReflectionTurn {
   text: string;
 }
 
+// "no," is a cue only with its comma: a word boundary cannot follow the comma, so it stands apart.
 const CORRECTION_CUE =
-  /\b(actually|no,|don't use|never use|always use|at this client|we prefix|we name|remember that)\b/i;
+  /\b(?:actually|don't use|never use|always use|at this client|we prefix|we name|remember that)\b|\bno,/i;
+
+const MODELING_WORDS = /\b(prefix|naming|surrogate|grain|schema|view|vw_|dim_|fact_|dax|tmdl|sql)\b/i;
 
 /**
- * Lightweight post-session heuristic/hook (designed to run with the local MLX reflector role)
- * that extracts candidate user corrections and queues them for human approval.
- * Never mutates .coop/modeling-rules.md directly.
+ * Cue-word heuristic: each person's message with a correction cue becomes a candidate learning.
+ * The fallback when no reflector model can run. Never mutates .coop/modeling-rules.md directly.
  */
-export function extractCandidateLearnings(
-  sessionId: string,
-  turns: ReflectionTurn[],
-): ProposedLearning[] {
+export function extractCandidateLearnings(sessionId: string, turns: ReflectionTurn[]): ProposedLearning[] {
   const results: ProposedLearning[] = [];
   const now = new Date().toISOString();
 
   for (const turn of turns) {
     if (turn.role !== "user") continue;
     if (!CORRECTION_CUE.test(turn.text)) continue;
-
-    const isModelingRule = /\b(prefix|naming|surrogate|grain|schema|view|vw_|dim_|fact_|dax|tmdl|sql)\b/i.test(
-      turn.text,
-    );
-
     results.push({
       id: `learn_${crypto.randomUUID().slice(0, 8)}`,
       ts: now,
       sessionId,
-      targetFile: isModelingRule ? ".coop/modeling-rules.md" : "memory.md",
+      targetFile: MODELING_WORDS.test(turn.text) ? ".coop/modeling-rules.md" : "memory.md",
       proposedAddition: `- ${turn.text.trim()}`,
       rationale: "Extracted from explicit user correction during session.",
       status: "pending",
+      action: "add",
+      evidence: turn.text.trim(),
+      source: "heuristic",
     });
   }
-
   return results;
 }
 
-export async function queueProposedLearnings(
-  proposedLearningsPath: string,
-  candidates: ProposedLearning[],
-): Promise<number> {
+// --- the reflector model ----------------------------------------------------------------------
+
+/** A model call: system and user text in, the answer's text out. */
+export type ReflectorComplete = (prompt: { system: string; user: string }) => Promise<string>;
+
+/** Most transcript characters the reflector reads (the newest are kept). */
+export const REFLECTION_MAX_TRANSCRIPT_CHARS = 60_000;
+/** Most proposals kept from one reflection. */
+export const REFLECTION_MAX_PROPOSALS = 8;
+/** Longest rule line. */
+export const LEARNING_MAX_CHARS = 400;
+
+export const REFLECTOR_SYSTEM_PROMPT = [
+  "You review one working session between a data engineer and a modeling agent, and propose changes to two files the agent reads at the start of every session:",
+  "- `.coop/modeling-rules.md`: the client's modeling rules (naming, layers, keys, joins, DAX and model conventions, how this client's sources behave).",
+  "- `memory.md`: other durable facts about this client's work (who decides what, where things live, how the team likes work handed back).",
+  "",
+  "Propose a change only where the person corrected the agent or stated a rule, standard or fact that should hold in later sessions. Do not propose what the agent concluded on its own, one-off instructions for this task, or anything already in the files. Prefer changing an existing line over adding a near-duplicate, and propose removing a line the person said is wrong.",
+  "Every proposal quotes the person's own words it rests on, copied exactly from one of their messages. Never put credentials, keys, connection strings, IDs or personal data in a rule.",
+  "",
+  "Answer with one JSON object and nothing else:",
+  '{"proposals":[{"target":"modeling-rules"|"memory","action":"add"|"replace"|"remove","text":"the new line, one line, no leading dash (omit for remove)","replaces":"the current line, copied exactly (replace and remove only)","evidence":"the person\'s exact words","rationale":"why, in one sentence"}]}',
+  'With nothing worth keeping, answer {"proposals":[]}.',
+].join("\n");
+
+export function renderReflectionPrompt(input: { turns: ReflectionTurn[]; rules: string; memory: string }): { system: string; user: string } {
+  const lines: string[] = [];
+  let size = 0;
+  for (const turn of [...input.turns].reverse()) {
+    const line = `[${turn.role === "user" ? "person" : "agent"}] ${turn.text.trim()}`;
+    if (size + line.length > REFLECTION_MAX_TRANSCRIPT_CHARS) break;
+    lines.unshift(line);
+    size += line.length + 1;
+  }
+  const omitted = input.turns.length - lines.length;
+  return {
+    system: REFLECTOR_SYSTEM_PROMPT,
+    user: [
+      "## .coop/modeling-rules.md (current)",
+      input.rules.trim() || "(empty)",
+      "",
+      "## memory.md (current)",
+      input.memory.trim() || "(empty)",
+      "",
+      "## The session",
+      ...(omitted > 0 ? [`(${omitted} earlier messages left out)`] : []),
+      ...lines,
+    ].join("\n"),
+  };
+}
+
+export interface RawProposal {
+  target?: unknown;
+  action?: unknown;
+  text?: unknown;
+  replaces?: unknown;
+  evidence?: unknown;
+  rationale?: unknown;
+}
+
+/** The proposals in a reflector's answer: the last JSON object holding `proposals`, fenced or bare. */
+export function parseReflection(answer: string): RawProposal[] {
+  const candidates = [...answer.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].map((m) => m[1]!);
+  const first = answer.indexOf("{");
+  const last = answer.lastIndexOf("}");
+  if (first >= 0 && last > first) candidates.push(answer.slice(first, last + 1));
+  for (const text of candidates.reverse()) {
+    try {
+      const parsed = JSON.parse(text) as { proposals?: unknown };
+      if (parsed && Array.isArray(parsed.proposals)) return parsed.proposals.filter((p): p is RawProposal => !!p && typeof p === "object");
+    } catch {
+      // try the next candidate
+    }
+  }
+  throw new Error("The reflector's answer held no JSON object with a proposals list.");
+}
+
+const SECRET_SHAPES: readonly RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY/,
+  /\bbearer\s+[A-Za-z0-9._~+/-]{20}/i,
+  /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\./,
+  /\b(?:password|pwd|accountkey|client[_-]?secret|sharedaccesssignature|api[_-]?key)\s*[:=]\s*\S{4}/i,
+  /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i,
+];
+
+/** Lowercase, single spaces, straight quotes: how evidence is matched against the person's words. */
+function fold(text: string): string {
+  return text.normalize("NFKC").replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+const ruleText = (line: string) => line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").trim();
+
+function linesOf(file: string): string[] {
+  return file.split(/\r?\n/);
+}
+
+export interface RejectedProposal {
+  index: number;
+  reason: string;
+}
+
+/**
+ * Checks each raw proposal: a known target and action, one line within the length limit, no secret
+ * shapes, evidence that is the person's own words, a `replaces` line that exists in the file, and no
+ * duplicate of a line already there or of another proposal. What passes becomes a pending learning.
+ */
+export function validateProposals(
+  raw: RawProposal[],
+  input: { sessionId: string; turns: ReflectionTurn[]; rules: string; memory: string; now?: string },
+): { learnings: ProposedLearning[]; rejected: RejectedProposal[] } {
+  const said = input.turns.filter((t) => t.role === "user").map((t) => fold(t.text));
+  const files: Record<LearningTarget, string> = { ".coop/modeling-rules.md": input.rules, "memory.md": input.memory };
+  const learnings: ProposedLearning[] = [];
+  const rejected: RejectedProposal[] = [];
+  const seen = new Set<string>();
+  const ts = input.now ?? new Date().toISOString();
+  raw.slice(0, REFLECTION_MAX_PROPOSALS).forEach((p, index) => {
+    const reject = (reason: string) => rejected.push({ index, reason });
+    const target: LearningTarget | undefined = p.target === "modeling-rules" ? ".coop/modeling-rules.md" : p.target === "memory" ? "memory.md" : undefined;
+    if (!target) return reject("target must be modeling-rules or memory");
+    const action = p.action ?? "add";
+    if (action !== "add" && action !== "replace" && action !== "remove") return reject("action must be add, replace or remove");
+    const text = typeof p.text === "string" ? ruleText(p.text) : "";
+    if (action !== "remove") {
+      if (!text) return reject("text is empty");
+      if (/[\r\n]/.test(p.text as string)) return reject("text must be one line");
+      if (text.length > LEARNING_MAX_CHARS) return reject(`text is longer than ${LEARNING_MAX_CHARS} characters`);
+    }
+    const evidence = typeof p.evidence === "string" ? p.evidence.trim() : "";
+    if (fold(evidence).length < 3 || !said.some((s) => s.includes(fold(evidence)))) return reject("evidence is not the person's own words from this session");
+    if (SECRET_SHAPES.some((re) => re.test(text) || re.test(evidence))) return reject("holds something shaped like a credential or an ID");
+    const fileLines = linesOf(files[target]);
+    let replaces: string | undefined;
+    if (action !== "add") {
+      const want = typeof p.replaces === "string" ? fold(ruleText(p.replaces)) : "";
+      replaces = fileLines.find((l) => want !== "" && fold(ruleText(l)) === want);
+      if (replaces === undefined) return reject("replaces is not a line in the file");
+    }
+    if (action !== "remove" && fileLines.some((l) => fold(ruleText(l)) === fold(text))) return reject("the file already says this");
+    const key = `${target}|${action}|${fold(text)}|${replaces ?? ""}`;
+    if (seen.has(key)) return reject("repeats another proposal");
+    seen.add(key);
+    const line = action === "remove" ? "" : `- ${text}`;
+    learnings.push({
+      id: `learn_${crypto.randomUUID().slice(0, 8)}`,
+      ts,
+      sessionId: input.sessionId,
+      targetFile: target,
+      proposedAddition: line,
+      rationale: typeof p.rationale === "string" && p.rationale.trim() ? p.rationale.trim().slice(0, LEARNING_MAX_CHARS) : "Proposed from the person's correction.",
+      status: "pending",
+      action,
+      ...(replaces !== undefined ? { replaces } : {}),
+      evidence,
+      source: "model",
+      diff: learningDiff(target, action, line, replaces),
+    });
+  });
+  return { learnings, rejected };
+}
+
+/** The change as a small diff a person reads before approving. */
+export function learningDiff(target: LearningTarget, action: LearningAction, line: string, replaces?: string): string {
+  return [`--- ${target}`, `+++ ${target}`, ...(replaces !== undefined ? [`-${replaces}`] : []), ...(action !== "remove" ? [`+${line}`] : [])].join("\n");
+}
+
+export interface ReflectionResult {
+  learnings: ProposedLearning[];
+  rejected: RejectedProposal[];
+  source: "model" | "heuristic";
+  /** Why the model was not used, when the heuristic ran instead. */
+  fallbackReason?: string | undefined;
+}
+
+/**
+ * One reflection over a session: the reflector model when `complete` is given and answers with
+ * proposals it can parse, otherwise the cue-word heuristic. Writes nothing.
+ */
+export async function reflectSession(input: {
+  sessionId: string;
+  turns: ReflectionTurn[];
+  rules: string;
+  memory: string;
+  complete?: ReflectorComplete | undefined;
+}): Promise<ReflectionResult> {
+  const heuristic = (fallbackReason: string): ReflectionResult => ({
+    learnings: extractCandidateLearnings(input.sessionId, input.turns).map((l) => ({ ...l, diff: learningDiff(l.targetFile, "add", l.proposedAddition) })),
+    rejected: [],
+    source: "heuristic",
+    fallbackReason,
+  });
+  if (!input.turns.some((t) => t.role === "user")) return { learnings: [], rejected: [], source: input.complete ? "model" : "heuristic" };
+  if (!input.complete) return heuristic("no reflector model");
+  let raw: RawProposal[];
+  try {
+    raw = parseReflection(await input.complete(renderReflectionPrompt(input)));
+  } catch (error) {
+    return heuristic(error instanceof Error ? error.message : String(error));
+  }
+  return { ...validateProposals(raw, input), source: "model" };
+}
+
+// --- the queue and the decision -------------------------------------------------------------
+
+export async function queueProposedLearnings(proposedLearningsPath: string, candidates: ProposedLearning[]): Promise<number> {
   if (candidates.length === 0) return 0;
   await fs.mkdir(path.dirname(proposedLearningsPath), { recursive: true });
   const lines = candidates.map((c) => JSON.stringify(c)).join("\n") + "\n";
@@ -65,18 +289,83 @@ export async function queueProposedLearnings(
   return candidates.length;
 }
 
-export async function listPendingLearnings(
-  proposedLearningsPath: string,
-): Promise<ProposedLearning[]> {
+async function readQueue(proposedLearningsPath: string): Promise<ProposedLearning[]> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(proposedLearningsPath, "utf8");
-    return raw
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as ProposedLearning)
-      .filter((item) => item.status === "pending");
+    raw = await fs.readFile(proposedLearningsPath, "utf8");
   } catch {
     return [];
   }
+  return raw
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => JSON.parse(line) as ProposedLearning);
+}
+
+export async function listPendingLearnings(proposedLearningsPath: string): Promise<ProposedLearning[]> {
+  return (await readQueue(proposedLearningsPath)).filter((item) => item.status === "pending");
+}
+
+export class LearningConflictError extends Error {}
+
+export interface LearningFiles {
+  proposedLearningsPath: string;
+  /** The pack directory (`.coop`) that holds `modeling-rules.md`. */
+  repoDir: string;
+  /** The client directory that holds `memory.md`. */
+  clientDir: string;
+}
+
+export function learningFilePath(files: LearningFiles, target: LearningTarget): string {
+  return target === "memory.md" ? path.join(files.clientDir, "memory.md") : path.join(files.repoDir, "modeling-rules.md");
+}
+
+/**
+ * A person's decision on one pending learning. Approved: the change is applied to its file (a line
+ * appended, or the `replaces` line changed or removed, keeping the file's line endings); if that line
+ * is gone the decision is refused and the learning stays pending. Rejected: nothing is written but the
+ * queue. Either way the queue records the decision.
+ */
+export async function decideLearning(
+  files: LearningFiles,
+  id: string,
+  decision: "approved" | "rejected",
+  now = new Date().toISOString(),
+): Promise<{ learning: ProposedLearning; file?: string | undefined }> {
+  const queue = await readQueue(files.proposedLearningsPath);
+  const learning = queue.find((l) => l.id === id);
+  if (!learning) throw new Error(`No proposed learning ${id}.`);
+  if (learning.status !== "pending") throw new LearningConflictError(`${id} was already ${learning.status}.`);
+  let file: string | undefined;
+  if (decision === "approved") {
+    file = learningFilePath(files, learning.targetFile);
+    let current = "";
+    try {
+      current = await fs.readFile(file, "utf8");
+    } catch {
+      // a new file
+    }
+    const eol = current.includes("\r\n") ? "\r\n" : "\n";
+    const lines = current === "" ? [] : current.replace(/\r?\n$/, "").split(/\r?\n/);
+    const action = learning.action ?? "add";
+    if (action === "add") {
+      if (lines.length === 0) lines.push(learning.targetFile === "memory.md" ? "# Approved client memory" : "# Modeling rules", "");
+      lines.push(learning.proposedAddition);
+    } else {
+      const at = lines.indexOf(learning.replaces ?? "");
+      if (learning.replaces === undefined || at < 0) {
+        throw new LearningConflictError(`${learning.targetFile} no longer has the line ${id} changes; reject it and reflect again.`);
+      }
+      if (action === "replace") lines[at] = learning.proposedAddition;
+      else lines.splice(at, 1);
+    }
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, lines.join(eol) + eol, "utf8");
+  }
+  learning.status = decision;
+  learning.decidedAt = now;
+  const tmp = `${files.proposedLearningsPath}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, queue.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
+  await fs.rename(tmp, files.proposedLearningsPath);
+  return { learning, ...(file ? { file } : {}) };
 }

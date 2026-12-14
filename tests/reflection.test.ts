@@ -1,0 +1,183 @@
+/**
+ * Learning from corrections: the reflector model proposes changes to the client's modeling rules and
+ * memory, the checks keep only those resting on the person's own words, and a person's approval
+ * applies one. Names and rules are made up.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
+
+import {
+  decideLearning,
+  LearningConflictError,
+  listPendingLearnings,
+  parseReflection,
+  queueProposedLearnings,
+  reflectSession,
+  renderReflectionPrompt,
+  validateProposals,
+  type ReflectionTurn,
+} from "../packages/runtime/src/reflection.ts";
+import { call, cleanup, createSession, makeFixture, openStream, opsOf, startDaemon, waitFor, type Daemon } from "./daemon-helpers.ts";
+
+const TURNS: ReflectionTurn[] = [
+  { role: "user", text: "Build the vendor dimension." },
+  { role: "assistant", text: "I named it gold.v_dim_vendor." },
+  { role: "user", text: "No, our gold views always start with vw_, never v_. And the vendor key is company plus account." },
+];
+const RULES = "# Modeling rules\n\n- Gold views start with v_.\n- Read silver tables by two-part name.\n";
+
+const base = { sessionId: "s1", turns: TURNS, rules: RULES, memory: "", now: "2026-12-14T00:00:00.000Z" };
+
+test("reflection: proposals that rest on the person's words pass; the rest are dropped with a reason", () => {
+  const { learnings, rejected } = validateProposals(
+    [
+      { target: "modeling-rules", action: "replace", replaces: "- Gold views start with v_.", text: "Gold views start with vw_, never v_.", evidence: "our gold views always start with vw_, never v_", rationale: "The person corrected the prefix." },
+      { target: "modeling-rules", action: "add", text: "A vendor key is company plus vendor account.", evidence: "the vendor key is   company plus account" },
+      { target: "memory", action: "add", text: "The person prefers short answers.", evidence: "keep it short" },
+      { target: "modeling-rules", action: "add", text: "Use workspace 00000000-0000-0000-0000-000000000000.", evidence: "Build the vendor dimension" },
+      { target: "modeling-rules", action: "add", text: "Read silver tables by two-part name.", evidence: "Build the vendor dimension" },
+      { target: "modeling-rules", action: "remove", replaces: "- Silver is read by three-part name.", evidence: "Build the vendor dimension" },
+      { target: "modeling-rules", action: "add", text: "line one\nline two", evidence: "Build the vendor dimension" },
+      { target: "readme", action: "add", text: "x", evidence: "Build the vendor dimension" },
+    ],
+    base,
+  );
+  assert.deepEqual(learnings.map((l) => [l.action, l.targetFile, l.proposedAddition, l.source]), [
+    ["replace", ".coop/modeling-rules.md", "- Gold views start with vw_, never v_.", "model"],
+    ["add", ".coop/modeling-rules.md", "- A vendor key is company plus vendor account.", "model"],
+  ]);
+  assert.equal(learnings[0]!.diff, "--- .coop/modeling-rules.md\n+++ .coop/modeling-rules.md\n-- Gold views start with v_.\n+- Gold views start with vw_, never v_.");
+  assert.deepEqual(rejected.map((r) => [r.index, r.reason]), [
+    [2, "evidence is not the person's own words from this session"],
+    [3, "holds something shaped like a credential or an ID"],
+    [4, "the file already says this"],
+    [5, "replaces is not a line in the file"],
+    [6, "text must be one line"],
+    [7, "target must be modeling-rules or memory"],
+  ]);
+});
+
+test("reflection: the answer is read fenced or bare; the prompt carries both files and the newest messages", () => {
+  assert.equal(parseReflection('Here you go:\n```json\n{"proposals":[{"target":"memory"}]}\n```').length, 1);
+  assert.equal(parseReflection('{"proposals":[]} ').length, 0);
+  assert.throws(() => parseReflection("Nothing to add."), /no JSON object/);
+  const prompt = renderReflectionPrompt({ turns: TURNS, rules: RULES, memory: "" });
+  assert.match(prompt.system, /copied exactly from one of their messages/);
+  assert.match(prompt.user, /## \.coop\/modeling-rules\.md \(current\)\n# Modeling rules[\s\S]*## memory\.md \(current\)\n\(empty\)[\s\S]*\[person\] No, our gold views/);
+  const long = renderReflectionPrompt({ turns: Array.from({ length: 2000 }, (_, i) => ({ role: "user" as const, text: `message ${i} ${"x".repeat(50)}` })), rules: "", memory: "" });
+  assert.match(long.user, /earlier messages left out/);
+  assert.match(long.user, /message 1999 /);
+});
+
+test("reflection: with no model, or a model that fails or answers badly, the cue-word heuristic runs", async () => {
+  const none = await reflectSession({ ...base });
+  assert.equal(none.source, "heuristic");
+  assert.equal(none.fallbackReason, "no reflector model");
+  assert.deepEqual(none.learnings.map((l) => l.evidence), [TURNS[2]!.text]);
+  const failed = await reflectSession({ ...base, complete: async () => { throw new Error("signed out"); } });
+  assert.equal(failed.fallbackReason, "signed out");
+  const garbled = await reflectSession({ ...base, complete: async () => "I think the prefix should change." });
+  assert.equal(garbled.source, "heuristic");
+  const model = await reflectSession({ ...base, complete: async () => '{"proposals":[{"target":"modeling-rules","text":"Gold views start with vw_.","evidence":"always start with vw_"}]}' });
+  assert.equal(model.source, "model");
+  assert.equal(model.learnings.length, 1);
+  assert.deepEqual(await reflectSession({ ...base, turns: [] , complete: async () => { throw new Error("not called"); } }), { learnings: [], rejected: [], source: "model" });
+});
+
+test("decisions: approved changes the file (keeping its line endings), rejected writes nothing, a changed line is a conflict", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-learn-"));
+  try {
+    const files = { proposedLearningsPath: path.join(tmp, "client", "proposed-learnings.jsonl"), repoDir: path.join(tmp, "repo", ".coop"), clientDir: path.join(tmp, "client") };
+    await fs.mkdir(files.repoDir, { recursive: true });
+    const rulesFile = path.join(files.repoDir, "modeling-rules.md");
+    await fs.writeFile(rulesFile, RULES.replace(/\n/g, "\r\n"), "utf8");
+    const { learnings } = validateProposals(
+      [
+        { target: "modeling-rules", action: "replace", replaces: "Gold views start with v_.", text: "Gold views start with vw_.", evidence: "always start with vw_" },
+        { target: "modeling-rules", action: "remove", replaces: "- Read silver tables by two-part name.", evidence: "always start with vw_" },
+        { target: "memory", action: "add", text: "Vendor keys combine company and account.", evidence: "the vendor key is company plus account" },
+        { target: "modeling-rules", action: "add", text: "Facts carry a date key.", evidence: "Build the vendor dimension" },
+      ],
+      { ...base, rules: RULES },
+    );
+    assert.equal(learnings.length, 4);
+    await queueProposedLearnings(files.proposedLearningsPath, learnings);
+    const [replace, remove, memory, rejectMe] = learnings;
+
+    await decideLearning(files, replace!.id, "approved", "2026-12-14T01:00:00.000Z");
+    assert.equal(await fs.readFile(rulesFile, "utf8"), "# Modeling rules\r\n\r\n- Gold views start with vw_.\r\n- Read silver tables by two-part name.\r\n");
+    await decideLearning(files, remove!.id, "approved");
+    assert.equal(await fs.readFile(rulesFile, "utf8"), "# Modeling rules\r\n\r\n- Gold views start with vw_.\r\n");
+    const added = await decideLearning(files, memory!.id, "approved");
+    assert.equal(added.file, path.join(files.clientDir, "memory.md"));
+    assert.equal(await fs.readFile(added.file!, "utf8"), "# Approved client memory\n\n- Vendor keys combine company and account.\n");
+    await decideLearning(files, rejectMe!.id, "rejected");
+    assert.equal(await fs.readFile(rulesFile, "utf8"), "# Modeling rules\r\n\r\n- Gold views start with vw_.\r\n", "a rejection writes no rules file");
+    assert.deepEqual(await listPendingLearnings(files.proposedLearningsPath), []);
+    await assert.rejects(decideLearning(files, replace!.id, "approved"), LearningConflictError);
+    await assert.rejects(decideLearning(files, "learn_nope", "approved"), /No proposed learning/);
+
+    // The line changed after the proposal: refused, and the learning stays pending.
+    const stale = validateProposals([{ target: "modeling-rules", action: "replace", replaces: "Gold views start with vw_.", text: "Gold views start with vw_ in every workspace.", evidence: "always start with vw_" }], { ...base, rules: "- Gold views start with vw_." }).learnings;
+    await queueProposedLearnings(files.proposedLearningsPath, stale);
+    await fs.writeFile(rulesFile, "# Modeling rules\n\n- Gold views start with gv_.\n", "utf8");
+    await assert.rejects(decideLearning(files, stale[0]!.id, "approved"), /no longer has the line/);
+    assert.equal((await listPendingLearnings(files.proposedLearningsPath)).length, 1);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("daemon: reflect runs the session's model as the reflector, queues what passes, and a person's decision applies it", async () => {
+  const fx = await makeFixture("coop-reflect-", 4000);
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx);
+    await createSession(d, fx, "s_reflect");
+    const stream = await openStream(d, "s_reflect");
+    const rulesFile = path.join(fx.repoRoot, ".coop", "modeling-rules.md");
+    await fs.writeFile(rulesFile, "# Modeling rules\n\n- Gold views start with v_.\n", "utf8");
+    const reflectorPrompts: string[] = [];
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxText("Named it gold.v_dim_vendor.")),
+      (context) => {
+        // The faux provider hands the system prompt over as the first message.
+        reflectorPrompts.push(context.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n"));
+        return fauxAssistantMessage(fauxText(JSON.stringify({
+          proposals: [
+            { target: "modeling-rules", action: "replace", replaces: "- Gold views start with v_.", text: "Gold views start with vw_.", evidence: "gold views start with vw_", rationale: "Corrected in this session." },
+            { target: "modeling-rules", action: "add", text: "Everything is a view.", evidence: "I never said this" },
+          ],
+        })));
+      },
+    ]);
+    assert.equal((await call(d, "POST", "/v1/sessions/s_reflect/turns", { requestId: "t1", text: "Actually, gold views start with vw_ here." })).status, 200);
+    await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+
+    const reflected = await call(d, "POST", "/v1/sessions/s_reflect/reflect", {});
+    assert.equal(reflected.status, 200, JSON.stringify(reflected.json));
+    assert.equal(reflected.json.source, "model");
+    assert.equal(reflected.json.rejected, 1);
+    assert.deepEqual(reflected.json.proposals.map((p: any) => [p.action, p.targetFile, p.status]), [["replace", ".coop/modeling-rules.md", "pending"]]);
+    assert.match(reflectorPrompts[0]!, /propose changes to two files[\s\S]*\[person\] Actually, gold views start with vw_ here\.\n\[agent\] Named it gold\.v_dim_vendor\./);
+    assert.equal(await fs.readFile(rulesFile, "utf8"), "# Modeling rules\n\n- Gold views start with v_.\n", "reflection writes no rules file");
+
+    const pending = await call(d, "GET", "/v1/sessions/s_reflect/learnings");
+    assert.equal(pending.json.learnings.length, 1);
+    const id = pending.json.learnings[0].id;
+    assert.equal((await call(d, "POST", `/v1/sessions/s_reflect/learnings/${id}`, { decision: "maybe" })).status, 400);
+    const approved = await call(d, "POST", `/v1/sessions/s_reflect/learnings/${id}`, { decision: "approved" });
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    assert.equal(approved.json.learning.status, "approved");
+    assert.equal(await fs.readFile(rulesFile, "utf8"), "# Modeling rules\n\n- Gold views start with vw_.\n");
+    assert.equal((await call(d, "POST", `/v1/sessions/s_reflect/learnings/${id}`, { decision: "approved" })).status, 409);
+    assert.equal((await call(d, "POST", "/v1/sessions/s_reflect/learnings/learn_nope", { decision: "rejected" })).status, 404);
+  } finally {
+    await cleanup(d, fx);
+  }
+});

@@ -431,7 +431,7 @@ Configure `@earendil-works/pi-ai` (`createModels()`) with cloud providers and a 
 | `planner` | Frontier cloud (high reasoning) | Multi-file `PLAN` synthesis, complex T-SQL/DAX refactoring, `/deploy-brief` |
 | `coder` | Frontier cloud (coding-tuned) | Targeted file edits, TMDL/DAX authoring, standards diff self-checks |
 | `explorer` | Local MLX (fast) or lightweight cloud | Read-only child subagents scanning large repos, summarizing `coop-data-doc` lineage, searching pre-compaction history |
-| `reflector` | Local MLX (fast) | Post-session extraction of candidate user corrections into `proposed-learnings.jsonl` |
+| `reflector` | Local MLX (fast) | Post-session extraction of candidate user corrections into `proposed-learnings.jsonl` (as built: the session's own model; see section 9) |
 
 ### Default model and reasoning (pi-ai 1.8.0)
 
@@ -496,6 +496,8 @@ Memory is strictly partitioned by client and never silently modifies permanent r
    - Target file (`<client>/memory.md` or `<repo>/.coop/modeling-rules.md`)
    - Proposed diff + one-sentence rationale + source session/turn ID
    - Reviewed via `coop learnings review` (Approve / Edit / Reject) before anything is written.
+
+   **As built.** `POST /v1/sessions/:id/reflect` (refused while a turn runs) sends the session's transcript and the current `modeling-rules.md` and `memory.md` to the session's own model, prompted as the reflector, and asks for JSON proposals: target, `add` / `replace` / `remove`, the new line, the line it replaces, the person's exact words it rests on, and a rationale. `validateProposals` keeps a proposal only when its evidence is a verbatim (case- and space-folded) part of one of the person's own messages, its text is one line of at most 400 characters with no credential or ID shapes, a `replaces` line exists in the file, and the file does not already say it; at most 8 per reflection. What passes is queued with a small diff; the response counts what was dropped. When no model can run (nobody signed in, a failed call, an answer with no proposals list), the cue-word heuristic queues candidates instead, and the response says so. `GET /v1/sessions/:id/learnings` lists what waits; `POST /v1/sessions/:id/learnings/:learningId` with `{"decision":"approved"|"rejected"}` decides one. Approval applies the change (keeping the file's line endings); a `replace` or `remove` whose line has changed since is refused (409) and stays pending. Nothing writes a rules file without that decision. Edit-before-approve, the CLI review and a UI are not built yet.
 3. **Tier 3 — Cross-Client Standards Promotion (Manual / Periodic):** Patterns that recur across two or more clients (Fabric T-SQL quirks, TMDL BPA lessons) are manually promoted to the shared `coop-standards` repo, preserving strict client confidentiality.
 
 ## 10. Local Daemon & Client Protocol (`@coop/daemon`)
