@@ -43,7 +43,7 @@ test("registerAllCoopCliTools registers all 11 Phase 2 contracts with valid repl
   const handlers = registerAllCoopCliTools(registry);
   assert.equal(handlers.size, 11);
   assert.equal(registry.get("lineage_impact")?.replay, "safe");
-  assert.equal(registry.get("schema_compare")?.replay, "safe");
+  assert.equal(registry.get("schema_compare")?.replay, "unsafe");
   assert.equal(registry.get("te_bpa_check")?.replay, "safe");
   assert.equal(registry.get("sqlsc_mutate")?.replay, "unsafe");
   assert.equal(registry.get("te_mutate")?.replay, "unsafe");
@@ -290,7 +290,8 @@ test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escala
   assert.deepEqual(compare.destructiveChanges, ["gold.old_fact (drop)", "gold.vw_sales (replace)"]);
   assert.equal(compare.complete, true);
   assert.deepEqual(compare.changes[0], { schema: "gold", object: "dim_customer", kind: "table", changeType: "alter", destructive: false, detail: "column city added" });
-  assert.deepEqual(commands, ["coop-schema-compare compare dev prod --json"]);
+  assert.equal(commands.length, 1);
+  assert.match(commands[0]!, /^coop-schema-compare compare dev prod --json --read-only-intent --out .+$/);
   // The promotion script is the deploy.sql the CLI wrote to its report folder.
   assert.equal(compare.promotionScript, "DROP TABLE gold.old_fact;\n");
   assert.deepEqual(readPaths, [path.resolve("/tmp/acme-repo", "schema-compare/dev-to-prod", "deploy.sql")]);
@@ -301,7 +302,8 @@ test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escala
     { source: "dev", target: "prod", schemas: ["gold", "silver"], includePromotionScript: false },
     { scope, env: fakeEnv, cwd: path.resolve("/tmp/acme-repo") },
   );
-  assert.deepEqual(commands, ["coop-schema-compare compare dev prod --json --schema gold --schema silver"]);
+  assert.equal(commands.length, 1);
+  assert.match(commands[0]!, /^coop-schema-compare compare dev prod --json --read-only-intent --out .+ --schema gold --schema silver$/);
   assert.equal(filtered.promotionScript, undefined);
   assert.deepEqual(readPaths, []);
 });
@@ -807,3 +809,70 @@ for (const subcommand of ["checkout", "checkin", "commit", "data-add", "deploy"]
     assert.equal(nonprod.effectiveCapability, subcommand === "deploy" ? "write_external" : "write_local");
   });
 }
+
+test("F5 schema compare refuses outside report paths before reading a promotion script", async (t) => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-compare-"));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const repoRoot = path.join(temp, "repo");
+  await fs.mkdir(repoRoot);
+  const scope = resolveScope({
+    repoRoot, clientBaseDir: path.join(temp, "clients"),
+    project: { schema_version: 1, client_id: "acme", repositories: [] },
+  });
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("schema_compare")!;
+  const reads: string[] = [];
+  let reportPath = "../outside";
+  const env: ExecutionEnv = {
+    readFile: async (p) => (reads.push(p), ""),
+    writeFile: async () => {},
+    exec: async () => ({ exitCode: 0, stdout: JSON.stringify({ complete: true, path: reportPath }), stderr: "" }),
+  };
+  for (const spelling of ["../outside", "//example.invalid/out", "report:stream"]) {
+    reportPath = spelling;
+    await assert.rejects(tool.execute({ source: "dev", target: "test" }, { scope, env, cwd: repoRoot }), /report (path|directory)/);
+    assert.deepEqual(reads, []);
+  }
+});
+
+test("F5 schema compare requests read-only connections and a jailed report folder", async () => {
+  const scope = makeScope();
+  const cwd = path.resolve("/tmp/acme-repo");
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("schema_compare")!;
+  const env: ExecutionEnv = {
+    readFile: async () => "",
+    writeFile: async () => {},
+    exec: async (command) => {
+      assert.match(command, / --read-only-intent(?: |$)/);
+      const match = / --out ([^ ]+|'[^']+')/.exec(command);
+      assert.ok(match);
+      const output = match[1]!.replace(/^'|'$/g, "");
+      assert.equal(path.dirname(output), path.join(cwd, "schema-compare"));
+      return { exitCode: 0, stdout: "{}", stderr: "" };
+    },
+  };
+  await tool.execute({ source: "dev", target: "test" }, { scope, env, cwd });
+  assert.equal(tool.contract.replay, "unsafe");
+});
+
+test("F5 live schema compare sides require a destination permit in production", async () => {
+  const scope = makeScope();
+  const registry = new CoopToolRegistry();
+  registerAllCoopCliTools(registry);
+  const kernel = new PolicyKernel(registry);
+  const workflow: WorkflowState = {
+    phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+    activeProdPermits: [], isAtDeskSession: true,
+  };
+  for (const args of [
+    { source: "dev", target: "sql.example.invalid/Acme-Prod" },
+    { source: "sql.example.invalid/Acme-Prod", target: "dev" },
+  ]) {
+    const decision = await kernel.evaluate("schema_compare", args, { sessionId: "s", turnId: "t", scope, workflow });
+    assert.equal(decision.effectiveCapability, "prod_mutation");
+    assert.equal(decision.requiredPermitPhrase, "PERMIT PROD Acme-Prod");
+  }
+  for (const target of ["sql.example.invalid/Acme-Dev", "./snapshots/Acme-Prod"]) {
+    const decision = await kernel.evaluate("schema_compare", { source: "dev", target }, { sessionId: "s", turnId: "t", scope, workflow });
+    assert.equal(decision.action, "allow");
+  }
+});

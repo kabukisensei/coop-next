@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { matchesProductionTarget } from "@coop/policy";
 import { runJsonCli } from "./subprocess.ts";
 import type { RegisteredCoopTool } from "./types.ts";
-import { cliArg, localCliArg } from "./validate.ts";
+import { cliArg, dirWithinRoots, localCliArg } from "./validate.ts";
 
 export interface SchemaCompareArgs {
   source: string;
@@ -46,12 +48,8 @@ interface RawChange {
 const CHANGE_TYPES: readonly SchemaChangeType[] = ["add", "alter", "drop", "replace", "unknown"];
 
 /**
- * Wraps coop-schema-compare (reads only; applies nothing to either side).
- * Replay-safe; extracts destructive changes for /deploy-brief.
- *
- * `coop-schema-compare compare SOURCE TARGET --json` writes its report files, deploy.sql among them,
- * into a folder under the working directory and prints that folder as `path`; the promotion script is
- * read from that deploy.sql. The CLI has no option to skip writing them.
+ * The CLI reads both sides and writes reports and deploy.sql. Its read-only intent applies to the
+ * database connection. Report generation still writes files, so replay is unsafe.
  */
 export function createSchemaCompareTool(): RegisteredCoopTool<
   SchemaCompareArgs,
@@ -61,13 +59,33 @@ export function createSchemaCompareTool(): RegisteredCoopTool<
     contract: {
       name: "schema_compare",
       capability: "read",
-      replay: "safe",
+      replay: "unsafe",
+      classifyArgs(args, scope) {
+        // A two-part relative spelling can be a live server/database on either side. Treat it
+        // conservatively since the CLI can fall back to a connection if a directory disappears.
+        const destinations = [args.source, args.target].filter((side) =>
+          typeof side === "string" && /^\s*[a-z0-9][^/\\]*\/[^/\\]+$/i.test(side));
+        const production = destinations.find((side) => matchesProductionTarget(side, scope));
+        if (production !== undefined) {
+          // The kernel has no production-read capability. Use its existing typed permit gate.
+          return {
+            effectiveCapability: "prod_mutation",
+            environment: "production",
+            destinations,
+            reason: "Schema comparison against a production database requires a typed permit.",
+          };
+        }
+        return { effectiveCapability: "read", reason: "Schema comparison uses read-only database intent." };
+      },
     },
     async execute(args, ctx) {
       // A side is a folder or server/database: either way checked as a local path before the CLI starts.
       const source = localCliArg(args.source, "source");
       const target = localCliArg(args.target, "target");
-      const cliArgs = ["compare", source, target, "--json"];
+      const within = (spelling: string, cwd: string, field: string) =>
+        dirWithinRoots(spelling, cwd, ctx.scope.allowedWriteRoots, field, ctx.scope.writeAuthority);
+      const reportDir = await within(path.join("schema-compare", randomUUID()), ctx.cwd, "report directory");
+      const cliArgs = ["compare", source, target, "--json", "--read-only-intent", "--out", reportDir];
       if (args.schemas !== undefined) {
         if (!Array.isArray(args.schemas)) throw new TypeError("schemas must be an array of strings.");
         // One --schema per schema (the CLI's option repeats; it takes no comma list).
@@ -97,7 +115,9 @@ export function createSchemaCompareTool(): RegisteredCoopTool<
 
       let promotionScript: string | undefined;
       if (args.includePromotionScript !== false && typeof raw.path === "string" && raw.path !== "") {
-        promotionScript = await ctx.env.readFile(path.resolve(ctx.cwd, raw.path, "deploy.sql"));
+        const reportedDir = await within(raw.path, ctx.cwd, "report path");
+        const scriptPath = await within("deploy.sql", reportedDir, "report promotion script");
+        promotionScript = await ctx.env.readFile(scriptPath);
       }
 
       return {
