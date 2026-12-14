@@ -122,3 +122,25 @@ for (const [label, bin, env, expected] of [
     assert.equal(resolveWin32Command(bin, env, (candidate) => candidate === expected), expected);
   });
 }
+
+test("R2-6 Windows command resolution skips an undefined PATH key", () => {
+  const git = "C:\\Git\\cmd\\git.exe";
+  assert.equal(resolveWin32Command("git", { PATH: undefined, Path: "C:\\Git\\cmd" }, (p) => p === git), git);
+});
+
+test("R2-6 Windows batch shims use uppercase COMSPEC in a plain environment object", async () => {
+  const shell = "C:\\Custom\\cmd.exe";
+  const shim = "C:\\Tools\\demo.cmd";
+  const calls: string[] = [];
+  const env = createNodeSyncEnv({
+    platform: "win32",
+    env: { Path: "C:\\Tools", COMSPEC: shell },
+    isFile: (p) => p === shim,
+    execFile: async (file) => {
+      calls.push(file);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  await env.run("demo", ["version"]);
+  assert.deepEqual(calls, [shell]);
+});

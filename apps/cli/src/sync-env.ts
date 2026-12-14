@@ -45,6 +45,11 @@ function nodeExecFile(file: string, args: string[], options: ExecFileOptions): P
   });
 }
 
+function envValue(env: Record<string, string | undefined>, name: string): string | undefined {
+  const upperName = name.toUpperCase();
+  return env[name] ?? Object.entries(env).find(([key, value]) => value !== undefined && key.toUpperCase() === upperName)?.[1];
+}
+
 /**
  * Finds `bin` the way `cmd.exe` would: through each PATH directory with each PATHEXT extension, or
  * from an explicit directory. A suffix is an extension only if PATHEXT lists it.
@@ -54,15 +59,14 @@ export function resolveWin32Command(
   env: Record<string, string | undefined>,
   isFile: (p: string) => boolean,
 ): string | undefined {
-  const envValue = (name: string) => env[name] ?? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1];
-  const exts = (envValue("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")
+  const exts = (envValue(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")
     .split(";")
     .map((ext) => ext.trim().toLowerCase())
     .filter(Boolean);
   const hasExt = exts.includes(path.win32.extname(bin).toLowerCase());
   const candidates = (base: string) => (hasExt ? [base] : exts.map((ext) => base + ext));
   if (/[\\/:]/.test(bin)) return candidates(bin).find(isFile);
-  const dirs = (envValue("PATH") ?? "").split(";")
+  const dirs = (envValue(env, "PATH") ?? "").split(";")
     .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
     .filter(Boolean);
   for (const dir of dirs) {
@@ -125,7 +129,7 @@ export function createNodeSyncEnv(opts: NodeSyncEnvOptions = {}): SyncEnv {
         } catch (error) {
           return { exitCode: 1, stdout: "", stderr: (error as Error).message };
         }
-        return execFile(env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
+        return execFile(envValue(env, "ComSpec") ?? "cmd.exe", ["/d", "/s", "/c", `"${line}"`], {
           ...base,
           windowsVerbatimArguments: true,
         });
