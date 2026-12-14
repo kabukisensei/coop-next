@@ -28,6 +28,7 @@ export * from "./ask-user.ts";
 export * from "./research-guidance.ts";
 export * from "./catalog-tools.ts";
 export * from "./sql-names.ts";
+export * from "./join-check.ts";
 export * from "./standards-lookup.ts";
 
 /**

@@ -317,6 +317,18 @@ coop catalog import --columns columns.csv --targets TargetMetadata.csv \
 
 The harness reads the snapshot once per session open. `catalog_describe` (read, replay-safe) returns tables' columns, types, lookups and option values, or searches table and column names. `catalog_check_sql` (read, replay-safe) reads a script, given as text or as a repository file, with a tolerant T-SQL name reader (`sql-names.ts`, not a parser). It reports a column a catalog table does not have, and a table missing from a schema the catalog holds, as errors with suggestions. A one-part name it cannot find, or one found in several schemas, is a warning. Schemas the catalog does not hold (Gold, staging), CTEs, derived tables and objects the script creates are left unchecked and counted. With no snapshot both tools answer `unavailable`. A damaged snapshot does not stop the session: the tools say why it could not be read.
 
+#### Checkable joins (`catalog_check_sql`)
+
+The team's join maps live in coop-standards as articles with `artifact: join_map`, each a set of `| From | To |` tables. When a session opens, `@coop/config`'s `buildJoinMap` reads them from the pinned standards library into relations (`fromTable`, `toTable`, column pairs, the article id) and adds the catalog's D365 lookups (`TargetMetadata`). It reads `` `a.x` | `b.y` ``, comma lists on either side, `(recid)` notes, composite keys (`` `t` (`c1`, `c2`) ``) with `same N columns` or an explicit column list on the To side, and `` `col` on `t1`, `t2` ``. A row of prose it cannot place is kept as unparsed, and a From list with a prose item is read in part; neither is guessed.
+
+`catalog_check_sql` then also holds every `a.x = b.y` in an `ON` or a `WHERE` (not a `SET` or a select list) against the map, pairing each alias with the table reference it meant at that point in the script:
+
+- **`incomplete_join`** (error): the join uses part of a listed key but leaves columns out, such as an invoice line joined to its header on `invoiceid` alone. The result names the missing pairs and the article.
+- **`unlisted_join`** (warning): both tables are in the map but the join uses none of the listed keys. The result lists the keys the map has.
+- **`missing_dataareaid`** (warning, needs a catalog): both tables have a `dataareaid` column and the join does not equate company columns.
+
+`dataareaid` and `partition` pairs are never required by a relation (the third check covers the company); a relation's own company column such as `itemdataareaid` is. Joins with a CTE, a derived table or a table outside the map are counted as unchecked. The join half runs without a catalog; with neither a catalog nor a join map the tool answers `unavailable`.
+
 #### Team standards (`coop_client_material`)
 
 `coop sync` keeps the coop-standards checkout under the machine directory (`upstreams/coop-standards`). When a session opens, `@coop/config`'s `loadStandardsLibrary` reads its active articles once (front matter `id, title, domain, layer, artifact, technology, status`; regular `.md` files only, no links or dotfiles, top-level `deprecation/`, `standards/` and `scripts/` skipped, line endings normalised before hashing, the revision from `.git/HEAD`). `powerbi` articles split into `dax` (DAX expressions, measures) and `semantic_model`. Source-system articles are kept only for the pack's `source_systems` (default `d365_fo` and `d365_dataverse`; an article whose technology is `d365` serves both).

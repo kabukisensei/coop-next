@@ -10,6 +10,16 @@ export interface SqlTableRef {
   parts: string[];
   alias?: string | undefined;
   line: number;
+  /** Position in the script, to tell which reference an alias meant when a script reuses one. */
+  index: number;
+}
+
+/** `a.x = b.y`, in an `ON` or a `WHERE`: a join condition between two references. */
+export interface SqlEquality {
+  left: { qualifier: string; column: string };
+  right: { qualifier: string; column: string };
+  line: number;
+  index: number;
 }
 
 export interface SqlColumnRef {
@@ -21,6 +31,7 @@ export interface SqlColumnRef {
 export interface SqlNames {
   tables: SqlTableRef[];
   columns: SqlColumnRef[];
+  equalities: SqlEquality[];
   /** CTE names, derived-table aliases, temp tables and objects the script creates: not catalog tables. */
   local: Set<string>;
 }
@@ -192,7 +203,7 @@ export function extractSqlNames(sql: string): SqlNames {
       let k = d.next;
       if (kw(tk[k], "as")) k++;
       if (isName(tk[k])) alias = tk[k]!.text;
-      tables.push({ parts: d.parts, ...(alias ? { alias } : {}), line: tk[j]!.line });
+      tables.push({ parts: d.parts, ...(alias ? { alias } : {}), line: tk[j]!.line, index: j });
     }
   }
   // alias.column references (two parts, the first an alias or a table name).
@@ -206,7 +217,40 @@ export function extractSqlNames(sql: string): SqlNames {
     if (prev?.text === "," && inFromList(tk, i - 1)) continue;
     columns.push({ qualifier: t.text, column: tk[i + 2]!.text, line: t.line });
   }
-  return { tables, columns, local };
+  // a.x = b.y, both sides two-part names (not a.b.c, not a function call).
+  const equalities: SqlEquality[] = [];
+  const twoPart = (i: number) => {
+    const q = tk[i];
+    if (!q || !(q.kind === "ident" || q.kind === "word") || tk[i - 1]?.text === ".") return undefined;
+    if (tk[i + 1]?.text !== "." || !(tk[i + 2]?.kind === "ident" || tk[i + 2]?.kind === "word")) return undefined;
+    if (tk[i + 3]?.text === "." || tk[i + 3]?.text === "(") return undefined;
+    return { qualifier: q.text, column: tk[i + 2]!.text };
+  };
+  for (let i = 0; i < tk.length; i++) {
+    if (tk[i]!.text !== "=" || tk[i - 1]?.text === "<" || tk[i - 1]?.text === ">" || tk[i - 1]?.text === "!" || tk[i + 1]?.text === "=") continue;
+    const left = twoPart(i - 3);
+    const right = twoPart(i + 1);
+    if (left && right && !inAssignment(tk, i - 3)) equalities.push({ left, right, line: tk[i]!.line, index: i });
+  }
+  return { tables, columns, equalities, local };
+}
+
+/** Whether the name at `i` is in a `SET` list or a select list (`SET a.x = b.y` assigns; it is no join). */
+function inAssignment(tk: Token[], i: number): boolean {
+  let depth = 0;
+  for (let k = i - 1; k >= 0; k--) {
+    const t = tk[k]!;
+    if (t.text === ")") depth++;
+    else if (t.text === "(") {
+      if (depth === 0) return false;
+      depth--;
+    } else if (depth === 0 && t.kind === "word") {
+      const w = t.text.toLowerCase();
+      if (w === "set" || w === "select") return true;
+      if (["on", "where", "and", "or", "when", "having", "not"].includes(w)) return false;
+    }
+  }
+  return false;
 }
 
 /** Whether the comma at `i` separates tables of a FROM list (`FROM a x, b y`), not select-list items. */

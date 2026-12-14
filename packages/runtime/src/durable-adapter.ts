@@ -64,7 +64,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createCodingTools, type createEditTool, type createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { buildClientMaterial, loadSessionStandards } from "./client-material.ts";
-import { loadCatalog, localPathProblem, type Catalog, type ResolvedScope, type StandardsLibrary } from "@coop/config";
+import { buildJoinMap, loadCatalog, localPathProblem, type Catalog, type ResolvedScope, type StandardsLibrary } from "@coop/config";
 import { renderCharter } from "./charter.ts";
 import { sanitizeChangeText } from "./change-text.ts";
 import {
@@ -1740,6 +1740,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       catalogProblem = error instanceof Error ? error.message : String(error);
     }
   } else catalog = opts.catalog ?? undefined;
+  // Known joins: the join-map articles of the pinned standards, plus the catalog's D365 lookups.
+  const joinMap = buildJoinMap(standards, catalog?.lookups ?? []);
 
   const coopTools = opts.coopTools ?? [...registerAllCoopCliTools(new CoopToolRegistry()).values()];
   const givenTools = [...coopTools, ...(opts.extraTools ?? [])];
@@ -1750,7 +1752,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     ...givenTools,
     ...(has("standards_lookup") ? [] : [createStandardsLookupTool(standards)]),
     ...(has("catalog_describe") ? [] : [createCatalogDescribeTool(catalog, catalogProblem)]),
-    ...(has("catalog_check_sql") ? [] : [createCatalogCheckTool(catalog, catalogProblem)]),
+    ...(has("catalog_check_sql") ? [] : [createCatalogCheckTool(catalog, catalogProblem, joinMap)]),
   ];
   const includeCoding = opts.codingTools ?? true;
   const stagedTools = new Set(opts.stageFileEdits && includeCoding

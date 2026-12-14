@@ -1,4 +1,5 @@
-import { CatalogIndex, type Catalog, type CatalogTable } from "@coop/config";
+import { CatalogIndex, type Catalog, type CatalogTable, type JoinMap } from "@coop/config";
+import { checkSqlJoins } from "./join-check.ts";
 import { extractSqlNames } from "./sql-names.ts";
 import type { RegisteredCoopTool } from "./types.ts";
 import { dirWithinRoots } from "./validate.ts";
@@ -177,12 +178,17 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
   return { problems, checkedTables, checkedColumns, unchecked };
 }
 
-/** `catalog_check_sql`: the catalog check over a script given as text or as a file in the repository. */
-export function createCatalogCheckTool(catalog: Catalog | undefined, problem?: string): RegisteredCoopTool<CatalogCheckArgs, unknown> {
+/**
+ * `catalog_check_sql`: the catalog check and the join check over a script given as text or as a
+ * file in the repository. Either half runs alone when only its source exists: the catalog from
+ * `coop catalog import`, the join map from the team's standards (and the catalog's lookups).
+ */
+export function createCatalogCheckTool(catalog: Catalog | undefined, problem?: string, joins?: JoinMap): RegisteredCoopTool<CatalogCheckArgs, unknown> {
+  const hasJoins = !!joins && joins.relations.length > 0;
   return {
     contract: { name: "catalog_check_sql", capability: "read", replay: "safe" },
     description:
-      "Checks the source tables and columns a T-SQL script names against the client's metadata catalog, by `sql` text or a repository file `path`. Run it on every SQL file you write or change before you hand it back, and fix each error. Errors are names the catalog does not have; warnings are names it cannot place for sure.",
+      "Checks a T-SQL script, by `sql` text or a repository file `path`: the source tables and columns it names against the client's metadata catalog, and each join between two source tables against the team's D365 join map (a composite key cut short, a key the map does not list, a missing `dataareaid`). Run it on every SQL file you write or change before you hand it back, and fix each error. Errors are names the catalog does not have and keys cut short; warnings are what it cannot place for sure.",
     async execute(args, ctx) {
       const raw = (args ?? {}) as Record<string, unknown>;
       if (raw.sql !== undefined && typeof raw.sql !== "string") throw new Error("sql must be a string");
@@ -193,9 +199,17 @@ export function createCatalogCheckTool(catalog: Catalog | undefined, problem?: s
         sql = await ctx.env.readFile(file);
       } else sql = raw.sql as string;
       if (sql.length > CATALOG_CHECK_MAX_CHARS) throw new Error(`The script is longer than ${CATALOG_CHECK_MAX_CHARS} characters.`);
-      if (!catalog) return unavailable(problem);
-      const result = checkSqlAgainstCatalog(sql, catalog);
-      return { ...(catalog.capturedAt ? { capturedAt: catalog.capturedAt } : {}), ok: !result.problems.some((p) => p.severity === "error"), ...result };
+      if (!catalog && !hasJoins) return unavailable(problem);
+      const names = catalog ? checkSqlAgainstCatalog(sql, catalog) : undefined;
+      const joinResult = hasJoins ? checkSqlJoins(sql, joins!, catalog) : undefined;
+      const problems = [...(names?.problems ?? []), ...(joinResult?.problems ?? [])].sort((a, b) => a.line - b.line);
+      return {
+        ...(catalog?.capturedAt ? { capturedAt: catalog.capturedAt } : {}),
+        ok: !problems.some((p) => p.severity === "error"),
+        problems,
+        ...(names ? { checkedTables: names.checkedTables, checkedColumns: names.checkedColumns, unchecked: names.unchecked } : { catalog: unavailable(problem).message }),
+        ...(joinResult ? { checkedJoins: joinResult.checkedJoins, uncheckedJoins: joinResult.uncheckedJoins } : { joins: "No join map: the team's join-map standards are not on this machine." }),
+      };
     },
   };
 }
