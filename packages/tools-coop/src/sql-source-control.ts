@@ -54,7 +54,7 @@ export function createSqlscReadTool(): RegisteredCoopTool<SqlscReadArgs, unknown
   };
 }
 
-/** Mutating sqlsc commands (always replay: unsafe; deploy escalates on prod). */
+/** Mutating sqlsc commands (always replay: unsafe; any production destination escalates). */
 export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unknown> {
   return {
     contract: {
@@ -63,36 +63,36 @@ export function createSqlscMutateTool(): RegisteredCoopTool<SqlscMutateArgs, unk
       replay: "unsafe",
       requiresLineageCheck: true,
       classifyArgs(args, scope) {
+        // Deliberately strict: a production database named in any call needs the typed permit,
+        // even when target is an object operand rather than the database passed as --target.
+        const fields = [args.environment, args.target].filter((v): v is string => typeof v === "string" && v !== "");
+        const matches = fields.map((text) => matchesProductionTarget(text, scope));
+        const prodMatch = matches.find((m) => m !== undefined);
+        // One field names production and the other names a non-production environment: the
+        // destination is ambiguous, so the call is refused outright rather than offered for approval.
+        // Non-production by its wording, or by the pack's explicit `tier: nonprod` designation.
+        const declaredNonProd = (text: string) =>
+          (scope.guardrails.nonproductionTargets ?? []).some((t) => t !== "" && text.toLowerCase().includes(t.toLowerCase()));
+        const nonProdField = fields.find(
+          (text, i) => matches[i] === undefined && (EXPLICIT_NON_PROD.test(text) || declaredNonProd(text)),
+        );
+        if (prodMatch && nonProdField !== undefined) {
+          return {
+            action: "deny",
+            effectiveCapability: "prod_mutation",
+            environment: "production",
+            reason: `sqlsc ${args.subcommand} names a production destination (${prodMatch}) and a non-production one in its environment and target; name one destination.`,
+          };
+        }
+        if (prodMatch) {
+          return {
+            effectiveCapability: "prod_mutation",
+            environment: "production",
+            destinations: fields,
+            reason: `sqlsc ${args.subcommand} targeting production (${prodMatch}) requires typed permit.`,
+          };
+        }
         if (args.subcommand === "deploy") {
-          // Either `environment` or `target` names the database the executor passes as `--target`
-          // (it refuses two different names), so each is classified and production in either decides.
-          const fields = [args.environment, args.target].filter((v): v is string => typeof v === "string" && v !== "");
-          const matches = fields.map((text) => matchesProductionTarget(text, scope));
-          const prodMatch = matches.find((m) => m !== undefined);
-          // One field names production and the other names a non-production environment: the
-          // destination is ambiguous, so the call is refused outright rather than offered for approval.
-          // Non-production by its wording, or by the pack's explicit `tier: nonprod` designation.
-          const declaredNonProd = (text: string) =>
-            (scope.guardrails.nonproductionTargets ?? []).some((t) => t !== "" && text.toLowerCase().includes(t.toLowerCase()));
-          const nonProdField = fields.find(
-            (text, i) => matches[i] === undefined && (EXPLICIT_NON_PROD.test(text) || declaredNonProd(text)),
-          );
-          if (prodMatch && nonProdField !== undefined) {
-            return {
-              action: "deny",
-              effectiveCapability: "prod_mutation",
-              environment: "production",
-              reason: `sqlsc deploy names a production destination (${prodMatch}) and a non-production one in its environment and target; name one destination.`,
-            };
-          }
-          if (prodMatch) {
-            return {
-              effectiveCapability: "prod_mutation",
-              environment: "production",
-              destinations: fields,
-              reason: `sqlsc deploy targeting production (${prodMatch}) requires typed permit.`,
-            };
-          }
           return {
             effectiveCapability: "write_external",
             environment: "nonprod",

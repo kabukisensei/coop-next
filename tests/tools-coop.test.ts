@@ -772,3 +772,38 @@ for (const [scenario, outputDir, expected] of [
     if (!fresh) assert.deepEqual(commands, ["coop-data-doc show-config"]);
   });
 }
+
+for (const subcommand of ["checkout", "checkin", "commit", "data-add", "deploy"]) {
+  test(`F1 sqlsc ${subcommand} binds a production permit to the database it names`, async () => {
+    const scope = resolveScope({
+      repoRoot: path.resolve("/tmp/acme-repo"), clientBaseDir: path.resolve("/tmp/coop-clients"),
+      project: {
+        schema_version: 1, client_id: "acme", repositories: [],
+        guardrails: { production_targets: ["Acme-East", "Acme-West"] },
+      },
+    });
+    const registry = new CoopToolRegistry();
+    registerAllCoopCliTools(registry);
+    const kernel = new PolicyKernel(registry);
+    const workflow: WorkflowState = {
+      phase: "execute", approvedPlanId: "plan-1", lineageCheckedTargets: [],
+      activeProdPermits: [], isAtDeskSession: true,
+    };
+    const evaluate = (environment: string | undefined, target?: string) => kernel.evaluate(
+      "sqlsc_mutate", { subcommand, environment, target },
+      { sessionId: "s1", turnId: subcommand, scope, workflow },
+    );
+
+    const object = subcommand === "deploy" ? undefined : "dbo.Orders";
+    const namedEnvironment = await evaluate("Acme-West", object);
+    assert.equal(namedEnvironment.action, "require_prod_permit");
+    assert.equal(namedEnvironment.effectiveCapability, "prod_mutation");
+    assert.equal(namedEnvironment.requiredPermitPhrase, "PERMIT PROD Acme-West");
+    assert.equal((await evaluate(undefined, "Acme-West")).requiredPermitPhrase, "PERMIT PROD Acme-West");
+    assert.equal((await evaluate("Acme-West", "Acme-East")).action, "deny");
+    assert.equal((await evaluate("dev", "Acme-West")).action, "deny");
+    const nonprod = await evaluate("dev", object);
+    assert.equal(nonprod.action, subcommand === "deploy" ? "require_approval" : "allow");
+    assert.equal(nonprod.effectiveCapability, subcommand === "deploy" ? "write_external" : "write_local");
+  });
+}
