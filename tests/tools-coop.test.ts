@@ -287,6 +287,7 @@ test("schema_compare flags destructive changes and sqlsc_mutate/te_mutate escala
     { source: "dev", target: "prod" },
     { scope, env: fakeEnv, cwd: path.resolve("/tmp/acme-repo") },
   );
+  assert.deepEqual(compare.destructiveChanges.filter((change: string) => change.endsWith(" (drop)")), ["gold.old_fact (drop)"]);
   assert.deepEqual(compare.destructiveChanges, ["gold.old_fact (drop)", "gold.vw_sales (replace)"]);
   assert.equal(compare.complete, true);
   assert.deepEqual(compare.changes[0], { schema: "gold", object: "dim_customer", kind: "table", changeType: "alter", destructive: false, detail: "column city added" });
@@ -916,3 +917,63 @@ for (const name of ["data_doc", "lineage_impact"]) {
     assert.deepEqual(commands, []);
   });
 }
+
+test("configured data-doc output folders follow the write jail through links, with ordinary local paths still accepted", async (t) => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-lineage-linked-"));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const repoRoot = path.join(temp, "repo");
+  const outside = path.join(temp, "outside");
+  await fs.mkdir(path.join(repoRoot, "docs", "sub"), { recursive: true });
+  await fs.mkdir(path.join(outside, "sub"), { recursive: true });
+  try {
+    await fs.symlink(path.join(outside, "sub"), path.join(repoRoot, "docs", "out"), process.platform === "win32" ? "junction" : "dir");
+    if (process.platform !== "win32") {
+      await fs.symlink("out/../dangling", path.join(repoRoot, "docs", "dangling"), "dir");
+    }
+  } catch {
+    t.skip("no symlink support on this machine");
+    return;
+  }
+  const scope = resolveScope({
+    repoRoot, clientBaseDir: path.join(temp, "clients"),
+    project: { schema_version: 1, client_id: "acme", repositories: [] },
+  });
+  const tool = registerAllCoopCliTools(new CoopToolRegistry()).get("lineage_impact")!;
+  let output = { dir: "", site_dir: "docs/site" };
+  const commands: string[] = [];
+  const verified: string[] = [];
+  const env: ExecutionEnv = {
+    readFile: async () => { throw new Error("no marker"); },
+    writeFile: async () => {},
+    exec: async (command) => {
+      commands.push(command);
+      const stdout = command === "coop-data-doc show-config"
+        ? JSON.stringify({ exists: true, path: path.join(repoRoot, "coop-data-doc.yml"), output })
+        : command === "git status --porcelain" ? "" : "{}";
+      return { exitCode: 0, stdout, stderr: "" };
+    },
+  };
+  const execute = () => tool.execute({ object: "dbo.Orders" }, {
+    scope, env, cwd: repoRoot, onLineageVerified: (value) => verified.push(value),
+  });
+  const rejected = [
+    { dir: "docs/out", site_dir: "docs/site" },
+    { dir: "docs/out/nested", site_dir: "docs/site" },
+    { dir: "docs/real-out", site_dir: "docs/out" },
+  ];
+  if (process.platform !== "win32") rejected.push({ dir: "docs/dangling", site_dir: "docs/site" });
+  for (output of rejected) {
+    commands.length = 0;
+    const result = await execute();
+    assert.match(result.staleness.reason, /inside the repository roots/);
+    assert.deepEqual(commands, ["coop-data-doc show-config"]);
+    assert.deepEqual(verified, []);
+  }
+  for (const dir of ["docs/real-out", "docs/fine", "docs/sub/../plain-out"]) {
+    output = { dir, site_dir: "docs/site" };
+    commands.length = 0;
+    assert.equal((await execute()).refreshed, true, dir);
+    assert.equal(commands.filter((cmd) => cmd.startsWith("coop-data-doc build ")).length, 1, dir);
+  }
+  assert.deepEqual(verified, ["dbo.Orders", "dbo.Orders", "dbo.Orders"]);
+});
