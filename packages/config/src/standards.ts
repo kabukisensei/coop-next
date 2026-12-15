@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { GuardedReadError, readGuardedText } from "./guarded-read.ts";
 import { isInside } from "./inside.ts";
+import { localPathProblem } from "./project-file.ts";
 
 /**
  * The team's standards library: the active articles of a coop-standards checkout (`coop sync` puts it
@@ -156,6 +157,7 @@ export async function loadStandardsLibrary(
   root: string,
   options: { sourceSystems?: readonly string[] | undefined } = {},
 ): Promise<StandardsLibrary | undefined> {
+  if (localPathProblem(root)) return undefined;
   let base: string;
   try {
     base = await fs.realpath(root);

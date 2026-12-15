@@ -10,7 +10,7 @@ export class GuardedReadError extends Error {}
 export async function readGuardedText(file: string, roots: readonly string[], maxBytes: number): Promise<string> {
   if (localPathProblem(file) || /[\p{Cc}]/u.test(file)) throw new GuardedReadError("invalid local file path");
   const target = path.resolve(file);
-  const candidates = roots.filter((root) => isInside(root, target));
+  const candidates = roots.filter((root) => !localPathProblem(root) && isInside(root, target));
   if (candidates.length === 0) throw new GuardedReadError("file is outside the allowed roots");
   const realRoots = await Promise.all(candidates.map((root) => fs.realpath(root)));
   const parent = await fs.realpath(path.dirname(target));

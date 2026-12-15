@@ -309,7 +309,7 @@ test("S-2 disk sweep: standards refuses an outside Git directory and oversized r
     const git = path.join(checkout, ".git");
     await fs.symlink(other, git, "junction");
     assert.equal((await loadStandardsLibrary(checkout))?.revision, undefined);
-    await fs.unlink(git);
+    await fs.rm(git, { recursive: true });
     await fs.mkdir(path.join(git, "refs"), { recursive: true });
     await fs.writeFile(path.join(git, "HEAD"), `ref: refs/main\n`);
     await fs.writeFile(path.join(git, "refs", "main"), SHA.padEnd(1025, " "));
@@ -459,4 +459,14 @@ test("sweep: front matter with a 5 MiB run of blank lines avoids creating per-li
   const start = performance.now();
   assert.deepEqual(parseFrontMatter(text), { fields: { title: "Example" }, body: "Body" });
   assert.ok(performance.now() - start < 250);
+});
+
+test("S-2 disk sweep: a network spelling is refused even when it names a real local checkout on POSIX", { skip: process.platform === "win32" }, async () => {
+  const root = await tmpdir("coop-std-local-");
+  try {
+    await writeLibrary(root);
+    assert.equal(await loadStandardsLibrary("/" + root), undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
