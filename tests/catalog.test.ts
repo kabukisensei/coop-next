@@ -275,3 +275,37 @@ test("S-2 disk sweep: a SQL file must be regular and fit the byte budget before 
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test("S-5: SELECT, SET and nested CTE scans stay linear over wide lists", () => {
+  for (const count of [4_000, 20_000]) {
+    const list = Array.from({ length: count }, (_, i) => `a.c${i}`);
+    const cases = [
+      [`SELECT ${list.join(", ")} FROM dbo.custtable a`, count],
+      [`UPDATE a SET ${list.map((col) => `${col} = b.x`).join(", ")} FROM dbo.custtable a`, count * 2],
+      [`WITH q (x) AS (SELECT 1, ${"f(1,".repeat(count)}1${")".repeat(count)} FROM dbo.custtable), r AS (SELECT * FROM q) SELECT * FROM r`, 0],
+    ] as const;
+    for (const [sql, expectedCols] of cases) {
+      const start = performance.now();
+      const names = extractSqlNames(sql);
+      const elapsed = performance.now() - start;
+      assert.equal(names.columns.length, expectedCols);
+      assert.equal(names.equalities.length, 0);
+      assert.ok(names.tables.some((table) => table.parts.at(-1) === "custtable"));
+      if (expectedCols === 0) {
+        assert.ok(names.local.has("q"));
+        assert.ok(names.local.has("r"));
+      }
+      assert.ok(elapsed < 250, `${sql.slice(0, 12)} with ${count} entries took ${elapsed.toFixed(1)} ms`);
+    }
+  }
+});
+
+test("S-5: scanner handles a 1 MiB script within its absolute budget", () => {
+  const statement = "SELECT a.accountnum FROM dbo.custtable a;\n";
+  const size = 1024 * 1024;
+  const start = performance.now();
+  const names = extractSqlNames(statement.repeat(Math.floor(size / statement.length)).padEnd(size, " "));
+  const elapsed = performance.now() - start;
+  assert.equal(names.columns.length, Math.floor(size / statement.length));
+  assert.ok(elapsed < 2_000, `1 MiB SQL scan took ${elapsed.toFixed(1)} ms`);
+});

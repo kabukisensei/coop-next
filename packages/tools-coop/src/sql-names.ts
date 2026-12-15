@@ -57,6 +57,8 @@ function tokenize(sql: string): Token[] {
   let line = 1;
   let i = 0;
   const n = sql.length;
+  const words = /[A-Za-z_][\w$]*/y;
+  const vars = /[@#][\w@#$]*/y;
   while (i < n) {
     const c = sql[i]!;
     if (c === "\n") {
@@ -110,17 +112,12 @@ function tokenize(sql: string): Token[] {
       tokens.push({ kind: "ident", text, line });
       continue;
     }
-    if (c === "@" || c === "#") {
-      let text = c;
-      i++;
-      while (i < n && /[\w@#$]/.test(sql[i]!)) text += sql[i++];
-      tokens.push({ kind: "var", text, line });
-      continue;
-    }
-    if (/[A-Za-z_]/.test(c)) {
-      let text = "";
-      while (i < n && /[\w$]/.test(sql[i]!)) text += sql[i++];
-      tokens.push({ kind: "word", text, line });
+    const run = c === "@" || c === "#" ? vars : words;
+    run.lastIndex = i;
+    const word = run.exec(sql);
+    if (word) {
+      tokens.push({ kind: run === vars ? "var" : "word", text: word[0], line });
+      i = run.lastIndex;
       continue;
     }
     tokens.push({ kind: "punct", text: c, line });
@@ -132,141 +129,117 @@ function tokenize(sql: string): Token[] {
 const isName = (t: Token | undefined): t is Token => !!t && (t.kind === "ident" || (t.kind === "word" && !RESERVED.has(t.text.toLowerCase())));
 const kw = (t: Token | undefined, ...words: string[]) => !!t && t.kind === "word" && words.includes(t.text.toLowerCase());
 
+interface Clause {
+  fromList?: boolean;
+  assignment?: boolean;
+  statement?: "select" | "insert" | "merge" | undefined;
+  with?: boolean;
+  cteColumns?: string | undefined;
+}
+
+const TABLE_START = new Set(["from", "join", "apply", "update", "into", "merge", "using"]);
+const NOT_COLUMN = new Set([...TABLE_START, "view", "table", "procedure", "proc", "function", "exec", "execute"]);
+const END_FROM = new Set(["select", "where", "group", "order", "having", "set", "values"]);
+const END_ASSIGNMENT = new Set(["on", "where", "and", "or", "when", "having", "not"]);
+
+function keyword(t: Token | undefined): string {
+  return t?.kind === "word" ? t.text.toLowerCase() : "";
+}
+
 export function extractSqlNames(sql: string): SqlNames {
   const tk = tokenize(sql);
   const tables: SqlTableRef[] = [];
   const columns: SqlColumnRef[] = [];
+  const equalities: SqlEquality[] = [];
   const local = new Set<string>();
+  const clauses: Clause[] = [{}];
+  const cteColumns = new Map<number, string>();
+  let fromComma = false;
 
-  /** A dotted name at `i`: its parts and the index after it. */
+  const nameToken = (i: number) => tk[i]?.kind === "ident" || tk[i]?.kind === "word";
   const dotted = (i: number): { parts: string[]; next: number } | undefined => {
-    const first = tk[i];
-    if (!first || !(first.kind === "ident" || first.kind === "word")) return undefined;
-    const parts = [first.text];
+    if (!nameToken(i)) return undefined;
+    const parts = [tk[i]!.text];
     let j = i + 1;
-    while (tk[j]?.text === "." && (tk[j + 1]?.kind === "ident" || tk[j + 1]?.kind === "word")) {
+    while (tk[j]?.text === "." && nameToken(j + 1)) {
       parts.push(tk[j + 1]!.text);
       j += 2;
     }
     return { parts, next: j };
   };
+  const twoPart = (i: number) => {
+    if (!nameToken(i) || tk[i - 1]?.text === "." || tk[i + 1]?.text !== "." || !nameToken(i + 2)) return undefined;
+    if (tk[i + 3]?.text === "." || tk[i + 3]?.text === "(") return undefined;
+    return { qualifier: tk[i]!.text, column: tk[i + 2]!.text };
+  };
 
   for (let i = 0; i < tk.length; i++) {
     const t = tk[i]!;
-    // CTEs: WITH name [(cols)] AS (  and  , name AS (
-    if ((kw(t, "with") || t.text === ",") && isName(tk[i + 1])) {
-      let j = i + 2;
-      if (tk[j]?.text === "(") {
-        let depth = 0;
-        for (; j < tk.length; j++) {
-          if (tk[j]!.text === "(") depth++;
-          else if (tk[j]!.text === ")" && --depth === 0) break;
-        }
-        j++;
-      }
-      if (kw(tk[j], "as") && tk[j + 1]?.text === "(") local.add(tk[i + 1]!.text.toLowerCase());
+    const word = tk[i - 1]?.text === "." ? "" : keyword(t);
+    const prevFromComma = fromComma;
+    const clause = clauses.at(-1)!;
+    const comma = t.kind === "punct" && t.text === ",";
+    fromComma = comma && !!clause.fromList;
+
+    if (t.kind === "punct" && t.text === "(") {
+      clauses.push({ cteColumns: cteColumns.get(i) });
+      cteColumns.delete(i);
+    } else if (t.kind === "punct" && t.text === ")") {
+      if (clauses.length > 1) clauses.pop();
+      if (clause.cteColumns && kw(tk[i + 1], "as") && tk[i + 2]?.text === "(") local.add(clause.cteColumns);
+      const alias = kw(tk[i + 1], "as") ? tk[i + 2] : tk[i + 1];
+      if (isName(alias)) local.add(alias.text.toLowerCase());
+    } else if (word === "go" || (t.kind === "punct" && t.text === ";")) {
+      clauses[clauses.length - 1] = {};
     }
-    // Objects the script creates.
-    if (kw(t, "create", "alter") && kw(tk[i + 1], "view", "table", "procedure", "proc", "function")) {
+
+    if (word === "with") clause.with = true;
+    if (word === "select" || word === "insert" || word === "merge") {
+      clause.statement = word;
+      clause.with = false;
+    }
+    if (word === "update" || word === "delete") clause.with = false;
+    if (word === "from") clause.fromList = true;
+    else if (END_FROM.has(word)) clause.fromList = false;
+    if (word === "select" || word === "set") clause.assignment = true;
+    else if (END_ASSIGNMENT.has(word)) clause.assignment = false;
+
+    if ((word === "with" || (comma && clause.with)) && isName(tk[i + 1])) {
+      const name = tk[i + 1]!.text.toLowerCase();
+      if (tk[i + 2]?.text === "(") cteColumns.set(i + 2, name);
+      else if (kw(tk[i + 2], "as") && tk[i + 3]?.text === "(") local.add(name);
+    }
+
+    if ((word === "create" || word === "alter") && kw(tk[i + 1], "view", "table", "procedure", "proc", "function")) {
       const d = dotted(i + 2);
       if (d) local.add(d.parts.at(-1)!.toLowerCase());
     }
-    if (kw(t, "into") && kw(tk[i - 1], "merge")) continue; // MERGE INTO: read at MERGE
-    if (kw(t, "into")) {
-      // SELECT ... INTO new_table creates it; INSERT INTO targets an existing one.
-      let k = i - 1;
-      let depth = 0;
-      for (; k >= 0; k--) {
-        if (tk[k]!.text === ")") depth++;
-        else if (tk[k]!.text === "(") depth--;
-        if (depth < 0 || kw(tk[k], "insert", "merge", "select")) break;
+
+    if (word === "into" && kw(tk[i - 1], "merge")) continue;
+    if (word === "into" && clause.statement === "select") {
+      const d = dotted(i + 1);
+      if (d) local.add(d.parts.at(-1)!.toLowerCase());
+      continue;
+    }
+
+    if (TABLE_START.has(word) || fromComma) {
+      const j = word === "merge" && kw(tk[i + 1], "into") ? i + 2 : i + 1;
+      if (isName(tk[j])) {
+        const d = dotted(j)!;
+        if (tk[d.next]?.text !== "(") {
+          const alias = kw(tk[d.next], "as") ? tk[d.next + 1] : tk[d.next];
+          tables.push({ parts: d.parts, ...(isName(alias) && alias.text ? { alias: alias.text } : {}), line: tk[j]!.line, index: j });
+        }
       }
-      if (depth >= 0 && kw(tk[k], "select")) {
-        const d = dotted(i + 1);
-        if (d) local.add(d.parts.at(-1)!.toLowerCase());
-        continue;
-      }
     }
-    // Derived tables: ) [AS] alias
-    if (t.text === ")" && (kw(tk[i + 1], "as") ? isName(tk[i + 2]) : isName(tk[i + 1]))) {
-      const alias = kw(tk[i + 1], "as") ? tk[i + 2]! : tk[i + 1]!;
-      local.add(alias.text.toLowerCase());
+
+    const left = twoPart(i);
+    if (!left) continue;
+    if (!prevFromComma && !NOT_COLUMN.has(keyword(tk[i - 1]))) columns.push({ ...left, line: t.line });
+    if (!clause.assignment && tk[i + 3]?.text === "=") {
+      const right = twoPart(i + 4);
+      if (right) equalities.push({ left, right, line: tk[i + 3]!.line, index: i + 3 });
     }
-    if (kw(t, "from", "join", "apply", "update", "into", "merge", "using") || (t.text === "," && inFromList(tk, i))) {
-      let j = i + 1;
-      if (kw(t, "merge") && kw(tk[j], "into")) j++;
-      if (tk[j]?.kind === "var") continue;
-      const d = dotted(j);
-      if (!d || !isName(tk[j])) continue;
-      if (tk[d.next]?.text === "(") continue; // a function call: OPENJSON(...), a TVF
-      let alias: string | undefined;
-      let k = d.next;
-      if (kw(tk[k], "as")) k++;
-      if (isName(tk[k])) alias = tk[k]!.text;
-      tables.push({ parts: d.parts, ...(alias ? { alias } : {}), line: tk[j]!.line, index: j });
-    }
-  }
-  // alias.column references (two parts, the first an alias or a table name).
-  for (let i = 0; i < tk.length; i++) {
-    const t = tk[i]!;
-    if (!(t.kind === "ident" || t.kind === "word") || tk[i - 1]?.text === ".") continue;
-    if (tk[i + 1]?.text !== "." || !(tk[i + 2]?.kind === "ident" || tk[i + 2]?.kind === "word")) continue;
-    if (tk[i + 3]?.text === "." || tk[i + 3]?.text === "(") continue; // three parts, or schema.function(
-    const prev = tk[i - 1];
-    if (kw(prev, "from", "join", "apply", "update", "into", "merge", "using", "view", "table", "procedure", "proc", "function", "exec", "execute")) continue;
-    if (prev?.text === "," && inFromList(tk, i - 1)) continue;
-    columns.push({ qualifier: t.text, column: tk[i + 2]!.text, line: t.line });
-  }
-  // a.x = b.y, both sides two-part names (not a.b.c, not a function call).
-  const equalities: SqlEquality[] = [];
-  const twoPart = (i: number) => {
-    const q = tk[i];
-    if (!q || !(q.kind === "ident" || q.kind === "word") || tk[i - 1]?.text === ".") return undefined;
-    if (tk[i + 1]?.text !== "." || !(tk[i + 2]?.kind === "ident" || tk[i + 2]?.kind === "word")) return undefined;
-    if (tk[i + 3]?.text === "." || tk[i + 3]?.text === "(") return undefined;
-    return { qualifier: q.text, column: tk[i + 2]!.text };
-  };
-  for (let i = 0; i < tk.length; i++) {
-    if (tk[i]!.text !== "=" || tk[i - 1]?.text === "<" || tk[i - 1]?.text === ">" || tk[i - 1]?.text === "!" || tk[i + 1]?.text === "=") continue;
-    const left = twoPart(i - 3);
-    const right = twoPart(i + 1);
-    if (left && right && !inAssignment(tk, i - 3)) equalities.push({ left, right, line: tk[i]!.line, index: i });
   }
   return { tables, columns, equalities, local };
-}
-
-/** Whether the name at `i` is in a `SET` list or a select list (`SET a.x = b.y` assigns; it is no join). */
-function inAssignment(tk: Token[], i: number): boolean {
-  let depth = 0;
-  for (let k = i - 1; k >= 0; k--) {
-    const t = tk[k]!;
-    if (t.text === ")") depth++;
-    else if (t.text === "(") {
-      if (depth === 0) return false;
-      depth--;
-    } else if (depth === 0 && t.kind === "word") {
-      const w = t.text.toLowerCase();
-      if (w === "set" || w === "select") return true;
-      if (["on", "where", "and", "or", "when", "having", "not"].includes(w)) return false;
-    }
-  }
-  return false;
-}
-
-/** Whether the comma at `i` separates tables of a FROM list (`FROM a x, b y`), not select-list items. */
-function inFromList(tk: Token[], i: number): boolean {
-  let depth = 0;
-  for (let k = i - 1; k >= 0; k--) {
-    const t = tk[k]!;
-    if (t.text === ")") depth++;
-    else if (t.text === "(") {
-      if (depth === 0) return false;
-      depth--;
-    } else if (depth === 0 && t.kind === "word") {
-      const w = t.text.toLowerCase();
-      if (w === "from") return true;
-      if (["select", "where", "group", "order", "having", "set", "values"].includes(w)) return false;
-    }
-  }
-  return false;
 }
