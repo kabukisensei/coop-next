@@ -407,3 +407,33 @@ test("S-17: standards skips mixed-case excluded folders and rejects trailing tex
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("S-13: an article above the byte budget is omitted and reported", async () => {
+  const root = await tmpdir("coop-std-article-budget-");
+  try {
+    await fs.writeFile(path.join(root, "large.md"), article(fields("large", "sql", "gold", "view", "agnostic"), "x".repeat(256 * 1024)));
+    const lib = await loadStandardsLibrary(root);
+    assert.deepEqual(lib?.articles, []);
+    assert.match(lib?.warnings[0] ?? "", /larger than 262144 bytes/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S-13: the always-shown budget applies to the sum of articles", async () => {
+  const fx = await makeFixture("coop-std-always-budget-");
+  try {
+    const root = path.join(fx.tmp, "standards");
+    await fs.mkdir(root);
+    for (const id of ["first", "second"]) {
+      await fs.writeFile(path.join(root, id + ".md"), article(fields(id, "sql", "agnostic", "view", "agnostic"), `BODY-${id}`.padEnd(13_000, "x")));
+    }
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const text = await buildClientMaterial(scope, await loadStandardsLibrary(root));
+    assert.match(text, /BODY-first/);
+    assert.doesNotMatch(text, /BODY-second/);
+    assert.match(text, /^- second:/m);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});

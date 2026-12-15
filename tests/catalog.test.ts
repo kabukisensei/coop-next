@@ -420,3 +420,46 @@ test("S-17: SQL names keep Unicode letters and numeric characters together", () 
   assert.equal(names.tables[0]?.parts.join("."), "dbo.Kunde_Änderung");
   assert.deepEqual(names.columns.map((c) => c.column), ["År١", "𐐀𐒡"]);
 });
+
+test("S-13: catalog snapshot size is rejected before parsing", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-size-"));
+  try {
+    const { MAX_CATALOG_BYTES } = await import("../packages/config/src/catalog.ts");
+    const file = await saveCatalog(root, sampleCatalog());
+    await fs.truncate(file, MAX_CATALOG_BYTES + 1);
+    await assert.rejects(loadCatalog(root), /larger than \d+ bytes/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S-13: SQL path jail refuses outside, junction, and UNC paths before consulting the overlay", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-sql-path-jail-")));
+  try {
+    const repo = path.join(root, "repo");
+    const out = path.join(root, "other");
+    await fs.mkdir(repo);
+    await fs.mkdir(out);
+    await fs.writeFile(path.join(out, "example.sql"), "SELECT 1");
+    await fs.symlink(out, path.join(repo, "linked"), "junction");
+    const tool = createCatalogCheckTool(sampleCatalog());
+    let stagedCalls = 0;
+    const ctx = {
+      cwd: repo,
+      scope: { allowedWriteRoots: [repo] },
+      readStagedSql: async () => { stagedCalls++; return "SELECT 1"; },
+    } as Parameters<typeof tool.execute>[1];
+    await assert.rejects(tool.execute({ path: path.join(out, "example.sql") }, ctx), /inside the repository roots/);
+    await assert.rejects(tool.execute({ path: "linked/example.sql" }, ctx), /inside the repository roots/);
+    await assert.rejects(tool.execute({ path: String.raw`\\fixture.invalid\share\example.sql` }, ctx), /UNC/);
+    assert.equal(stagedCalls, 0);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S-13: inline SQL longer than the character budget is rejected", async () => {
+  const tool = createCatalogCheckTool(sampleCatalog());
+  const ctx = {} as Parameters<typeof tool.execute>[1];
+  await assert.rejects(tool.execute({ sql: " ".repeat(1_000_001) }, ctx), /longer than 1000000 characters/);
+});
