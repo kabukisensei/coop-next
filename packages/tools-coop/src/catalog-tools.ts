@@ -196,7 +196,7 @@ export function createCatalogCheckTool(catalog: Catalog | undefined, problem?: s
       let sql: string;
       if (raw.path !== undefined) {
         const file = await dirWithinRoots(raw.path, ctx.cwd, ctx.scope.allowedWriteRoots, "path", ctx.scope.writeAuthority);
-        sql = await readGuardedText(file, ctx.scope.writeAuthority ? [ctx.scope.writeAuthority.path] : ctx.scope.allowedWriteRoots, CATALOG_CHECK_MAX_CHARS);
+        sql = await ctx.readStagedSql?.(file, CATALOG_CHECK_MAX_CHARS) ?? await readGuardedText(file, ctx.scope.writeAuthority ? [ctx.scope.writeAuthority.path] : ctx.scope.allowedWriteRoots, CATALOG_CHECK_MAX_CHARS);
       } else sql = raw.sql as string;
       if (sql.length > CATALOG_CHECK_MAX_CHARS) throw new Error(`The script is longer than ${CATALOG_CHECK_MAX_CHARS} characters.`);
       if (!catalog && !hasJoins) return unavailable(problem);

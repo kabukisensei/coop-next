@@ -309,3 +309,57 @@ test("S-5: scanner handles a 1 MiB script within its absolute budget", () => {
   assert.equal(names.columns.length, Math.floor(size / statement.length));
   assert.ok(elapsed < 2_000, `1 MiB SQL scan took ${elapsed.toFixed(1)} ms`);
 });
+
+test("S-9: catalog checks see broken staged edits and newly staged SQL files", async () => {
+  const fx = await makeFixture("coop-catalog-overlay-");
+  const { openCoopHarness } = await import("../packages/runtime/src/index.ts");
+  let coop: Awaited<ReturnType<typeof openCoopHarness>> | undefined;
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    await saveCatalog(scope.paths.clientDir, sampleCatalog());
+    const valid = "SELECT c.accountnum FROM dbo.custtable c\n";
+    const existing = path.join(fx.repoRoot, "existing.sql");
+    await fs.writeFile(existing, valid);
+    coop = await openCoopHarness({
+      sessionId: "s_catalog_overlay", scope, cwd: fx.repoRoot, models: fx.models, model: fx.model,
+      stageFileEdits: true, storage: "memory",
+    });
+    coop.workflow.recordLineage(existing);
+    coop.workflow.recordLineage(path.join(fx.repoRoot, "new.sql"));
+    const results: string[] = [];
+    const staged: string[] = [];
+    const capture = (context: { messages: { role: string; content: unknown }[] }) => {
+      results.push(JSON.stringify(context.messages.filter((m) => m.role === "toolResult").at(-1)?.content));
+    };
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("edit", { path: "existing.sql", edits: [{ oldText: "accountnum", newText: "wrong_existing" }] }), { stopReason: "toolUse" }),
+      (context) => {
+        staged.push(JSON.stringify(context.messages.filter((m) => m.role === "toolResult").at(-1)?.content));
+        return fauxAssistantMessage(fauxToolCall("catalog_check_sql", { path: "existing.sql" }), { stopReason: "toolUse" });
+      },
+      (context) => {
+        capture(context);
+        return fauxAssistantMessage(fauxToolCall("write", { path: "new.sql", content: valid.replace("accountnum", "wrong_new") }), { stopReason: "toolUse" });
+      },
+      (context) => {
+        staged.push(JSON.stringify(context.messages.filter((m) => m.role === "toolResult").at(-1)?.content));
+        return fauxAssistantMessage(fauxToolCall("catalog_check_sql", { path: "new.sql" }), { stopReason: "toolUse" });
+      },
+      (context) => {
+        capture(context);
+        return fauxAssistantMessage(fauxText("Checked."));
+      },
+    ]);
+    assert.equal((await coop.prompt("Stage and check both scripts.")).status, "done");
+    assert.equal(results.length, 2);
+    assert.equal(staged.length, 2);
+    for (const result of staged) assert.match(result, /change staged/, result);
+    assert.match(results[0]!, /unknown_column.*wrong_existing/);
+    assert.match(results[1]!, /unknown_column.*wrong_new/);
+    assert.equal(await fs.readFile(existing, "utf8"), valid);
+    await assert.rejects(fs.lstat(path.join(fx.repoRoot, "new.sql")), { code: "ENOENT" });
+  } finally {
+    await coop?.close();
+    await cleanup(undefined, fx);
+  }
+});

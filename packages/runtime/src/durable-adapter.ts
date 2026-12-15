@@ -1925,6 +1925,16 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             scope,
             env: toCoopEnv(api.env, ctx),
             cwd: api.env.cwd,
+            ...(staging && contract.name === "catalog_check_sql" &&
+              api.conversationId === ROOT_CONVERSATION_ID && api.env.cwd === opts.cwd ? {
+                readStagedSql: async (file: string, maxBytes: number) => {
+                  const overlay = await staging.overlayForRead(file);
+                  if (!overlay) return undefined;
+                  const info = getOrThrow(await overlay.fileInfo(file, ctx));
+                  if (info.size > maxBytes) throw new Error(`The staged SQL file is larger than ${maxBytes} bytes.`);
+                  return toCoopEnv(overlay, ctx).readFile(file);
+                },
+              } : {}),
             onLineageVerified: (target) => {
               // Coding-tool paths reach the kernel normalised; record both spellings.
               workflow.recordLineage(target);
