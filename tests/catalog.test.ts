@@ -495,3 +495,15 @@ test("sweep: the SQL lexer consumes long separator and quoted runs without per-c
     assert.ok(elapsed < 250, `SQL lexer took ${elapsed.toFixed(1)} ms for ${JSON.stringify(ch)}`);
   }
 });
+
+test("sweep: checking wide catalog tables avoids scanning every column per reference", () => {
+  const columns = Array.from({ length: 20_000 }, (_, i) => ({ name: `c${i}`, type: "int" }));
+  const catalog: Catalog = { version: 1, tables: [{ schema: "dbo", name: "wide", columns }], lookups: [], optionSets: [] };
+  const sql = `SELECT ${columns.map(({ name }) => `w.${name}`).join(",")} FROM dbo.wide w`;
+  const start = performance.now();
+  const r = checkSqlAgainstCatalog(sql, catalog);
+  const elapsed = performance.now() - start;
+  assert.equal(r.checkedColumns, columns.length);
+  assert.deepEqual(r.problems, []);
+  assert.ok(elapsed < 250, `wide catalog column checks took ${elapsed.toFixed(1)} ms`);
+});

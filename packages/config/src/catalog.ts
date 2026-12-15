@@ -311,6 +311,7 @@ export class CatalogIndex {
   readonly catalog: Catalog;
   private readonly byQualified = new Map<string, CatalogTable>();
   private readonly byName = new Map<string, CatalogTable[]>();
+  private readonly byColumn = new WeakMap<CatalogTable, Map<string, CatalogColumn>>();
   readonly schemas: ReadonlySet<string>;
 
   constructor(catalog: Catalog) {
@@ -336,8 +337,16 @@ export class CatalogIndex {
   }
 
   column(table: CatalogTable, name: string): CatalogColumn | undefined {
-    const n = name.toLowerCase();
-    return table.columns.find((c) => c.name.toLowerCase() === n);
+    let columns = this.byColumn.get(table);
+    if (!columns) {
+      columns = new Map();
+      for (const col of table.columns) {
+        const key = col.name.toLowerCase();
+        if (!columns.has(key)) columns.set(key, col);
+      }
+      this.byColumn.set(table, columns);
+    }
+    return columns.get(name.toLowerCase());
   }
 
   lookupsOf(table: CatalogTable): CatalogLookup[] {
