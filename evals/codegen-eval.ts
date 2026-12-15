@@ -268,20 +268,26 @@ const unquote = (n: string) => (n.startsWith("'") ? n.slice(1, -1).replace(/''/g
 function readTmdlModel(files: Map<string, string>): TmdlModel {
   const columns = new Map<string, Set<string>>();
   const measures = new Set<string>();
+  const declaration = new RegExp(`^(table|\\s+(?:column|measure))\\s+${TMDL_NAME}`);
   for (const [p, text] of files) {
     if (!p.endsWith(".tmdl")) continue;
     let table: string | undefined;
-    for (const line of text.split("\n")) {
-      const t = new RegExp(`^table\\s+${TMDL_NAME}`).exec(line);
-      if (t) {
-        table = unquote(t[1]!).toLowerCase();
-        if (!columns.has(table)) columns.set(table, new Set());
-        continue;
+    for (const { 0: line } of text.matchAll(/[^\n]+/g)) {
+      const match = declaration.exec(line);
+      if (!match) continue;
+      const name = unquote(match[2]!).toLowerCase();
+      switch (match[1]!.trimStart()) {
+        case "table":
+          table = name;
+          if (!columns.has(table)) columns.set(table, new Set());
+          break;
+        case "column":
+          if (table) columns.get(table)!.add(name);
+          break;
+        case "measure":
+          measures.add(name);
+          break;
       }
-      const c = new RegExp(`^\\s+column\\s+${TMDL_NAME}`).exec(line);
-      if (c && table) columns.get(table)!.add(unquote(c[1]!).toLowerCase());
-      const m = new RegExp(`^\\s+measure\\s+${TMDL_NAME}`).exec(line);
-      if (m) measures.add(unquote(m[1]!).toLowerCase());
     }
   }
   return { columns, measures };
@@ -289,20 +295,20 @@ function readTmdlModel(files: Map<string, string>): TmdlModel {
 
 /** One measure's expression and properties in a TMDL table file. */
 function findMeasure(text: string, name: string): { expression: string; props: Map<string, string> } | undefined {
-  const lines = text.split("\n");
-  const head = new RegExp(`^(\\s+)measure\\s+${TMDL_NAME}\\s*=\\s*(.*)$`);
-  for (let i = 0; i < lines.length; i++) {
-    const m = head.exec(lines[i]!);
-    if (!m || unquote(m[2]!).toLowerCase() !== name.toLowerCase()) continue;
+  const lines = text.matchAll(/[^\n]+/g);
+  const head = new RegExp(`^(\\s+)measure\\s+${TMDL_NAME}\\s*=\\s*([^\\n]*)$`);
+  const target = name.toLowerCase();
+  for (const { 0: line } of lines) {
+    const m = head.exec(line);
+    if (!m || unquote(m[2]!).toLowerCase() !== target) continue;
     const indent = m[1]!.length;
     const expr: string[] = [m[3]!];
     const props = new Map<string, string>();
-    for (let j = i + 1; j < lines.length; j++) {
-      const line = lines[j]!;
+    for (const { 0: line } of lines) {
       if (line.trim() === "") continue;
       const depth = line.length - line.trimStart().length;
       if (depth <= indent) break;
-      const prop = /^\s+(formatString|displayFolder|description|lineageTag|isHidden)\s*:\s*(.*)$/.exec(line);
+      const prop = /^\s+(formatString|displayFolder|description|lineageTag|isHidden)\s*:\s*([^\n]*)$/.exec(line);
       if (prop) props.set(prop[1]!, prop[2]!.trim());
       else if (props.size === 0) expr.push(line.trim());
     }
@@ -555,7 +561,7 @@ export function mutatingAdapter(inner: CodegenEvalAdapter, name: string, mutate:
 
 /** Negative control: drops the company (`dataareaid`) half of every join. Must fail the F&O scenarios. */
 export function dropCompanyJoins(f: GeneratedFile): string {
-  if (!f.path.endsWith(".sql")) return f.text;
+  if (!f.path.endsWith(".sql") || !f.text.toLowerCase().includes("dataareaid")) return f.text;
   return f.text
     .replace(/(?<!\s)\s+AND\s+\w+\.dataareaid\s*=\s*\w+\.dataareaid\b/gi, "")
     .replace(/\b\w+\.dataareaid\s*=\s*\w+\.dataareaid\s+AND\s+/gi, "");

@@ -358,3 +358,14 @@ test("S-2 disk sweep: oversized eval scenarios and CSV fixtures are refused befo
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("sweep: TMDL check skips a 5 MiB run of blank lines in the model", async () => {
+  const fixture = await loadFixture();
+  const path = "Table.tmdl";
+  const model = `table Table\n${"\n".repeat(5 * 1024 * 1024)}\tcolumn Count\n\tmeasure Counted = SUM(Table[Count])\n\t\tformatString: 0\n`;
+  const start = performance.now();
+  const checks = await runCheck({ type: "measure", path, name: "Counted" }, new Map([[path, model]]), fixture);
+  const elapsed = performance.now() - start;
+  assert.ok(checks.every((c) => c.ok), JSON.stringify(checks));
+  assert.ok(elapsed < 250, `TMDL scanning took ${elapsed.toFixed(1)} ms`);
+});
