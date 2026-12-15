@@ -416,3 +416,15 @@ test("propose_spec keeps model-supplied control characters and newlines inside o
   assert.doesNotMatch(result.plan, /\n### Forged|[\u0001\r\u2028]/);
   assert.deepEqual(result.unchecked, ["the catalog could not be read (unreadable second line)"]);
 });
+
+test("spec parser sweep: checkSpec rejects a spec over its input limit before parsing its paths and joins", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  const source = "[invented].".repeat(Math.ceil(SPEC_MAX_CHARS / 10));
+  const spec = { ...customerSpec(), sources: [source] };
+  const start = performance.now();
+  const checked = checkSpec(spec, {});
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `oversized spec took ${elapsed.toFixed(1)} ms`);
+  assert.ok(checked.problems.some((problem) => problem.severity === "error" && /longer than/.test(problem.message)));
+  assert.deepEqual(checked.checked, { sources: 0, columns: 0, joins: 0, standards: 0 });
+});

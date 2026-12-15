@@ -214,13 +214,13 @@ export function readSpec(args: unknown): ModelingSpec {
 
 /** A repository-relative path with no way out of the repository. */
 export function isSafeRepoPath(p: string): boolean {
-  if (p === "" || localPathProblem(p) || path.isAbsolute(p) || path.win32.isAbsolute(p) || /[\x00-\x1f\x7f-\x9f]/.test(p)) return false;
+  if (p === "" || p.length > SPEC_MAX_CHARS || localPathProblem(p) || path.isAbsolute(p) || path.win32.isAbsolute(p) || /[\x00-\x1f\x7f-\x9f]/.test(p)) return false;
   return !p.split(/[\\/]/).some((part) => part !== "." && /[. ]$/.test(part));
 }
 
 /** `a/b.sql`, `./a/b.sql` and `a\b.sql` are the same file. */
 export function normalizeRepoPath(p: string): string {
-  return p.replace(/\\/g, "/").replace(/\/{2,}/g, "/").split("/").filter((part) => part !== ".").join("/");
+  return p.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/(^|\/)(?:\.\/)+/g, "$1").replace(/(?:^|\/)\.$/, "");
 }
 
 const plainName = (n: string) => n.replace(/[[\]"]/g, "").trim();
@@ -263,6 +263,10 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
   const problems: SpecProblem[] = [];
   const unchecked: string[] = [];
   const checked = { sources: 0, columns: 0, joins: 0, standards: 0 };
+  if (JSON.stringify(spec).length > SPEC_MAX_CHARS) {
+    problems.push({ severity: "error", field: "spec", message: `The spec is longer than ${SPEC_MAX_CHARS} characters.` });
+    return { problems, checked, unchecked };
+  }
   const err = (field: string, message: string) => problems.push({ severity: "error", field, message });
   const warn = (field: string, message: string) => problems.push({ severity: "warning", field, message });
 
