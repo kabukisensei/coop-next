@@ -446,3 +446,34 @@ test("verify protocol audit: check IDs are bounded wire text and stale results s
   assert.match(wire.id, /^<U\+000A>/);
   assert.equal(previewChangeSet(set, { ...checks, hash: "stale" }).checks, undefined);
 });
+
+test("BPA audit: analyzer rules must be a bounded regular file inside the repository", async () => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-rules-")));
+  try {
+    const { BPA_MAX_MODEL_BYTES } = await import("../packages/runtime/src/verify.ts");
+    const repo = path.join(base, "repo");
+    await fs.mkdir(repo);
+    await fs.writeFile(path.join(base, "outside.json"), "{}");
+    const rules = path.join(repo, "large.json");
+    await fs.writeFile(rules, "");
+    await fs.truncate(rules, BPA_MAX_MODEL_BYTES + 1);
+    await fs.mkdir(path.join(repo, "directory.json"));
+    await fs.writeFile(path.join(repo, "rules.json"), "{}");
+
+    const set = setOf({ "model.bim": "{}" }, repo);
+    const seen: string[][] = [];
+    const run = async (_bin: string, args: string[]) => { seen.push(args); return { stdout: "{}" }; };
+    for (const rulesPath of ["../outside.json", "large.json", "directory.json"]) {
+      const verifier = tabularEditorBpaVerifier({ executablePath: "te", repoRoot: repo, rulesPath, run });
+      const check = (await verifyChangeSet(set, [verifier])).checks[0]!;
+      assert.equal(check.status, "error");
+      assert.match(check.summary, /rules file/);
+    }
+    assert.deepEqual(seen, []);
+    const verifier = tabularEditorBpaVerifier({ executablePath: "te", repoRoot: repo, rulesPath: "rules.json", run });
+    assert.equal((await verifyChangeSet(set, [verifier])).checks[0]!.status, "pass");
+    assert.equal(seen[0]![2], path.join(repo, "rules.json"));
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});

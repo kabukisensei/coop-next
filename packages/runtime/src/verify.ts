@@ -379,6 +379,23 @@ async function copyTree(
   }
 }
 
+async function localBpaRules(repo: string, file: string): Promise<string> {
+  // Preserve the supplied components until after rejecting aliases such as "link/../file".
+  const candidate = path.isAbsolute(file) ? file : repo + path.sep + file;
+  if (localPathProblem(file) || !localModelPath(candidate) || !isPathInside(repo, candidate)) {
+    throw new Error("the analyzer's rules file is outside the repository");
+  }
+  const real = await fs.realpath(candidate);
+  if (!isPathInside(repo, real) || excludedModelPath(path.relative(repo, real))) {
+    throw new Error("the analyzer's rules file is outside the repository or is excluded");
+  }
+  const type = await fs.lstat(candidate);
+  if (!type.isFile() || type.size > BPA_MAX_MODEL_BYTES) {
+    throw new Error("the analyzer's rules file must be a bounded regular file");
+  }
+  return real;
+}
+
 /**
  * Tabular Editor's Best Practice Analyzer on each semantic model a change set touches. The model
  * folder is copied to a scratch directory with the staged files laid over it, so the analyzer
@@ -413,6 +430,7 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
         byRoot.set(root, group);
       }
       const partial = findings.length > 0;
+      const rules = byRoot.size && options.rulesPath ? await localBpaRules(repo, options.rulesPath) : undefined;
       let models = 0;
       for (const [root, rootHops] of byRoot) {
         const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-"));
@@ -441,7 +459,7 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
           }
           const definition = path.join(copy, "definition");
           const modelPath = !bim && await fs.lstat(definition).then((s) => s.isDirectory(), () => false) ? definition : copy;
-          const args = [modelPath, "-A", ...(options.rulesPath ? [options.rulesPath] : []), "--json"];
+          const args = [modelPath, "-A", ...(rules ? [rules] : []), "--json"];
           signal.throwIfAborted();
           const { stdout } = await run(options.executablePath, args, scratch, signal);
           let parsed: { findings?: { rule?: string; severity?: string; object?: string; message?: string }[] };
