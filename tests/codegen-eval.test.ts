@@ -259,3 +259,35 @@ test("codegen evals: a malformed scenario is refused, never skipped", async () =
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("S-6: eval scans long model output and negative controls within 250 ms each", async () => {
+  const fixture = await loadFixture();
+  const sql = "view.sql";
+  const tmdl = "Table.tmdl";
+  const timed = async (label: string, run: () => unknown) => {
+    const start = performance.now();
+    await run();
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 250, `${label} took ${elapsed.toFixed(1)} ms`);
+  };
+  await timed("unterminated fences", () => assert.deepEqual(parseGeneratedFiles("```sql file=a.sql\n".repeat(6_000)), []));
+  for (const char of ["a", "'"]) {
+    await timed("TMDL references", async () => {
+      const text = `table Example\n\tmeasure Example = ${char.repeat(100_000)}!\n\t\tformatString: 0`;
+      const checks = await runCheck({ type: "measure", name: "Example", path: tmdl }, new Map([[tmdl, text]]), fixture);
+      assert.ok(checks.every((check) => check.ok), JSON.stringify(checks));
+    });
+  }
+  await timed("CR normalization", () => runCodegenEval({
+    name: "one",
+    generate: async () => [{ path: sql, text: "\r".repeat(100_000) + "!" }],
+  }, [{ id: "one", group: "fix", task: "fixture", why: "fixture", checks: [{ type: "file", path: sql }] }], fixture));
+  await timed("company join mutation", () => {
+    const text = " ".repeat(100_000) + "!";
+    assert.equal(dropCompanyJoins({ path: sql, text }), text);
+  });
+  await timed("TMDL spelling mutation", () => {
+    const text = "measure Example " + "=".repeat(100_000) + "!";
+    assert.equal(misspellFirstColumn({ path: tmdl, text }), text);
+  });
+});

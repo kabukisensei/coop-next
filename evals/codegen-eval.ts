@@ -188,12 +188,32 @@ export function renderCodegenPrompt(scenario: CodegenScenario, fixture: CodegenF
 /** Reads the files out of a model's answer: fenced blocks whose info string has `file=<path>`. A later block for a path wins. */
 export function parseGeneratedFiles(answer: string): GeneratedFile[] {
   const out = new Map<string, string>();
-  const re = /^(`{3,})[^\n`]*?\bfile=([^\s`]+)[^\n]*\n([\s\S]*?)^\1[ \t]*$/gm;
-  for (const m of answer.matchAll(re)) {
-    const raw = m[2]!.replace(/^["']|["']$/g, "");
-    if (raw.split(/[\\/]/).includes("..") || path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) continue;
-    const p = raw.replace(/^\.\//, "");
-    out.set(p, m[3]!);
+  const lines = answer.split("\n");
+  const nextFence = new Map<number, number>();
+  const blocks = new Map<number, { path: string; end: number }>();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    const fence = /^`{3,}/.exec(line)?.[0];
+    if (!fence) continue;
+    const info = line.slice(fence.length);
+    if (/^[ \t]*\r?$/.test(info)) {
+      nextFence.set(fence.length, i);
+      continue;
+    }
+    const end = nextFence.get(fence.length);
+    if (end === undefined) continue;
+    const file = /\bfile=([^\s`]+)/.exec(info.split("`", 1)[0]!)?.[1];
+    if (file) blocks.set(i, { path: file.replace(/^["']|["']$/g, ""), end });
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const block = blocks.get(i);
+    if (!block) continue;
+    const raw = block.path;
+    if (!raw.split(/[\\/]/).includes("..") && !path.isAbsolute(raw) && !/^[A-Za-z]:/.test(raw)) {
+      const body = lines.slice(i + 1, block.end);
+      out.set(raw.replace(/^\.\//, ""), body.length ? body.join("\n") + "\n" : "");
+    }
+    i = block.end;
   }
   return [...out].map(([p, text]) => ({ path: p, text }));
 }
@@ -288,10 +308,40 @@ function checkMeasure(c: Extract<CodegenCheck, { type: "measure" }>, files: Map<
   }
   const model = readTmdlModel(files);
   const missing: string[] = [];
-  for (const ref of code.matchAll(/('(?:[^']|'')+'|[A-Za-z_][\w]*)?\[([^\]]+)\]/g)) {
-    const table = ref[1] ? unquote(ref[1]).toLowerCase() : undefined;
-    const col = ref[2]!.toLowerCase();
-    if (table ? !model.columns.get(table)?.has(col) : !model.measures.has(col)) missing.push(ref[0]);
+  const word = /[A-Za-z_][\w]*/y;
+  let qualifier: string | undefined;
+  let qualifierEnd = -1;
+  for (let i = 0; i < code.length;) {
+    if (code[i] === "[") {
+      const end = code.indexOf("]", i + 1);
+      if (end < 0) break;
+      if (end > i + 1) {
+        const table = qualifierEnd === i ? qualifier : undefined;
+        const col = code.slice(i + 1, end).toLowerCase();
+        if (table ? !model.columns.get(table.toLowerCase())?.has(col) : !model.measures.has(col)) {
+          missing.push(`${table ?? ""}${code.slice(i, end + 1)}`);
+        }
+      }
+      i = end + 1;
+    } else if (code[i] === "'") {
+      const start = i++;
+      while (i < code.length) {
+        if (code[i++] !== "'") continue;
+        if (code[i] !== "'") break;
+        i++;
+      }
+      if (code[i - 1] === "'" && i > start + 2) {
+        qualifier = unquote(code.slice(start, i));
+        qualifierEnd = i;
+      }
+    } else {
+      word.lastIndex = i;
+      const token = word.exec(code);
+      if (token) {
+        qualifier = token[0];
+        qualifierEnd = i = word.lastIndex;
+      } else i++;
+    }
   }
   out.push({ label: label("refers only to what the model has"), ok: missing.length === 0, ...(missing.length ? { detail: `unknown ${missing.join(", ")}` } : {}) });
   return out;
@@ -368,7 +418,7 @@ export async function runCodegenEval(
       error = (e as Error).message;
     }
     // Checks read LF text, whatever a Windows checkout or a model's answer used.
-    const lf = (t: string) => t.replace(/\r+\n/g, "\n");
+    const lf = (t: string) => t.replace(/(?<!\r)\r+\n/g, "\n");
     const files = new Map(Object.entries(scenario.files ?? {}).map(([p, t]) => [p, lf(t)]));
     for (const f of generated) files.set(f.path, lf(f.text));
     const checks: CheckResult[] = [];
@@ -468,7 +518,7 @@ export function mutatingAdapter(inner: CodegenEvalAdapter, name: string, mutate:
 export function dropCompanyJoins(f: GeneratedFile): string {
   if (!f.path.endsWith(".sql")) return f.text;
   return f.text
-    .replace(/\s+AND\s+\w+\.dataareaid\s*=\s*\w+\.dataareaid\b/gi, "")
+    .replace(/(?<!\s)\s+AND\s+\w+\.dataareaid\s*=\s*\w+\.dataareaid\b/gi, "")
     .replace(/\b\w+\.dataareaid\s*=\s*\w+\.dataareaid\s+AND\s+/gi, "");
 }
 
@@ -479,6 +529,31 @@ export function misspellFirstColumn(f: GeneratedFile): string {
     if (select < 0) return f.text;
     return f.text.slice(0, select) + f.text.slice(select).replace(/\b([a-z]\w*)\.([a-z_]\w*)\b/i, "$1.$2s");
   }
-  if (f.path.endsWith(".tmdl")) return f.text.replace(/(\bmeasure\b[^\n]*?=[^\n]*?\[)([^\]]+)\]/, "$1$2s]");
+  if (f.path.endsWith(".tmdl")) {
+    let offset = 0;
+    for (const line of f.text.split("\n")) {
+      const base = offset;
+      offset += line.length + 1;
+      const header = /\bmeasure\b/.exec(line);
+      if (!header) continue;
+      const assignment = line.indexOf("=", header.index + header[0].length);
+      if (assignment < 0) continue;
+      const from = base + assignment + 1;
+      let open = from;
+      while (open < f.text.length && f.text[open] !== "[" && f.text[open] !== "\n") open++;
+      if (f.text[open] !== "[") continue;
+      // The control changes the first non-empty bracketed reference in the expression.
+      while (f.text[open + 1] === "]") {
+        open += 2;
+        while (open < f.text.length && f.text[open] !== "[" && f.text[open] !== "\n") open++;
+        if (f.text[open] !== "[") break;
+      }
+      if (f.text[open] === "[") {
+        const close = f.text.indexOf("]", open + 1);
+        if (close < 0) break;
+        return f.text.slice(0, close) + "s" + f.text.slice(close);
+      }
+    }
+  }
   return f.text;
 }
