@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { GuardedReadError, readGuardedText } from "./guarded-read.ts";
 
 /**
  * The client's metadata catalog: the tables and columns that really exist in the source warehouse or
@@ -248,15 +249,13 @@ export function validateCatalog(raw: unknown): Catalog {
 /** Reads a client's snapshot. Answers `undefined` when there is none; a damaged one is an error. */
 export async function loadCatalog(clientDir: string): Promise<Catalog | undefined> {
   const file = catalogPath(clientDir);
-  let stat;
   try {
-    stat = await fs.stat(file);
-  } catch {
-    return undefined;
+    return validateCatalog(JSON.parse(await readGuardedText(file, [clientDir], MAX_CATALOG_BYTES)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (error instanceof GuardedReadError) throw new CatalogImportError(`catalog.json: ${error.message}`);
+    throw error;
   }
-  if (!stat.isFile()) throw new CatalogImportError("catalog.json is not a regular file");
-  if (stat.size > MAX_CATALOG_BYTES) throw new CatalogImportError(`catalog.json is larger than ${MAX_CATALOG_BYTES} bytes`);
-  return validateCatalog(JSON.parse(await fs.readFile(file, "utf8")));
 }
 
 /** Writes a client's snapshot (atomically: a temp file renamed into place). */

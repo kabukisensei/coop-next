@@ -228,3 +228,17 @@ test("daemon: the model's catalog_check_sql call reads a repository file and fin
     await cleanup(d, fx);
   }
 });
+
+test("S-2 disk sweep: catalog refuses a snapshot reached through an outside junction", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-jail-"));
+  try {
+    const client = path.join(root, "client");
+    const other = path.join(root, "other");
+    await fs.mkdir(client);
+    await saveCatalog(other, sampleCatalog());
+    await fs.symlink(path.dirname(catalogPath(other)), path.dirname(catalogPath(client)), "junction");
+    await assert.rejects(loadCatalog(client), /outside the allowed roots/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
