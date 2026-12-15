@@ -1057,3 +1057,43 @@ test("a resolved change-set review leaves no synthetic running tool after the tu
   assert.ok(state.items.some((item) => item.kind === "approval" && item.outcome === "approved"));
   assert.equal(state.items.some((item) => item.kind === "tool" && item.status === "running"), false);
 });
+
+test("desktop mounts staged check findings as text for every severity", () => {
+  const message = "<img src=x onerror=alert(1)>";
+  const review: PendingApproval = {
+    ...approval("review", "review-turn", "require_approval", "command"),
+    changeSet: {
+      hash: "preview", complete: true, omittedLines: 0, parts: [],
+      hops: [{ id: "hop", path: "view.sql", kind: "create", added: 1, removed: 0,
+        approximate: false, omitted: 0, formatChange: [] }],
+      checks: [{
+        id: "sql_catalog", label: "SQL names and joins", status: "fail", summary: { text: "Findings" },
+        findings: (["error", "warning", "info"] as const).map((severity, index) => ({
+          severity, path: { text: "view.sql" }, line: index + 1, message: { text: message },
+        })),
+      }],
+    },
+  };
+  const root = mountAll(renderStream(run([{ kind: "approval_requested", approval: review }])));
+  assertInert(root);
+  assert.deepEqual(elements(root).filter((el) => el.tag === "li").map((el) => [
+    el.attrs.get("data-severity"), textOf(el), texts(el).includes(message),
+  ]), [["error", "view.sql:1 " + message, true], ["warning", "view.sql:2 " + message, true], ["info", "view.sql:3 " + message, true]]);
+});
+
+test("desktop renderer literal DOM tags are all allowed by mount", async () => {
+  const fs = await import("node:fs/promises");
+  const renderer = new URL("../apps/desktop/src/renderer/", import.meta.url);
+  const invalid: string[] = [];
+  let tags = 0;
+  for (const file of await fs.readdir(renderer)) {
+    if (!file.endsWith(".ts")) continue;
+    const source = await fs.readFile(new URL(file, renderer), "utf8");
+    for (const match of source.matchAll(/\bh\s*\(\s*(["'])([^"']+)\1/g)) {
+      tags++;
+      if (!ALLOWED_TAGS.has(match[2]!)) invalid.push(`${file}: ${match[2]}`);
+    }
+  }
+  assert.ok(tags > 0);
+  assert.deepEqual(invalid, []);
+});
