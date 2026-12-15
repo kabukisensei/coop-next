@@ -218,3 +218,86 @@ test("verify S-8: no model found is skipped", async () => {
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+test("BPA S-12: a model in a directory sharing the repository prefix is outside the jail", async () => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-sibling-")));
+  try {
+    const repo = path.join(base, "repo");
+    const sibling = path.join(base, "repo-sibling");
+    await fs.mkdir(repo);
+    await fs.mkdir(path.join(sibling, "sub"), { recursive: true });
+    await fs.writeFile(path.join(sibling, "definition.pbism"), "{}");
+    let calls = 0;
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async () => { calls++; return { stdout: "{}" }; },
+    });
+    const check = (await verifyChangeSet(setOf({ "sub/x.tmdl": "table X" }, sibling), [bpa])).checks[0]!;
+    assert.equal(calls, 0);
+    assert.equal(check.status, "skipped");
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test("BPA S-12: a root BIM is analyzed alone, with no repository files copied alongside it", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-bim-")));
+  try {
+    await fs.mkdir(path.join(repo, ".git"));
+    await fs.writeFile(path.join(repo, ".git", "config"), "# fake");
+    await fs.writeFile(path.join(repo, ".env"), "FAKE=placeholder");
+    await fs.writeFile(path.join(repo, "model.bim"), "{}");
+    await fs.writeFile(path.join(repo, "notes.txt"), "unrelated");
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [model], cwd) => {
+        assert.deepEqual(await fs.readdir(cwd, { recursive: true }).then((names) => names.sort()), ["model.bim"]);
+        assert.equal(await fs.readFile(model!, "utf8"), '{"staged":true}');
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "model.bim": '{"staged":true}' }, repo), [bpa])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("BPA S-12: a folder model skips reserved directories and secret filenames", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-tree-")));
+  try {
+    const model = path.join(repo, "Demo.SemanticModel");
+    for (const name of [".git", ".coop", "node_modules"]) {
+      await fs.mkdir(path.join(model, name), { recursive: true });
+      await fs.writeFile(path.join(model, name, "fake.txt"), "placeholder");
+    }
+    await fs.writeFile(path.join(model, ".env"), "FAKE=placeholder");
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [model]) => {
+        assert.deepEqual(await fs.readdir(model!), ["table.tmdl"]);
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/table.tmdl": "table X" }, repo), [bpa])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("BPA S-12: a deeply nested model exceeds the directory depth limit", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-depth-")));
+  try {
+    await fs.mkdir(path.join(repo, "Demo.SemanticModel", ...Array<string>(33).fill("a")), { recursive: true });
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async () => ({ stdout: "{}" }),
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/table.tmdl": "table X" }, repo), [bpa])).checks[0]!;
+    assert.equal(check.status, "error");
+    assert.match(check.summary, /too deeply nested/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

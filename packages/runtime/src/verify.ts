@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import type { Catalog, JoinMap } from "@coop/config";
+import { localPathProblem, type Catalog, type JoinMap } from "@coop/config";
+import { isPathInside, isSecretFile, realPathOfNearestAncestor } from "@coop/policy";
 import { checkSqlAgainstCatalog, checkSqlJoins, extractSqlNames, normalizeRepoPath, type SpecStore } from "@coop/tools-coop";
 import type { ChangeSet, Hop } from "./change-set.ts";
 
@@ -285,18 +286,28 @@ const execRunner: BpaRunner = (bin, args, cwd) =>
 export const BPA_MAX_MODEL_FILES = 5_000;
 export const BPA_MAX_MODEL_BYTES = 64 * 1024 * 1024;
 
+const BPA_MAX_MODEL_DEPTH = 32;
+const BPA_EXCLUDED = new Set([".git", ".coop", "node_modules"]);
+
+function excludedModelPath(relative: string): boolean {
+  return relative.split(path.sep).some((name) => BPA_EXCLUDED.has(name.toLowerCase()) || isSecretFile(name));
+}
+
+function localModelPath(file: string): boolean {
+  return path.isAbsolute(file) && !localPathProblem(file) && !/[\x00-\x1f\x7f-\x9f]/.test(file) &&
+    !file.slice(path.parse(file).root.length).split(process.platform === "win32" ? /[\\/]/ : "/").some((part) => part === ".." || (part !== "." && /[. ]$/.test(part)));
+}
+
 /** The semantic model folder a TMDL file belongs to: the nearest `*.SemanticModel` or `definition.pbism` folder. */
-async function modelRootOf(file: string, stopAt: string): Promise<string | undefined> {
+async function modelRootOf(file: string, stop: string): Promise<string | undefined> {
   let dir = path.dirname(file);
-  const stop = path.resolve(stopAt);
-  while (dir.startsWith(stop)) {
+  while (isPathInside(stop, dir)) {
     if (/\.SemanticModel$/i.test(dir)) return dir;
-    try {
-      await fs.access(path.join(dir, "definition.pbism"));
-      return dir;
-    } catch {
-      // keep walking up
-    }
+    const marker = path.join(dir, "definition.pbism");
+    const type = await fs.lstat(marker).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    });
+    if (type?.isFile() && isPathInside(stop, await fs.realpath(marker))) return dir;
     const up = path.dirname(dir);
     if (up === dir) break;
     dir = up;
@@ -304,19 +315,29 @@ async function modelRootOf(file: string, stopAt: string): Promise<string | undef
   return undefined;
 }
 
-async function copyTree(from: string, to: string, budget: { files: number; bytes: number }): Promise<void> {
+function spendModelBudget(budget: { files: number; bytes: number }, size: number): void {
+  budget.files -= 1;
+  budget.bytes -= size;
+  if (budget.files < 0 || budget.bytes < 0) throw new Error("the semantic model folder is too large to copy for the check");
+}
+
+async function copyTree(
+  from: string, to: string, budget: { files: number; bytes: number }, root = from, depth = 0,
+): Promise<void> {
+  if (depth > BPA_MAX_MODEL_DEPTH) throw new Error("the semantic model folder is too deeply nested for the check");
   await fs.mkdir(to, { recursive: true });
-  for (const entry of await fs.readdir(from, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) continue;
+  for await (const entry of await fs.opendir(from)) {
+    if (excludedModelPath(entry.name)) continue;
     const src = path.join(from, entry.name);
     const dst = path.join(to, entry.name);
-    if (entry.isDirectory()) await copyTree(src, dst, budget);
-    else if (entry.isFile()) {
-      const { size } = await fs.stat(src);
-      budget.files -= 1;
-      budget.bytes -= size;
-      if (budget.files < 0 || budget.bytes < 0) throw new Error("the semantic model folder is too large to copy for the check");
-      await fs.copyFile(src, dst);
+    const type = await fs.lstat(src);
+    if (type.isSymbolicLink() || (!type.isDirectory() && !type.isFile())) continue;
+    const real = await fs.realpath(src);
+    if (!isPathInside(root, real) || excludedModelPath(path.relative(root, real))) continue;
+    if (type.isDirectory()) await copyTree(real, dst, budget, root, depth + 1);
+    else {
+      spendModelBudget(budget, type.size);
+      await fs.copyFile(real, dst);
     }
   }
 }
@@ -335,35 +356,52 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
     label: "Best Practice Analyzer",
     applies: (hop) => /\.(tmdl|bim)$/i.test(hop.path),
     async run(hops) {
-      const unmodeled = "not inside a semantic model folder, so it was not analyzed";
-      const byRoot = new Map<string, Hop[]>();
+      const byRoot = new Map<string, { hop: Hop; file: string }[]>();
       const findings: CheckFinding[] = [];
+      if (!localModelPath(options.repoRoot)) throw new Error("the repository root is not a local path");
+      const repo = await fs.realpath(options.repoRoot);
       for (const hop of hops) {
-        const root = /\.bim$/i.test(hop.path) ? path.dirname(hop.path) : await modelRootOf(hop.path, options.repoRoot);
-        if (!root) {
-          findings.push({ path: hop.display, severity: "info", message: unmodeled });
+        const lexical = localModelPath(hop.path) && isPathInside(options.repoRoot, hop.path);
+        const file = lexical ? await realPathOfNearestAncestor(hop.path) : undefined;
+        const inRepo = file && isPathInside(repo, file) &&
+          !excludedModelPath(path.relative(options.repoRoot, hop.path)) && !excludedModelPath(path.relative(repo, file));
+        const root = !file || !inRepo ? undefined : /\.bim$/i.test(file) ? file : await modelRootOf(file, repo);
+        if (!root || !file) {
+          findings.push({ path: hop.display, severity: "info", message: "not inside a semantic model folder, so it was not analyzed" });
           continue;
         }
-        byRoot.set(root, [...(byRoot.get(root) ?? []), hop]);
+        const group = byRoot.get(root) ?? [];
+        group.push({ hop, file });
+        byRoot.set(root, group);
       }
       const partial = findings.length > 0;
       let models = 0;
       for (const [root, rootHops] of byRoot) {
         const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-"));
         try {
+          const bim = /\.bim$/i.test(root);
           const copy = path.join(scratch, path.basename(root));
-          await fs.access(root).then(
-            () => copyTree(root, copy, { files: BPA_MAX_MODEL_FILES, bytes: BPA_MAX_MODEL_BYTES }),
-            () => fs.mkdir(copy, { recursive: true }), // a model created by this change set
-          );
-          for (const hop of rootHops) {
-            const target = path.join(copy, path.relative(root, hop.path));
+          const budget = { files: BPA_MAX_MODEL_FILES, bytes: BPA_MAX_MODEL_BYTES };
+          if (!bim) {
+            const stat = await fs.lstat(root).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "ENOENT") throw error;
+            });
+            if (!stat) await fs.mkdir(copy, { recursive: true }); // a newly staged model
+            else if (stat.isDirectory() && isPathInside(repo, await fs.realpath(root))) await copyTree(root, copy, budget);
+            else throw new Error("the semantic model is not a local directory inside the repository");
+          }
+          for (const { hop, file } of rootHops) {
+            const relative = path.relative(root, file);
+            if (!bim && relative.split(path.sep).length > BPA_MAX_MODEL_DEPTH + 1) {
+              throw new Error("the semantic model folder is too deeply nested for the check");
+            }
+            const target = bim ? copy : path.join(copy, relative);
+            spendModelBudget(budget, hop.afterBytes.byteLength);
             await fs.mkdir(path.dirname(target), { recursive: true });
             await fs.writeFile(target, hop.afterBytes);
           }
-          const bim = rootHops.find((h) => /\.bim$/i.test(h.path));
           const definition = path.join(copy, "definition");
-          const modelPath = bim ? path.join(copy, path.basename(bim.path)) : (await fs.stat(definition).then((s) => s.isDirectory(), () => false)) ? definition : copy;
+          const modelPath = !bim && await fs.lstat(definition).then((s) => s.isDirectory(), () => false) ? definition : copy;
           const args = [modelPath, "-A", ...(options.rulesPath ? [options.rulesPath] : []), "--json"];
           const { stdout } = await run(options.executablePath, args, scratch);
           let parsed: { findings?: { rule?: string; severity?: string; object?: string; message?: string }[] };
@@ -373,7 +411,7 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
             throw new Error("the analyzer's output was not JSON");
           }
           models++;
-          const display = path.relative(options.repoRoot, root).split(path.sep).join("/") || path.basename(root);
+          const display = path.relative(repo, root).split(path.sep).join("/") || path.basename(root);
           for (const f of parsed.findings ?? []) {
             const sev = (f.severity ?? "").toLowerCase();
             findings.push({
