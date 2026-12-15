@@ -437,3 +437,18 @@ test("S-13: the always-shown budget applies to the sum of articles", async () =>
     await cleanup(undefined, fx);
   }
 });
+
+test("S-2 disk sweep: a linked pack directory outside the repo gets a refusal note even for missing files", async () => {
+  const fx = await makeFixture("coop-material-parent-");
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const outside = path.join(fx.tmp, "outside-pack");
+    await fs.mkdir(outside);
+    await fs.rename(scope.paths.repoDir, scope.paths.repoDir + "-original");
+    await fs.symlink(outside, scope.paths.repoDir, "junction");
+    const text = await buildClientMaterial(scope, undefined);
+    assert.match(text, /Client Architecture[^\n]*\n\[Omitted: file is outside the allowed roots/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});

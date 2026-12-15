@@ -12,11 +12,26 @@ export async function readGuardedText(file: string, roots: readonly string[], ma
   const target = path.resolve(file);
   const candidates = roots.filter((root) => isInside(root, target));
   if (candidates.length === 0) throw new GuardedReadError("file is outside the allowed roots");
+  const realRoots = await Promise.all(candidates.map((root) => fs.realpath(root)));
+  const parent = await fs.realpath(path.dirname(target));
+  const withinRoot = async (real: string): Promise<boolean> => {
+    for (const root of realRoots) {
+      if (!isInside(root, real)) continue;
+      if (process.platform !== "win32" || real === root || real.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) return true;
+      // A Windows directory can opt into case sensitivity. Compare the ancestor's identity.
+      let ancestor = real;
+      for (const _ of path.relative(root, real).split(path.sep).filter(Boolean)) ancestor = path.dirname(ancestor);
+      const [expected, actual] = await Promise.all([fs.stat(root), fs.stat(ancestor)]);
+      if (expected.dev === actual.dev && expected.ino !== 0 && expected.ino === actual.ino) return true;
+    }
+    return false;
+  };
+  const outside = () => new GuardedReadError("file is outside the allowed roots");
+  if (!(await withinRoot(parent))) throw outside();
   const before = await fs.lstat(target);
   if (!before.isFile()) throw new GuardedReadError("file is not a regular file");
   const real = await fs.realpath(target);
-  const realRoots = await Promise.all(candidates.map((root) => fs.realpath(root)));
-  if (!realRoots.some((root) => isInside(root, real))) throw new GuardedReadError("file is outside the allowed roots");
+  if (!(await withinRoot(real))) throw outside();
   const tooLarge = () => new GuardedReadError(`file is larger than ${maxBytes} bytes`);
   if (before.size > maxBytes) throw tooLarge();
 
