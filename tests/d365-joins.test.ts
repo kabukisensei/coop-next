@@ -216,3 +216,15 @@ test("S-3: composite cells preserve optional separators and reject malformed inp
   assert.equal(parsed.unparsed.length, 1);
   assert.ok(elapsed < 250, `composite parse took ${elapsed.toFixed(1)} ms`);
 });
+
+test("sweep: join checks avoid rescanning all table references per equality", () => {
+  const statement = "SELECT a.x FROM a JOIN b ON a.x = b.x;\n";
+  const count = Math.ceil(100_000 / statement.length);
+  const map = parseJoinArticle("fixture", "| From | To |\n| `a.x` | `b.x` |");
+  const start = performance.now();
+  const result = checkSqlJoins(statement.repeat(count), map);
+  const time = performance.now() - start;
+  assert.deepEqual(result.problems, []);
+  assert.equal(result.checkedJoins, count);
+  assert.ok(time < 250, `join checking took ${time.toFixed(1)} ms`);
+});

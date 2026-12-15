@@ -1,5 +1,5 @@
 import { CatalogIndex, type Catalog, type JoinMap, type JoinRelation } from "@coop/config";
-import { extractSqlNames, type SqlNames, type SqlTableRef } from "./sql-names.ts";
+import { extractSqlNames, type SqlTableRef } from "./sql-names.ts";
 
 export type JoinProblemKind = "incomplete_join" | "unlisted_join" | "missing_dataareaid";
 
@@ -30,13 +30,8 @@ const COMPANY_COLUMNS = new Set(["dataareaid", "partition"]);
 const isCompanyPair = ([a, b]: [string, string]) => COMPANY_COLUMNS.has(a) && COMPANY_COLUMNS.has(b);
 const describe = (r: JoinRelation, cols = r.columns) => cols.map(([a, b]) => `${r.fromTable}.${a} = ${r.toTable}.${b}`).join(" and ");
 
-/** The table reference an alias (or an unaliased table name) means at a point in the script. */
-function resolve(names: SqlNames, qualifier: string, at: number): SqlTableRef | undefined {
-  const q = qualifier.toLowerCase();
-  const refs = names.tables.filter((r) => (r.alias ?? r.parts.at(-1)!).toLowerCase() === q);
-  if (refs.length === 0) return undefined;
-  const before = refs.filter((r) => r.index < at);
-  return before.at(-1) ?? refs[0];
+function tablePair(a: string, b: string): string {
+  return JSON.stringify(a < b ? [a, b] : [b, a]);
 }
 
 /**
@@ -49,10 +44,29 @@ export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): Joi
   const names = extractSqlNames(sql);
   const index = catalog ? new CatalogIndex(catalog) : undefined;
   const mapped = new Set<string>();
+  const byPair = new Map<string, JoinRelation[]>();
   for (const r of map.relations) {
     mapped.add(r.fromTable);
     mapped.add(r.toTable);
+    const key = tablePair(r.fromTable, r.toTable);
+    const matching = byPair.get(key);
+    if (matching) matching.push(r);
+    else byPair.set(key, [r]);
   }
+  const byAlias = new Map<string, { refs: SqlTableRef[]; cursor: number }>();
+  for (const r of names.tables) {
+    const key = (r.alias ?? r.parts.at(-1)!).toLowerCase();
+    const entry = byAlias.get(key);
+    if (entry) entry.refs.push(r);
+    else byAlias.set(key, { refs: [r], cursor: 0 });
+  }
+  // Equalities arrive in token order, so each alias's cursor only moves forward.
+  const resolve = (name: string, at: number): SqlTableRef | undefined => {
+    const entry = byAlias.get(name.toLowerCase());
+    if (!entry) return undefined;
+    while (entry.cursor + 1 < entry.refs.length && entry.refs[entry.cursor + 1]!.index < at) entry.cursor++;
+    return entry.refs[entry.cursor];
+  };
 
   // Group the equalities by the pair of references they join.
   interface Join {
@@ -64,8 +78,8 @@ export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): Joi
   const joins = new Map<string, Join>();
   let uncheckedJoins = 0;
   for (const eq of names.equalities) {
-    let a = resolve(names, eq.left.qualifier, eq.index);
-    let b = resolve(names, eq.right.qualifier, eq.index);
+    let a = resolve(eq.left.qualifier, eq.index);
+    let b = resolve(eq.right.qualifier, eq.index);
     if (!a || !b) {
       uncheckedJoins++;
       continue;
@@ -95,15 +109,13 @@ export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): Joi
     const has = new Set(j.pairs.map(([x, y]) => `${x}|${y}`));
     const name = `${ta} -> ${tb}`;
     // Each listed relation for the pair, oriented to the script's order (a, b).
-    const candidates = map.relations
-      .filter((r) => (r.fromTable === ta && r.toTable === tb) || (r.fromTable === tb && r.toTable === ta))
-      .map((r) => {
-        const forward = r.fromTable === ta;
-        const cols = r.columns.filter((c) => !isCompanyPair(c)).map(([x, y]) => (forward ? `${x}|${y}` : `${y}|${x}`));
-        // A self-join (a task and its parent task) can be written either way round.
-        const reverse = ta === tb ? r.columns.filter((c) => !isCompanyPair(c)).map(([x, y]) => `${y}|${x}`) : undefined;
-        return { r, cols, reverse };
-      });
+    const candidates = (byPair.get(tablePair(ta, tb)) ?? []).map((r) => {
+      const forward = r.fromTable === ta;
+      const cols = r.columns.filter((c) => !isCompanyPair(c)).map(([x, y]) => (forward ? `${x}|${y}` : `${y}|${x}`));
+      // A self-join (a task and its parent task) can be written either way round.
+      const reverse = ta === tb ? r.columns.filter((c) => !isCompanyPair(c)).map(([x, y]) => `${y}|${x}`) : undefined;
+      return { r, cols, reverse };
+    });
     const present = (cols: string[]) => cols.filter((c) => has.has(c)).length;
     const full = candidates.find((c) => present(c.cols) === c.cols.length || (c.reverse && present(c.reverse) === c.reverse.length));
     if (!full) {
