@@ -1,0 +1,40 @@
+{
+  "id": "fact-05-general-ledger",
+  "group": "fact",
+  "task": "Add the gold general ledger fact, vw_fact_general_ledger: one row per ledger account entry, with the journal entry key, accounting date, voucher, ledger name, main account key (the main account's recid), amount and accounting currency code.",
+  "tables": [
+    "generaljournalaccountentry",
+    "generaljournalentry",
+    "ledger"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/gold/vw_fact_general_ledger.sql",
+      "name": "gold.vw_fact_general_ledger"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/gold/vw_fact_general_ledger.sql",
+      "all": [
+        "generaljournalaccountentry",
+        "generaljournalentry",
+        "ledger"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/gold/vw_fact_general_ledger.sql",
+      "all": [
+        "journal_entry_key",
+        "accounting_date",
+        "voucher",
+        "ledger_name",
+        "main_account_key",
+        "amount_accounting_currency",
+        "accounting_currency_code"
+      ]
+    }
+  ],
+  "why": "Shared finance tables joined on recid: no company joins, and the key convention for shared tables."
+}

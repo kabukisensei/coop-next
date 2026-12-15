@@ -68,6 +68,8 @@ export interface ToolExecContext {
   scope: ResolvedScope;
   env: ExecutionEnv;
   cwd: string;
+  /** Reads staged SQL for a jailed path, when a staged version exists. */
+  readStagedSql?: (file: string, maxBytes: number) => Promise<string | undefined>;
   /** Records a verified lineage_impact check in Chord workflow state. */
   onLineageVerified?: (target: string) => void;
   /** Durable pause hook (backed by Chord state + daemon endpoint) for ask_user. */

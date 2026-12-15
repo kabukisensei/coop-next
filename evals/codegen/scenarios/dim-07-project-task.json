@@ -1,0 +1,44 @@
+{
+  "id": "dim-07-project-task",
+  "group": "dimension",
+  "task": "Add the gold project task dimension, vw_dim_project_task: one row per task, with its project's key and name, the task name, scheduled start and end dates, and effort hours.",
+  "tables": [
+    "msdyn_projecttask",
+    "msdyn_project"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/gold/vw_dim_project_task.sql",
+      "name": "gold.vw_dim_project_task"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/gold/vw_dim_project_task.sql",
+      "all": [
+        "msdyn_projecttask",
+        "msdyn_project"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/gold/vw_dim_project_task.sql",
+      "all": [
+        "project_task_key",
+        "project_key",
+        "project_name",
+        "task_name",
+        "start_date",
+        "end_date",
+        "effort_hours"
+      ]
+    },
+    {
+      "type": "match_sequence",
+      "path": "warehouse/gold/vw_dim_project_task.sql",
+      "patterns": ["isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0", "isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0"],
+      "label": "leaves out deleted rows on all 2 Dataverse tables"
+    }
+  ],
+  "why": "A child table joined by its lookup to the parent."
+}

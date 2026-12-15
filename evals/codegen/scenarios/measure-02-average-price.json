@@ -1,0 +1,25 @@
+{
+  "id": "measure-02-average-price",
+  "group": "measure",
+  "task": "Add Average Sales Price (sales amount per unit sold) to the model, in the Sales folder.",
+  "files": {
+    "definition/tables/fact_sales_line.tmdl": "table fact_sales_line\n\n\tcolumn company\n\t\tdataType: string\n\t\tsourceColumn: company\n\n\tcolumn quantity\n\t\tdataType: decimal\n\t\tsourceColumn: quantity\n\n\tcolumn line_amount\n\t\tdataType: decimal\n\t\tsourceColumn: line_amount\n",
+    "definition/tables/_Measures.tmdl": "table _Measures\n\n\tmeasure 'Order Lines' = COUNTROWS(fact_sales_line)\n\t\tformatString: #,##0\n\t\tdisplayFolder: Sales\n\n\tmeasure 'Sales Amount' = SUM(fact_sales_line[line_amount])\n\t\tformatString: #,##0.00\n\t\tdisplayFolder: Sales\n\n\tmeasure 'Sales Quantity' = SUM(fact_sales_line[quantity])\n\t\tformatString: #,##0\n\t\tdisplayFolder: Sales\n"
+  },
+  "checks": [
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Average Sales Price",
+      "displayFolder": "Sales",
+      "expression": "divide\\s*\\(\\s*\\[sales amount\\]\\s*,\\s*\\[sales quantity\\]"
+    },
+    {
+      "type": "measure",
+      "path": "definition/tables/_Measures.tmdl",
+      "name": "Sales Amount",
+      "displayFolder": "Sales"
+    }
+  ],
+  "why": "A ratio: DIVIDE over the base measures, not / over columns."
+}

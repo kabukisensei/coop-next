@@ -51,6 +51,13 @@ jobs:
       - name: Charter evals (negative controls must fail)
         run: pnpm eval:charter:controls
 
+      # Scripted answers over a made-up D365 fixture (no network, no model); the negative controls must miss the pass rate.
+      - name: Codegen evals (scripted adapter)
+        run: pnpm eval:codegen
+
+      - name: Codegen evals (negative controls must fail)
+        run: pnpm eval:codegen:controls
+
       - name: Fetch the pinned Electron binary (desktop app)
         run: pnpm --filter @coop/desktop fetch-electron
 

@@ -1,0 +1,12 @@
+EntityName,OptionSetName,Option,LocalizedLabel,LocalizedLabelLanguageCode
+msdyn_actual,msdyn_transactiontype,1,Cost,1033
+msdyn_actual,msdyn_transactiontype,2,Unbilled Sales,1033
+msdyn_actual,msdyn_transactiontype,3,Billed Sales,1033
+msdyn_actual,msdyn_transactionclassification,1,Time,1033
+msdyn_actual,msdyn_transactionclassification,2,Expense,1033
+msdyn_actual,msdyn_transactionclassification,3,Material,1033
+msdyn_timeentry,msdyn_entrystatus,1,Draft,1033
+msdyn_timeentry,msdyn_entrystatus,2,Submitted,1033
+msdyn_timeentry,msdyn_entrystatus,3,Approved,1033
+msdyn_project,statecode,0,Active,1033
+msdyn_project,statecode,1,Inactive,1033

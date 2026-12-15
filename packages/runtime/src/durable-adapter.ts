@@ -63,7 +63,9 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools, type createEditTool, type createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { localPathProblem, type ResolvedScope } from "@coop/config";
+import { buildClientMaterial, loadSessionStandards } from "./client-material.ts";
+import { specVerifier, sqlCatalogVerifier, verifyChangeSet, type ChangeSetChecks, type ChangeSetVerifier } from "./verify.ts";
+import { buildJoinMap, loadCatalog, localPathProblem, type Catalog, type ResolvedScope, type StandardsLibrary } from "@coop/config";
 import { renderCharter } from "./charter.ts";
 import { sanitizeChangeText } from "./change-text.ts";
 import {
@@ -96,7 +98,13 @@ import {
   PBI_REPORT_HOSTS,
   PBI_REPORT_MUTATE_SUBCOMMANDS,
   PBI_REPORT_READ_SUBCOMMANDS,
+  createCatalogCheckTool,
+  createCatalogDescribeTool,
+  createProposeSpecTool,
+  createStandardsLookupTool,
   registerAllCoopCliTools,
+  SPEC_KINDS,
+  SpecStore,
   SQLSC_MUTATE_SUBCOMMANDS,
   SQLSC_READ_SUBCOMMANDS,
   TE_MUTATE_MODES,
@@ -1153,6 +1161,68 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     host: opt(oneOf(PBI_REPORT_HOSTS)),
   }),
   web_fetch: obj({ url: str(), maxChars: opt(int()), timeoutMs: opt(int()) }),
+  catalog_describe: obj({
+    tables: opt(arr(str(), { description: "Table names, optionally schema-qualified (dbo.custtable)." })),
+    search: opt(str({ description: "Part of a table or column name." })),
+  }),
+  catalog_check_sql: obj({
+    sql: opt(str({ description: "The script's text." })),
+    path: opt(str({ description: "A .sql file in the repository." })),
+  }),
+  propose_spec: obj({
+    kind: oneOf(SPEC_KINDS),
+    goal: str({ description: "What it is for, in a sentence." }),
+    object: str({ description: "The view, table or procedure built or changed; for measures, their home table." }),
+    file: str({ description: "The repository file the work goes in." }),
+    alsoTouches: opt(arr(str(), { description: "Other repository files the work changes (a test query, a model table file)." })),
+    grain: opt(str({ description: "One row per what (dimensions and facts)." })),
+    keys: opt(arr(str(), { description: "The business key columns a dimension is unique on." })),
+    sources: opt(arr(str(), { description: "Source tables, schema-qualified." })),
+    columns: opt(
+      arr(
+        obj({
+          name: str(),
+          from: opt(str({ description: "table.column, or the expression in words or SQL." })),
+          type: opt(str()),
+          description: opt(str()),
+        }),
+        { description: "Every output column, in order." },
+      ),
+    ),
+    joins: opt(
+      arr(
+        obj({
+          left: str(),
+          right: str(),
+          on: arr(obj({ left: str(), right: str() }), { description: "Column pairs, the left table's column first." }),
+          type: opt(oneOf(["inner", "left"] as const)),
+        }),
+      ),
+    ),
+    measures: opt(
+      arr(
+        obj({
+          name: str(),
+          expression: opt(str()),
+          formatString: opt(str()),
+          displayFolder: opt(str()),
+          description: opt(str()),
+        }),
+      ),
+    ),
+    standards: opt(arr(str(), { description: "Ids of the standards articles the work follows." })),
+    edgeCases: opt(arr(str())),
+    doneWhen: arr(str(), { description: "How the person will know it is done." }),
+    tests: arr(str(), { description: "The test and validation plan: queries or checks." }),
+    assumptions: opt(arr(str())),
+  }),
+  standards_lookup: obj({
+    ids: opt(arr(str(), { description: "Article ids from the standards index." })),
+    domain: opt(str({ description: "sql, dax, semantic_model, source, or powerbi for both Power BI domains." })),
+    layer: opt(str()),
+    artifact: opt(str()),
+    technology: opt(str()),
+  }),
   // The charter form only (slice 1d, fix round 1): `kind` required; no first-form fields. A first-form
   // call fails here (invalid arguments) unless the harness opted into the legacy form
   // (`requestUserDecision`), which takes ASK_USER_LEGACY_PARAMETERS instead.
@@ -1414,7 +1484,7 @@ export interface OpenCoopHarnessOptions {
   workflow?: CoopWorkflowSource;
   isAtDeskSession?: boolean;
   probes?: PolicyEvaluationContext["probes"];
-  /** Coop tools to install; default every tool from `registerAllCoopCliTools()`. */
+  /** Coop tools to install; default every tool from `registerAllCoopCliTools()`. `standards_lookup` and the catalog tools are added when absent. */
   coopTools?: RegisteredCoopTool<any, any>[];
   /** Additional coop tools installed after `coopTools`. */
   extraTools?: RegisteredCoopTool<any, any>[];
@@ -1422,6 +1492,12 @@ export interface OpenCoopHarnessOptions {
   codingTools?: boolean;
   /** Enable the overlay for a host that owns turn groups and reviews their change sets. */
   stageFileEdits?: boolean;
+  /**
+   * The checks `verifyChangeSet` runs on a staged change set. Default: the SQL names-and-joins check
+   * (from the catalog and join map read at open). `extraVerifiers` are added after the defaults.
+   */
+  verifiers?: ChangeSetVerifier[];
+  extraVerifiers?: ChangeSetVerifier[];
   /** Raw environment the guard wraps; default `NodeExecutionEnv`. */
   rawEnv?: (cwd: string) => DurableExecutionEnv;
   /**
@@ -1439,6 +1515,23 @@ export interface OpenCoopHarnessOptions {
    * Default `renderCharter(scope.charterAdditions)`: the core rules plus the pack's additions.
    */
   charter?: string;
+  /**
+   * The client's metadata catalog, read once when the harness opens. Default: the snapshot in
+   * `scope.paths.clientDir` (`coop catalog import`). `null`: none (the catalog tools answer unavailable).
+   */
+  catalog?: Catalog | null;
+  /**
+   * The team's standards library, read once when the harness opens. Default: the coop-standards
+   * checkout `coop sync` keeps under `scope.paths.machineDir`, filtered by the pack's source systems.
+   * `null`: no library (every `standards_lookup` answers unavailable).
+   */
+  standards?: StandardsLibrary | null;
+  /**
+   * The text of the system prompt section `coop_client_material` (team standards, the pack's
+   * architecture and modeling rules, approved memory). Default `buildClientMaterial(scope, standards)`.
+   * `null`: no such section.
+   */
+  clientMaterial?: string | null;
   /** Approval grants; default a ledger bound to `cwd` with a 15-minute TTL. */
   approvals?: ApprovalLedger;
   toolExecution?: "parallel" | "sequential";
@@ -1609,6 +1702,8 @@ export interface CoopHarness {
   discardChangeSet(): void;
   retainChangeSet(set: ChangeSet): void;
   reviewChangeSet(set: ChangeSet): PolicyDecision;
+  /** The verify step: deterministic checks on a staged change set, for its review card. Writes nothing. */
+  verifyChangeSet(set: ChangeSet, signal?: AbortSignal): Promise<ChangeSetChecks>;
   applyApprovedChangeSet(turnId: string, set: ChangeSet, approvedHash: string): Promise<ApplyChangeSetResult>;
   root(): Promise<Conversation>;
   /**
@@ -1686,10 +1781,46 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     ? renderCharter(scope.charterAdditions, stagingRule)
     : [stagingRule, opts.charter].filter((line) => line !== undefined).join("\n");
 
+  // Read once, before anything opens: the model sees the same standards for the whole session, so
+  // the provider's prompt cache stays warm, and the lookup answers from the same library.
+  const standards = opts.standards === undefined ? await loadSessionStandards(scope) : (opts.standards ?? undefined);
+  const clientMaterialText = opts.clientMaterial === undefined ? await buildClientMaterial(scope, standards) : opts.clientMaterial;
+
   // --- coop tool registry + kernel ---------------------------------------------------------
   const registry = new CoopToolRegistry();
+  // The catalog is read once per open, like the charter: every catalog answer in a session comes from
+  // the same snapshot. A damaged snapshot does not stop the session; the catalog tools say why.
+  let catalog: Catalog | undefined;
+  let catalogProblem: string | undefined;
+  if (opts.catalog === undefined) {
+    try {
+      catalog = await loadCatalog(scope.paths.clientDir);
+    } catch (error) {
+      catalogProblem = error instanceof Error ? error.message : String(error);
+    }
+  } else catalog = opts.catalog ?? undefined;
+  // Known joins: the join-map articles of the pinned standards, plus the catalog's D365 lookups.
+  const joinMap = buildJoinMap(standards, catalog?.lookups ?? []);
+  // Specs this session proposed (`propose_spec`); the verify step holds each change set against the latest.
+  const specs = new SpecStore();
+  const verifiers = [
+    ...(opts.verifiers ?? [sqlCatalogVerifier({ catalog, catalogProblem, joins: joinMap })]),
+    specVerifier(specs),
+    ...(opts.extraVerifiers ?? []),
+  ];
+
   const coopTools = opts.coopTools ?? [...registerAllCoopCliTools(new CoopToolRegistry()).values()];
-  const allCoopTools = [...coopTools, ...(opts.extraTools ?? [])];
+  const givenTools = [...coopTools, ...(opts.extraTools ?? [])];
+  // Each answers from what was pinned above (the library the section indexes, the catalog snapshot),
+  // whichever tool set the host passed.
+  const has = (name: string) => givenTools.some((t) => t.contract.name === name);
+  const allCoopTools: RegisteredCoopTool<any, any>[] = [
+    ...givenTools,
+    ...(has("standards_lookup") ? [] : [createStandardsLookupTool(standards)]),
+    ...(has("catalog_describe") ? [] : [createCatalogDescribeTool(catalog, catalogProblem)]),
+    ...(has("catalog_check_sql") ? [] : [createCatalogCheckTool(catalog, catalogProblem, joinMap)]),
+    ...(has("propose_spec") ? [] : [createProposeSpecTool(specs, { catalog, catalogProblem, joins: joinMap, standards })]),
+  ];
   const includeCoding = opts.codingTools ?? true;
   const stagedTools = new Set(opts.stageFileEdits && includeCoding
     ? ["edit", "write"].filter((name) => !allCoopTools.some((tool) => tool.contract.name === name))
@@ -1794,6 +1925,16 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             scope,
             env: toCoopEnv(api.env, ctx),
             cwd: api.env.cwd,
+            ...(staging && contract.name === "catalog_check_sql" &&
+              api.conversationId === ROOT_CONVERSATION_ID && api.env.cwd === opts.cwd ? {
+                readStagedSql: async (file: string, maxBytes: number) => {
+                  const overlay = await staging.overlayForRead(file);
+                  if (!overlay) return undefined;
+                  const info = getOrThrow(await overlay.fileInfo(file, ctx));
+                  if (info.size > maxBytes) throw new Error(`The staged SQL file is larger than ${maxBytes} bytes.`);
+                  return toCoopEnv(overlay, ctx).readFile(file);
+                },
+              } : {}),
             onLineageVerified: (target) => {
               // Coding-tool paths reach the kernel normalised; record both spellings.
               workflow.recordLineage(target);
@@ -1815,7 +1956,10 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     name: "coop",
     tools: durableTools,
     // Same text on every request, so the provider's prompt cache stays warm.
-    sections: [section("coop_charter", () => charterText)],
+    sections: [
+      section("coop_charter", () => charterText),
+      ...(clientMaterialText === null ? [] : [section("coop_client_material", () => clientMaterialText)]),
+    ],
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api) => {
@@ -1995,6 +2139,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     discardChangeSet: discardStaging,
     retainChangeSet: (set) => staging?.retain(set),
     reviewChangeSet: (set) => kernel.reviewChangeSet(set.hash, set.hops.map((hop) => hop.path), scope),
+    verifyChangeSet: (set, signal) => verifyChangeSet(set, verifiers, { signal }),
     async applyApprovedChangeSet(turnId, set, approvedHash) {
       if (!stagedEnv) return { ok: false, stage: "preflight", failedHop: null, reason: "Staging is disabled." };
       const decision = await kernel.evaluateChangeSet(set.hash, set.hops.map((hop) => hop.path), {

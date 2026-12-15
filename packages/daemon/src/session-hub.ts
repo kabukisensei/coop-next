@@ -37,8 +37,11 @@ import {
   CoopConversationIdleError,
   CoopSessionRuntime,
   createConfiguredModels,
+  expandGuideCommand,
   renderCharter,
   type ChangeSet,
+  type ChangeSetChecks,
+  type ChangeSetVerifier,
   type CoopCredentialStore,
   type CoopFollower,
   type CoopPolicyBlock,
@@ -107,6 +110,11 @@ export type SessionModelFactory = (session: {
 export interface SessionHubOptions {
   /** Test seam for a harness explicitly exercising the existing direct-write path. */
   stageFileEdits?: boolean;
+  /**
+   * Checks to run on every staged change set besides the built-in SQL names-and-joins check, such as
+   * `tabularEditorBpaVerifier` with the analyzer's path from machine configuration.
+   */
+  verifiers?: (scope: ResolvedScope) => ChangeSetVerifier[];
   modelFactory?: SessionModelFactory;
   /**
    * The host's credential store the default model factory signs requests from (pi-ai's
@@ -398,6 +406,8 @@ interface SessionInput {
   text: string;
   content: CoopInputContent;
   attachments: TranscriptMessage["attachments"] & {};
+  /** The guide command the text started with; the model got the guide, the transcript shows the typed text. */
+  guide?: string;
 }
 
 function publicSteer(steer: TrackedSteer): PendingSteer {
@@ -459,6 +469,9 @@ function modelChangeBody(body: unknown): { modelId: string; reasoning: Reasoning
 /** The daemon's turn: from an accepted submitTurn until its runs settled and no approval waits. */
 interface ActiveTurn {
   changeReview?: { approvalId: string; set: ChangeSet; overlayHash: string } | undefined;
+  /** The verify step for the change set about to be shown: running, or its result. */
+  checksAbort?: AbortController | undefined;
+  checks?: { hash: string; pending: boolean; result?: ChangeSetChecks | undefined } | undefined;
   /** Runs of this turn not settled yet (the input, then approval notes). */
   inflight: number;
   aborted: boolean;
@@ -693,6 +706,7 @@ export class SessionHub {
   private readonly legacyAskUser: boolean;
 
   private readonly stageFileEdits: boolean;
+  private readonly verifiers: ((scope: ResolvedScope) => ChangeSetVerifier[]) | undefined;
 
   constructor(options: SessionHubOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -701,6 +715,7 @@ export class SessionHub {
     const credentials = options.credentials;
     this.modelFactory = options.modelFactory ?? (() => createConfiguredModels({}, credentials ? { credentials } : {}));
     this.stageFileEdits = options.stageFileEdits ?? true;
+    this.verifiers = options.verifiers;
     this.clientBaseDir = options.clientBaseDir ?? defaultClientBaseDir();
     this.machineDir = options.machineDir;
     this.beforeSubmit = options.beforeSubmit;
@@ -893,6 +908,7 @@ export class SessionHub {
       ...(reasoning ? { reasoning } : {}),
       sqlitePath,
       stageFileEdits: this.stageFileEdits,
+      ...(this.verifiers ? { extraVerifiers: this.verifiers(scope) } : {}),
       // Only approval notes and steers are ever queued (turn inputs are refused while busy). If the run
       // they wait behind fails, they are withdrawn instead of waiting for an input the daemon would refuse.
       afterFailedRun: "withdraw",
@@ -977,7 +993,10 @@ export class SessionHub {
   async close(): Promise<void> {
     this.closed = true;
     // Before the first await: requests already queued on a session's lock find it closing.
-    for (const s of this.sessions.values()) s.closing = true;
+    for (const s of this.sessions.values()) {
+      s.closing = true;
+      s.turn?.checksAbort?.abort();
+    }
     // Opens still in flight finish first; each sees `closed` and closes its own harness.
     await Promise.allSettled([...this.opening.values()].map((o) => o.promise));
     const sessions = [...this.sessions.values()];
@@ -1175,11 +1194,15 @@ export class SessionHub {
     // event loop between rules, so other sessions keep running; a request without attachments does not wait.
     const attached = req.attachments === undefined ? prepareAttachments(undefined) : await prepareAttachmentsAsync(req.attachments);
     if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+    // A message that starts with a guide's command (`/new-fact ...`) reaches the model as the guide
+    // followed by the person's words; the transcript keeps what they typed.
+    const expanded = expandGuideCommand(req.text);
     const input: SessionInput = {
       requestId: req.requestId,
       text: req.text,
-      content: attached.parts.length > 0 ? [{ type: "text", text: req.text }, ...attached.parts] : req.text,
+      content: attached.parts.length > 0 ? [{ type: "text", text: expanded.text }, ...attached.parts] : expanded.text,
       attachments: attached.chips,
+      ...(expanded.guide ? { guide: expanded.guide.command } : {}),
     };
     const coop = s.coop;
     if (coop) {
@@ -1219,6 +1242,7 @@ export class SessionHub {
       messageId,
       ...(steer ? { steer: true } : {}),
       ...(input.attachments.length > 0 ? { attachments: input.attachments, text: input.text } : {}),
+      ...(input.guide !== undefined ? { text: input.text } : {}),
     };
   }
 
@@ -1487,10 +1511,47 @@ export class SessionHub {
     void done.finally(() => turn.settling.delete(done));
   }
 
-  private proposeChanges(s: ManagedSession, turn: ActiveTurn, coop: CoopHarness, set: ChangeSet, overlayHash = set.hash): ChangeSetRefusal | undefined {
+  /** The verify step on a change set; a check that throws becomes an `error` check, never a failed turn. */
+  private runChecks(turn: ActiveTurn, coop: CoopHarness, set: ChangeSet): Promise<ChangeSetChecks> {
+    const abort = new AbortController();
+    turn.checksAbort = abort;
+    const work = Promise.resolve()
+      .then(() => coop.verifyChangeSet(set, abort.signal))
+      .catch((error: unknown): ChangeSetChecks => {
+        const reason = error instanceof Error ? error.message : String(error);
+        return { hash: set.hash, checks: [{ id: "verify", label: "Checks", status: "error", summary: `The checks could not run: ${reason}`, findings: [] }] };
+      });
+    const settled = work.then(() => {
+      turn.settling.delete(settled);
+      if (turn.checksAbort === abort) turn.checksAbort = undefined;
+    });
+    turn.settling.add(settled);
+    return work;
+  }
+
+  /**
+   * Starts the verify step for `set` unless its result is already in hand. True while it runs: the
+   * turn holds (inflight) and the review card is shown, with the results, once it finishes.
+   */
+  private awaitChecks(s: ManagedSession, turn: ActiveTurn, coop: CoopHarness, set: ChangeSet): boolean {
+    if (turn.checks?.hash === set.hash) return turn.checks.pending;
+    turn.checks = { hash: set.hash, pending: true };
+    turn.inflight += 1;
+    void this.runChecks(turn, coop, set).then((result) => {
+      if (turn.checks?.hash === set.hash) turn.checks = { hash: set.hash, pending: false, result };
+      turn.inflight -= 1;
+      this.maybeEndTurn(s, turn);
+    });
+    return true;
+  }
+
+  private proposeChanges(
+    s: ManagedSession, turn: ActiveTurn, coop: CoopHarness, set: ChangeSet, overlayHash = set.hash,
+    checks: ChangeSetChecks | undefined = turn.checks?.hash === set.hash ? turn.checks.result : undefined,
+  ): ChangeSetRefusal | undefined {
     const decision = coop.reviewChangeSet(set);
     if (decision.action === "deny") return;
-    const preview = previewChangeSet(set);
+    const preview = previewChangeSet(set, checks);
     if (!preview.complete) {
       coop.discardChangeSet();
       const binaryFiles = set.hops.filter((hop) => hop.kind === "binary").map((hop) => sanitizeChangeText(hop.display).text);
@@ -1545,6 +1606,7 @@ export class SessionHub {
       const set = s.coop.changeSet();
       if (set.hash !== review.overlayHash) {
         this.closeChangeReview(s, turn, review.approvalId, false);
+        if (set.hops.length && this.awaitChecks(s, turn, s.coop, set)) return;
         const refusal = set.hops.length ? this.proposeChanges(s, turn, s.coop, set) : undefined;
         if (refusal) {
           this.explainUnreviewableChanges(s, turn, s.coop, refusal);
@@ -1556,6 +1618,7 @@ export class SessionHub {
     if (!turn.aborted && turn.last?.status === "done" && s.coop) {
       const set = s.coop.changeSet();
       if (set.hops.length) {
+        if (this.awaitChecks(s, turn, s.coop, set)) return;
         const refusal = this.proposeChanges(s, turn, s.coop, set);
         if (refusal) {
           this.explainUnreviewableChanges(s, turn, s.coop, refusal);
@@ -1623,12 +1686,23 @@ export class SessionHub {
     const s = this.requireSession(sessionId);
     const coop = s.coop;
     if (!coop) throw new DaemonHttpError(409, "This session has no durable harness; there is no turn to abort.");
-    return this.locked(s, () => this.abortHarnessTurn(s, coop));
+    // A replacement check runs under the session lock. Signal it before waiting for that lock.
+    const checking = s.turn?.checksAbort ? s.turn : undefined;
+    if (checking) {
+      checking.aborted = true;
+      checking.checksAbort?.abort();
+    }
+    return this.locked(s, () => checking && s.turn !== checking
+      ? { ok: true, aborted: true }
+      : this.abortHarnessTurn(s, coop));
   }
 
   private async abortHarnessTurn(s: ManagedSession, coop: CoopHarness): Promise<{ ok: true; aborted: boolean }> {
     const turn = s.turn;
-    if (turn) turn.aborted = true;
+    if (turn) {
+      turn.aborted = true;
+      turn.checksAbort?.abort();
+    }
     coop.approvals.clear(); // an approved call not retried yet must not run after the abort
     this.withdrawApprovals(s);
     // Steers the daemon holds behind an approval: withdrawn with it. Queued ones are withdrawn by the abort.
@@ -1881,8 +1955,18 @@ export class SessionHub {
         }
       }
     }
+    // The rest of a partly rejected set is checked again before its card; the turn holds meanwhile.
+    let replacementChecks: ChangeSetChecks | undefined;
+    if (replacement) {
+      turn.inflight += 1;
+      try {
+        replacementChecks = await this.runChecks(turn, coop, replacement);
+      } finally {
+        turn.inflight -= 1;
+      }
+    }
     this.closeChangeReview(s, turn, approvalId, result.outcome === "applied", result);
-    const refusal = replacement ? this.proposeChanges(s, turn, coop, replacement, overlayHash) : undefined;
+    const refusal = replacement && !s.closing && !turn.aborted ? this.proposeChanges(s, turn, coop, replacement, overlayHash, replacementChecks) : undefined;
     const failedPath = result.failedHopId === undefined ? undefined :
       set.hops.find((hop) => hopId(hop) === result.failedHopId)?.display;
     const restoredPaths = result.restoredHopIds?.map((id) => set.hops[ids.indexOf(id)]!.display) ?? [];
@@ -1895,7 +1979,7 @@ export class SessionHub {
         : "Change set refused before writing.",
       write_failed: "Applying the change set failed.",
     }[result.outcome];
-    if (!s.closing) {
+    if (!s.closing && !turn.aborted) {
       const noteResult = {
         ...result,
         ...(staleFiles.length ? { staleFiles } : failedPath === undefined ? {} : { failedFile: sanitizeChangeText(failedPath).text }),

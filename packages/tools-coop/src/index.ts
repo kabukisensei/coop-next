@@ -11,6 +11,8 @@ import {
 } from "./tabular-editor.ts";
 import type { RegisteredCoopTool } from "./types.ts";
 import { createWebFetchTool } from "./web-fetch.ts";
+import { createStandardsLookupTool } from "./standards-lookup.ts";
+import type { StandardsLibrary } from "@coop/config";
 
 export * from "./types.ts";
 export * from "./validate.ts";
@@ -24,6 +26,10 @@ export * from "./microsoft-mcp.ts";
 export * from "./web-fetch.ts";
 export * from "./ask-user.ts";
 export * from "./research-guidance.ts";
+export * from "./catalog-tools.ts";
+export * from "./sql-names.ts";
+export * from "./join-check.ts";
+export * from "./standards-lookup.ts";
 
 /**
  * Registers all coop, Microsoft CLI, research, and decision tools into CoopToolRegistry
@@ -31,7 +37,14 @@ export * from "./research-guidance.ts";
  */
 export function registerAllCoopCliTools(
   registry: CoopToolRegistry,
-  options: { tabularEditor?: TabularEditorToolOptions } = {},
+  options: {
+    tabularEditor?: TabularEditorToolOptions;
+    /**
+     * The standards library read when the session opened. Given (even as `undefined`, nothing synced):
+     * `standards_lookup` is registered. Left out: it is not.
+     */
+    standards?: StandardsLibrary | undefined;
+  } = {},
 ): Map<string, RegisteredCoopTool<any, any>> {
   const tools: RegisteredCoopTool<any, any>[] = [
     createDataDocTool(),
@@ -45,6 +58,7 @@ export function registerAllCoopCliTools(
     createPbiReportMutateTool(),
     createWebFetchTool(),
     createAskUserTool(),
+    ...("standards" in options ? [createStandardsLookupTool(options.standards)] : []),
   ];
 
   const handlers = new Map<string, RegisteredCoopTool<any, any>>();
@@ -54,3 +68,4 @@ export function registerAllCoopCliTools(
   }
   return handlers;
 }
+export * from "./spec-tools.ts";
