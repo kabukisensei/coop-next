@@ -290,8 +290,50 @@ test("propose_spec S-11: replaying the same tool call returns the same id", asyn
   store.record({ ...customerSpec(), goal: "A second spec" });
   const earlier = await tool.execute({ ...customerSpec() }, {} as never) as { specId: string };
   assert.equal(earlier.specId, first.specId);
+  assert.equal(store.latest()?.id, first.specId);
+  assert.equal(store.record({ ...customerSpec(), goal: "A second spec" }).id, "spec-2");
   assert.equal(store.latest()?.id, "spec-2");
 });
+
+test("verify: reverting to a retained spec makes its file the one to verify", async () => {
+  const store = new SpecStore();
+  const a = customerSpec();
+  const b = { ...a, file: "warehouse/gold/vw_dim_vendor.sql", object: "gold.vw_dim_vendor" };
+  assert.equal(store.record(a).id, "spec-1");
+  assert.equal(store.record(b).id, "spec-2");
+  assert.equal(store.record(a).id, "spec-1");
+  assert.equal(store.get("spec-2")?.spec, b);
+
+  const sql = await scripted("dim-01-customer", CUSTOMER_FILE);
+  const verifiers = [specVerifier(store)];
+  const pass = (await verifyChangeSet(setOf({ [a.file]: sql }), verifiers)).checks[0]!;
+  assert.equal(pass.status, "pass", JSON.stringify(pass.findings));
+  assert.equal(store.latest()?.id, "spec-1");
+  const fail = (await verifyChangeSet(setOf({ [b.file]: sql }), verifiers)).checks[0]!;
+  assert.equal(fail.status, "fail");
+  assert.ok(fail.findings.some(({ path, message }) => path === b.file && message.startsWith("outside spec-1:")));
+});
+
+for (const [limit, capacity, warningText] of [
+  ["count", 20, ""],
+  ["UTF-8 bytes", 11, "é".repeat(90_000)],
+] as const) {
+  test(`SpecStore: a revert refreshes eviction order under the ${limit} cap`, () => {
+    const store = new SpecStore();
+    const warnings = [{ severity: "warning", field: "goal", message: warningText }] as const;
+    const specs = Array.from({ length: capacity + 1 }, (_, i) => ({ ...customerSpec(), goal: `Goal ${i}` }));
+    for (const spec of specs.slice(0, capacity)) store.record(spec, [...warnings]);
+
+    assert.equal(store.record(specs[0]!).id, "spec-1");
+    assert.equal(store.all().length, capacity);
+    assert.equal(store.record(specs[capacity]!, [...warnings]).id, `spec-${capacity + 1}`);
+    const retained = store.all();
+    assert.equal(retained.length, capacity);
+    assert.equal(store.get("spec-2"), undefined);
+    assert.equal(retained.at(-2)?.id, "spec-1");
+    assert.ok(retained.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0) <= 2 * 1024 * 1024);
+  });
+}
 
 test("SpecStore S-11: retains only the latest 20 entries and keeps ids increasing", () => {
   const store = new SpecStore();

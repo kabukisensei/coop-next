@@ -97,8 +97,12 @@ export class SpecStore {
 
   record(spec: ModelingSpec, warnings: SpecProblem[] = [], at = new Date().toISOString()): RecordedSpec {
     const digest = createHash("sha256").update(JSON.stringify(spec)).digest("hex");
-    const existing = this.specs.find((s) => s.digest === digest);
-    if (existing) return existing.entry;
+    const index = this.specs.findIndex((s) => s.digest === digest);
+    if (index !== -1) {
+      const [existing] = this.specs.splice(index, 1);
+      this.specs.push(existing!);
+      return existing!.entry;
+    }
     const entry: RecordedSpec = { id: `spec-${this.nextId}`, hash: digest.slice(0, 16), at, spec, warnings };
     const bytes = Buffer.byteLength(JSON.stringify(entry));
     if (bytes > SPEC_HISTORY_BYTES) throw new Error("The spec and its warnings are too large to record.");
