@@ -204,3 +204,30 @@ test("daemon: catalog_check_sql holds a script's joins against the synced join m
     await cleanup(d, fx);
   }
 });
+
+test("join checker sweep: 100,000 SQL characters with many reused aliases stay under 250 ms", () => {
+  const statement = "SELECT 1 FROM dbo.salesline a JOIN dbo.salestable b ON a.salesid=b.salesid;\n";
+  const sql = statement.repeat(Math.floor(100_000 / statement.length)).padEnd(100_000);
+  const map = parseJoinArticle("source_d365_fo_joins", FO_JOINS);
+  const start = performance.now();
+  const checked = checkSqlJoins(sql, map);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `alias and relation lookup took ${elapsed.toFixed(1)} ms`);
+  assert.equal(checked.checkedJoins, Math.floor(100_000 / statement.length));
+  assert.deepEqual(checked.problems, []);
+});
+
+test("join checker sweep: a large relation map is indexed once for an entire script", () => {
+  const statement = "SELECT 1 FROM dbo.salesline a JOIN dbo.salestable b ON a.salesid=b.salesid;\n";
+  const sql = statement.repeat(Math.floor(100_000 / statement.length)).padEnd(100_000);
+  const map = parseJoinArticle("source_d365_fo_joins", FO_JOINS);
+  for (let i = 0; i < 40_000; i++) {
+    map.relations.push({ ...map.relations[0]!, fromTable: `fake_from_${i}`, toTable: `fake_to_${i}` });
+  }
+  const start = performance.now();
+  const checked = checkSqlJoins(sql, map);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `relation lookup took ${elapsed.toFixed(1)} ms`);
+  assert.equal(checked.checkedJoins, Math.floor(100_000 / statement.length));
+  assert.deepEqual(checked.problems, []);
+});
