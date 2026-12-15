@@ -85,7 +85,7 @@ export function parseFrontMatter(text: string): { fields: Record<string, string>
   if (!m) return { fields: null, body: t };
   const fields: Record<string, string> = {};
   for (const line of m[1]!.split(/\r?\n/)) {
-    const kv = /^([A-Za-z_][A-Za-z0-9_-]*):(.*)$/.exec(line);
+    const kv = /^([A-Za-z_][A-Za-z0-9_-]*):([\s\S]*)$/.exec(line);
     if (kv) fields[kv[1]!] = scalar(kv[2]!);
   }
   return { fields, body: t.slice(m[0].length) };
@@ -142,6 +142,10 @@ async function readRevision(root: string): Promise<string | undefined> {
   return undefined;
 }
 
+function promptField(value: string, limit: number): string {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim().slice(0, limit);
+}
+
 /**
  * Reads the active articles of a standards checkout. Only regular `.md` files inside the root are
  * read; links, dotfiles and the top-level `deprecation/`, `standards/` and `scripts/` folders are
@@ -186,7 +190,14 @@ export async function loadStandardsLibrary(
         continue;
       }
       const { fields, body } = parseFrontMatter(text);
-      if (!fields || !STANDARDS_REQUIRED_FIELDS.every((key) => fields[key])) continue;
+      if (!fields) continue;
+      for (const key of STANDARDS_REQUIRED_FIELDS) {
+        const value = fields[key];
+        if (!value) continue;
+        fields[key] = key === "id" ? promptField(value, 128) :
+          key === "title" ? promptField(value, 200) : promptField(value.toLowerCase(), 64);
+      }
+      if (!STANDARDS_REQUIRED_FIELDS.every((key) => fields[key])) continue;
       if (fields.status!.toLowerCase() !== "active") continue;
       const domain = coopDomainFor(fields);
       if (!DOMAIN_RE.test(domain)) continue;

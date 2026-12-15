@@ -334,3 +334,57 @@ test("S-4: unquoted front matter handles long runs without rescanning", async ()
     assert.ok(elapsed < 250, `front matter took ${elapsed.toFixed(1)} ms`);
   }
 });
+
+test("S-7: standards metadata is single-line and capped before entering the prompt", async () => {
+  const root = await tmpdir("coop-std-metadata-");
+  const fx = await makeFixture("coop-std-index-");
+  try {
+    const big = {
+      ...fields("x", "sql", "gold", "view", "agnostic"),
+      id: JSON.stringify("id\u0000\nid" + "x".repeat(200)),
+      title: JSON.stringify("Title\n\n## Injected Section\n" + "x".repeat(200_000)),
+      layer: JSON.stringify("gold\tview" + "x".repeat(100)),
+      artifact: JSON.stringify("view\u2028type" + "x".repeat(100)),
+      technology: JSON.stringify("sql\u0085dialect" + "İ".repeat(100)),
+    };
+    await fs.writeFile(path.join(root, "long.md"), article(big, "body"));
+    const lib = (await loadStandardsLibrary(root))!;
+    const [a] = lib.articles;
+    assert.ok(a);
+    assert.equal(a.id.length, 128);
+    assert.equal(a.title.length, 200);
+    assert.deepEqual([a.layer.length, a.artifact.length, a.technology.length], [64, 64, 64]);
+    assert.match(a.title, /^Title ## Injected Section x/);
+    assert.match(a.id, /^id id/);
+    assert.match(a.layer, /^gold view/);
+    assert.match(a.artifact, /^view type/);
+    assert.match(a.technology, /^sql dialect/);
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    assert.doesNotMatch(await buildClientMaterial(scope, lib), /\n## Injected Section/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await cleanup(undefined, fx);
+  }
+});
+
+test("S-7: standards index has independent row and character budgets, with an omission count", async () => {
+  const fx = await makeFixture("coop-std-index-budget-");
+  try {
+    const root = path.join(fx.tmp, "standards");
+    await writeLibrary(root);
+    const lib = (await loadStandardsLibrary(root))!;
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const template = lib.articles.find((a) => a.layer === "gold")!;
+    const entries = Array.from({ length: 72 }, (_, i) => ({ ...template, id: `row-${i}`, title: "x" }));
+    const short = await buildClientMaterial(scope, { ...lib, articles: entries });
+    assert.equal(short.match(/^- row-/gm)?.length, 60);
+    assert.match(short, /\(\+12 more, use standards_lookup\)/);
+    const long = await buildClientMaterial(scope, { ...lib, articles: entries.map((a) => ({ ...a, title: "x".repeat(200) })) });
+    const index = long.slice(long.indexOf("### Index"));
+    const listed = index.match(/^- row-/gm)?.length ?? 0;
+    assert.ok(index.length <= 12_000 && listed > 0 && listed < 60);
+    assert.ok(index.includes(`(+${72 - listed} more, use standards_lookup)`));
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});

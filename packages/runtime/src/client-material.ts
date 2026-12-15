@@ -8,6 +8,10 @@ export const STANDARDS_SOURCE_ID = "coop-standards";
 /** The most text of always-shown standards articles; past it they are listed in the index only. */
 export const ALWAYS_SHOWN_CHAR_LIMIT = 24_000;
 
+/** Keep the index within half the full-article budget, even with hundreds of short entries. */
+const INDEX_CHAR_LIMIT = 12_000;
+const INDEX_LOOKUP_ARTICLE_LIMIT = 60;
+
 /** Largest pack or memory file put into the section, in bytes. */
 export const CLIENT_FILE_CHAR_LIMIT = 32_000;
 
@@ -43,12 +47,14 @@ function standardsText(library: StandardsLibrary | undefined): string {
     ].join("\n");
   }
   const rev = library.revision ? ` at ${library.revision.slice(0, 12)}` : "";
-  const shown: StandardsArticle[] = [];
+  const shown = new Map<StandardsArticle, string>();
   let total = 0;
   for (const a of library.articles.filter(alwaysShown)) {
-    if (total + a.body.length > ALWAYS_SHOWN_CHAR_LIMIT) continue;
-    shown.push(a);
-    total += a.body.length;
+    const file = a.file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
+    const article = `\n### ${a.title} (${a.id}, ${file})\n${a.body}`;
+    if (total + article.length + 1 > ALWAYS_SHOWN_CHAR_LIMIT) continue;
+    shown.set(a, article);
+    total += article.length + 1;
   }
   const lines = [
     `## Team standards (coop-standards${rev})`,
@@ -56,9 +62,24 @@ function standardsText(library: StandardsLibrary | undefined): string {
     `Source systems for this client: ${library.sourceSystems.length ? library.sourceSystems.join(", ") : "none"}.`,
     "",
     "### Index (id: title [domain / layer / artifact / technology])",
-    ...library.articles.map((a) => `- ${a.id}: ${a.title} [${a.domain} / ${a.layer} / ${a.artifact} / ${a.technology}]${shown.includes(a) ? " (shown below)" : ""}`),
   ];
-  for (const a of shown) lines.push("", `### ${a.title} (${a.id}, ${a.file})`, a.body);
+  const more = (count: number) => `(+${count} more, use standards_lookup)`;
+  let indexSize = lines.at(-1)!.length + more(library.articles.length).length + 1;
+  let omitted = 0;
+  let lookupCount = 0;
+  for (const a of library.articles) {
+    const visible = shown.has(a);
+    const line = `- ${a.id}: ${a.title} [${a.domain} / ${a.layer} / ${a.artifact} / ${a.technology}]${visible ? " (shown below)" : ""}`;
+    if (indexSize + line.length + 1 > INDEX_CHAR_LIMIT || (!visible && lookupCount >= INDEX_LOOKUP_ARTICLE_LIMIT)) {
+      omitted++;
+      continue;
+    }
+    lines.push(line);
+    indexSize += line.length + 1;
+    if (!visible) lookupCount++;
+  }
+  if (omitted) lines.push(more(omitted));
+  lines.push(...shown.values());
   return lines.join("\n");
 }
 
