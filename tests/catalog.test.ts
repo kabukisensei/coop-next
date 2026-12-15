@@ -383,3 +383,34 @@ test("S-14: aliases bind per statement and conflicting nested aliases are unchec
   assert.deepEqual(nested.problems, []);
   assert.equal(nested.unchecked, 2);
 });
+
+test("S-15: 20,000 choice options build within 250 ms and keep locale precedence", () => {
+  const optionSets = [
+    "EntityName,OptionSetName,Option,LocalizedLabel,LocalizedLabelLanguageCode",
+    ...Array.from({ length: 20_000 }, (_, i) => `account,statecode,${i},choice ${i},1031`),
+    "account,statecode,1,English choice,1033",
+    "account,statecode,1,Later label,1033",
+  ].join("\n");
+  const start = performance.now();
+  const { optionSets: sets } = buildCatalog({ columns: COLUMNS, optionSets });
+  const elapsed = performance.now() - start;
+  assert.equal(sets[0]?.options.length, 20_000);
+  assert.deepEqual(sets[0]?.options[1], { value: 1, label: "English choice" });
+  assert.ok(elapsed < 250, `option indexing took ${elapsed.toFixed(1)} ms`);
+});
+
+test("S-15: concurrent catalog saves use separate temp files and a failed rename leaves none", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-atomic-"));
+  try {
+    const file = catalogPath(root);
+    await fs.mkdir(file, { recursive: true });
+    await assert.rejects(saveCatalog(root, sampleCatalog()));
+    assert.deepEqual(await fs.readdir(path.dirname(file)), ["catalog.json"]);
+    await fs.rmdir(file);
+    await Promise.all(Array.from({ length: 8 }, (_, i) => saveCatalog(root, { ...sampleCatalog(), source: `source-${i}` })));
+    assert.match((await loadCatalog(root))!.source!, /^source-[0-7]$/);
+    assert.deepEqual(await fs.readdir(path.dirname(file)), ["catalog.json"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

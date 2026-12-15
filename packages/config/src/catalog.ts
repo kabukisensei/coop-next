@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { GuardedReadError, readGuardedText } from "./guarded-read.ts";
@@ -157,7 +158,7 @@ export function buildCatalog(files: CatalogImportFiles, meta: { capturedAt?: str
         .map((r) => ({ table: r.entityname!, column: r.attributename!, referencedTable: r.referencedentity!, referencedColumn: r.referencedattribute! }))
     : [];
   const lang = meta.languageCode ?? "1033";
-  const sets = new Map<string, CatalogOptionSet & { langs: Map<number, string> }>();
+  const sets = new Map<string, Omit<CatalogOptionSet, "options"> & { options: Map<number, CatalogOption & { language: string }> }>();
   const addOptions = (text: string, file: string, global: boolean) => {
     for (const r of records(text, file, ["entityname", "optionsetname", "option", "localizedlabel"])) {
       const value = Number(r.option);
@@ -165,24 +166,23 @@ export function buildCatalog(files: CatalogImportFiles, meta: { capturedAt?: str
       const key = `${r.entityname}.${r.optionsetname}`.toLowerCase();
       let s = sets.get(key);
       if (!s) {
-        s = { table: r.entityname, column: r.optionsetname, options: [], langs: new Map() };
+        s = { table: r.entityname, column: r.optionsetname, options: new Map() };
         if (global && r.globaloptionsetname) s.globalName = r.globaloptionsetname;
         sets.set(key, s);
       }
       const code = r.localizedlabellanguagecode ?? "";
-      const existing = s.options.find((o) => o.value === value);
-      if (!existing) {
-        s.options.push({ value, label: r.localizedlabel ?? "" });
-        s.langs.set(value, code);
-      } else if (code === lang && s.langs.get(value) !== lang) {
-        existing.label = r.localizedlabel ?? "";
-        s.langs.set(value, code);
+      const existing = s.options.get(value);
+      if (!existing || (code === lang && existing.language !== lang)) {
+        s.options.set(value, { value, label: r.localizedlabel ?? "", language: code });
       }
     }
   };
   if (files.optionSets) addOptions(files.optionSets, "optionSets", false);
   if (files.globalOptionSets) addOptions(files.globalOptionSets, "globalOptionSets", true);
-  const optionSets = [...sets.values()].map(({ langs: _langs, ...s }) => ({ ...s, options: s.options.sort((a, b) => a.value - b.value) }));
+  const optionSets = [...sets.values()].map(({ options, ...s }) => ({
+    ...s,
+    options: [...options.values()].sort((a, b) => a.value - b.value).map(({ value, label }) => ({ value, label })),
+  }));
   return {
     version: CATALOG_VERSION,
     ...(meta.capturedAt ? { capturedAt: meta.capturedAt } : {}),
@@ -262,9 +262,19 @@ export async function loadCatalog(clientDir: string): Promise<Catalog | undefine
 export async function saveCatalog(clientDir: string, catalog: Catalog): Promise<string> {
   const file = catalogPath(clientDir);
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(catalog)}\n`, "utf8");
-  await fs.rename(tmp, file);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  const handle = await fs.open(tmp, "wx");
+  try {
+    try {
+      await handle.writeFile(`${JSON.stringify(catalog)}\n`, "utf8");
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(tmp, file);
+  } catch (error) {
+    await fs.unlink(tmp).catch(() => undefined);
+    throw error;
+  }
   return file;
 }
 
