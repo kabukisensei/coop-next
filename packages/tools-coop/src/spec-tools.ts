@@ -205,7 +205,7 @@ export function isSafeRepoPath(p: string): boolean {
 
 /** `a/b.sql`, `./a/b.sql` and `a\b.sql` are the same file. */
 export function normalizeRepoPath(p: string): string {
-  return p.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/");
+  return p.replace(/\\/g, "/").replace(/\/{2,}/g, "/").split("/").filter((part) => part !== ".").join("/");
 }
 
 const plainName = (n: string) => n.replace(/[[\]"]/g, "").trim();

@@ -261,3 +261,19 @@ test("daemon: a guide command expands for the model only; the transcript shows w
     await cleanup(d, fx);
   }
 });
+
+test("verify S-10: a file in an unrelated directory cannot satisfy a root-level spec", async () => {
+  const store = new SpecStore();
+  store.record({ ...customerSpec(), file: "vw_dim_customer.sql" });
+  const sql = await scripted("dim-01-customer", CUSTOMER_FILE);
+  const file = "scratch/unrelated/vw_dim_customer.sql";
+  const verifiers = [specVerifier(store)];
+  const check = (await verifyChangeSet(setOf({ [file]: sql }), verifiers)).checks[0]!;
+  assert.equal(check.status, "fail");
+  assert.deepEqual(check.findings.map(({ path, severity }) => [path, severity]), [
+    ["vw_dim_customer.sql", "error"], [file, "warning"],
+  ]);
+
+  store.record({ ...customerSpec(), file: "scratch/./unrelated/./vw_dim_customer.sql" });
+  assert.equal((await verifyChangeSet(setOf({ [file]: sql }), verifiers)).checks[0]!.status, "pass");
+});

@@ -183,7 +183,7 @@ function hopIs(hop: Hop, file: string): boolean {
   const fold = (p: string) => (hop.ignorePathCase ? p.toLowerCase() : p);
   const want = fold(normalizeRepoPath(file));
   const have = fold(normalizeRepoPath(hop.display));
-  return have === want || fold(normalizeRepoPath(hop.path)).endsWith(`/${want}`);
+  return have === want;
 }
 
 /** The names a TMDL file declares as measures. */
