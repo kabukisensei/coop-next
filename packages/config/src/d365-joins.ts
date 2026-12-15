@@ -36,18 +36,21 @@ const BACKTICKED = new RegExp(String.raw`\x60(${NAME})\x60`, "g");
 
 /** Splits a cell at commas outside parentheses. */
 function items(cell: string): string[] {
+  if (!cell.includes(",")) return cell ? [cell] : [];
   const out: string[] = [];
   let depth = 0;
-  let cur = "";
-  for (const c of cell) {
-    if (c === "(") depth++;
-    else if (c === ")") depth--;
-    if (c === "," && depth === 0) {
-      out.push(cur.trim());
-      cur = "";
-    } else cur += c;
+  let start = 0;
+  for (const { 0: mark, index } of cell.matchAll(/[()]|,+/g)) {
+    if (mark === "(") depth++;
+    else if (mark === ")") depth--;
+    else if (depth === 0) {
+      out.push(cell.slice(start, index).trim());
+      if (mark.length > 1) out.push(""); // A run has an empty separator, reported as a partial cell.
+      start = index + mark.length;
+    }
   }
-  if (cur.trim()) out.push(cur.trim());
+  const rest = cell.slice(start).trim();
+  if (rest) out.push(rest);
   return out;
 }
 
@@ -96,7 +99,7 @@ export function parseJoinArticle(id: string, body: string): JoinMap {
   const relations: JoinRelation[] = [];
   const unparsed: string[] = [];
   let inTable = false;
-  for (const raw of body.split("\n")) {
+  for (const { 0: raw } of body.matchAll(/[^\n]+|\n{2,}/g)) {
     const line = raw.trim();
     if (!line.startsWith("|")) {
       inTable = false;

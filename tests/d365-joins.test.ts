@@ -228,3 +228,13 @@ test("sweep: join checks avoid rescanning all table references per equality", ()
   assert.equal(result.checkedJoins, count);
   assert.ok(time < 250, `join checking took ${time.toFixed(1)} ms`);
 });
+
+test("sweep: repeated empty join-map separators and blank rows do not multiply work", () => {
+  const header = "| From | To |\n";
+  const body = header + "| `a.x`" + ",".repeat(5 * 1024 * 1024) + " | `b.y` |\n";
+  const start = performance.now();
+  const result = parseJoinArticle("fixture", body + "\n".repeat(5 * 1024 * 1024) + "| `c.x` | `d.y` |");
+  assert.equal(result.relations.length, 1);
+  assert.match(result.unparsed[0] ?? "", /read in part/);
+  assert.ok(performance.now() - start < 250);
+});
