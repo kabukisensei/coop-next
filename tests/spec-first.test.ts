@@ -442,3 +442,13 @@ test("spec prompt sweep: a catalog error passed to the model has a bounded lengt
   const catalogError = result.unchecked.find((item) => item.startsWith("the catalog could not be read ("))!;
   assert.equal(catalogError.slice("the catalog could not be read (".length, -1).length, SPEC_MAX_CHARS);
 });
+
+test("spec parser sweep: stops serializing as soon as text alone exceeds the spec budget", () => {
+  const oversized = {
+    ...customerSpec(),
+    goal: "a".repeat(5 * 1024 * 1024),
+    get assumptions(): string[] { assert.fail("fields after an oversized value must not be visited"); },
+  };
+  assert.throws(() => readSpec(oversized), /longer than/);
+  assert.match(checkSpec(oversized, {}).problems[0]!.message, /longer than/);
+});

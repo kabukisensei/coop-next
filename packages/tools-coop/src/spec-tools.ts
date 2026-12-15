@@ -129,6 +129,24 @@ export class SpecStore {
 /** Largest spec, as JSON, the tool reads. */
 export const SPEC_MAX_CHARS = 200_000;
 
+/** JSON escaping can only increase the size of a string value. Stop before encoding known excess. */
+function exceedsSpecBudget(value: unknown): boolean {
+  let remaining = SPEC_MAX_CHARS;
+  const overBudget = new Error("spec character budget");
+  try {
+    return JSON.stringify(value, (_key, field: unknown) => {
+      if (typeof field === "string") {
+        remaining -= field.length;
+        if (remaining < 0) throw overBudget;
+      }
+      return field;
+    }).length > SPEC_MAX_CHARS;
+  } catch (error) {
+    if (error === overBudget) return true;
+    throw error;
+  }
+}
+
 function str(raw: unknown, field: string, required: boolean, preserve = false): string | undefined {
   if (raw === undefined || raw === null) {
     if (required) throw new Error(`${field} is required.`);
@@ -161,7 +179,7 @@ function defined<T extends object>(o: T): T {
 /** Reads a spec from tool arguments; throws on a wrong shape (the checks on content come after). */
 export function readSpec(args: unknown): ModelingSpec {
   const raw = (args ?? {}) as Record<string, unknown>;
-  if (JSON.stringify(raw).length > SPEC_MAX_CHARS) throw new Error(`The spec is longer than ${SPEC_MAX_CHARS} characters.`);
+  if (exceedsSpecBudget(raw)) throw new Error(`The spec is longer than ${SPEC_MAX_CHARS} characters.`);
   const kind = str(raw.kind, "kind", true)!;
   if (!(SPEC_KINDS as readonly string[]).includes(kind)) throw new Error(`kind must be one of ${SPEC_KINDS.join(", ")}.`);
   return defined<ModelingSpec>({
@@ -263,7 +281,7 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
   const problems: SpecProblem[] = [];
   const unchecked: string[] = [];
   const checked = { sources: 0, columns: 0, joins: 0, standards: 0 };
-  if (JSON.stringify(spec).length > SPEC_MAX_CHARS) {
+  if (exceedsSpecBudget(spec)) {
     problems.push({ severity: "error", field: "spec", message: `The spec is longer than ${SPEC_MAX_CHARS} characters.` });
     return { problems, checked, unchecked };
   }
