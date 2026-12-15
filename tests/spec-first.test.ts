@@ -353,3 +353,19 @@ test("readSpec S-13 rejects otherwise valid spec arguments above the character l
   assert.equal(readSpec({ ...spec, goal: "a".repeat(room) }).goal.length, room);
   assert.throws(() => readSpec({ ...spec, goal: "a".repeat(room + 1) }), /longer than/);
 });
+
+test("spec verifier sweep: a run of 100,000 blank lines does not stall measure scanning", async () => {
+  const store = new SpecStore();
+  const file = "model.tmdl";
+  store.record({
+    kind: "measure", goal: "Add a measure.", object: "Model", file, doneWhen: ["Declared"], tests: ["Inspect"],
+    measures: [{ name: "Net Sales" }],
+  });
+  for (const newline of ["\n", "\r"]) {
+    const set = setOf({ [file]: newline.repeat(100_000) + "!\n  measure 'Net Sales' = 1" });
+    const start = performance.now();
+    const check = (await verifyChangeSet(set, [specVerifier(store)])).checks[0]!;
+    assert.ok(performance.now() - start < 250, "blank lines must be scanned in under 250 ms");
+    assert.equal(check.status, "pass");
+  }
+});

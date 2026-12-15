@@ -197,7 +197,7 @@ function hopIs(hop: Hop, file: string): boolean {
 /** The names a TMDL file declares as measures. */
 function tmdlMeasures(text: string): Set<string> {
   const names = new Set<string>();
-  for (const m of text.matchAll(/^\s*measure\s+('(?:[^']|'')+'|[^\s=]+)/gim)) {
+  for (const m of text.matchAll(/^[\t ]*measure[\t ]+('(?:[^'\r\n]|'')+'|[^'\s=][^\s=]*)/gim)) {
     const raw = m[1]!;
     names.add((raw.startsWith("'") ? raw.slice(1, -1).replace(/''/g, "'") : raw).toLowerCase());
   }
