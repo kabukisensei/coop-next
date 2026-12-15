@@ -41,7 +41,7 @@
     {
       "type": "match",
       "path": "warehouse/gold/vw_fact_sales_line.sql",
-      "pattern": "cast\\s*\\([^)]*shippingdaterequested\\s+as\\s+date\\s*\\)",
+      "pattern": "cast\\s*\\((?:(?!cast\\s*\\()[^)])*shippingdaterequested\\s+as\\s+date\\s*\\)",
       "label": "casts the ship date to date"
     }
   ],

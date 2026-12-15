@@ -44,6 +44,8 @@ export type CodegenCheck =
   | { type: "outputs"; path: string; all: string[] }
   /** A regular expression (case-insensitive) the file must, or must not, match. `label` says what it means. */
   | { type: "match" | "no_match"; path: string; pattern: string; label: string }
+  /** Each pattern must occur after the preceding match. */
+  | { type: "match_sequence"; path: string; patterns: string[]; label: string }
   /** A TMDL measure: it exists, has a format string and the display folder, uses no `/`, and refers only to columns and measures the model has. */
   | { type: "measure"; path: string; name: string; displayFolder?: string; expression?: string };
 
@@ -124,7 +126,7 @@ export async function loadFixture(dir: string = FIXTURE_DIR): Promise<CodegenFix
 
 // --- scenarios -------------------------------------------------------------------------------
 
-const CHECK_TYPES = new Set(["file", "view", "sql_clean", "tables", "outputs", "match", "no_match", "measure"]);
+const CHECK_TYPES = new Set(["file", "view", "sql_clean", "tables", "outputs", "match", "no_match", "match_sequence", "measure"]);
 
 /** Reads and checks every `*.json` scenario in `dir` (sorted by file name). A malformed file, or none, throws. */
 export async function loadCodegenScenarios(dir: string = SCENARIO_DIR): Promise<CodegenScenario[]> {
@@ -145,6 +147,12 @@ export async function loadCodegenScenarios(dir: string = SCENARIO_DIR): Promise<
       if (!c || !CHECK_TYPES.has(c.type) || typeof c.path !== "string" || c.path === "") throw bad(`bad check ${JSON.stringify(c)}`);
       if ((c.type === "match" || c.type === "no_match") && (typeof c.pattern !== "string" || typeof c.label !== "string")) throw bad("match needs pattern and label");
       if (c.type === "match" || c.type === "no_match") new RegExp(c.pattern, "i");
+      if (c.type === "match_sequence") {
+        if (!Array.isArray(c.patterns) || !c.patterns.length || c.patterns.some((p) => typeof p !== "string" || !p) || typeof c.label !== "string") {
+          throw bad("match_sequence needs non-empty patterns and label");
+        }
+        for (const pattern of c.patterns) new RegExp(pattern, "i");
+      }
     }
     if (s.files && (typeof s.files !== "object" || Object.values(s.files).some((v) => typeof v !== "string"))) throw bad("files maps paths to text");
     out.push(s);
@@ -388,6 +396,18 @@ export async function runCheck(c: CodegenCheck, files: Map<string, string>, fixt
       if (text === undefined) return missingFile(label);
       const hit = new RegExp(c.pattern, "i").test(text);
       return [{ label, ok: c.type === "match" ? hit : !hit }];
+    }
+    case "match_sequence": {
+      const label = `${c.path}: ${c.label}`;
+      if (text === undefined) return missingFile(label);
+      let next = 0;
+      for (const pattern of c.patterns) {
+        const re = new RegExp(pattern, "gi");
+        re.lastIndex = next;
+        if (!re.test(text)) return [{ label, ok: false }];
+        next = re.lastIndex;
+      }
+      return [{ label, ok: true }];
     }
     case "measure":
       return checkMeasure(c, files);

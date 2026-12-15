@@ -311,3 +311,19 @@ test("S-2 disk sweep: evals refuse linked scenarios and oversized scripted files
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("sweep: built-in SQL scenario checks stay linear on long missing matches", async () => {
+  const scenarios = await loadCodegenScenarios();
+  const fixture = await loadFixture();
+  const checks = scenarios.flatMap((s) => s.checks).filter((c) =>
+    c.type === "match_sequence" || (c.type === "match" && (c.pattern.includes("isnull") || c.pattern.startsWith("cast"))));
+  assert.ok(checks.length >= 7);
+  for (const c of checks) {
+    const text = (c.type === "match" && c.pattern.startsWith("cast") ? "cast(".repeat(20_000) : " ".repeat(100_000)) + "!";
+    const start = performance.now();
+    const [result] = await runCheck(c, new Map([[c.path, text]]), fixture);
+    const elapsed = performance.now() - start;
+    assert.equal(result?.ok, false);
+    assert.ok(elapsed < 250, `${result?.label} took ${elapsed.toFixed(1)} ms`);
+  }
+});
