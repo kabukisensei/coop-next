@@ -338,3 +338,23 @@ test("sweep: blank runs and unopened eval fences scan without creating a line ar
   const elapsed = performance.now() - start;
   assert.ok(elapsed < 250, `eval scanners took ${elapsed.toFixed(1)} ms`);
 });
+
+test("sweep: isolated carriage returns do not restart fence matching", () => {
+  const prefix = "```sql file=fixture.sql\r".repeat(5_000);
+  const start = performance.now();
+  assert.deepEqual(parseGeneratedFiles("```\n" + prefix + "!"), []);
+  assert.ok(performance.now() - start < 250);
+});
+
+test("S-2 disk sweep: oversized eval scenarios and CSV fixtures are refused before parsing", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "coop-eval-file-cap-"));
+  try {
+    const oversized = "x".repeat(256 * 1024 + 1);
+    await fs.writeFile(path.join(dir, "one.json"), oversized);
+    await assert.rejects(loadCodegenScenarios(dir), /larger than 262144 bytes/);
+    await fs.writeFile(path.join(dir, "columns.csv"), oversized);
+    await assert.rejects(loadFixture(dir), /larger than 262144 bytes/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

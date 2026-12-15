@@ -130,6 +130,7 @@ const CHECK_TYPES = new Set(["file", "view", "sql_clean", "tables", "outputs", "
 
 /** Reads and checks every `*.json` scenario in `dir` (sorted by file name). A malformed file, or none, throws. */
 export async function loadCodegenScenarios(dir: string = SCENARIO_DIR): Promise<CodegenScenario[]> {
+  if (localPathProblem(dir)) throw new Error("Expected a local codegen scenarios directory.");
   const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".json")).sort();
   if (files.length === 0) throw new Error(`${dir}: no scenario (*.json) to run.`);
   const out: CodegenScenario[] = [];
@@ -520,7 +521,7 @@ export function scriptedCodegenAdapter(dir: string, name = "scripted"): CodegenE
   return {
     name,
     async generate(scenario) {
-      if (localPathProblem(scenario.id) || /[\\/]/.test(scenario.id) || scenario.id === "." || scenario.id === "..") {
+      if (localPathProblem(dir) || localPathProblem(scenario.id) || /[\\/]/.test(scenario.id) || !scenario.id || scenario.id === "." || scenario.id === "..") {
         throw new Error("Invalid scripted scenario id.");
       }
       const root = path.join(dir, scenario.id);
