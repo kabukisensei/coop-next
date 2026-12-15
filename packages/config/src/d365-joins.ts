@@ -29,7 +29,7 @@ interface Side {
 
 const NAME = String.raw`[A-Za-z_][\w$]*`;
 const SIMPLE = new RegExp(String.raw`^\x60(${NAME})\.(${NAME})\x60(?:\s*\([^)]*\))?$`);
-const COMPOSITE = new RegExp(String.raw`^\x60(${NAME})\x60\s*\(((?:\s*\x60${NAME}\x60\s*,?)+)\)$`);
+const COMPOSITE = new RegExp(String.raw`^\x60(${NAME})\x60\s*\(\s*(\x60${NAME}\x60(?:\s*(?:,\s*)?\x60${NAME}\x60)*)\s*,?\)$`);
 const COLUMN_ON = new RegExp(String.raw`^\x60(${NAME})\x60 on (.+)$`);
 const SAME_COLUMNS = /^same (?:\w+ )?columns$/i;
 const BACKTICKED = new RegExp(String.raw`\x60(${NAME})\x60`, "g");
@@ -67,7 +67,7 @@ function parseCell(cell: string, skipped: string[], fromSides?: Side[]): Side[] 
       sides.push({ table: simple[1]!.toLowerCase(), columns: [simple[2]!.toLowerCase()] });
       continue;
     }
-    const composite = COMPOSITE.exec(item);
+    const composite = item.endsWith(")") ? COMPOSITE.exec(item) : null;
     if (composite) {
       const columns = [...composite[2]!.matchAll(BACKTICKED)].map((m) => m[1]!.toLowerCase());
       sides.push({ table: composite[1]!.toLowerCase(), columns });

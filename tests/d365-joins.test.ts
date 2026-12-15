@@ -204,3 +204,15 @@ test("daemon: catalog_check_sql holds a script's joins against the synced join m
     await cleanup(d, fx);
   }
 });
+
+test("S-3: composite cells preserve optional separators and reject malformed input in linear time", () => {
+  const header = "| From | To |\n|---|---|\n";
+  const valid = parseJoinArticle("fixture", header + "| `t` (`a``b` ,\t`c` ,) | `u`, same three columns |");
+  assert.deepEqual(valid.relations[0]?.columns, [["a", "a"], ["b", "b"], ["c", "c"]]);
+  const bad = header + "| `t` (" + "`a`  ".repeat(100_000) + "! | `u.c` |";
+  const start = performance.now();
+  const parsed = parseJoinArticle("fixture", bad);
+  const elapsed = performance.now() - start;
+  assert.equal(parsed.unparsed.length, 1);
+  assert.ok(elapsed < 250, `composite parse took ${elapsed.toFixed(1)} ms`);
+});
