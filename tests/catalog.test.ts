@@ -473,3 +473,13 @@ test("sweep: bounded catalog edit distance avoids a full matrix for 100,000-char
   assert.equal(editDistance(a, b, 0), 1);
   assert.ok(performance.now() - start < 250);
 });
+
+test("sweep: CSV scans long quoted and unquoted field runs and blank records", () => {
+  for (const text of ["a".repeat(5 * 1024 * 1024), " ".repeat(5 * 1024 * 1024), "\n".repeat(5 * 1024 * 1024)]) {
+    const start = performance.now();
+    assert.deepEqual(parseCsv(text + "!"), [[text.startsWith("\n") ? "!" : text + "!"]]);
+    assert.deepEqual(parseCsv('"' + text + '"'), [[text]]);
+    assert.ok(performance.now() - start < 250);
+  }
+  assert.deepEqual(parseCsv('"a""b",c\r\n\r\n,d'), [['a"b', "c"], ["", "d"]]);
+});

@@ -73,28 +73,54 @@ export function parseCsv(text: string): string[][] {
   let field = "";
   let quoted = false;
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
-  for (; i < text.length; i++) {
+  const unquotedRun = /[^,\r\n]+/y;
+  const quoteRun = /"+/y;
+  const lineRun = /[\r\n]+/y;
+  const commas = /,+/y;
+  while (i < text.length) {
     const c = text[i]!;
     if (quoted) {
-      if (c === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else quoted = false;
-      } else field += c;
-      continue;
-    }
-    if (c === '"' && field === "") quoted = true;
-    else if (c === ",") {
+      const quote = text.indexOf('"', i);
+      if (quote < 0) {
+        field += text.slice(i);
+        break;
+      }
+      field += text.slice(i, quote);
+      quoteRun.lastIndex = quote;
+      const count = quoteRun.exec(text)![0].length;
+      field += '"'.repeat(Math.floor(count / 2));
+      quoted = count % 2 === 0;
+      i = quoteRun.lastIndex;
+    } else if (c === '"' && field === "") {
+      quoted = true;
+      i++;
+    } else if (c === ",") {
       row.push(field);
       field = "";
+      i++;
+      if (text[i] === ",") {
+        commas.lastIndex = i;
+        commas.exec(text);
+        const from = row.length;
+        row.length += commas.lastIndex - i;
+        row.fill("", from);
+        i = commas.lastIndex;
+      }
     } else if (c === "\n" || c === "\r") {
-      if (c === "\r" && text[i + 1] === "\n") i++;
-      row.push(field);
-      if (row.length > 1 || row[0] !== "") rows.push(row);
-      row = [];
-      field = "";
-    } else field += c;
+      if (row.length || field !== "") {
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = "";
+      }
+      lineRun.lastIndex = i;
+      lineRun.exec(text);
+      i = lineRun.lastIndex;
+    } else {
+      unquotedRun.lastIndex = i;
+      field += unquotedRun.exec(text)![0];
+      i = unquotedRun.lastIndex;
+    }
   }
   if (field !== "" || row.length > 0) {
     row.push(field);
