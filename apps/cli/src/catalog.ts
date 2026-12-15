@@ -1,6 +1,5 @@
-import fs from "node:fs/promises";
 import path from "node:path";
-import { buildCatalog, loadProjectConfig, resolveScope, saveCatalog } from "@coop/config";
+import { GuardedReadError, localPathProblem, MAX_CATALOG_BYTES, readGuardedText, buildCatalog, loadProjectConfig, resolveScope, saveCatalog } from "@coop/config";
 
 export interface CatalogImportOptions {
   /** The client repository (holds `.coop/project.yml`); the snapshot goes to that client's directory. */
@@ -25,7 +24,13 @@ export interface CatalogImportReport {
 
 /** Builds the client's catalog snapshot from CSV exports and writes it to the client directory. */
 export async function runCatalogImport(opts: CatalogImportOptions): Promise<CatalogImportReport> {
-  const read = (f: string | undefined) => (f === undefined ? Promise.resolve(undefined) : fs.readFile(path.resolve(f), "utf8"));
+  const read = async (input: string | undefined): Promise<string | undefined> => {
+    if (input === undefined) return undefined;
+    if (localPathProblem(input)) throw new GuardedReadError("CSV must be a local path");
+    const file = path.resolve(input);
+    // Each explicit CLI argument grants access to that export in its containing directory.
+    return readGuardedText(file, [path.dirname(file)], MAX_CATALOG_BYTES);
+  };
   const [columns, targets, optionSets, globalOptionSets] = await Promise.all([read(opts.columns), read(opts.targets), read(opts.optionSets), read(opts.globalOptionSets)]);
   const catalog = buildCatalog(
     { columns: columns!, targets, optionSets, globalOptionSets },

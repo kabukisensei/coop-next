@@ -242,3 +242,16 @@ test("S-2 disk sweep: catalog refuses a snapshot reached through an outside junc
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("S-2 disk sweep: catalog import refuses an explicitly named CSV symlink", async () => {
+  const fx = await makeFixture("coop-catalog-import-jail-");
+  try {
+    const exportFile = path.join(fx.tmp, "columns.csv");
+    const link = path.join(fx.repoRoot, "columns.csv");
+    await fs.writeFile(exportFile, COLUMNS);
+    await fs.symlink(exportFile, link, "file");
+    await assert.rejects(runCatalogImport({ repoRoot: fx.repoRoot, columns: link, clientBaseDir: fx.clientBaseDir }), /not a regular file/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
