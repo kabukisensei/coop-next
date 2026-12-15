@@ -494,3 +494,23 @@ test("verify parser sweep: input above the staging file cap never reaches a veri
   assert.equal(check.status, "error");
   assert.match(check.summary, /staging file size limit/);
 });
+
+test("BPA audit: does not copy names that acquire a different spelling on Windows", { skip: process.platform === "win32" }, async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-win-names-")));
+  try {
+    const model = path.join(repo, "Demo.SemanticModel");
+    await fs.mkdir(model);
+    for (const name of ["fake.txt.", "fake.txt ", "CON.txt", "extra.txt:stream"]) await fs.writeFile(path.join(model, name), "placeholder");
+    const verifier = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [modelPath]) => {
+        assert.deepEqual(await fs.readdir(modelPath!), ["model.tmdl"]);
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/model.tmdl": "model Demo" }, repo), [verifier])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

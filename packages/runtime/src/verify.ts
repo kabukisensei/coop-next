@@ -370,6 +370,7 @@ async function copyTree(
     signal.throwIfAborted();
     if (excludedModelPath(entry.name)) continue;
     const src = path.join(from, entry.name);
+    if (!localModelPath(src)) continue;
     const dst = path.join(to, entry.name);
     const type = await fs.lstat(src);
     if (type.isSymbolicLink() || (!type.isDirectory() && !type.isFile())) continue;
