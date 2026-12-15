@@ -50,6 +50,7 @@ export interface ChangeSetVerifier {
   run(hops: Hop[], set: ChangeSet, signal: AbortSignal): Promise<{ status?: CheckStatus | undefined; summary: string; findings: CheckFinding[] }>;
 }
 
+const MAX_CHANGE_SET_CHECKS = 16;
 export const MAX_CHECK_FINDINGS = 100;
 export const VERIFY_TIMEOUT_MS = 60_000;
 
@@ -68,8 +69,10 @@ export async function verifyChangeSet(
   options: { timeoutMs?: number; signal?: AbortSignal | undefined } = {},
 ): Promise<ChangeSetChecks> {
   const timeoutMs = options.timeoutMs ?? VERIFY_TIMEOUT_MS;
+  const limited = verifiers.length > MAX_CHANGE_SET_CHECKS;
+  const selected = limited ? verifiers.slice(0, MAX_CHANGE_SET_CHECKS - 1) : verifiers;
   const checks = await Promise.all(
-    verifiers.map(async (v): Promise<ChangeSetCheck | undefined> => {
+    selected.map(async (v): Promise<ChangeSetCheck | undefined> => {
       const hops = set.hops.filter((hop) => hop.kind !== "binary" && v.applies(hop));
       if (hops.length === 0) return undefined;
       let timer: NodeJS.Timeout | undefined;
@@ -103,6 +106,11 @@ export async function verifyChangeSet(
       }
     }),
   );
+  if (limited) checks.push({
+    id: "verify_limit", label: "Checks", status: "error",
+    summary: `${verifiers.length - selected.length} checks were omitted because too many verifiers were configured.`,
+    findings: [],
+  });
   return { hash: set.hash, checks: checks.filter((c): c is ChangeSetCheck => !!c) };
 }
 

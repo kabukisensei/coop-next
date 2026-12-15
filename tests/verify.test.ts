@@ -422,3 +422,27 @@ for (const resource of ["files", "bytes"] as const) {
     }
   });
 }
+
+test("verify protocol audit: the number of verifier calls and emitted rows is bounded", async () => {
+  let calls = 0;
+  const verifiers = Array.from({ length: 40 }, (_, i): ChangeSetVerifier => ({
+    id: `check_${i}`, label: "Check", applies: () => true,
+    run: async () => { calls++; return { summary: "OK", findings: [] }; },
+  }));
+  const result = await verifyChangeSet(setOf({ "view.sql": "SELECT 1" }), verifiers);
+  assert.equal(calls, 15);
+  assert.equal(result.checks.length, 16);
+  assert.equal(result.checks.at(-1)?.status, "error");
+  assert.match(result.checks.at(-1)!.summary, /25 checks were omitted/);
+});
+
+test("verify protocol audit: check IDs are bounded wire text and stale results still drop", () => {
+  const set = setOf({ "view.sql": "SELECT 1" });
+  const checks = { hash: set.hash, checks: [{
+    id: "\n" + "a".repeat(2_000), label: "Check", status: "warn" as const, summary: "OK", findings: [],
+  }] };
+  const wire = previewChangeSet(set, checks).checks![0]!;
+  assert.equal(wire.id.length, 2_000);
+  assert.match(wire.id, /^<U\+000A>/);
+  assert.equal(previewChangeSet(set, { ...checks, hash: "stale" }).checks, undefined);
+});
