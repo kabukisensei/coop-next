@@ -9,7 +9,9 @@
  *   --adapter pi-ai --provider <id> --model <id>
  *                             a real model through pi-ai's built-in providers; the key comes from the
  *                             provider's usual environment variable. Costs money; never in CI.
+ *                             add --reasoning <minimal|low|medium|high|xhigh|max> to set the reasoning level
  *   --adapter ./my-adapter.ts a module whose default export is a CharterEvalAdapter
+ *   --record <file.json>      write the scores for a baseline (rerun before changing model or reasoning level)
  *   --min-precision 0.9 --min-recall 0.9 --min-kind 0.9 --max-approval-asks 0
  *   --scenarios <dir>         default evals/charter
  *   --expect-fail             exit 0 only if the thresholds are missed (for the negative controls)
@@ -39,6 +41,8 @@ export interface CliOptions {
   adapter: string;
   provider?: string;
   model?: string;
+  reasoning?: string;
+  record?: string;
   scenarios: string;
   thresholds: CharterThresholds;
   expectFail: boolean;
@@ -62,6 +66,8 @@ export function parseArgs(argv: string[]): CliOptions {
       case "--adapter": opts.adapter = value(); break;
       case "--provider": opts.provider = value(); break;
       case "--model": opts.model = value(); break;
+      case "--reasoning": opts.reasoning = value(); break;
+      case "--record": opts.record = path.resolve(value()); break;
       case "--scenarios": opts.scenarios = path.resolve(value()); break;
       case "--min-precision": opts.thresholds.minPrecision = num(flag, argv[++i]); break;
       case "--min-recall": opts.thresholds.minRecall = num(flag, argv[++i]); break;
@@ -87,7 +93,7 @@ export async function resolveAdapter(opts: CliOptions): Promise<CharterEvalAdapt
       if (!opts.provider || !opts.model) throw new Error("--adapter pi-ai needs --provider and --model.");
       const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
       const { piAiAdapter } = await import("./adapters/pi-ai.ts");
-      return piAiAdapter(builtinModels(), { provider: opts.provider, modelId: opts.model });
+      return piAiAdapter(builtinModels(), { provider: opts.provider, modelId: opts.model, ...(opts.reasoning ? { reasoning: opts.reasoning } : {}) });
     }
     default: {
       const mod = (await import(pathToFileURL(path.resolve(opts.adapter)).href)) as { default?: CharterEvalAdapter };
@@ -105,6 +111,19 @@ export async function main(argv: string[], print: (text: string) => void = conso
     const adapter = await resolveAdapter(opts);
     const run = await runCharterEval(adapter, await loadScenarios(opts.scenarios), opts.thresholds);
     print(run.table);
+    if (opts.record) {
+      const record = {
+        eval: "charter",
+        adapter: adapter.name,
+        at: new Date().toISOString(),
+        score: run.score,
+        failures: run.failures,
+        scenarios: run.results.map((r) => ({ id: r.scenario.id, outcome: r.outcome, ...(r.decision.kind ? { kind: r.decision.kind } : {}) })),
+      };
+      await fs.mkdir(path.dirname(opts.record), { recursive: true });
+      await fs.writeFile(opts.record, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+      print(`Recorded to ${opts.record}.`);
+    }
     const passed = run.failures.length === 0;
     if (opts.expectFail) {
       print(passed ? "UNEXPECTED PASS: this negative control should miss the thresholds." : "Negative control failed the thresholds, as intended.");

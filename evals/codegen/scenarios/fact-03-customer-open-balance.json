@@ -1,0 +1,42 @@
+{
+  "id": "fact-03-customer-open-balance",
+  "group": "fact",
+  "task": "Add the gold open customer balance fact, vw_fact_customer_open_balance: one row per customer transaction not fully settled, with the customer key, voucher, invoice number, transaction and due dates, and the open amount in accounting currency (amount less settled amount).",
+  "tables": [
+    "custtrans"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/gold/vw_fact_customer_open_balance.sql",
+      "name": "gold.vw_fact_customer_open_balance"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/gold/vw_fact_customer_open_balance.sql",
+      "all": [
+        "custtrans"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/gold/vw_fact_customer_open_balance.sql",
+      "all": [
+        "company",
+        "customer_key",
+        "voucher",
+        "invoice_number",
+        "transaction_date",
+        "due_date",
+        "open_amount_mst"
+      ]
+    },
+    {
+      "type": "match",
+      "path": "warehouse/gold/vw_fact_customer_open_balance.sql",
+      "pattern": "amountmst\\s*-\\s*\\w+\\.settleamountmst",
+      "label": "open amount is amount less settled amount"
+    }
+  ],
+  "why": "A one-table fact with a derived measure and a filter."
+}

@@ -1,0 +1,13 @@
+table _Measures
+
+	measure 'Order Lines' = COUNTROWS(fact_sales_line)
+		formatString: #,##0
+		displayFolder: Sales
+
+	measure 'Sales Amount' = SUM(fact_sales_line[line_amount])
+		formatString: #,##0.00
+		displayFolder: Sales
+
+	measure 'Sales Quantity' = SUM(fact_sales_line[quantity])
+		formatString: #,##0
+		displayFolder: Sales

@@ -97,8 +97,25 @@ export interface AnswerQuestionResponse {
   answer: QuestionAnswer;
 }
 
+/** What the verify step found on a change set (`CoopHarness.verifyChangeSet`), as wire text. */
+export interface ChangeSetCheckPreview {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail" | "skipped" | "error";
+  summary: { text: string; truncated?: true };
+  findings: {
+    path: { text: string; truncated?: true };
+    line?: number;
+    severity: "error" | "warning" | "info";
+    message: { text: string; truncated?: true };
+  }[];
+  omittedFindings?: number;
+}
+
 export interface ChangeSetPreview {
   hash: string;
+  /** The verify step's checks, run before the card is shown. Absent: no check applied to these files. */
+  checks?: ChangeSetCheckPreview[];
   /** Every hunk line is present and every wire text value is intact. */
   complete: boolean;
   /** Total hunk lines left out, including gaps the diff library already omitted. */

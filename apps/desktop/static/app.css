@@ -252,6 +252,16 @@ button, textarea, input, kbd { font: inherit; }
 .review-line[data-diff-op="add"] { color: var(--green); }
 .review-line[data-diff-op="del"] { color: var(--red); }
 .review-status { margin: 6px 0; }
+/* The verify step's checks sit above the files, one block each, coloured by outcome. */
+.review-checks { display: grid; gap: 6px; margin-bottom: 10px; font-size: 12px; }
+.review-check { border: 1px solid var(--bd); border-radius: 4px; padding: 4px 8px; color: var(--fg2); }
+.review-check b { margin-right: 8px; color: var(--fg); }
+.review-check[data-status="pass"] b { color: var(--green); }
+.review-check[data-status="warn"] b, .review-check[data-status="error"] b { color: var(--yellow); }
+.review-check[data-status="fail"] { border-color: var(--danger-bd); }
+.review-check[data-status="fail"] b, .review-check li[data-severity="error"] .review-where { color: var(--red); }
+.review-check ul { margin: 4px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+.review-where { font-family: var(--mono); }
 .review-comment { flex: 1 0 100%; min-width: 0; border: 1px solid var(--bd); border-radius: 4px; padding: 4px 8px; background: var(--bg); color: var(--fg); font-size: 13px; }
 .review-comment::placeholder { color: var(--fg2); opacity: 1; }
 .review-comment:focus-visible, .review-diff:focus-visible { outline: 1px solid var(--blue); outline-offset: 1px; }

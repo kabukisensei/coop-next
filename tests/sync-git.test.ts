@@ -140,3 +140,13 @@ test('runCoopSync widens an existing checkout when paths change from ["skills/"]
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("R2-5 upstreamCheckoutDir confines the checkout to a child of the upstreams directory", () => {
+  const machine = path.join(os.tmpdir(), "coop-machine");
+  for (const id of ["../../escape", "../upstreams-sibling/demo", "..\\..\\escape", ""]) {
+    // On POSIX a backslash is an ordinary filename character.
+    if (id.includes("\\") && process.platform !== "win32") continue;
+    assert.throws(() => upstreamCheckoutDir(machine, id), /inside the upstreams directory/, id);
+  }
+  assert.equal(upstreamCheckoutDir(machine, "Demo_1.2-x"), path.join(machine, "upstreams", "Demo_1.2-x"));
+});

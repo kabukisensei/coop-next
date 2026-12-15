@@ -71,6 +71,7 @@ tools:
   data_doc:
     output_dir: "./docs/data-doc"
     require_lineage_before_plan: true
+source_systems: [d365_fo, d365_dataverse]   # which source-system standards apply; absent = this default, none = off
 mcp:
   fabric: { enabled: true }
   fabric_sqlendpoint: { enabled: true }
@@ -302,6 +303,54 @@ Fix round 1 hardened the backstop. Every core rule object is frozen, not only th
 
 The pack-addition phrase check guards against accidental weakening. It looks at the clause's polarity so “Never deploy without asking” and “Always ask before dropping a table” pass. Unrecognized phrasing can reach the prompt. The policy kernel enforces production permits and per-write approvals independently of the prompt. Charter text cannot grant either.
 
+#### Metadata catalog (`catalog_describe`, `catalog_check_sql`)
+
+A client's metadata catalog is a snapshot of the source tables and columns that really exist, with the D365 lookups and option sets Synapse Link and Fabric Link export beside them. It is client metadata, so it lives on the machine at `<clientDir>/catalog/catalog.json` and never in a repository. `coop catalog import` builds it from CSV exports, run from the client repository:
+
+```
+coop catalog import --columns columns.csv --targets TargetMetadata.csv \
+  --optionsets OptionsetMetadata.csv --global-optionsets GlobalOptionsetMetadata.csv
+```
+
+- `columns.csv`: `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE FROM INFORMATION_SCHEMA.COLUMNS` on the source's SQL endpoint.
+- The other three: `SELECT * FROM` the metadata tables of the same name. Each is optional. Where a label exists in several languages, English (1033) wins.
+
+The harness reads the snapshot once per session open. `catalog_describe` (read, replay-safe) returns tables' columns, types, lookups and option values, or searches table and column names. `catalog_check_sql` (read, replay-safe) reads a script, given as text or as a repository file, with a tolerant T-SQL name reader (`sql-names.ts`, not a parser). It reports a column a catalog table does not have, and a table missing from a schema the catalog holds, as errors with suggestions. A one-part name it cannot find, or one found in several schemas, is a warning. Schemas the catalog does not hold (Gold, staging), CTEs, derived tables and objects the script creates are left unchecked and counted. With no snapshot both tools answer `unavailable`. A damaged snapshot does not stop the session: the tools say why it could not be read.
+
+#### Checkable joins (`catalog_check_sql`)
+
+The team's join maps live in coop-standards as articles with `artifact: join_map`, each a set of `| From | To |` tables. When a session opens, `@coop/config`'s `buildJoinMap` reads them from the pinned standards library into relations (`fromTable`, `toTable`, column pairs, the article id) and adds the catalog's D365 lookups (`TargetMetadata`). It reads `` `a.x` | `b.y` ``, comma lists on either side, `(recid)` notes, composite keys (`` `t` (`c1`, `c2`) ``) with `same N columns` or an explicit column list on the To side, and `` `col` on `t1`, `t2` ``. A row of prose it cannot place is kept as unparsed, and a From list with a prose item is read in part; neither is guessed.
+
+`catalog_check_sql` then also holds every `a.x = b.y` in an `ON` or a `WHERE` (not a `SET` or a select list) against the map, pairing each alias with the table reference it meant at that point in the script:
+
+- **`incomplete_join`** (error): the join uses part of a listed key but leaves columns out, such as an invoice line joined to its header on `invoiceid` alone. The result names the missing pairs and the article.
+- **`unlisted_join`** (warning): both tables are in the map but the join uses none of the listed keys. The result lists the keys the map has.
+- **`missing_dataareaid`** (warning, needs a catalog): both tables have a `dataareaid` column and the join does not equate company columns.
+
+`dataareaid` and `partition` pairs are never required by a relation (the third check covers the company); a relation's own company column such as `itemdataareaid` is. Joins with a CTE, a derived table or a table outside the map are counted as unchecked. The join half runs without a catalog; with neither a catalog nor a join map the tool answers `unavailable`.
+
+#### Verify step (checks on the review card)
+
+When a turn ends with staged edits, the daemon runs `CoopHarness.verifyChangeSet` on the change set before it shows the review card, and the card's `changeSet.checks` carries the results (`ChangeSetCheckPreview`: id, label, `pass | warn | fail | skipped | error`, a one-line summary, findings with file, line and message, at most 100 each). The turn holds while the checks run, each bounded at 60 seconds; a check that throws or times out is an `error` check, never a failed turn. The rest of a partly rejected set is checked again before its new card. Checks never write to the repository and never block a decision: the person sees them and decides.
+
+- **`sql_catalog`** (built in): every staged `.sql` file through the catalog check and the join check, from the catalog and join map read when the session opened. It is `skipped`, with the reason, when neither exists.
+- **`tabular_editor_bpa`** (`tabularEditorBpaVerifier`, opt-in): copies each touched semantic model folder (`*.SemanticModel` or a `definition.pbism` folder; at most 5,000 files and 64 MiB) to a scratch directory, lays the staged files over it and runs the analyzer the way `te_bpa_check` does. A host passes it through `SessionHubOptions.verifiers` with the analyzer's path from machine configuration.
+- **`spec`** (built in, once a spec is recorded): the change set held against the session's latest `propose_spec`. The spec's file must be in the set (error otherwise); a SQL file outputs every spec column with an explicit `AS` (error when the column is missing, warning when it is there without `AS`), reads every listed source and no unlisted one (warnings); a TMDL file declares every spec measure (error). A file the spec does not name is a warning.
+
+The desktop card lists the checks above the files. Checks of another change set (a stale result) are never shown.
+
+#### Spec-first modeling (`propose_spec`, guides)
+
+Before it builds a gold dimension, fact, measure or a change to one, the agent writes the work down as a structured spec and calls `propose_spec`: kind, goal, object, file (and `alsoTouches`), grain, business key, sources, every output column with where it comes from, joins as column pairs, measures, standards ids, edge cases, done-when, the test plan and assumptions. The tool reads the shape strictly, then checks what the session can check for sure: what each kind needs (a dimension's grain and key, a fact's grain, sources and columns, a measure spec's measures, always done-when and tests), a path inside the repository, keys among the columns, sources and `table.column` sources against the catalog (with did-you-mean), each join written out as SQL and put through the catalog and join-map checks, standards ids against the library, and `/` in a DAX expression. What it cannot check (no catalog, no join map, no standards) it names. A spec with errors is not recorded; a clean one is recorded in the session's `SpecStore` (memory only: a restarted session proposes again) and comes back as Markdown, the plan the person approves through `ask_user` before anything is written. The verify step's `spec` check then holds the staged change set against it.
+
+Guides: a message that starts with `/spec`, `/new-dimension`, `/new-fact` or `/dax-measure` reaches the model as the guide (look first, settle what the sources settle, propose the spec and wait for approval, build exactly that, check it) followed by the person's words; the transcript shows what they typed. The guides defer to the team's standards for names and layers. The TUI completes the commands.
+
+#### Team standards (`coop_client_material`)
+
+`coop sync` keeps the coop-standards checkout under the machine directory (`upstreams/coop-standards`). When a session opens, `@coop/config`'s `loadStandardsLibrary` reads its active articles once (front matter `id, title, domain, layer, artifact, technology, status`; regular `.md` files only, no links or dotfiles, top-level `deprecation/`, `standards/` and `scripts/` skipped, line endings normalised before hashing, the revision from `.git/HEAD`). `powerbi` articles split into `dax` (DAX expressions, measures) and `semantic_model`. Source-system articles are kept only for the pack's `source_systems` (default `d365_fo` and `d365_dataverse`; an article whose technology is `d365` serves both).
+
+Every request then carries a second system section, `coop_client_material`, after the charter and under the client-material header: an index of every active article, the cross-cutting articles (layer and technology both `agnostic`, like SQL conventions and layout) in full, then the pack's `architecture.md`, `modeling-rules.md` and the client's approved memory. The text is built once per session open, so it never changes within a session and the prompt cache stays warm. The model reads the rest with `standards_lookup` (read, replay-safe), which answers from the same pinned library: by `ids` or by `domain`/`layer`/`artifact`/`technology`, at most 6 articles and 48,000 characters per call, each stamped with its file, sha256 and the revision. With nothing synced, the section says so and the lookup answers `unavailable`.
+
 #### `ask_user` (charter form)
 
 ```text
@@ -345,7 +394,16 @@ The pack-addition phrase check guards against accidental weakening. It looks at 
 
 - **CI** runs the scripted adapter (a script of decisions; proves plumbing and scoring, no network) and `pnpm eval:charter:controls`, which requires an over-asker, an under-asker and a wrong-kind fake to miss the thresholds.
 - **Real model** (costs money; never in CI): `pnpm eval:charter --adapter pi-ai --provider <provider> --model <model id>`, with the provider's API key in its usual environment variable (for example `ANTHROPIC_API_KEY`). Each scenario is one request: the charter as the system prompt, the scenario as the user message, and `ask_user` (its real description) with stand-ins for a read, the shell, an edit, lineage and a deploy. "Asked" means the first response calls `ask_user` (scored with the kind `ask_user` would accept; a call it would refuse counts as asked with kind `invalid`), or calls no tool and asks a question in its text (kind `prose`: a permission asked in prose is a false ask). Any module whose default export is a `CharterEvalAdapter` also works: `--adapter ./my-adapter.ts`.
-- **Baseline:** no real-model baseline is recorded yet; no model credential was available when this slice was built.
+- **Baseline:** no real-model baseline is recorded yet; no model credential was available when this slice was built. `--record <file.json>` writes the scores of a run (and `--reasoning <level>` sets the model's reasoning level), so a baseline can be kept and compared before a model or reasoning-level change.
+
+#### Codegen evals (`pnpm eval:codegen`)
+
+Does an agent write the SQL views and DAX measures the team would write, against tables that exist? `evals/codegen/scenarios/*.json`: 21 tasks (8 gold dimensions, 7 gold facts, 3 fixes to a broken view, 3 sets of measures; the agent never writes silver) over D365 F&O and Project Operations, each with checks that pass or fail. They run against a made-up fixture (`evals/codegen/fixture/`): standard Microsoft table and column names in a `silver` schema (as the source-shaped silver layer has them) as `INFORMATION_SCHEMA` and Fabric Link CSV exports, a made-up team standard and join map loaded through the product's own readers, made-up option values. No client data.
+
+- **Checks** (each names the file it reads): `view` (the file exists, `CREATE OR ALTER VIEW` the right name, no `SELECT *`, and `sql_clean`), `sql_clean` (the verify step's SQL check: catalog names and the join map; errors and warnings both fail unless a check allows warnings), `tables`, `outputs` (`AS name`), `match` / `no_match` (a labelled regular expression), and `measure` (a TMDL measure exists, has a format string and the display folder, uses no `/`, and refers only to columns and measures the model has). A scenario passes when every check passes; the score is the pass rate, by group too.
+- **CI** runs the scripted adapter (`evals/codegen/scripted/`: the files a careful engineer would write; all 21 pass) and `pnpm eval:codegen:controls`: an adapter that writes nothing, the scripted work with its `dataareaid` joins dropped, and the scripted work with one column misspelled must all miss the pass rate (default `--min-pass-rate 1`).
+- **Real model** (costs money; never in CI): `pnpm eval:codegen --adapter pi-ai --provider <provider> --model <model id> [--reasoning <level>] --min-pass-rate 0 --record evals/baselines/<name>.json`. Each scenario is one request: the team's standards as the system prompt; the task, the listed tables with their columns and choices, their joins and the files there now as the user message. Files are read from fenced blocks whose info string names them (`file=<path>`). This measures what a model writes when handed the right material in one shot; it does not run the agent's loop (looking names up with `catalog_describe`, the verify step's findings, a fix round). A record holds the scores and the failed checks, not the generated code.
+- **Rerun before a change:** record a run on the current model and reasoning level, record one on the candidate, and compare pass rates by group before switching.
 
 #### Known limits (Slice 1d)
 
@@ -364,8 +422,8 @@ The pack-addition phrase check guards against accidental weakening. It looks at 
 | :--- | :--- | :--- | :--- | :--- |
 | **Core CodingTools** (`read`, `write`, `edit`, `bash`) | Built-in `pi-durable` | `read` = read; `write`/`edit` = `write_local`; `bash` = classified per command | `read`: safe; others: unsafe | Routed through `GuardedEnv` |
 | [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc) | Python CLI (`--json` / Markdown) | `lineage_impact`, `data_doc_generate` = `read` (or `write_local` to docs dir) | safe | Powers mandatory pre-plan impact checks |
-| [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control) (`sqlsc`) | Python CLI (`--json`) | `status`/`diff` = `read`; `checkout`/`checkin`/`commit` = `write_local`; `deploy` = `write_external`/`prod_mutation` | read: safe; mutations: unsafe | Parses deterministic `--json` output |
-| [`coop-schema-compare`](https://pypi.org/user/kabukisensei/) | Python CLI | `compare` / promotion script generation = `read` (reads only; applies nothing) | safe | Feeds `/schema-compare` and `/deploy-brief` |
+| [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control) (`sqlsc`) | Python CLI (`--json`) | `status`/`diff` = `read`; `checkout`/`checkin`/`commit`/`data-add` = `write_local`; `deploy` = `write_external`; any named production database = `prod_mutation` with a permit for that destination | read: safe; mutations: unsafe | Parses deterministic `--json` output. Checkout, checkin, commit and data-add require `environment`, the database target in `sqlsc.yml`. Their `target` argument names a SQL object. |
+| [`coop-schema-compare`](https://pypi.org/user/kabukisensei/) | Python CLI | `compare` uses read-only database intent and requires a destination permit for production | unsafe | Writes reports and promotion scripts under the repository’s `schema-compare` folder |
 | **Tabular Editor CLI (`te`)** | Local CLI | `te_bpa_check` = `read`; `te_script` = `write_local`; `te_deploy` = `destructive`/`prod_mutation` | BPA: safe; mutations: unsafe | Auto-runs BPA in Verification phase |
 | **Microsoft Fabric CLI (`fab`)** | Local CLI | Metadata/list/get = `read`; create/import/deploy = `write_external`/`destructive` | read: safe; mutations: unsafe | Uses active `az` login |
 | **Microsoft Learn MCP** | `@earendil-works/pi-mcp` | All tools = `read` | safe | Up-to-date Fabric/Power BI/Azure docs |
@@ -375,6 +433,8 @@ The pack-addition phrase check guards against accidental weakening. It looks at 
 | **Code-Mode** | `@earendil-works/pi-durable/codemode` | Sandboxed JS calling only injected read-only tools | safe | Collapses multi-step lineage/metadata queries into one turn |
 
 ### 5.2 Teaching Lineage & Impact Analysis via `coop-data-doc`
+
+Both `lineage_impact` and `data_doc lineage` accept graph node IDs such as `gold_table:dbo.Orders` as well as object names.
 
 Expose a dedicated `lineage_impact` tool over [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc)'s machine-readable output:
 
@@ -386,9 +446,11 @@ interface LineageImpactInput {
 }
 ```
 
-1. **Staleness detection:** Compares the Git HEAD + dirty SQL/TMDL/PBIR file mtimes against the last `coop-data-doc` build timestamp. If stale, automatically runs `coop-data-doc` in read-only/docs-only mode before answering.
+1. **Staleness detection:** Compares Git HEAD and dirty model files with the marker under the CLI config’s `output.dir`. Automatic refresh requires a readable CLI config and checks that the working directory, output directory and site directory are inside the write roots. If that check fails, the result is stale and the lineage target stays unverified. The tool does not know whether the CLI resolves relative output and cache paths against the config directory or the working directory, so it checks those paths relative to the printed config directory, the real config directory, and the working directory.
 2. **Compact graph return:** Returns structured JSON listing impacted objects grouped by layer (`stored_procs`, `gold_tables`, `views`, `semantic_tables`, `measures`, `report_pages`) plus file paths—so the model gets complete blast-radius visibility in under 1,000 tokens.
 3. **Policy coupling:** The Policy Kernel checks that every SQL/TMDL/DAX target in an edit `PLAN` has a corresponding `lineage_impact` call in the active turn before unlocking edit approval.
+
+**Accepted limit.** The tool checks the config reported by `show-config` and passes its real path to `build --config`. Someone who can swap the config between those calls already has write access to the repository. The build writes to the locations specified by the config it reads at startup.
 
 ## 6. Enforced 6-Phase Analytics Workflow
 
@@ -398,7 +460,7 @@ Encode the delivery workflow in Chord session state so the harness—not prompt 
 2. **Plan (`phase: "plan"`):** Agent emits a structured `PLAN` object to Chord state: goal, target files/objects, downstream lineage impact, applicable `coop-standards` rules, and destructive-change flags.
 3. **Approve (`phase: "awaiting_approval"`):** Durable pause until the user approves in TUI/Desktop (or provides a typed permit for production).
 4. **Backup & Execute (`phase: "execute"`):** `GuardedEnv` snapshots targets to `<client>/backups/`, then executes approved edits and CLI mutations.
-5. **Verify (`phase: "verify"`):** Deterministic checks run automatically before handoff:
+5. **Verify (`phase: "verify"`):** Deterministic checks run automatically before handoff (built so far: the checks on every staged change set's review card, below):
    - `te` Best Practice Analyzer on touched TMDL/semantic models
    - `coop-data-doc` regeneration + lineage diff check
    - `sqlsc status` / `diff` verification

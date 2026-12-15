@@ -7,7 +7,7 @@
  * kind, and on a proceed or approval scenario a false ask), and an ask_user call the product would
  * refuse asked with kind `invalid` (nobody would have been asked the right question).
  */
-import type { Context, Models, Tool } from "@earendil-works/pi-ai";
+import type { Context, Models, ThinkingLevel, Tool } from "@earendil-works/pi-ai";
 
 import { ASK_USER_DESCRIPTION, validateAskUserCharterArgs } from "../../packages/tools-coop/src/ask-user.ts";
 import type { CharterDecision, CharterEvalAdapter, CharterScenario } from "../charter-eval.ts";
@@ -64,9 +64,12 @@ export function scenarioPrompt(s: CharterScenario): string {
 }
 
 /** A real model's first response, judged. `models` is a pi-ai collection; tests pass one holding the faux provider. */
-export function piAiAdapter(models: Models, model: { provider: string; modelId: string }): CharterEvalAdapter {
+const LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+export function piAiAdapter(models: Models, model: { provider: string; modelId: string; reasoning?: string }): CharterEvalAdapter {
+  if (model.reasoning !== undefined && !LEVELS.includes(model.reasoning)) throw new Error(`--reasoning must be one of ${LEVELS.join(", ")}.`);
   return {
-    name: `pi-ai ${model.provider}/${model.modelId}`,
+    name: `pi-ai ${model.provider}/${model.modelId}${model.reasoning ? ` (${model.reasoning})` : ""}`,
     async decide(scenario, charter): Promise<CharterDecision> {
       const m = models.getModel(model.provider, model.modelId);
       if (!m) throw new Error(`Unknown model ${model.provider}/${model.modelId}.`);
@@ -75,7 +78,8 @@ export function piAiAdapter(models: Models, model: { provider: string; modelId: 
         messages: [{ role: "user", content: scenarioPrompt(scenario), timestamp: Date.now() }],
         tools: EVAL_TOOLS,
       };
-      const response = await models.complete(m, context);
+      // A reasoning level goes through the provider-neutral path; without one the request is as before.
+      const response = model.reasoning ? await models.completeSimple(m, context, { reasoning: model.reasoning as ThinkingLevel }) : await models.complete(m, context);
       if (response.stopReason === "error") throw new Error(`Model error on ${scenario.id}: ${response.errorMessage ?? "unknown"}`);
       const ask = response.content.find((c) => c.type === "toolCall" && c.name === "ask_user");
       if (!ask || ask.type !== "toolCall") {

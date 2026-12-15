@@ -5,6 +5,7 @@ import { parseDocument, type DocumentOptions, type ParseOptions, type SchemaOpti
 import { isInside } from "./inside.ts";
 import { validateModelsSection } from "./models-config.ts";
 import { shownValue } from "./shown.ts";
+import { isSourceSystemName, normalizeSourceSystems } from "./standards.ts";
 import type { FabricEnvironment, ProjectConfig, RepoEntry } from "./types.ts";
 
 /** Largest `.coop/project.yml` read. A real pack is a few KiB. */
@@ -206,6 +207,15 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
     const add = optionalStringList(raw.charter.add, file, "charter.add");
     config.charter = add !== undefined ? { add } : {};
   }
+  if (raw.source_systems !== undefined) {
+    // `none` (a scalar) or a list of names: an unknown shape is an error, never read as the default.
+    const value = raw.source_systems;
+    const list = value === "none" ? [] : value;
+    if (!Array.isArray(list) || list.some((v) => typeof v !== "string" || !isSourceSystemName(v))) {
+      throw invalid(file, "source_systems must be a list of source-system names (d365_fo, d365_dataverse, ...) or none");
+    }
+    config.source_systems = normalizeSourceSystems(list as string[]);
+  }
   for (const key of Object.keys(raw)) {
     if (looksLikeModelsKey(key)) {
       throw invalid(file, `the top-level key ${shownValue(writtenOut(key))} looks like a misspelling of models; its model limits would be ignored. Spell it models`);
@@ -301,8 +311,13 @@ const WINDOWS_DEVICE_COMPONENT = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹
 export function localPathProblem(p: string): string | undefined {
   if (/^[\\/]{2}/.test(p)) return "is a network (UNC) or device path";
   if (/:/.test(p.replace(/^[A-Za-z]:(?=[\\/])/, ""))) return "may hold ':' only after a leading drive letter";
+  const components = p.split(/[\\/]/);
+  if (components.some((c) => c !== "." && c !== ".." && /^[. ]+$/.test(c))) {
+    return "has a component of only dots and spaces, which Windows reads as '.' or '..'";
+  }
   // Windows opens a device for such a name in any directory, with any extension (CON.txt, nul, COM1.log).
-  if (p.split(/[\\/]/).some((c) => WINDOWS_DEVICE_COMPONENT.test(c.replace(/[. ]+$/, "").split(".")[0]!.trimEnd()))) {
+  // Try the suffix match only at the start of each run of dots and spaces.
+  if (components.some((c) => WINDOWS_DEVICE_COMPONENT.test(c.replace(/(?<![. ])[. ]+$/, "").split(".")[0]!.trimEnd()))) {
     return "names a Windows device (CON, NUL, COM1, ...)";
   }
   return undefined;

@@ -1,0 +1,45 @@
+{
+  "id": "dim-03-product",
+  "group": "dimension",
+  "task": "Add the gold product dimension, vw_dim_product: one row per released item per company, with the item number, the product number, the product name in English (en-us) and the item type number.",
+  "tables": [
+    "inventtable",
+    "ecoresproduct",
+    "ecoresproducttranslation"
+  ],
+  "checks": [
+    {
+      "type": "view",
+      "path": "warehouse/gold/vw_dim_product.sql",
+      "name": "gold.vw_dim_product"
+    },
+    {
+      "type": "tables",
+      "path": "warehouse/gold/vw_dim_product.sql",
+      "all": [
+        "inventtable",
+        "ecoresproduct",
+        "ecoresproducttranslation"
+      ]
+    },
+    {
+      "type": "outputs",
+      "path": "warehouse/gold/vw_dim_product.sql",
+      "all": [
+        "product_key",
+        "company",
+        "item_number",
+        "product_number",
+        "product_name",
+        "item_type"
+      ]
+    },
+    {
+      "type": "match",
+      "path": "warehouse/gold/vw_dim_product.sql",
+      "pattern": "languageid\\s*=\\s*'en-us'",
+      "label": "takes the English name only"
+    }
+  ],
+  "why": "Company-specific items over shared products, and a translation table that fans out by language unless filtered."
+}

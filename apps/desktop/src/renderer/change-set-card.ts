@@ -24,6 +24,30 @@ function diffLineEndings(hunks: ChangeSetPreview["parts"][number]["hunks"]): str
   return before || after;
 }
 
+const CHECK_STATUS: Record<NonNullable<ChangeSetPreview["checks"]>[number]["status"], string> = {
+  pass: "passed",
+  warn: "warnings",
+  fail: "failed",
+  skipped: "not run",
+  error: "could not run",
+};
+
+/** The verify step's checks as card rows: a heading line, its summary, then each finding. */
+export function checkRows(set: ChangeSetPreview) {
+  return (set.checks ?? []).map((check) => ({
+    id: check.id,
+    status: check.status,
+    heading: `${check.label}: ${CHECK_STATUS[check.status]}`,
+    summary: check.summary.text,
+    findings: check.findings.map((f) => ({
+      severity: f.severity,
+      where: f.line !== undefined ? `${f.path.text}:${f.line}` : f.path.text,
+      message: f.message.text,
+    })),
+    more: check.omittedFindings ? `${check.omittedFindings} more not shown` : "",
+  }));
+}
+
 export function changeSetCard(set: ChangeSetPreview, rejected: readonly string[] = [], expanded: readonly string[] = []) {
   const rejectedHopIds = selectedIds(set, rejected);
   const files = set.hops.length;
@@ -35,6 +59,7 @@ export function changeSetCard(set: ChangeSetPreview, rejected: readonly string[]
     label: kept === 0 ? "Reject all" : kept === files ? "Approve all" : `Approve ${kept} of ${files}`,
     kept,
     rejectedHopIds,
+    checks: checkRows(set),
     hops: set.hops.map((hop) => {
       const hunks = set.parts.flatMap((part) => part.hunks.filter((hunk) => hunk.hopId === hop.id));
       return {

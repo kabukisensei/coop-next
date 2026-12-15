@@ -6,3 +6,7 @@ export * from "./project-file.ts";
 export * from "./root.ts";
 export * from "./models-config.ts";
 export * from "./script-entry.ts";
+export * from "./catalog.ts";
+export * from "./d365-joins.ts";
+export * from "./standards.ts";
+export * from "./guarded-read.ts";

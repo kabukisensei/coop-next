@@ -1,0 +1,13 @@
+table _Measures
+
+	measure 'Time Hours' = CALCULATE(SUM(fact_project_actual[quantity]), fact_project_actual[transaction_classification] = "Time", fact_project_actual[transaction_type] = "Cost")
+		formatString: #,##0.0
+		displayFolder: Projects
+
+	measure 'Billed Time Hours' = CALCULATE(SUM(fact_project_actual[quantity]), fact_project_actual[transaction_classification] = "Time", fact_project_actual[transaction_type] = "Billed Sales")
+		formatString: #,##0.0
+		displayFolder: Projects
+
+	measure 'Billed Time %' = DIVIDE([Billed Time Hours], [Time Hours])
+		formatString: 0.0%
+		displayFolder: Projects
