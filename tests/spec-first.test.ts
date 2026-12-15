@@ -154,6 +154,7 @@ test("propose_spec: errors are not recorded; a clean spec is recorded and comes 
   const store = new SpecStore();
   const tool = createProposeSpecTool(store, fx);
   assert.equal(tool.contract.capability, "read");
+  assert.equal(tool.contract.replay, "unsafe");
   const bad = (await tool.execute({ ...customerSpec(), sources: ["silver.custtabel"] } as any, {} as any)) as any;
   assert.equal(bad.recorded, false);
   assert.equal(store.latest(), undefined);

@@ -481,6 +481,55 @@ test("BPA audit: analyzer rules must be a bounded regular file inside the reposi
   }
 });
 
+test("BPA rules: refuse physical paths outside the repository and excluded paths", async (t) => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-physical-rules-")));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const repo = path.join(base, "repo");
+  const outside = path.join(base, "outside");
+  await fs.mkdir(repo);
+  await fs.mkdir(outside);
+  const outsideRules = path.join(outside, "rules.json");
+  await fs.writeFile(outsideRules, "{}");
+
+  const set = setOf({ "model.bim": "{}" }, repo);
+  const expectRefusal = async (rulesPath: string) => {
+    let calls = 0;
+    const verifier = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo, rulesPath,
+      run: async () => { calls++; return { stdout: "{}" }; },
+    });
+    const check = (await verifyChangeSet(set, [verifier])).checks[0]!;
+    assert.equal(check.status, "error", rulesPath);
+    assert.match(check.summary, /the analyzer's rules file is outside the repository or is excluded/, rulesPath);
+    assert.equal(calls, 0, rulesPath);
+  };
+
+  await t.test("linked rules file resolves outside the repository", async (t) => {
+    const link = path.join(repo, "linked-rules.json");
+    try {
+      await fs.symlink(outsideRules, link, "file");
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      return t.skip("file symlinks require privileges on this Windows host");
+    }
+    await expectRefusal("linked-rules.json");
+  });
+
+  await t.test("rules in a linked directory resolve outside the repository", async () => {
+    await fs.symlink(outside, path.join(repo, "linked"), process.platform === "win32" ? "junction" : "dir");
+    await expectRefusal("linked/rules.json");
+  });
+
+  for (const name of [".env", ".git/config", ".coop/rules.json"]) {
+    await t.test(name, async () => {
+      const file = path.join(repo, name);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, "{}");
+      await expectRefusal(name);
+    });
+  }
+});
+
 test("verify parser sweep: input above the staging file cap never reaches a verifier", async () => {
   const { MAX_FILE_BYTES } = await import("../packages/runtime/src/change-set.ts");
   const set = setOf({ "view.sql": " ".repeat(MAX_FILE_BYTES + 1) });

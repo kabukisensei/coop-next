@@ -8,7 +8,10 @@ export class GuardedReadError extends Error {}
 
 /** Read a regular local file within an allowed root, with a byte limit before and during the read. */
 export async function readGuardedText(file: string, roots: readonly string[], maxBytes: number): Promise<string> {
-  if (localPathProblem(file) || /[\p{Cc}]/u.test(file)) throw new GuardedReadError("invalid local file path");
+  if (localPathProblem(file) || /[\p{Cc}]/u.test(file) ||
+    file.split(/[\\/]/).some((part) => part !== "." && part !== ".." && /[. ]$/.test(part))) {
+    throw new GuardedReadError("invalid local file path");
+  }
   const target = path.resolve(file);
   const candidates = roots.filter((root) => !localPathProblem(root) && isInside(root, target));
   if (candidates.length === 0) throw new GuardedReadError("file is outside the allowed roots");
