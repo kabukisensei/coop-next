@@ -186,6 +186,18 @@ export function sqlCatalogVerifier(input: { catalog?: Catalog | undefined; catal
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const SQL_WORD = /^[\w$]+$/;
+
+function sqlOutputNames(text: string): { aliases: Set<string>; words: Set<string> } {
+  const aliases = new Set<string>();
+  for (const match of text.matchAll(/\bas\s+(?:\[([\w$]+)\]|"([\w$]+)"|([\w$]+))/gi)) {
+    aliases.add((match[1] ?? match[2] ?? match[3]!).toLowerCase());
+  }
+  const words = new Set<string>();
+  for (const match of text.matchAll(/[\w$]+/g)) words.add(match[0].toLowerCase());
+  return { aliases, words };
+}
+
 /** Whether a hop is the repository file `file` (repository-relative, any slash). */
 function hopIs(hop: Hop, file: string): boolean {
   const fold = (p: string) => (hop.ignorePathCase ? p.toLowerCase() : p);
@@ -226,10 +238,18 @@ export function specVerifier(store: SpecStore): ChangeSetVerifier {
       } else {
         const text = afterText(main);
         if (/\.sql$/i.test(main.path)) {
+          const output = spec.columns?.some((col) => SQL_WORD.test(col.name)) ? sqlOutputNames(text) : undefined;
           for (const col of spec.columns ?? []) {
-            const name = escapeRe(col.name);
-            if (new RegExp(`\\bas\\s+(?:\\[${name}\\]|"${name}"|${name}(?![\\w$]))`, "i").test(text)) continue;
-            const mentioned = new RegExp(`(?<![\\w$])\\[?${name}\\]?(?![\\w$])`, "i").test(text);
+            let mentioned: boolean;
+            if (output && SQL_WORD.test(col.name)) {
+              const name = col.name.toLowerCase();
+              if (output.aliases.has(name)) continue;
+              mentioned = output.words.has(name);
+            } else {
+              const name = escapeRe(col.name);
+              if (new RegExp(`\\bas\\s+(?:\\[${name}\\]|"${name}"|${name}(?![\\w$]))`, "i").test(text)) continue;
+              mentioned = new RegExp(`(?<![\\w$])\\[?${name}\\]?(?![\\w$])`, "i").test(text);
+            }
             findings.push({
               path: main.display,
               severity: mentioned ? "warning" : "error",

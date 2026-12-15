@@ -381,3 +381,24 @@ test("spec sweep: many joins reuse the same source-name index", () => {
   assert.ok(elapsed < 250, `source membership checks took ${elapsed.toFixed(1)} ms`);
   assert.deepEqual(result.problems, []);
 });
+
+test("spec verifier sweep: many declared aliases share a single SQL scan", async () => {
+  const store = new SpecStore();
+  const file = "view.sql";
+  const columns = Array.from({ length: 3_200 }, (_, i) => ({ name: `col_${i}` }));
+  store.record({ kind: "change", goal: "Add columns.", object: "out_view", file, columns, doneWhen: ["Built"], tests: ["Inspect"] });
+  const sql = "CREATE VIEW out_view AS SELECT " + columns.map(({ name }) => `1 AS [${name}]`).reverse().join(", ") + " ".repeat(100_000);
+  const set = setOf({ [file]: sql });
+  const start = performance.now();
+  const check = (await verifyChangeSet(set, [specVerifier(store)])).checks[0]!;
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `alias checks took ${elapsed.toFixed(1)} ms`);
+  assert.equal(check.status, "pass");
+
+  const missing = setOf({ [file]: "CREATE VIEW out_view AS SELECT " + "a,".repeat(50_000) + "!" });
+  const secondStart = performance.now();
+  const second = (await verifyChangeSet(missing, [specVerifier(store)])).checks[0]!;
+  const failedElapsed = performance.now() - secondStart;
+  assert.ok(failedElapsed < 250, `missing alias checks took ${failedElapsed.toFixed(1)} ms`);
+  assert.equal(second.status, "fail");
+});
