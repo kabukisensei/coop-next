@@ -85,9 +85,8 @@ export function parseFrontMatter(text: string): { fields: Record<string, string>
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(t);
   if (!m) return { fields: null, body: t };
   const fields: Record<string, string> = {};
-  for (const line of m[1]!.split(/\r?\n/)) {
-    const kv = /^([A-Za-z_][A-Za-z0-9_-]*):([\s\S]*)$/.exec(line);
-    if (kv) fields[kv[1]!] = scalar(kv[2]!);
+  for (const kv of m[1]!.matchAll(/(?:^|\n)([A-Za-z_][A-Za-z0-9_-]*):([^\n]*)/g)) {
+    fields[kv[1]!] = scalar(kv[2]!);
   }
   return { fields, body: t.slice(m[0].length) };
 }

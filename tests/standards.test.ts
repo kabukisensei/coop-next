@@ -452,3 +452,11 @@ test("S-2 disk sweep: a linked pack directory outside the repo gets a refusal no
     await cleanup(undefined, fx);
   }
 });
+
+test("sweep: front matter with a 5 MiB run of blank lines avoids creating per-line arrays", async () => {
+  const { parseFrontMatter } = await import("../packages/config/src/standards.ts");
+  const text = "---\ntitle: Example\n" + "\n".repeat(5 * 1024 * 1024) + "---\nBody";
+  const start = performance.now();
+  assert.deepEqual(parseFrontMatter(text), { fields: { title: "Example" }, body: "Body" });
+  assert.ok(performance.now() - start < 250);
+});
