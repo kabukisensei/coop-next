@@ -327,3 +327,14 @@ test("sweep: built-in SQL scenario checks stay linear on long missing matches", 
     assert.ok(elapsed < 250, `${result?.label} took ${elapsed.toFixed(1)} ms`);
   }
 });
+
+test("sweep: blank runs and unopened eval fences scan without creating a line array", () => {
+  const blank = "\n".repeat(5 * 1024 * 1024);
+  const start = performance.now();
+  assert.deepEqual(parseGeneratedFiles(blank + "````sql file=fixture.sql\nSELECT 1\n````\n"), [
+    { path: "fixture.sql", text: "SELECT 1\n" },
+  ]);
+  assert.equal(misspellFirstColumn({ path: "fixture.tmdl", text: blank + "measure M = [A]" }), blank + "measure M = [As]");
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `eval scanners took ${elapsed.toFixed(1)} ms`);
+});

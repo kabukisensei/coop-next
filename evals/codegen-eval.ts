@@ -199,32 +199,42 @@ export function renderCodegenPrompt(scenario: CodegenScenario, fixture: CodegenF
 /** Reads the files out of a model's answer: fenced blocks whose info string has `file=<path>`. A later block for a path wins. */
 export function parseGeneratedFiles(answer: string): GeneratedFile[] {
   const out = new Map<string, string>();
-  const lines = answer.split("\n");
-  const nextFence = new Map<number, number>();
-  const blocks = new Map<number, { path: string; end: number }>();
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    const fence = /^`{3,}/.exec(line)?.[0];
-    if (!fence) continue;
-    const info = line.slice(fence.length);
+  if (!/(?:^|\n)`{3,}[ \t]*\r?(?:\n|$)/.test(answer)) return [];
+  const closes = new Map<number, { offsets: number[]; cursor: number }>();
+  const openings: { width: number; path: string; start: number }[] = [];
+  const ticks = /`{3,}/y;
+  for (let i = answer.indexOf("```"); i >= 0; i = answer.indexOf("```", i)) {
+    ticks.lastIndex = i;
+    const width = ticks.exec(answer)![0].length;
+    const ownLine = i === 0 || answer[i - 1] === "\n";
+    const offset = i;
+    i = ticks.lastIndex;
+    if (!ownLine) continue;
+    const lf = answer.indexOf("\n", i);
+    const info = answer.slice(i, lf < 0 ? undefined : lf);
+    i = lf < 0 ? answer.length : lf + 1;
     if (/^[ \t]*\r?$/.test(info)) {
-      nextFence.set(fence.length, i);
-      continue;
+      const positions = closes.get(width);
+      if (positions) positions.offsets.push(offset);
+      else closes.set(width, { offsets: [offset], cursor: 0 });
+    } else if (lf >= 0) {
+      const file = /\bfile=([^\s`]+)/.exec(info.split("`", 1)[0]!)?.[1];
+      if (file) openings.push({ width, path: file.replace(/^["']|["']$/g, ""), start: lf + 1 });
     }
-    const end = nextFence.get(fence.length);
-    if (end === undefined) continue;
-    const file = /\bfile=([^\s`]+)/.exec(info.split("`", 1)[0]!)?.[1];
-    if (file) blocks.set(i, { path: file.replace(/^["']|["']$/g, ""), end });
   }
-  for (let i = 0; i < lines.length; i++) {
-    const block = blocks.get(i);
-    if (!block) continue;
+  let consumed = -1;
+  for (const block of openings) {
+    if (block.start <= consumed) continue;
+    const positions = closes.get(block.width);
+    if (!positions) continue;
+    while (positions.offsets[positions.cursor] !== undefined && positions.offsets[positions.cursor]! < block.start) positions.cursor++;
+    const end = positions.offsets[positions.cursor];
+    if (end === undefined) continue;
+    consumed = end;
     const raw = block.path;
     if (!raw.split(/[\\/]/).includes("..") && !path.isAbsolute(raw) && !/^[A-Za-z]:/.test(raw)) {
-      const body = lines.slice(i + 1, block.end);
-      out.set(raw.replace(/^\.\//, ""), body.length ? body.join("\n") + "\n" : "");
+      out.set(raw.replace(/^\.\//, ""), answer.slice(block.start, end));
     }
-    i = block.end;
   }
   return [...out].map(([p, text]) => ({ path: p, text }));
 }
@@ -558,18 +568,18 @@ export function misspellFirstColumn(f: GeneratedFile): string {
     return f.text.slice(0, select) + f.text.slice(select).replace(/\b([a-z]\w*)\.([a-z_]\w*)\b/i, "$1.$2s");
   }
   if (f.path.endsWith(".tmdl")) {
-    let offset = 0;
-    for (const line of f.text.split("\n")) {
-      const base = offset;
-      offset += line.length + 1;
-      const header = /\bmeasure\b/.exec(line);
-      if (!header) continue;
-      const assignment = line.indexOf("=", header.index + header[0].length);
+    const header = /\bmeasure\b/g;
+    for (let match = header.exec(f.text); match; match = header.exec(f.text)) {
+      const lf = f.text.indexOf("\n", header.lastIndex);
+      const end = lf < 0 ? f.text.length : lf;
+      if (end === f.text.length) header.lastIndex = end;
+      else header.lastIndex = end + 1;
+      const expression = f.text.slice(match.index + match[0].length, end);
+      const assignment = expression.indexOf("=");
       if (assignment < 0) continue;
-      const from = base + assignment + 1;
-      let open = from;
-      while (open < f.text.length && f.text[open] !== "[" && f.text[open] !== "\n") open++;
-      if (f.text[open] !== "[") continue;
+      let open = expression.indexOf("[", assignment + 1);
+      if (open < 0) continue;
+      open += match.index + match[0].length;
       // The control changes the first non-empty bracketed reference in the expression.
       while (f.text[open + 1] === "]") {
         open += 2;
