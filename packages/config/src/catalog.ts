@@ -345,17 +345,35 @@ export class CatalogIndex {
 /** Levenshtein distance, stopping early once it is over `limit` (answers `limit + 1` then). */
 export function editDistance(a: string, b: string, limit = Infinity): number {
   if (Math.abs(a.length - b.length) > limit) return limit + 1;
-  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    const cur = [i];
-    let rowMin = i;
-    for (let j = 1; j <= b.length; j++) {
-      const v = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
-      cur.push(v);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let aEnd = a.length;
+  let bEnd = b.length;
+  while (aEnd > start && bEnd > start && a[aEnd - 1] === b[bEnd - 1]) {
+    aEnd--;
+    bEnd--;
+  }
+  const rows = aEnd - start;
+  const cols = bEnd - start;
+  if (!rows || !cols) return rows + cols;
+
+  const band = Math.floor(limit);
+  let prev = Array.from({ length: Math.min(cols, band) + 1 }, (_, j) => j);
+  let cur: number[] = [];
+  prev.push(Infinity);
+  for (let i = 1; i <= rows; i++) {
+    const lo = Math.max(1, i - band);
+    const hi = Math.min(cols, i + band);
+    cur[lo - 1] = lo === 1 ? i : Infinity;
+    cur[hi + 1] = Infinity;
+    let rowMin = cur[lo - 1]!;
+    for (let j = lo; j <= hi; j++) {
+      const v = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[start + i - 1] === b[start + j - 1] ? 0 : 1));
+      cur[j] = v;
       if (v < rowMin) rowMin = v;
     }
     if (rowMin > limit) return limit + 1;
-    prev = cur;
+    [prev, cur] = [cur, prev];
   }
-  return prev[b.length]!;
+  return Math.min(prev[cols]!, limit + 1);
 }

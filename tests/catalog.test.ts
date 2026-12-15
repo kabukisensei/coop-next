@@ -463,3 +463,13 @@ test("S-13: inline SQL longer than the character budget is rejected", async () =
   const ctx = {} as Parameters<typeof tool.execute>[1];
   await assert.rejects(tool.execute({ sql: " ".repeat(1_000_001) }, ctx), /longer than 1000000 characters/);
 });
+
+test("sweep: bounded catalog edit distance avoids a full matrix for 100,000-character names", () => {
+  const a = "ab".repeat(50_000);
+  const b = "ba".repeat(50_000);
+  const start = performance.now();
+  assert.equal(editDistance(a, b, 2), 2);
+  assert.equal(editDistance(a, a, 2), 0);
+  assert.equal(editDistance(a, b, 0), 1);
+  assert.ok(performance.now() - start < 250);
+});
