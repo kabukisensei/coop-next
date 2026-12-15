@@ -341,3 +341,7 @@ test("spec S-16: catalog checks join columns on bracketed table names containing
   }, { catalog });
   assert.ok(checked.problems.some((p) => p.field === "joins[0].on" && p.severity === "error" && p.message.includes("cust, table.bogus_id")));
 });
+
+test("guides S-18: punctuation adjoining a guide name is literal input", () => {
+  assert.deepEqual(expandGuideCommand("/new-fact!"), { text: "/new-fact!" });
+});

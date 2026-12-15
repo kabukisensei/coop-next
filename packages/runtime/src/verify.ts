@@ -47,7 +47,7 @@ export interface ChangeSetVerifier {
   /** Whether a hop is this check's business (by extension, say). */
   applies(hop: Hop): boolean;
   /** Runs on the hops it applies to; never on an empty list. */
-  run(hops: Hop[], set: ChangeSet): Promise<{ status?: CheckStatus | undefined; summary: string; findings: CheckFinding[] }>;
+  run(hops: Hop[], set: ChangeSet, signal: AbortSignal): Promise<{ status?: CheckStatus | undefined; summary: string; findings: CheckFinding[] }>;
 }
 
 export const MAX_CHECK_FINDINGS = 100;
@@ -65,7 +65,7 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 export async function verifyChangeSet(
   set: ChangeSet,
   verifiers: readonly ChangeSetVerifier[],
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal | undefined } = {},
 ): Promise<ChangeSetChecks> {
   const timeoutMs = options.timeoutMs ?? VERIFY_TIMEOUT_MS;
   const checks = await Promise.all(
@@ -73,11 +73,18 @@ export async function verifyChangeSet(
       const hops = set.hops.filter((hop) => hop.kind !== "binary" && v.applies(hop));
       if (hops.length === 0) return undefined;
       let timer: NodeJS.Timeout | undefined;
+      const timeout = new AbortController();
+      const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
       try {
+        signal.throwIfAborted();
         const result = await Promise.race([
-          v.run(hops, set),
+          v.run(hops, set, signal),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`did not finish within ${Math.round(timeoutMs / 1000)} seconds`)), timeoutMs);
+            timer = setTimeout(() => {
+              const error = new Error(`did not finish within ${Math.round(timeoutMs / 1000)} seconds`);
+              reject(error);
+              timeout.abort(error);
+            }, timeoutMs);
           }),
         ]);
         const findings = result.findings.slice(0, MAX_CHECK_FINDINGS);
@@ -270,14 +277,15 @@ export function specVerifier(store: SpecStore): ChangeSetVerifier {
 }
 
 export interface BpaRunner {
-  (bin: string, args: string[], cwd: string): Promise<{ stdout: string }>;
+  (bin: string, args: string[], cwd: string, signal: AbortSignal): Promise<{ stdout: string }>;
 }
 
-const execRunner: BpaRunner = (bin, args, cwd) =>
+const execRunner: BpaRunner = (bin, args, cwd, signal) =>
   new Promise((resolve, reject) => {
-    execFile(bin, args, { cwd, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+    execFile(bin, args, { cwd, signal, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
       // The analyzer exits non-zero when it finds errors; its JSON on stdout is still the answer.
-      if (error && !stdout.trim()) reject(new Error(String(stderr || error.message).trim().slice(0, 500)));
+      if (signal.aborted) reject(signal.reason);
+      else if (error && !stdout.trim()) reject(new Error(String(stderr || error.message).trim().slice(0, 500)));
       else resolve({ stdout });
     });
   });
@@ -322,11 +330,12 @@ function spendModelBudget(budget: { files: number; bytes: number }, size: number
 }
 
 async function copyTree(
-  from: string, to: string, budget: { files: number; bytes: number }, root = from, depth = 0,
+  from: string, to: string, budget: { files: number; bytes: number }, signal: AbortSignal, root = from, depth = 0,
 ): Promise<void> {
   if (depth > BPA_MAX_MODEL_DEPTH) throw new Error("the semantic model folder is too deeply nested for the check");
   await fs.mkdir(to, { recursive: true });
   for await (const entry of await fs.opendir(from)) {
+    signal.throwIfAborted();
     if (excludedModelPath(entry.name)) continue;
     const src = path.join(from, entry.name);
     const dst = path.join(to, entry.name);
@@ -334,7 +343,7 @@ async function copyTree(
     if (type.isSymbolicLink() || (!type.isDirectory() && !type.isFile())) continue;
     const real = await fs.realpath(src);
     if (!isPathInside(root, real) || excludedModelPath(path.relative(root, real))) continue;
-    if (type.isDirectory()) await copyTree(real, dst, budget, root, depth + 1);
+    if (type.isDirectory()) await copyTree(real, dst, budget, signal, root, depth + 1);
     else {
       spendModelBudget(budget, type.size);
       await fs.copyFile(real, dst);
@@ -355,12 +364,13 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
     id: "tabular_editor_bpa",
     label: "Best Practice Analyzer",
     applies: (hop) => /\.(tmdl|bim)$/i.test(hop.path),
-    async run(hops) {
+    async run(hops, _set, signal) {
       const byRoot = new Map<string, { hop: Hop; file: string }[]>();
       const findings: CheckFinding[] = [];
       if (!localModelPath(options.repoRoot)) throw new Error("the repository root is not a local path");
       const repo = await fs.realpath(options.repoRoot);
       for (const hop of hops) {
+        signal.throwIfAborted();
         const lexical = localModelPath(hop.path) && isPathInside(options.repoRoot, hop.path);
         const file = lexical ? await realPathOfNearestAncestor(hop.path) : undefined;
         const inRepo = file && isPathInside(repo, file) &&
@@ -387,10 +397,11 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
               if (error.code !== "ENOENT") throw error;
             });
             if (!stat) await fs.mkdir(copy, { recursive: true }); // a newly staged model
-            else if (stat.isDirectory() && isPathInside(repo, await fs.realpath(root))) await copyTree(root, copy, budget);
+            else if (stat.isDirectory() && isPathInside(repo, await fs.realpath(root))) await copyTree(root, copy, budget, signal);
             else throw new Error("the semantic model is not a local directory inside the repository");
           }
           for (const { hop, file } of rootHops) {
+            signal.throwIfAborted();
             const relative = path.relative(root, file);
             if (!bim && relative.split(path.sep).length > BPA_MAX_MODEL_DEPTH + 1) {
               throw new Error("the semantic model folder is too deeply nested for the check");
@@ -403,7 +414,8 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
           const definition = path.join(copy, "definition");
           const modelPath = !bim && await fs.lstat(definition).then((s) => s.isDirectory(), () => false) ? definition : copy;
           const args = [modelPath, "-A", ...(options.rulesPath ? [options.rulesPath] : []), "--json"];
-          const { stdout } = await run(options.executablePath, args, scratch);
+          signal.throwIfAborted();
+          const { stdout } = await run(options.executablePath, args, scratch, signal);
           let parsed: { findings?: { rule?: string; severity?: string; object?: string; message?: string }[] };
           try {
             parsed = JSON.parse(stdout);

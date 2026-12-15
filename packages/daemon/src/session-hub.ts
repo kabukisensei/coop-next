@@ -470,6 +470,7 @@ function modelChangeBody(body: unknown): { modelId: string; reasoning: Reasoning
 interface ActiveTurn {
   changeReview?: { approvalId: string; set: ChangeSet; overlayHash: string } | undefined;
   /** The verify step for the change set about to be shown: running, or its result. */
+  checksAbort?: AbortController | undefined;
   checks?: { hash: string; pending: boolean; result?: ChangeSetChecks | undefined } | undefined;
   /** Runs of this turn not settled yet (the input, then approval notes). */
   inflight: number;
@@ -992,7 +993,10 @@ export class SessionHub {
   async close(): Promise<void> {
     this.closed = true;
     // Before the first await: requests already queued on a session's lock find it closing.
-    for (const s of this.sessions.values()) s.closing = true;
+    for (const s of this.sessions.values()) {
+      s.closing = true;
+      s.turn?.checksAbort?.abort();
+    }
     // Opens still in flight finish first; each sees `closed` and closes its own harness.
     await Promise.allSettled([...this.opening.values()].map((o) => o.promise));
     const sessions = [...this.sessions.values()];
@@ -1508,13 +1512,21 @@ export class SessionHub {
   }
 
   /** The verify step on a change set; a check that throws becomes an `error` check, never a failed turn. */
-  private async runChecks(coop: CoopHarness, set: ChangeSet): Promise<ChangeSetChecks> {
-    try {
-      return await coop.verifyChangeSet(set);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      return { hash: set.hash, checks: [{ id: "verify", label: "Checks", status: "error", summary: `The checks could not run: ${reason}`, findings: [] }] };
-    }
+  private runChecks(turn: ActiveTurn, coop: CoopHarness, set: ChangeSet): Promise<ChangeSetChecks> {
+    const abort = new AbortController();
+    turn.checksAbort = abort;
+    const work = Promise.resolve()
+      .then(() => coop.verifyChangeSet(set, abort.signal))
+      .catch((error: unknown): ChangeSetChecks => {
+        const reason = error instanceof Error ? error.message : String(error);
+        return { hash: set.hash, checks: [{ id: "verify", label: "Checks", status: "error", summary: `The checks could not run: ${reason}`, findings: [] }] };
+      });
+    const settled = work.then(() => {
+      turn.settling.delete(settled);
+      if (turn.checksAbort === abort) turn.checksAbort = undefined;
+    });
+    turn.settling.add(settled);
+    return work;
   }
 
   /**
@@ -1525,7 +1537,7 @@ export class SessionHub {
     if (turn.checks?.hash === set.hash) return turn.checks.pending;
     turn.checks = { hash: set.hash, pending: true };
     turn.inflight += 1;
-    void this.runChecks(coop, set).then((result) => {
+    void this.runChecks(turn, coop, set).then((result) => {
       if (turn.checks?.hash === set.hash) turn.checks = { hash: set.hash, pending: false, result };
       turn.inflight -= 1;
       this.maybeEndTurn(s, turn);
@@ -1674,12 +1686,23 @@ export class SessionHub {
     const s = this.requireSession(sessionId);
     const coop = s.coop;
     if (!coop) throw new DaemonHttpError(409, "This session has no durable harness; there is no turn to abort.");
-    return this.locked(s, () => this.abortHarnessTurn(s, coop));
+    // A replacement check runs under the session lock. Signal it before waiting for that lock.
+    const checking = s.turn?.checksAbort ? s.turn : undefined;
+    if (checking) {
+      checking.aborted = true;
+      checking.checksAbort?.abort();
+    }
+    return this.locked(s, () => checking && s.turn !== checking
+      ? { ok: true, aborted: true }
+      : this.abortHarnessTurn(s, coop));
   }
 
   private async abortHarnessTurn(s: ManagedSession, coop: CoopHarness): Promise<{ ok: true; aborted: boolean }> {
     const turn = s.turn;
-    if (turn) turn.aborted = true;
+    if (turn) {
+      turn.aborted = true;
+      turn.checksAbort?.abort();
+    }
     coop.approvals.clear(); // an approved call not retried yet must not run after the abort
     this.withdrawApprovals(s);
     // Steers the daemon holds behind an approval: withdrawn with it. Queued ones are withdrawn by the abort.
@@ -1937,13 +1960,13 @@ export class SessionHub {
     if (replacement) {
       turn.inflight += 1;
       try {
-        replacementChecks = await this.runChecks(coop, replacement);
+        replacementChecks = await this.runChecks(turn, coop, replacement);
       } finally {
         turn.inflight -= 1;
       }
     }
     this.closeChangeReview(s, turn, approvalId, result.outcome === "applied", result);
-    const refusal = replacement ? this.proposeChanges(s, turn, coop, replacement, overlayHash, replacementChecks) : undefined;
+    const refusal = replacement && !s.closing && !turn.aborted ? this.proposeChanges(s, turn, coop, replacement, overlayHash, replacementChecks) : undefined;
     const failedPath = result.failedHopId === undefined ? undefined :
       set.hops.find((hop) => hopId(hop) === result.failedHopId)?.display;
     const restoredPaths = result.restoredHopIds?.map((id) => set.hops[ids.indexOf(id)]!.display) ?? [];
@@ -1956,7 +1979,7 @@ export class SessionHub {
         : "Change set refused before writing.",
       write_failed: "Applying the change set failed.",
     }[result.outcome];
-    if (!s.closing) {
+    if (!s.closing && !turn.aborted) {
       const noteResult = {
         ...result,
         ...(staleFiles.length ? { staleFiles } : failedPath === undefined ? {} : { failedFile: sanitizeChangeText(failedPath).text }),

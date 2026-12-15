@@ -301,3 +301,66 @@ test("BPA S-12: a deeply nested model exceeds the directory depth limit", async 
     await fs.rm(repo, { recursive: true, force: true });
   }
 });
+
+for (const stage of ["first", "replacement"] as const) {
+  test(`daemon S-18: abort signals the ${stage} check and waits for verifier cleanup`, { timeout: 15_000 }, async () => {
+    const fx = await makeFixture("coop-verify-abort-");
+    let d: Daemon | undefined;
+    const gate = Promise.withResolvers<void>();
+    let calls = 0;
+    let checking = false;
+    let signaled = false;
+    let finished = false;
+    try {
+      const verifier: ChangeSetVerifier = {
+        id: "slow",
+        label: "Slow",
+        applies: () => true,
+        async run(_hops, _set, signal?: AbortSignal) {
+          calls++;
+          if (calls === (stage === "first" ? 1 : 2)) {
+            checking = true;
+            signal?.addEventListener("abort", () => { signaled = true; }, { once: true });
+            await gate.promise;
+          }
+          return { summary: "Finished", findings: [] };
+        },
+      };
+      d = await startDaemon(fx, { hub: { stageFileEdits: true, verifiers: () => [verifier] } });
+      await createSession(d, fx, "s_abort_check");
+      const stream = await openStream(d, "s_abort_check");
+      fx.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("write", { path: "docs/a.md", content: "# A\n" }), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxToolCall("write", { path: "docs/b.md", content: "# B\n" }), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxText("Staged.")),
+      ]);
+      const route = "/v1/sessions/s_abort_check";
+      assert.equal((await call(d, "POST", route + "/turns", { requestId: "t1", text: "Write notes" })).status, 200);
+      let decision: ReturnType<typeof call> | undefined;
+      if (stage === "replacement") {
+        const approval = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+        assert.equal(approval.changeSet?.hops.length, 2);
+        decision = call(d, "POST", route + "/approvals/" + approval.approvalId, {
+          approved: true, changeSetHash: approval.changeSet!.hash, rejectedHopIds: [approval.changeSet!.hops[0]!.id],
+        });
+      }
+      await waitFor("checks started", () => checking);
+      const abort = d.hub.abortTurn("s_abort_check").then((result) => { finished = true; return result; });
+      try {
+        await waitFor("check signaled or abort returned", () => signaled || finished, 1_000);
+        assert.equal(signaled, true);
+        assert.equal(finished, false);
+      } finally {
+        gate.resolve();
+        await abort;
+        await decision;
+      }
+      assert.deepEqual(await abort, { ok: true, aborted: true });
+      assert.equal((await waitFor("turn ended", () => opsOf(stream, "turn_ended")[0])).reason, "aborted");
+      assert.equal(opsOf(stream, "approval_requested").length, stage === "first" ? 0 : 1);
+    } finally {
+      gate.resolve();
+      await cleanup(d, fx);
+    }
+  });
+}

@@ -1703,7 +1703,7 @@ export interface CoopHarness {
   retainChangeSet(set: ChangeSet): void;
   reviewChangeSet(set: ChangeSet): PolicyDecision;
   /** The verify step: deterministic checks on a staged change set, for its review card. Writes nothing. */
-  verifyChangeSet(set: ChangeSet): Promise<ChangeSetChecks>;
+  verifyChangeSet(set: ChangeSet, signal?: AbortSignal): Promise<ChangeSetChecks>;
   applyApprovedChangeSet(turnId: string, set: ChangeSet, approvedHash: string): Promise<ApplyChangeSetResult>;
   root(): Promise<Conversation>;
   /**
@@ -2129,7 +2129,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     discardChangeSet: discardStaging,
     retainChangeSet: (set) => staging?.retain(set),
     reviewChangeSet: (set) => kernel.reviewChangeSet(set.hash, set.hops.map((hop) => hop.path), scope),
-    verifyChangeSet: (set) => verifyChangeSet(set, verifiers),
+    verifyChangeSet: (set, signal) => verifyChangeSet(set, verifiers, { signal }),
     async applyApprovedChangeSet(turnId, set, approvedHash) {
       if (!stagedEnv) return { ok: false, stage: "preflight", failedHop: null, reason: "Staging is disabled." };
       const decision = await kernel.evaluateChangeSet(set.hash, set.hops.map((hop) => hop.path), {
