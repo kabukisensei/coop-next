@@ -8,7 +8,7 @@ function unavailable(problem: string | undefined) {
   return {
     unavailable: true as const,
     message: problem
-      ? `The client's metadata catalog could not be read (${problem}). Tell the person; do not guess table or column names.`
+      ? `The client's metadata catalog could not be read (${catalogText(problem)}). Tell the person; do not guess table or column names.`
       : "No metadata catalog for this client on this machine (`coop catalog import` makes one from the warehouse's column list and the D365 metadata tables). Tell the person; do not guess table or column names.",
   };
 }
@@ -32,15 +32,19 @@ function splitName(name: string): { schema?: string; table: string } {
   return parts.length >= 2 ? { schema: parts.at(-2)!, table } : { table };
 }
 
+function catalogText(value: string): string {
+  return value.slice(0, 256).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
+}
+
 function describeTable(index: CatalogIndex, t: CatalogTable) {
   return {
-    table: `${t.schema}.${t.name}`,
-    columns: t.columns.map((c) => ({ name: c.name, type: c.type, ...(c.nullable !== undefined ? { nullable: c.nullable } : {}) })),
-    lookups: index.lookupsOf(t).map((l) => ({ column: l.column, references: `${l.referencedTable}.${l.referencedColumn}` })),
+    table: catalogText(`${t.schema}.${t.name}`),
+    columns: t.columns.map((c) => ({ name: catalogText(c.name), type: catalogText(c.type), ...(c.nullable !== undefined ? { nullable: c.nullable } : {}) })),
+    lookups: index.lookupsOf(t).map((l) => ({ column: catalogText(l.column), references: catalogText(`${l.referencedTable}.${l.referencedColumn}`) })),
     optionSets: index.optionSetsOf(t).map((s) => ({
-      column: s.column,
-      ...(s.globalName ? { globalName: s.globalName } : {}),
-      options: s.options.slice(0, CATALOG_MAX_OPTIONS),
+      column: catalogText(s.column),
+      ...(s.globalName ? { globalName: catalogText(s.globalName) } : {}),
+      options: s.options.slice(0, CATALOG_MAX_OPTIONS).map(({ value, label }) => ({ value, label: catalogText(label) })),
       ...(s.options.length > CATALOG_MAX_OPTIONS ? { moreOptions: s.options.length - CATALOG_MAX_OPTIONS } : {}),
     })),
   };
@@ -61,32 +65,32 @@ export function createCatalogDescribeTool(catalog: Catalog | undefined, problem?
       const search = (raw.search as string | undefined)?.trim().toLowerCase();
       if (names.length === 0 && !search) throw new Error("Give tables, or a search.");
       if (!index || !catalog) return unavailable(problem);
-      const out: Record<string, unknown> = { ...(catalog.capturedAt ? { capturedAt: catalog.capturedAt } : {}) };
+      const out: Record<string, unknown> = { ...(catalog.capturedAt ? { capturedAt: catalogText(catalog.capturedAt) } : {}) };
       if (names.length > 0) {
         const found: unknown[] = [];
         const notFound: { name: string; didYouMean: string[] }[] = [];
         for (const name of names.slice(0, CATALOG_DESCRIBE_MAX_TABLES)) {
           const { schema, table } = splitName(name);
           const hits = index.find(table, schema);
-          if (hits.length === 0) notFound.push({ name, didYouMean: index.suggest(table, catalog.tables.map((t) => t.name)) });
+          if (hits.length === 0) notFound.push({ name: catalogText(name), didYouMean: index.suggest(table, catalog.tables.map((t) => t.name)).map(catalogText) });
           for (const t of hits) found.push(describeTable(index, t));
         }
         out.tables = found;
         if (notFound.length) out.notFound = notFound;
-        if (names.length > CATALOG_DESCRIBE_MAX_TABLES) out.omitted = names.slice(CATALOG_DESCRIBE_MAX_TABLES);
+        if (names.length > CATALOG_DESCRIBE_MAX_TABLES) out.omitted = names.slice(CATALOG_DESCRIBE_MAX_TABLES).map(catalogText);
       }
       if (search) {
         const hits: { table: string; column?: string; type?: string }[] = [];
         let more = 0;
         for (const t of catalog.tables) {
-          const qualified = `${t.schema}.${t.name}`;
+          const qualified = catalogText(`${t.schema}.${t.name}`);
           if (t.name.toLowerCase().includes(search)) {
             if (hits.length < CATALOG_SEARCH_MAX_HITS) hits.push({ table: qualified });
             else more++;
           }
           for (const c of t.columns) {
             if (!c.name.toLowerCase().includes(search)) continue;
-            if (hits.length < CATALOG_SEARCH_MAX_HITS) hits.push({ table: qualified, column: c.name, type: c.type });
+            if (hits.length < CATALOG_SEARCH_MAX_HITS) hits.push({ table: qualified, column: catalogText(c.name), type: catalogText(c.type) });
             else more++;
           }
         }
@@ -183,6 +187,10 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
     const didYouMean = index.suggest(col.column, t.columns.map((c) => c.name));
     problems.push({ severity: "error", kind: "unknown_column", name: `${t.schema}.${t.name}.${col.column}`, line: col.line, ...(didYouMean.length ? { didYouMean } : {}) });
   }
+  for (const p of problems) {
+    p.name = catalogText(p.name);
+    if (p.didYouMean) p.didYouMean = p.didYouMean.map(catalogText);
+  }
   return { problems, checkedTables, checkedColumns, unchecked };
 }
 
@@ -210,10 +218,18 @@ export function createCatalogCheckTool(catalog: Catalog | undefined, problem?: s
       if (!catalog && !hasJoins) return unavailable(problem);
       const names = catalog ? checkSqlAgainstCatalog(sql, catalog) : undefined;
       const joinResult = hasJoins ? checkSqlJoins(sql, joins!, catalog) : undefined;
-      const problems = [...(names?.problems ?? []), ...(joinResult?.problems ?? [])].sort((a, b) => a.line - b.line);
+      const joinProblems = joinResult?.problems.map((p) => ({
+        ...p, name: catalogText(p.name),
+        ...(p.expected ? { expected: p.expected.map(catalogText) } : {}),
+        ...(p.missing ? { missing: p.missing.map(catalogText) } : {}),
+        ...(p.source ? { source: catalogText(p.source) } : {}),
+      }));
+      const problems = [...(names?.problems ?? []), ...(joinProblems ?? [])].sort((a, b) => a.line - b.line);
+      const complete = names && joinResult && names.checkedTables + names.checkedColumns > 0 &&
+        names.unchecked === 0 && joinResult.uncheckedJoins === 0;
       return {
-        ...(catalog?.capturedAt ? { capturedAt: catalog.capturedAt } : {}),
-        ok: !problems.some((p) => p.severity === "error"),
+        ...(catalog?.capturedAt ? { capturedAt: catalogText(catalog.capturedAt) } : {}),
+        ok: !!complete && !problems.some((p) => p.severity === "error"),
         problems,
         ...(names ? { checkedTables: names.checkedTables, checkedColumns: names.checkedColumns, unchecked: names.unchecked } : { catalog: unavailable(problem).message }),
         ...(joinResult ? { checkedJoins: joinResult.checkedJoins, uncheckedJoins: joinResult.uncheckedJoins } : { joins: "No join map: the team's join-map standards are not on this machine." }),

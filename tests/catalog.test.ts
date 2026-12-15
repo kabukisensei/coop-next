@@ -522,3 +522,21 @@ test("S-2 disk sweep: catalog saves refuse an outside catalog directory junction
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("catalog read tools bound catalog prompt fields and report incomplete checks", async () => {
+  const catalog = sampleCatalog();
+  const t = catalog.tables.find((table) => table.name === "account")!;
+  t.columns[0]!.type = "type\n\u0000injected" + "x".repeat(1_000);
+  const describe = createCatalogDescribeTool(catalog);
+  const ctx = {} as Parameters<typeof describe.execute>[1];
+  const desc = await describe.execute({ tables: ["account"] }, ctx) as { tables: { columns: { type: string }[] }[] };
+  const emitted = desc.tables[0]!.columns[0]!.type;
+  assert.match(emitted, /^type injected/);
+  assert.equal(emitted.length <= 256, true);
+  assert.doesNotMatch(emitted, /[\n\u0000]/);
+  const valid = "SELECT c.accountnum FROM dbo.custtable c";
+  const joins = { relations: [{ fromTable: "custtable", toTable: "account", columns: [["accountnum", "accountid"]] as [string, string][], source: "fixture" }], unparsed: [] };
+  assert.equal((await createCatalogCheckTool(catalog).execute({ sql: valid }, ctx) as { ok: boolean }).ok, false);
+  assert.equal((await createCatalogCheckTool(catalog, undefined, joins).execute({ sql: "SELECT 1" }, ctx) as { ok: boolean }).ok, false);
+  assert.equal((await createCatalogCheckTool(catalog, undefined, joins).execute({ sql: valid }, ctx) as { ok: boolean }).ok, true);
+});
