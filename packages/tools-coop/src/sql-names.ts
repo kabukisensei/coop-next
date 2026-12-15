@@ -77,7 +77,7 @@ function tokenize(sql: string): Token[] {
       const end = sql.indexOf(close, i);
       const part = sql.slice(i, end < 0 ? n : end);
       if (identifier) parts.push(part);
-      else countLines(part);
+      countLines(part);
       if (end < 0) {
         i = n;
         break;
@@ -123,8 +123,9 @@ function tokenize(sql: string): Token[] {
       continue;
     }
     if (c === "[" || c === '"') {
+      const startLine = line;
       i++;
-      tokens.push({ kind: "ident", text: quoted(c === "[" ? "]" : '"', true), line });
+      tokens.push({ kind: "ident", text: quoted(c === "[" ? "]" : '"', true), line: startLine });
       continue;
     }
     if (c === "." || c === "," || c === "`") {

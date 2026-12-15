@@ -571,3 +571,32 @@ test("S-2 disk sweep: catalog import rejects oversized CSVs before parsing", asy
     await cleanup(undefined, fx);
   }
 });
+
+for (const [label, open, close] of [["bracketed", "[", "]"], ["double-quoted", '"', '"']] as const) {
+  test(`SQL names: count line breaks in ${label} identifiers`, () => {
+    const sql = [
+      `SELECT a.${open}col`,
+      `name${close}, a.${open}other`,
+      `name${close},`,
+      "       a.before_col,",
+      "       a.after_col",
+      "FROM dbo.demo a",
+    ].join("\n");
+    const names = extractSqlNames(sql);
+    assert.equal(names.columns.find(({ column }) => column === "after_col")?.line, 5);
+    assert.deepEqual(names.columns.map(({ column, line }) => [column, line]), [
+      ["col\nname", 1], ["other\nname", 2], ["before_col", 4], ["after_col", 5],
+    ]);
+    assert.equal(names.tables[0]?.line, 6);
+    const quotedTable = extractSqlNames(`SELECT 1\nFROM ${open}table\nname${close}`);
+    assert.equal(quotedTable.tables[0]?.line, 2);
+  });
+}
+
+test("SQL names: plain scripts keep their original reference lines", () => {
+  const names = extractSqlNames("SELECT a.first_col,\n       a.after_col\nFROM dbo.demo a");
+  assert.deepEqual(names.columns.map(({ column, line }) => [column, line]), [
+    ["first_col", 1], ["after_col", 2],
+  ]);
+  assert.deepEqual(names.tables.map(({ parts, line }) => [parts, line]), [[["dbo", "demo"], 3]]);
+});
