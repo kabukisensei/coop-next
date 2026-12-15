@@ -317,3 +317,27 @@ test("SpecStore S-11: limits retained UTF-8 bytes, including warnings", () => {
   assert.throws(() => store.record({ ...customerSpec(), goal: text.repeat(12) }), /too large/);
   assert.equal(store.latest()?.id, "spec-12");
 });
+
+test("spec S-16: repository paths reject Windows aliases and control characters on every platform", () => {
+  for (const file of ["a.sql:stream", "CON.sql", "a/NUL.txt", "a/b.sql.", "a /b.sql", "a/b.sql ", "a/x\u0000.sql", "a/x\n.sql", "a/\u007fx.sql", "a/.. /x.sql"]) {
+    assert.equal(isSafeRepoPath(file), false, JSON.stringify(file));
+  }
+  assert.equal(isSafeRepoPath("./warehouse/./gold/vw.sql"), true);
+  assert.equal(normalizeRepoPath("./warehouse\\.//gold/./vw.sql"), "warehouse/gold/vw.sql");
+  assert.equal(checkSpec(readSpec({ ...customerSpec(), file: "warehouse/gold/vw.sql " }), {}).problems.some((p) => p.field === "file"), true);
+  assert.equal(checkSpec(readSpec({ ...customerSpec(), alsoTouches: ["notes.md\n"] }), {}).problems.some((p) => p.field === "alsoTouches[0]"), true);
+});
+
+test("spec S-16: catalog checks join columns on bracketed table names containing punctuation", async () => {
+  const { buildCatalog } = await import("../packages/config/src/index.ts");
+  const catalog = buildCatalog({ columns: [
+    "TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH,NUMERIC_PRECISION,NUMERIC_SCALE",
+    'silver,"cust, table",id,int,NO,,,',
+    "silver,customer_group,id,int,NO,,,",
+  ].join("\n") });
+  const checked = checkSpec({
+    ...customerSpec(), sources: ["silver.[cust, table]", "silver.customer_group"], columns: [{ name: "customer_key" }], keys: ["customer_key"],
+    joins: [{ left: "silver.[cust, table]", right: "silver.customer_group", on: [{ left: "bogus_id", right: "id" }] }],
+  }, { catalog });
+  assert.ok(checked.problems.some((p) => p.field === "joins[0].on" && p.severity === "error" && p.message.includes("cust, table.bogus_id")));
+});

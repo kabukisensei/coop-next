@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
-import { CatalogIndex, type Catalog, type CatalogTable, type JoinMap, type StandardsLibrary } from "@coop/config";
+import { CatalogIndex, localPathProblem, type Catalog, type CatalogTable, type JoinMap, type StandardsLibrary } from "@coop/config";
 import { checkSqlAgainstCatalog } from "./catalog-tools.ts";
 import { checkSqlJoins } from "./join-check.ts";
 import type { RegisteredCoopTool } from "./types.ts";
@@ -129,7 +129,7 @@ export class SpecStore {
 /** Largest spec, as JSON, the tool reads. */
 export const SPEC_MAX_CHARS = 200_000;
 
-function str(raw: unknown, field: string, required: boolean): string | undefined {
+function str(raw: unknown, field: string, required: boolean, preserve = false): string | undefined {
   if (raw === undefined || raw === null) {
     if (required) throw new Error(`${field} is required.`);
     return undefined;
@@ -137,13 +137,14 @@ function str(raw: unknown, field: string, required: boolean): string | undefined
   if (typeof raw !== "string") throw new Error(`${field} must be a string.`);
   const text = raw.trim();
   if (required && text === "") throw new Error(`${field} must not be empty.`);
-  return text === "" ? undefined : text;
+  return text === "" ? undefined : preserve ? raw : text;
 }
 
-function strList(raw: unknown, field: string): string[] | undefined {
+function strList(raw: unknown, field: string, preserve = false): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw) || raw.some((v) => typeof v !== "string")) throw new Error(`${field} must be a list of strings.`);
-  const list = (raw as string[]).map((v) => v.trim()).filter(Boolean);
+  const values = raw as string[];
+  const list = preserve ? values : values.map((v) => v.trim()).filter(Boolean);
   return list.length ? list : undefined;
 }
 
@@ -167,8 +168,8 @@ export function readSpec(args: unknown): ModelingSpec {
     kind: kind as SpecKind,
     goal: str(raw.goal, "goal", true)!,
     object: str(raw.object, "object", true)!,
-    file: str(raw.file, "file", true)!,
-    alsoTouches: strList(raw.alsoTouches, "alsoTouches"),
+    file: str(raw.file, "file", true, true)!,
+    alsoTouches: strList(raw.alsoTouches, "alsoTouches", true),
     grain: str(raw.grain, "grain", false),
     keys: strList(raw.keys, "keys"),
     sources: strList(raw.sources, "sources"),
@@ -213,8 +214,8 @@ export function readSpec(args: unknown): ModelingSpec {
 
 /** A repository-relative path with no way out of the repository. */
 export function isSafeRepoPath(p: string): boolean {
-  if (p === "" || path.isAbsolute(p) || path.win32.isAbsolute(p) || /^[A-Za-z]:/.test(p)) return false;
-  return !p.split(/[\\/]/).some((part) => part === "..");
+  if (p === "" || localPathProblem(p) || path.isAbsolute(p) || path.win32.isAbsolute(p) || /[\x00-\x1f\x7f-\x9f]/.test(p)) return false;
+  return !p.split(/[\\/]/).some((part) => part !== "." && /[. ]$/.test(part));
 }
 
 /** `a/b.sql`, `./a/b.sql` and `a\b.sql` are the same file. */
@@ -224,10 +225,23 @@ export function normalizeRepoPath(p: string): string {
 
 const plainName = (n: string) => n.replace(/[[\]"]/g, "").trim();
 
+function tableParts(name: string): string[] {
+  const parts: string[] = [];
+  const part = /(?:\s*\[((?:[^\]]|\]\])*)\]\s*|\s*"((?:[^"]|"")*)"\s*|([^.[\]"]+))(?:\.|$)/gy;
+  while (part.lastIndex < name.length) {
+    const match = part.exec(name);
+    if (!match) return plainName(name).split(".").map((p) => p.trim()).filter(Boolean);
+    parts.push(match[1]?.replace(/\]\]/g, "]") ?? match[2]?.replace(/""/g, '"') ?? match[3]!.trim());
+  }
+  return parts;
+}
+
 function splitTable(name: string): { schema?: string; table: string } {
-  const parts = plainName(name).split(".").map((p) => p.trim()).filter(Boolean);
+  const parts = tableParts(name);
   return parts.length >= 2 ? { schema: parts.at(-2)!, table: parts.at(-1)! } : { table: parts[0] ?? "" };
 }
+
+const quoteTable = (name: string) => tableParts(name).map((part) => `[${part.replaceAll("]", "]]")}]`).join(".");
 
 const IDENT = /^[A-Za-z_][\w$]*$/;
 
@@ -351,7 +365,7 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
       err(`joins[${i}].on`, "each pair names one column on each side (a plain name, no expression).");
       continue;
     }
-    const sql = `SELECT 1\nFROM ${plainName(j.left)} AS l\nJOIN ${plainName(j.right)} AS r ON ${j.on.map((p) => `l.${plainName(p.left)} = r.${plainName(p.right)}`).join(" AND ")};`;
+    const sql = `SELECT 1\nFROM ${quoteTable(j.left)} AS l\nJOIN ${quoteTable(j.right)} AS r ON ${j.on.map((p) => `l.${plainName(p.left)} = r.${plainName(p.right)}`).join(" AND ")};`;
     if (catalog) {
       for (const p of checkSqlAgainstCatalog(sql, catalog).problems) {
         if (p.kind !== "unknown_column") continue; // tables are already checked under sources
