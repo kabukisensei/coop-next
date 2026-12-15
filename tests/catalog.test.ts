@@ -415,6 +415,61 @@ test("S-15: concurrent catalog saves use separate temp files and a failed rename
   }
 });
 
+test("S-15: catalog rename succeeds after two EPERM failures", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-retry-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const realRename = fs.rename;
+  const busy = Object.assign(new Error("rename blocked"), { code: "EPERM" });
+  const rename = t.mock.method(fs, "rename", async (from: string, to: string): Promise<void> => {
+    if (rename.mock.callCount() < 2) throw busy;
+    await realRename(from, to);
+  });
+
+  const catalog = sampleCatalog();
+  assert.equal(await saveCatalog(root, catalog), catalogPath(root));
+  assert.equal(rename.mock.callCount(), 3);
+  assert.deepEqual(await loadCatalog(root), catalog);
+  assert.deepEqual(await fs.readdir(path.dirname(catalogPath(root))), ["catalog.json"]);
+});
+
+test("S-15: catalog rename bounds persistent EPERM, cleans up, and fails fast for a directory", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-busy-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const first = Object.assign(new Error("first rename blocked"), { code: "EPERM" });
+  const later = Object.assign(new Error("later rename blocked"), { code: "EPERM" });
+  const rename = t.mock.method(fs, "rename", async (): Promise<void> => {
+    throw rename.mock.callCount() === 0 ? first : later;
+  });
+
+  await assert.rejects(saveCatalog(root, sampleCatalog()), (error) => error === first);
+  assert.equal(rename.mock.callCount(), 8);
+  assert.deepEqual(await fs.readdir(path.dirname(catalogPath(root))), []);
+
+  const file = catalogPath(root);
+  await fs.mkdir(file);
+  await assert.rejects(saveCatalog(root, sampleCatalog()), (error) => error === later);
+  assert.equal(rename.mock.callCount(), 9);
+  assert.deepEqual(await fs.readdir(path.dirname(file)), ["catalog.json"]);
+});
+
+test("S-15: catalog rename never retries ENOENT, even after EPERM", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-missing-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const missing = Object.assign(new Error("rename source missing"), { code: "ENOENT" });
+  const busy = Object.assign(new Error("rename blocked"), { code: "EPERM" });
+  const rename = t.mock.method(fs, "rename", async (): Promise<void> => {
+    throw rename.mock.callCount() === 1 ? busy : missing;
+  });
+
+  await assert.rejects(saveCatalog(root, sampleCatalog()), (error) => error === missing);
+  assert.equal(rename.mock.callCount(), 1);
+  assert.deepEqual(await fs.readdir(path.dirname(catalogPath(root))), []);
+
+  await assert.rejects(saveCatalog(root, sampleCatalog()), (error) => error === missing);
+  assert.equal(rename.mock.callCount(), 3);
+  assert.deepEqual(await fs.readdir(path.dirname(catalogPath(root))), []);
+});
+
 test("S-17: SQL names keep Unicode letters and numeric characters together", () => {
   const names = extractSqlNames("SELECT k.År١, k.𐐀𐒡 FROM dbo.Kunde_Änderung k");
   assert.equal(names.tables[0]?.parts.join("."), "dbo.Kunde_Änderung");

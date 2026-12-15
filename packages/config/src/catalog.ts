@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { GuardedReadError, readGuardedText } from "./guarded-read.ts";
 
 /**
@@ -302,7 +303,21 @@ export async function saveCatalog(clientDir: string, catalog: Catalog): Promise<
     } finally {
       await handle.close();
     }
-    await fs.rename(tmp, file);
+    let firstError: unknown;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await fs.rename(tmp, file);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") throw error;
+        firstError ??= error;
+        if (attempt === 8) throw firstError;
+        // Windows can report a permission error for both a busy file and an existing directory.
+        if ((await fs.lstat(file).catch(() => undefined))?.isDirectory()) throw error;
+        await wait(Math.min(attempt * 10, 50) + Math.floor(Math.random() * 10));
+      }
+    }
   } catch (error) {
     await fs.unlink(tmp).catch(() => undefined);
     throw error;
