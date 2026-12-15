@@ -197,16 +197,23 @@ export function sqlCatalogVerifier(input: { catalog?: Catalog | undefined; catal
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const SQL_WORD = /^[\w$]+$/;
-
-function sqlOutputNames(text: string): { aliases: Set<string>; words: Set<string> } {
+/** Keep only requested names, including bracketed or double-quoted SQL identifiers. */
+function sqlOutputNames(text: string, wanted: ReadonlySet<string>): { aliases: Set<string>; mentioned: Set<string> } {
   const aliases = new Set<string>();
-  for (const match of text.matchAll(/\bas\s+(?:\[([\w$]+)\]|"([\w$]+)"|([\w$]+))/gi)) {
-    aliases.add((match[1] ?? match[2] ?? match[3]!).toLowerCase());
+  const mentioned = new Set<string>();
+  let afterAs = -1;
+  // Consume an unclosed quoted identifier to the end of its line in one match.
+  for (const match of text.matchAll(/\[((?:[^\]\r\n]|\]\])*)(\]|(?=[\r\n]|$))|"((?:[^"\r\n]|"")*)("|(?=[\r\n]|$))|([\w$]+)|\S/g)) {
+    const plain = match[5]?.toLowerCase();
+    const name = plain ?? (match[2] ? match[1]!.replaceAll("]]", "]").toLowerCase()
+      : match[4] ? match[3]!.replaceAll('""', '"').toLowerCase() : undefined);
+    if (name !== undefined && wanted.has(name)) {
+      mentioned.add(name);
+      if (afterAs >= 0 && match.index > afterAs) aliases.add(name);
+    }
+    afterAs = plain === "as" ? match.index + match[0].length : -1;
   }
-  const words = new Set<string>();
-  for (const match of text.matchAll(/[\w$]+/g)) words.add(match[0].toLowerCase());
-  return { aliases, words };
+  return { aliases, mentioned };
 }
 
 /** Whether a hop is the repository file `file` (repository-relative, any slash). */
@@ -249,18 +256,12 @@ export function specVerifier(store: SpecStore): ChangeSetVerifier {
       } else {
         const text = afterText(main);
         if (/\.sql$/i.test(main.path)) {
-          const output = spec.columns?.some((col) => SQL_WORD.test(col.name)) ? sqlOutputNames(text) : undefined;
-          for (const col of spec.columns ?? []) {
-            let mentioned: boolean;
-            if (output && SQL_WORD.test(col.name)) {
-              const name = col.name.toLowerCase();
-              if (output.aliases.has(name)) continue;
-              mentioned = output.words.has(name);
-            } else {
-              const name = escapeRe(col.name);
-              if (new RegExp(`\\bas\\s+(?:\\[${name}\\]|"${name}"|${name}(?![\\w$]))`, "i").test(text)) continue;
-              mentioned = new RegExp(`(?<![\\w$])\\[?${name}\\]?(?![\\w$])`, "i").test(text);
-            }
+          const cols = spec.columns ?? [];
+          const output = cols.length ? sqlOutputNames(text, new Set(cols.map((col) => col.name.toLowerCase()))) : undefined;
+          for (const col of cols) {
+            const name = col.name.toLowerCase();
+            if (output!.aliases.has(name)) continue;
+            const mentioned = output!.mentioned.has(name);
             findings.push({
               path: main.display,
               severity: mentioned ? "warning" : "error",

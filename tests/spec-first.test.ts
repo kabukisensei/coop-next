@@ -452,3 +452,28 @@ test("spec parser sweep: stops serializing as soon as text alone exceeds the spe
   assert.throws(() => readSpec(oversized), /longer than/);
   assert.match(checkSpec(oversized, {}).problems[0]!.message, /longer than/);
 });
+
+test("spec verifier sweep: quoted output aliases share the scan even when many are missing", async () => {
+  const store = new SpecStore();
+  const file = "view.sql";
+  const columns = Array.from({ length: 3_200 }, (_, i) => ({ name: `column, ${i}` }));
+  store.record({ kind: "change", goal: "Add columns.", object: "out_view", file, columns, doneWhen: ["Built"], tests: ["Inspect"] });
+  const verifier = specVerifier(store);
+  const output = columns.map(({ name }) => `1 AS [${name}]`).join(", ");
+  const complete = await verifyChangeSet(setOf({ [file]: "CREATE VIEW out_view AS SELECT " + output }), [verifier]);
+  assert.equal(complete.checks[0]?.status, "pass");
+
+  for (const prefix of ["a,", "["]) {
+    const set = setOf({ [file]: "CREATE VIEW out_view AS SELECT " + prefix.repeat(100_000 / prefix.length) + "!" });
+    const start = performance.now();
+    const missing = await verifyChangeSet(set, [verifier]);
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 250, `missing quoted aliases took ${elapsed.toFixed(1)} ms`);
+    assert.equal(missing.checks[0]?.status, "fail");
+  }
+
+  store.record({ kind: "change", goal: "Add an escaped alias.", object: "out_view", file,
+    columns: [{ name: "a]b" }, { name: 'a"b' }], doneWhen: ["Built"], tests: ["Inspect"] });
+  const escaped = await verifyChangeSet(setOf({ [file]: 'CREATE VIEW out_view AS SELECT 1 AS [a]]b], 2 AS "a""b"' }), [verifier]);
+  assert.equal(escaped.checks[0]?.status, "pass");
+});
