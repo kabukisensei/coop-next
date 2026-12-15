@@ -16,6 +16,9 @@ import {
   buildCatalog,
   buildJoinMap,
   loadStandardsLibrary,
+  localPathProblem,
+  readGuardedText,
+  STANDARDS_MAX_ARTICLE_BYTES,
   type Catalog,
   type JoinMap,
   type StandardsLibrary,
@@ -109,7 +112,7 @@ export const SCENARIO_DIR = path.join(HERE, "codegen", "scenarios");
 
 /** Reads the fixture: the catalog from its CSV exports, the standards through the product's own loader, the join map from both. */
 export async function loadFixture(dir: string = FIXTURE_DIR): Promise<CodegenFixture> {
-  const read = (f: string) => fs.readFile(path.join(dir, f), "utf8");
+  const read = (f: string) => readGuardedText(path.join(dir, f), [dir], STANDARDS_MAX_ARTICLE_BYTES);
   const catalog = buildCatalog(
     { columns: await read("columns.csv"), targets: await read("targets.csv"), optionSets: await read("optionsets.csv") },
     { capturedAt: "2026-01-01T00:00:00.000Z", source: "codegen eval fixture (made up)" },
@@ -130,7 +133,7 @@ export async function loadCodegenScenarios(dir: string = SCENARIO_DIR): Promise<
   const out: CodegenScenario[] = [];
   const seen = new Set<string>();
   for (const file of files) {
-    const s = JSON.parse(await fs.readFile(path.join(dir, file), "utf8")) as CodegenScenario;
+    const s = JSON.parse(await readGuardedText(path.join(dir, file), [dir], STANDARDS_MAX_ARTICLE_BYTES)) as CodegenScenario;
     const bad = (why: string) => new Error(`${file}: ${why}`);
     if (typeof s.id !== "string" || `${s.id}.json` !== file) throw bad("id must equal the file name");
     if (seen.has(s.id)) throw bad("duplicate id");
@@ -487,13 +490,17 @@ export function scriptedCodegenAdapter(dir: string, name = "scripted"): CodegenE
   return {
     name,
     async generate(scenario) {
+      if (localPathProblem(scenario.id) || /[\\/]/.test(scenario.id) || scenario.id === "." || scenario.id === "..") {
+        throw new Error("Invalid scripted scenario id.");
+      }
       const root = path.join(dir, scenario.id);
       const out: GeneratedFile[] = [];
       const walk = async (d: string) => {
+        if (!(await fs.lstat(d)).isDirectory()) throw new Error("Expected a regular scripted directory.");
         for (const e of await fs.readdir(d, { withFileTypes: true })) {
           const full = path.join(d, e.name);
           if (e.isDirectory()) await walk(full);
-          else out.push({ path: path.relative(root, full).split(path.sep).join("/"), text: await fs.readFile(full, "utf8") });
+          else out.push({ path: path.relative(root, full).split(path.sep).join("/"), text: await readGuardedText(full, [dir], STANDARDS_MAX_ARTICLE_BYTES) });
         }
       };
       try {
@@ -501,6 +508,7 @@ export function scriptedCodegenAdapter(dir: string, name = "scripted"): CodegenE
       } catch {
         throw new Error(`The script has no files for ${scenario.id}.`);
       }
+      if (out.length === 0) throw new Error(`The script has no files for ${scenario.id}.`);
       return out.sort((a, b) => (a.path < b.path ? -1 : 1));
     },
   };

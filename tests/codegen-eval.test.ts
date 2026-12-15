@@ -291,3 +291,23 @@ test("S-6: eval scans long model output and negative controls within 250 ms each
     assert.equal(misspellFirstColumn({ path: tmdl, text }), text);
   });
 });
+
+test("S-2 disk sweep: evals refuse linked scenarios and oversized scripted files", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-eval-disk-"));
+  try {
+    const dir = path.join(tmp, "scenarios");
+    await fs.mkdir(dir);
+    const scenario: CodegenScenario = { id: "one", group: "fix", task: "fixture", why: "fixture", checks: [{ type: "file", path: "one.sql" }] };
+    const outside = path.join(tmp, "outside.json");
+    await fs.writeFile(outside, JSON.stringify(scenario));
+    await fs.symlink(outside, path.join(dir, "one.json"), "file");
+    await assert.rejects(loadCodegenScenarios(dir), /not a regular file/);
+    await fs.mkdir(path.join(dir, scenario.id));
+    await fs.writeFile(path.join(dir, scenario.id, "one.sql"), " ".repeat(256 * 1024 + 1));
+    const run = await runCodegenEval(scriptedCodegenAdapter(dir), [scenario], await loadFixture());
+    assert.equal(run.passRate, 0);
+    assert.match(run.results[0]?.error ?? "", /no files/);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
