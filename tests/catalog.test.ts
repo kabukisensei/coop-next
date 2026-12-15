@@ -507,3 +507,18 @@ test("sweep: checking wide catalog tables avoids scanning every column per refer
   assert.deepEqual(r.problems, []);
   assert.ok(elapsed < 250, `wide catalog column checks took ${elapsed.toFixed(1)} ms`);
 });
+
+test("S-2 disk sweep: catalog saves refuse an outside catalog directory junction", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-save-jail-"));
+  try {
+    const client = path.join(root, "client");
+    const other = path.join(root, "other");
+    await fs.mkdir(client);
+    await fs.mkdir(other);
+    await fs.symlink(other, path.dirname(catalogPath(client)), "junction");
+    await assert.rejects(saveCatalog(client, sampleCatalog()), /regular directory inside the client root/);
+    assert.deepEqual(await fs.readdir(other), []);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

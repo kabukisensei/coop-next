@@ -286,8 +286,14 @@ export async function loadCatalog(clientDir: string): Promise<Catalog | undefine
 
 /** Writes a client's snapshot (atomically: a temp file renamed into place). */
 export async function saveCatalog(clientDir: string, catalog: Catalog): Promise<string> {
-  const file = catalogPath(clientDir);
-  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.mkdir(clientDir, { recursive: true });
+  const root = await fs.realpath(clientDir);
+  const file = catalogPath(root);
+  const dir = path.dirname(file);
+  await fs.mkdir(dir, { recursive: true });
+  if (!(await fs.lstat(dir)).isDirectory() || await fs.realpath(dir) !== dir) {
+    throw new CatalogImportError("catalog directory must be a regular directory inside the client root");
+  }
   const tmp = `${file}.${randomUUID()}.tmp`;
   const handle = await fs.open(tmp, "wx");
   try {
@@ -301,7 +307,7 @@ export async function saveCatalog(clientDir: string, catalog: Catalog): Promise<
     await fs.unlink(tmp).catch(() => undefined);
     throw error;
   }
-  return file;
+  return catalogPath(clientDir);
 }
 
 // --- lookups ------------------------------------------------------------------------------------
