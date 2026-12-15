@@ -350,6 +350,9 @@ for (const stage of ["first", "replacement"] as const) {
         await waitFor("check signaled or abort returned", () => signaled || finished, 1_000);
         assert.equal(signaled, true);
         assert.equal(finished, false);
+        const { setTimeout: delay } = await import("node:timers/promises");
+        const stillChecking = await Promise.race([abort.then(() => false), delay(100, true)]);
+        assert.equal(stillChecking, true, "abort waits until the signaled verifier releases its resources");
       } finally {
         gate.resolve();
         await abort;
