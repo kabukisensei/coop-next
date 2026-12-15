@@ -428,3 +428,17 @@ test("spec parser sweep: checkSpec rejects a spec over its input limit before pa
   assert.ok(checked.problems.some((problem) => problem.severity === "error" && /longer than/.test(problem.message)));
   assert.deepEqual(checked.checked, { sources: 0, columns: 0, joins: 0, standards: 0 });
 });
+
+test("spec parser sweep: an oversized repository path fails the spec input budget", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  assert.equal(isSafeRepoPath("a".repeat(SPEC_MAX_CHARS)), true);
+  assert.equal(isSafeRepoPath("a".repeat(SPEC_MAX_CHARS + 1)), false);
+});
+
+test("spec prompt sweep: a catalog error passed to the model has a bounded length", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  const tool = createProposeSpecTool(new SpecStore(), { catalogProblem: "a".repeat(SPEC_MAX_CHARS + 1) });
+  const result = await tool.execute({ ...customerSpec() }, {} as never) as { unchecked: string[] };
+  const catalogError = result.unchecked.find((item) => item.startsWith("the catalog could not be read ("))!;
+  assert.equal(catalogError.slice("the catalog could not be read (".length, -1).length, SPEC_MAX_CHARS);
+});
