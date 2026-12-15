@@ -480,3 +480,17 @@ test("BPA audit: analyzer rules must be a bounded regular file inside the reposi
     await fs.rm(base, { recursive: true, force: true });
   }
 });
+
+test("verify parser sweep: input above the staging file cap never reaches a verifier", async () => {
+  const { MAX_FILE_BYTES } = await import("../packages/runtime/src/change-set.ts");
+  const set = setOf({ "view.sql": " ".repeat(MAX_FILE_BYTES + 1) });
+  let calls = 0;
+  const verifier: ChangeSetVerifier = {
+    id: "bounded", label: "Bounded", applies: () => true,
+    run: async () => { calls++; return { summary: "Scanned", findings: [] }; },
+  };
+  const check = (await verifyChangeSet(set, [verifier])).checks[0]!;
+  assert.equal(calls, 0);
+  assert.equal(check.status, "error");
+  assert.match(check.summary, /staging file size limit/);
+});

@@ -6,7 +6,7 @@ import path from "node:path";
 import { localPathProblem, type Catalog, type JoinMap } from "@coop/config";
 import { isPathInside, isSecretFile, realPathOfNearestAncestor } from "@coop/policy";
 import { checkSqlAgainstCatalog, checkSqlJoins, extractSqlNames, normalizeRepoPath, type SpecStore } from "@coop/tools-coop";
-import type { ChangeSet, Hop } from "./change-set.ts";
+import { MAX_FILE_BYTES, type ChangeSet, type Hop } from "./change-set.ts";
 
 /**
  * The verify step: deterministic checks that run on every staged change set before the person
@@ -75,6 +75,9 @@ export async function verifyChangeSet(
     selected.map(async (v): Promise<ChangeSetCheck | undefined> => {
       const hops = set.hops.filter((hop) => hop.kind !== "binary" && v.applies(hop));
       if (hops.length === 0) return undefined;
+      if (hops.some((hop) => hop.afterBytes.byteLength > MAX_FILE_BYTES)) {
+        return { id: v.id, label: v.label, status: "error", summary: "The check exceeded the staging file size limit.", findings: [] };
+      }
       let timer: NodeJS.Timeout | undefined;
       const timeout = new AbortController();
       const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
