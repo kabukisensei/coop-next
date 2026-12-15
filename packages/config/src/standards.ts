@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { GuardedReadError, readGuardedText } from "./guarded-read.ts";
 import { isInside } from "./inside.ts";
 
 /**
@@ -16,6 +17,8 @@ const SKIP_TOP_LEVEL = new Set(["deprecation", "standards", "scripts"]);
 export const STANDARDS_MAX_ARTICLES = 500;
 export const STANDARDS_MAX_ARTICLE_BYTES = 256 * 1024;
 const MAX_DEPTH = 12;
+const MAX_REF_BYTES = 1024;
+const MAX_PACKED_REFS_BYTES = 1024 * 1024;
 const DAX_ARTIFACTS = new Set(["dax_expression", "measure"]);
 const DOMAIN_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const SOURCE_SYSTEM_RE = /^[a-z][a-z0-9_]{0,63}$/;
@@ -121,13 +124,13 @@ export function isSourceSystemName(value: string): boolean {
 async function readRevision(root: string): Promise<string | undefined> {
   const gitDir = path.join(root, ".git");
   try {
-    const head = (await fs.readFile(path.join(gitDir, "HEAD"), "utf8")).trim();
+    const head = (await readGuardedText(path.join(gitDir, "HEAD"), [root], MAX_REF_BYTES)).trim();
     if (/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) return head;
     const ref = /^ref: (refs\/[A-Za-z0-9._/-]+)$/.exec(head)?.[1];
     if (!ref || ref.includes("..")) return undefined;
-    const loose = await fs.readFile(path.join(gitDir, ref), "utf8").then((s) => s.trim(), () => undefined);
+    const loose = await readGuardedText(path.join(gitDir, ref), [root], MAX_REF_BYTES).then((s) => s.trim(), () => undefined);
     if (loose && /^[0-9a-f]{40}/.test(loose)) return loose;
-    const packed = await fs.readFile(path.join(gitDir, "packed-refs"), "utf8").catch(() => "");
+    const packed = await readGuardedText(path.join(gitDir, "packed-refs"), [root], MAX_PACKED_REFS_BYTES).catch(() => "");
     for (const line of packed.split(/\r?\n/)) {
       const [sha, name] = line.split(" ");
       if (name === ref && sha && /^[0-9a-f]{40}/.test(sha)) return sha;
@@ -160,7 +163,9 @@ export async function loadStandardsLibrary(
   const all: StandardsArticle[] = [];
 
   const walk = async (dir: string, depth: number): Promise<void> => {
-    const entries = (await fs.readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const real = await fs.realpath(dir);
+    if (!isInside(base, real)) return;
+    const entries = (await fs.readdir(real, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
@@ -170,14 +175,15 @@ export async function loadStandardsLibrary(
         continue;
       }
       if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
-      const stat = await fs.lstat(full);
       const file = path.relative(base, full).split(path.sep).join("/");
-      if (!stat.isFile() || !isInside(base, full)) continue;
-      if (stat.size > STANDARDS_MAX_ARTICLE_BYTES) {
-        warnings.push(`skipped ${file}: larger than ${STANDARDS_MAX_ARTICLE_BYTES} bytes`);
+      let text: string;
+      try {
+        text = (await readGuardedText(full, [base], STANDARDS_MAX_ARTICLE_BYTES)).replace(/\r\n/g, "\n");
+      } catch (error) {
+        if (!(error instanceof GuardedReadError)) throw error;
+        warnings.push(`skipped ${file}: ${error.message}`);
         continue;
       }
-      const text = (await fs.readFile(full, "utf8")).replace(/\r\n/g, "\n");
       const { fields, body } = parseFrontMatter(text);
       if (!fields || !STANDARDS_REQUIRED_FIELDS.every((key) => fields[key])) continue;
       if (fields.status!.toLowerCase() !== "active") continue;

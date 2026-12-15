@@ -297,3 +297,27 @@ test("S-2: client material refuses a FIFO before opening it", { skip: process.pl
     await cleanup(undefined, fx);
   }
 });
+
+test("S-2 disk sweep: standards refuses an outside Git directory and oversized revision metadata", async () => {
+  const root = await tmpdir("coop-std-refs-");
+  try {
+    const checkout = path.join(root, "checkout");
+    const other = path.join(root, "other");
+    await fs.mkdir(checkout);
+    await fs.mkdir(other);
+    await fs.writeFile(path.join(other, "HEAD"), SHA);
+    const git = path.join(checkout, ".git");
+    await fs.symlink(other, git, "junction");
+    assert.equal((await loadStandardsLibrary(checkout))?.revision, undefined);
+    await fs.unlink(git);
+    await fs.mkdir(path.join(git, "refs"), { recursive: true });
+    await fs.writeFile(path.join(git, "HEAD"), `ref: refs/main\n`);
+    await fs.writeFile(path.join(git, "refs", "main"), SHA.padEnd(1025, " "));
+    await fs.writeFile(path.join(git, "packed-refs"), `${SHA} refs/main\n`.padEnd(1024 * 1024 + 1, " "));
+    assert.equal((await loadStandardsLibrary(checkout))?.revision, undefined);
+    await fs.writeFile(path.join(git, "HEAD"), SHA.padEnd(1025, " "));
+    assert.equal((await loadStandardsLibrary(checkout))?.revision, undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
