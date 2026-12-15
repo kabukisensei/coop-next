@@ -345,3 +345,11 @@ test("spec S-16: catalog checks join columns on bracketed table names containing
 test("guides S-18: punctuation adjoining a guide name is literal input", () => {
   assert.deepEqual(expandGuideCommand("/new-fact!"), { text: "/new-fact!" });
 });
+
+test("readSpec S-13 rejects otherwise valid spec arguments above the character limit", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  const spec = { ...customerSpec(), goal: "" };
+  const room = SPEC_MAX_CHARS - JSON.stringify(spec).length;
+  assert.equal(readSpec({ ...spec, goal: "a".repeat(room) }).goal.length, room);
+  assert.throws(() => readSpec({ ...spec, goal: "a".repeat(room + 1) }), /longer than/);
+});

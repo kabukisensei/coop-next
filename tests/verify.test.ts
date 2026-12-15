@@ -364,3 +364,61 @@ for (const stage of ["first", "replacement"] as const) {
     }
   });
 }
+
+test("BPA S-13: the model copy skips links even when they point within the model", async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-link-")));
+  try {
+    const model = path.join(repo, "Demo.SemanticModel");
+    const definition = path.join(model, "definition");
+    await fs.mkdir(definition, { recursive: true });
+    await fs.writeFile(path.join(definition, "model.tmdl"), "model Demo");
+    try {
+      await fs.symlink(definition, path.join(model, "linked"), process.platform === "win32" ? "junction" : "dir");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      return t.skip("directory links are unavailable");
+    }
+    const verifier = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [modelPath]) => {
+        assert.deepEqual((await fs.readdir(path.dirname(modelPath!))).sort(), ["definition"]);
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/definition/model.tmdl": "model Demo" }, repo), [verifier])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+for (const resource of ["files", "bytes"] as const) {
+  test(`BPA S-13: refuses a scratch copy over the ${resource} budget before calling TE`, async () => {
+    const { BPA_MAX_MODEL_FILES, BPA_MAX_MODEL_BYTES } = await import("../packages/runtime/src/verify.ts");
+    const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-budget-")));
+    try {
+      const model = path.join(repo, "Demo.SemanticModel");
+      await fs.mkdir(model);
+      if (resource === "files") {
+        for (let i = 0; i <= BPA_MAX_MODEL_FILES; i += 100) {
+          await Promise.all(Array.from({ length: Math.min(100, BPA_MAX_MODEL_FILES + 1 - i) },
+            (_, offset) => fs.writeFile(path.join(model, `item-${i + offset}.tmdl`), "")));
+        }
+      } else {
+        const file = path.join(model, "large.tmdl");
+        await fs.writeFile(file, "");
+        await fs.truncate(file, BPA_MAX_MODEL_BYTES + 1);
+      }
+      let calls = 0;
+      const verifier = tabularEditorBpaVerifier({
+        executablePath: "te", repoRoot: repo, run: async () => { calls++; return { stdout: "{}" }; },
+      });
+      const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/model.tmdl": "model Demo" }, repo), [verifier])).checks[0]!;
+      assert.equal(calls, 0);
+      assert.equal(check.status, "error");
+      assert.match(check.summary, /too large to copy/);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
+}
