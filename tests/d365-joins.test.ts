@@ -13,6 +13,7 @@ import path from "node:path";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 
 import { buildCatalog, buildJoinMap, loadStandardsLibrary, parseJoinArticle, upstreamCheckoutDir, type Catalog } from "../packages/config/src/index.ts";
+import type { JoinMap } from "../packages/config/src/index.ts";
 import { checkSqlJoins, createCatalogCheckTool, extractSqlNames } from "../packages/tools-coop/src/index.ts";
 import { STANDARDS_SOURCE_ID } from "../packages/runtime/src/index.ts";
 import { call, cleanup, createSession, makeFixture, openStream, opsOf, startDaemon, waitFor, type Daemon } from "./daemon-helpers.ts";
@@ -159,6 +160,35 @@ test("join check: a listed key passes; a composite key cut short is an error; an
   assert.deepEqual(outside.problems, []);
   assert.equal(outside.checkedJoins, 0);
   assert.equal(outside.uncheckedJoins, 2, "a CTE and a table outside the map are counted, not passed");
+});
+
+test("T-3 comma-separated FROM tables are joined by a WHERE equality", () => {
+  const map = parseJoinArticle("source_d365_fo_joins", FO_JOINS);
+  const result = checkSqlJoins(
+    "SELECT a.salesid FROM salesline a, salestable b WHERE a.salesid = b.salesid",
+    map,
+  );
+  assert.deepEqual(result, { problems: [], checkedJoins: 1, uncheckedJoins: 0 });
+});
+
+test("T-3 equality between columns of one row counts as no join", () => {
+  const map = parseJoinArticle("source_d365_fo_joins", FO_JOINS);
+  const result = checkSqlJoins("SELECT a.salesid FROM salesline a WHERE a.salesid = a.itemid", map);
+  assert.deepEqual(result, { problems: [], checkedJoins: 0, uncheckedJoins: 0 });
+});
+
+test("T-3 a task and its parent can be joined in either table order", () => {
+  const map: JoinMap = {
+    relations: [{ fromTable: "task", toTable: "task", columns: [["parent_id", "task_id"]], source: "demo" }],
+    unparsed: [],
+  };
+  for (const from of [
+    "task child JOIN task parent ON child.parent_id = parent.task_id",
+    "task parent JOIN task child ON child.parent_id = parent.task_id",
+  ]) {
+    const result = checkSqlJoins("SELECT child.task_id FROM " + from, map);
+    assert.deepEqual(result, { problems: [], checkedJoins: 1, uncheckedJoins: 0 }, from);
+  }
 });
 
 test("catalog_check_sql: join problems sit beside name problems; the join half runs without a catalog", async () => {
