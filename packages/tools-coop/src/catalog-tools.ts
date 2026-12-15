@@ -120,9 +120,9 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
   const index = new CatalogIndex(catalog);
   const names = extractSqlNames(sql);
   const problems: CatalogProblem[] = [];
-  const aliases = new Map<string, CatalogTable | null>(); // null: known alias, not a catalog table
+  const bindings = new Map<number, Map<string, CatalogTable | null>>();
   const allNames = catalog.tables.map((t) => t.name);
-  const aliasNames = new Set(names.tables.map((r) => r.alias?.toLowerCase()).filter((a): a is string => !!a));
+  const aliasNames = new Set(names.tables.flatMap((r) => r.alias ? [`${r.statement}:${r.alias.toLowerCase()}`] : []));
   let checkedTables = 0;
   let unchecked = 0;
 
@@ -130,11 +130,18 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
     const table = ref.parts.at(-1)!;
     const schema = ref.parts.length >= 2 ? ref.parts.at(-2)! : undefined;
     const key = table.toLowerCase();
-    const bind = (t: CatalogTable | null) => {
-      aliases.set(key, aliases.has(key) && aliases.get(key) !== t ? null : t);
-      if (ref.alias) aliases.set(ref.alias.toLowerCase(), t);
+    let aliases = bindings.get(ref.statement);
+    if (!aliases) bindings.set(ref.statement, (aliases = new Map()));
+    const put = (name: string, t: CatalogTable | null) => {
+      // An alias shadowed by a nested query is ambiguous in this statement.
+      aliases.set(name, aliases.has(name) && aliases.get(name) !== t ? null : t);
     };
-    if (ref.parts.length > 3 || (!schema && (names.local.has(key) || aliasNames.has(key)))) {
+    const bind = (t: CatalogTable | null) => {
+      put(key, t);
+      if (ref.alias) put(ref.alias.toLowerCase(), t);
+    };
+    if (!schema && !ref.alias && aliasNames.has(`${ref.statement}:${key}`)) continue;
+    if (ref.parts.length > 3 || (!schema && names.local.has(key))) {
       bind(null);
       if (ref.parts.length > 3) unchecked++;
       continue;
@@ -162,7 +169,8 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
   let checkedColumns = 0;
   for (const col of names.columns) {
     const q = col.qualifier.toLowerCase();
-    if (!aliases.has(q)) continue; // not a table or alias of this script (a schema-qualified call, a variable)
+    const aliases = bindings.get(col.statement);
+    if (!aliases?.has(q)) continue; // not a table or alias of this script (a schema-qualified call, a variable)
     const t = aliases.get(q);
     if (!t) {
       unchecked++;

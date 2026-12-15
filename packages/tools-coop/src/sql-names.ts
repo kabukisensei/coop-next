@@ -12,6 +12,7 @@ export interface SqlTableRef {
   line: number;
   /** Position in the script, to tell which reference an alias meant when a script reuses one. */
   index: number;
+  statement: number;
 }
 
 /** `a.x = b.y`, in an `ON` or a `WHERE`: a join condition between two references. */
@@ -26,6 +27,8 @@ export interface SqlColumnRef {
   qualifier: string;
   column: string;
   line: number;
+  index: number;
+  statement: number;
 }
 
 export interface SqlNames {
@@ -155,6 +158,7 @@ export function extractSqlNames(sql: string): SqlNames {
   const clauses: Clause[] = [{}];
   const cteColumns = new Map<number, string>();
   let fromComma = false;
+  let statement = 0;
 
   const nameToken = (i: number) => tk[i]?.kind === "ident" || tk[i]?.kind === "word";
   const dotted = (i: number): { parts: string[]; next: number } | undefined => {
@@ -191,6 +195,7 @@ export function extractSqlNames(sql: string): SqlNames {
       if (isName(alias)) local.add(alias.text.toLowerCase());
     } else if (word === "go" || (t.kind === "punct" && t.text === ";")) {
       clauses[clauses.length - 1] = {};
+      if (clauses.length === 1) statement++;
     }
 
     if (word === "with") clause.with = true;
@@ -228,14 +233,14 @@ export function extractSqlNames(sql: string): SqlNames {
         const d = dotted(j)!;
         if (tk[d.next]?.text !== "(") {
           const alias = kw(tk[d.next], "as") ? tk[d.next + 1] : tk[d.next];
-          tables.push({ parts: d.parts, ...(isName(alias) && alias.text ? { alias: alias.text } : {}), line: tk[j]!.line, index: j });
+          tables.push({ parts: d.parts, ...(isName(alias) && alias.text ? { alias: alias.text } : {}), line: tk[j]!.line, index: j, statement });
         }
       }
     }
 
     const left = twoPart(i);
     if (!left) continue;
-    if (!prevFromComma && !NOT_COLUMN.has(keyword(tk[i - 1]))) columns.push({ ...left, line: t.line });
+    if (!prevFromComma && !NOT_COLUMN.has(keyword(tk[i - 1]))) columns.push({ ...left, line: t.line, index: i, statement });
     if (!clause.assignment && tk[i + 3]?.text === "=") {
       const right = twoPart(i + 4);
       if (right) equalities.push({ left, right, line: tk[i + 3]!.line, index: i + 3 });

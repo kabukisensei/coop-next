@@ -363,3 +363,23 @@ test("S-9: catalog checks see broken staged edits and newly staged SQL files", a
     await cleanup(undefined, fx);
   }
 });
+
+test("S-14: aliases bind per statement and conflicting nested aliases are unchecked", () => {
+  const catalog = buildCatalog({ columns: [
+    "TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,DATA_TYPE",
+    "silver,custtable,custgroup,int",
+    "silver,vendtable,vendgroup,int",
+  ].join("\n") });
+  const first = "SELECT c.custgroup FROM silver.custtable AS c;";
+  const second = "SELECT c.vendgroup FROM silver.vendtable AS c;";
+  const valid = checkSqlAgainstCatalog(`${first}\n${second}`, catalog);
+  assert.deepEqual(valid.problems, []);
+  assert.equal(valid.checkedColumns, 2);
+  const broken = checkSqlAgainstCatalog(`${first.replace("custgroup", "vendgroup")}\n${second}`, catalog);
+  assert.deepEqual(broken.problems.map(({ kind, name, line }) => ({ kind, name, line })), [
+    { kind: "unknown_column", name: "silver.custtable.vendgroup", line: 1 },
+  ]);
+  const nested = checkSqlAgainstCatalog(first.replace(";", " WHERE EXISTS (SELECT c.vendgroup FROM silver.vendtable c);"), catalog);
+  assert.deepEqual(nested.problems, []);
+  assert.equal(nested.unchecked, 2);
+});
