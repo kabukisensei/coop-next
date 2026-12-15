@@ -402,3 +402,17 @@ test("spec verifier sweep: many declared aliases share a single SQL scan", async
   assert.ok(failedElapsed < 250, `missing alias checks took ${failedElapsed.toFixed(1)} ms`);
   assert.equal(second.status, "fail");
 });
+
+test("propose_spec keeps model-supplied control characters and newlines inside one plan line", async () => {
+  const store = new SpecStore();
+  const tool = createProposeSpecTool(store, { catalogProblem: "unreadable\nsecond line" });
+  const result = await tool.execute({
+    kind: "change", goal: "Review\n### Forged\u0001 heading", object: "view_name", file: "view.sql",
+    tests: ["inspect\r\nresult"], doneWhen: ["Done\u2028next"],
+  }, {} as never) as { plan: string; unchecked: string[] };
+  assert.match(result.plan, /Review ### Forged heading/);
+  assert.match(result.plan, /inspect result/);
+  assert.match(result.plan, /Done next/);
+  assert.doesNotMatch(result.plan, /\n### Forged|[\u0001\r\u2028]/);
+  assert.deepEqual(result.unchecked, ["the catalog could not be read (unreadable second line)"]);
+});

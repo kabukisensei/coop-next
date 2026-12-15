@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
-import { CatalogIndex, localPathProblem, type Catalog, type CatalogTable, type JoinMap, type StandardsLibrary } from "@coop/config";
+import { CatalogIndex, localPathProblem, sanitizeField, type Catalog, type CatalogTable, type JoinMap, type StandardsLibrary } from "@coop/config";
 import { checkSqlAgainstCatalog } from "./catalog-tools.ts";
 import { checkSqlJoins } from "./join-check.ts";
 import type { RegisteredCoopTool } from "./types.ts";
@@ -387,19 +387,26 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
 
 // --- what the person reads ------------------------------------------------------------------
 
+const promptText = (value: string | undefined) => sanitizeField(value, SPEC_MAX_CHARS) ?? "";
+
+function promptProblem(problem: SpecProblem): SpecProblem {
+  return { ...problem, field: promptText(problem.field), message: promptText(problem.message) };
+}
+
 /** The spec as the plan the person approves: Markdown, sections in a fixed order. */
 export function renderSpec(entry: RecordedSpec): string {
   const s = entry.spec;
-  const list = (items: string[] | undefined) => (items ?? []).map((i) => `- ${i}`).join("\n");
+  const optional = (prefix: string, value: string | undefined, suffix = "") => value ? prefix + promptText(value) + suffix : "";
+  const list = (items: string[] | undefined) => (items ?? []).map((i) => `- ${promptText(i)}`).join("\n");
   const sections: [string, string][] = [
-    ["Goal", s.goal],
-    ["Object", `${s.object} in \`${s.file}\`${s.alsoTouches?.length ? `; also ${s.alsoTouches.map((p) => `\`${p}\``).join(", ")}` : ""}`],
-    ["Grain", s.grain ?? ""],
-    ["Business key", (s.keys ?? []).join(", ")],
+    ["Goal", promptText(s.goal)],
+    ["Object", `${promptText(s.object)} in \`${promptText(s.file)}\`${s.alsoTouches?.length ? `; also ${s.alsoTouches.map((p) => `\`${promptText(p)}\``).join(", ")}` : ""}`],
+    ["Grain", promptText(s.grain)],
+    ["Business key", (s.keys ?? []).map(promptText).join(", ")],
     ["Sources", list(s.sources)],
-    ["Columns", (s.columns ?? []).map((c) => `- ${c.name}${c.type ? ` (${c.type})` : ""}${c.from ? ` from ${c.from}` : ""}${c.description ? `: ${c.description}` : ""}`).join("\n")],
-    ["Joins", (s.joins ?? []).map((j) => `- ${j.type === "left" ? "LEFT JOIN" : "JOIN"} ${j.right} to ${j.left} on ${j.on.map((p) => `${p.left} = ${p.right}`).join(" and ")}`).join("\n")],
-    ["Measures", (s.measures ?? []).map((m) => `- ${m.name}${m.displayFolder ? ` (folder ${m.displayFolder})` : ""}${m.formatString ? `, format ${m.formatString}` : ""}${m.expression ? `: \`${m.expression.replace(/\s+/g, " ")}\`` : ""}`).join("\n")],
+    ["Columns", (s.columns ?? []).map((c) => `- ${promptText(c.name)}${optional(" (", c.type, ")")}${optional(" from ", c.from)}${optional(": ", c.description)}`).join("\n")],
+    ["Joins", (s.joins ?? []).map((j) => `- ${j.type === "left" ? "LEFT JOIN" : "JOIN"} ${promptText(j.right)} to ${promptText(j.left)} on ${j.on.map((p) => `${promptText(p.left)} = ${promptText(p.right)}`).join(" and ")}`).join("\n")],
+    ["Measures", (s.measures ?? []).map((m) => `- ${promptText(m.name)}${optional(" (folder ", m.displayFolder, ")")}${optional(", format ", m.formatString)}${optional(": \`", m.expression, "\`")}`).join("\n")],
     ["Standards", list(s.standards)],
     ["Edge cases", list(s.edgeCases)],
     ["Done when", list(s.doneWhen)],
@@ -407,9 +414,9 @@ export function renderSpec(entry: RecordedSpec): string {
     ["Assumptions", list(s.assumptions)],
   ];
   return [
-    `## Spec ${entry.id}: ${s.kind} ${s.object}`,
+    `## Spec ${entry.id}: ${s.kind} ${promptText(s.object)}`,
     ...sections.filter(([, body]) => body !== "").map(([title, body]) => `### ${title}\n${body}`),
-    ...(entry.warnings.length ? [`### Warnings\n${entry.warnings.map((w) => `- ${w.field}: ${w.message}`).join("\n")}`] : []),
+    ...(entry.warnings.length ? [`### Warnings\n${entry.warnings.map(promptProblem).map((w) => `- ${w.field}: ${w.message}`).join("\n")}`] : []),
   ].join("\n\n");
 }
 
@@ -425,12 +432,12 @@ export function createProposeSpecTool(store: SpecStore, input: SpecCheckInput & 
       const spec = readSpec(args);
       const result = checkSpec(spec, input);
       const errors = result.problems.filter((p) => p.severity === "error");
-      const warnings = result.problems.filter((p) => p.severity === "warning");
-      const unchecked = [...result.unchecked, ...(input.catalogProblem ? [`the catalog could not be read (${input.catalogProblem})`] : [])];
+      const warnings = result.problems.filter((p) => p.severity === "warning").map(promptProblem);
+      const unchecked = [...result.unchecked, ...(input.catalogProblem ? [`the catalog could not be read (${promptText(input.catalogProblem)})`] : [])];
       if (errors.length > 0) {
         return {
           recorded: false,
-          problems: result.problems,
+          problems: result.problems.map(promptProblem),
           checked: result.checked,
           ...(unchecked.length ? { unchecked } : {}),
           message: "The spec has errors and was not recorded. Fix them (look names up with catalog_describe and standards_lookup) and propose it again.",
