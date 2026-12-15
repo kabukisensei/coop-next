@@ -62,15 +62,45 @@ function tokenize(sql: string): Token[] {
   const n = sql.length;
   const words = /[\p{L}_][\p{L}\p{N}_$]*/uy;
   const vars = /[@#][\p{L}\p{N}_@#$]*/uy;
+  const spacing = /\s+/y;
+  const newlines = /\n+/g;
+  const separators = /\.{2,}|,{2,}|`{2,}/y;
+  const quoteRuns = { "'": /'+/y, '"': /"+/y, "]": /\]+/y };
+
+  const countLines = (text: string) => {
+    for (const match of text.matchAll(newlines)) line += match[0].length;
+  };
+  const quoted = (close: keyof typeof quoteRuns, identifier: boolean): string => {
+    const parts: string[] = [];
+    const run = quoteRuns[close];
+    while (i < n) {
+      const end = sql.indexOf(close, i);
+      const part = sql.slice(i, end < 0 ? n : end);
+      if (identifier) parts.push(part);
+      else countLines(part);
+      if (end < 0) {
+        i = n;
+        break;
+      }
+      run.lastIndex = end;
+      const count = run.exec(sql)![0].length;
+      if (identifier && count > 1) parts.push(close.repeat(Math.floor(count / 2)));
+      i = run.lastIndex;
+      if (count % 2 === 1) break;
+    }
+    return parts.join("");
+  };
   while (i < n) {
     const c = sql[i]!;
-    if (c === "\n") {
-      line++;
-      i++;
-      continue;
-    }
     if (/\s/.test(c)) {
-      i++;
+      if (i + 1 < n && /\s/.test(sql[i + 1]!)) {
+        spacing.lastIndex = i;
+        countLines(spacing.exec(sql)![0]);
+        i = spacing.lastIndex;
+      } else {
+        if (c === "\n") line++;
+        i++;
+      }
       continue;
     }
     if (c === "-" && sql[i + 1] === "-") {
@@ -88,38 +118,28 @@ function tokenize(sql: string): Token[] {
     }
     if (c === "'" || ((c === "N" || c === "n") && sql[i + 1] === "'")) {
       i += c === "'" ? 1 : 2;
-      while (i < n) {
-        if (sql[i] === "'" && sql[i + 1] === "'") i += 2;
-        else if (sql[i] === "'") break;
-        else {
-          if (sql[i] === "\n") line++;
-          i++;
-        }
-      }
-      i++;
+      quoted("'", false);
       tokens.push({ kind: "punct", text: "''", line });
       continue;
     }
     if (c === "[" || c === '"') {
-      const close = c === "[" ? "]" : '"';
-      let text = "";
       i++;
-      while (i < n) {
-        if (sql[i] === close && sql[i + 1] === close) {
-          text += close;
-          i += 2;
-        } else if (sql[i] === close) break;
-        else text += sql[i++];
-      }
-      i++;
-      tokens.push({ kind: "ident", text, line });
+      tokens.push({ kind: "ident", text: quoted(c === "[" ? "]" : '"', true), line });
       continue;
+    }
+    if (c === "." || c === "," || c === "`") {
+      separators.lastIndex = i;
+      if (separators.test(sql)) {
+        tokens.push({ kind: "punct", text: c, line });
+        if (c === ".") tokens.push({ kind: "punct", text: c, line });
+        i = separators.lastIndex;
+        continue;
+      }
     }
     const run = c === "@" || c === "#" ? vars : words;
     run.lastIndex = i;
-    const word = run.exec(sql);
-    if (word) {
-      tokens.push({ kind: run === vars ? "var" : "word", text: word[0], line });
+    if (run.test(sql)) {
+      tokens.push({ kind: run === vars ? "var" : "word", text: sql.slice(i, run.lastIndex), line });
       i = run.lastIndex;
       continue;
     }

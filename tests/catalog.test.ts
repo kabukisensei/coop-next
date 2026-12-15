@@ -483,3 +483,15 @@ test("sweep: CSV scans long quoted and unquoted field runs and blank records", (
   }
   assert.deepEqual(parseCsv('"a""b",c\r\n\r\n,d'), [['a"b', "c"], ["", "d"]]);
 });
+
+test("sweep: the SQL lexer consumes long separator and quoted runs without per-character tokens", () => {
+  for (const ch of [" ", "\t", "\n", ".", ",", "`", "'"]) {
+    const sql = ch.repeat(5 * 1024 * 1024) + " SELECT c.accountnum FROM dbo.custtable c";
+    const start = performance.now();
+    const names = extractSqlNames(sql);
+    const elapsed = performance.now() - start;
+    assert.equal(names.tables.length, 1);
+    assert.equal(names.columns[0]?.column, "accountnum");
+    assert.ok(elapsed < 250, `SQL lexer took ${elapsed.toFixed(1)} ms for ${JSON.stringify(ch)}`);
+  }
+});
