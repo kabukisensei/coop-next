@@ -262,3 +262,38 @@ test("daemon: every model request carries the standards section, and standards_l
     await cleanup(d, fx);
   }
 });
+
+test("S-2: client material refuses outside links, inside links and oversized memory with section notes", async () => {
+  const fx = await makeFixture("coop-material-guard-");
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const outside = path.join(fx.tmp, "outside.md");
+    const inside = path.join(fx.repoRoot, "inside.md");
+    await fs.writeFile(outside, "OUTSIDE-MARKER");
+    await fs.writeFile(inside, "INSIDE-MARKER");
+    await fs.symlink(outside, path.join(scope.paths.repoDir, "architecture.md"), "file");
+    await fs.symlink(inside, path.join(scope.paths.repoDir, "modeling-rules.md"), "file");
+    await fs.mkdir(scope.paths.clientDir, { recursive: true });
+    await fs.writeFile(path.join(scope.paths.clientDir, "memory.md"), "OVERSIZED-MARKER".padEnd(32_001, "x"));
+    const text = await buildClientMaterial(scope, undefined);
+    assert.match(text, /Client Architecture[^\n]*\n\[Omitted: file is not a regular file/);
+    assert.match(text, /Client Modeling Rules[^\n]*\n\[Omitted: file is not a regular file/);
+    assert.match(text, /Approved Client Memory\n\[Omitted: file is larger than 32000 bytes/);
+    assert.doesNotMatch(text, /OUTSIDE-MARKER|INSIDE-MARKER|OVERSIZED-MARKER/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("S-2: client material refuses a FIFO before opening it", { skip: process.platform === "win32" }, async () => {
+  const { execFileSync } = await import("node:child_process");
+  const fx = await makeFixture("coop-material-fifo-");
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    execFileSync("mkfifo", [path.join(scope.paths.repoDir, "architecture.md")]);
+    const text = await buildClientMaterial(scope, undefined);
+    assert.match(text, /Client Architecture[^\n]*\n\[Omitted: file is not a regular file/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});

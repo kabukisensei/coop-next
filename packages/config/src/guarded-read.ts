@@ -1,0 +1,45 @@
+import { constants } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { isInside } from "./inside.ts";
+import { localPathProblem } from "./project-file.ts";
+
+export class GuardedReadError extends Error {}
+
+/** Read a regular local file within an allowed root, with a byte limit before and during the read. */
+export async function readGuardedText(file: string, roots: readonly string[], maxBytes: number): Promise<string> {
+  if (localPathProblem(file) || /[\p{Cc}]/u.test(file)) throw new GuardedReadError("invalid local file path");
+  const target = path.resolve(file);
+  const candidates = roots.filter((root) => isInside(root, target));
+  if (candidates.length === 0) throw new GuardedReadError("file is outside the allowed roots");
+  const before = await fs.lstat(target);
+  if (!before.isFile()) throw new GuardedReadError("file is not a regular file");
+  const real = await fs.realpath(target);
+  const realRoots = await Promise.all(candidates.map((root) => fs.realpath(root)));
+  if (!realRoots.some((root) => isInside(root, real))) throw new GuardedReadError("file is outside the allowed roots");
+  const tooLarge = () => new GuardedReadError(`file is larger than ${maxBytes} bytes`);
+  if (before.size > maxBytes) throw tooLarge();
+
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const handle = await fs.open(real, flags);
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || await fs.realpath(real) !== real) {
+      throw new GuardedReadError("file changed before it could be read");
+    }
+    if (opened.size > maxBytes) throw tooLarge();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes - total + 1));
+      const { bytesRead } = await handle.read(chunk);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw tooLarge();
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
