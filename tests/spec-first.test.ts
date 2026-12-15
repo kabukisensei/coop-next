@@ -369,3 +369,15 @@ test("spec verifier sweep: a run of 100,000 blank lines does not stall measure s
     assert.equal(check.status, "pass");
   }
 });
+
+test("spec sweep: many joins reuse the same source-name index", () => {
+  const sources = Array.from({ length: 2_000 }, (_, i) => `source_${i}`);
+  const joins = Array.from({ length: 1_900 }, () => ({ left: sources[0]!, right: sources[1]!, on: [{ left: "id", right: "id" }] }));
+  const spec = { ...customerSpec(), sources, joins, columns: [{ name: "customer_key" }], keys: ["customer_key"] };
+  assert.ok(JSON.stringify(spec).length >= 100_000);
+  const start = performance.now();
+  const result = checkSpec(spec, {});
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `source membership checks took ${elapsed.toFixed(1)} ms`);
+  assert.deepEqual(result.problems, []);
+});

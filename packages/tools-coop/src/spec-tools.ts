@@ -356,8 +356,8 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
   // Joins: written out as SQL and put through the same checks as a staged script.
   const hasJoinMap = !!input.joins && input.joins.relations.length > 0;
   if (spec.joins?.length && !hasJoinMap) unchecked.push("joins (no join map synced on this machine)");
+  const sources = new Set((spec.sources ?? []).map((s) => splitTable(s).table.toLowerCase()));
   for (const [i, j] of (spec.joins ?? []).entries()) {
-    const sources = new Set((spec.sources ?? []).map((s) => splitTable(s).table.toLowerCase()));
     for (const side of [j.left, j.right]) {
       if (sources.size && !sources.has(splitTable(side).table.toLowerCase())) err(`joins[${i}]`, `${side} is not one of the spec's sources.`);
     }
