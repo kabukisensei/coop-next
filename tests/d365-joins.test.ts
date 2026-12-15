@@ -238,3 +238,13 @@ test("sweep: repeated empty join-map separators and blank rows do not multiply w
   assert.match(result.unparsed[0] ?? "", /read in part/);
   assert.ok(performance.now() - start < 250);
 });
+
+test("sweep: join-map expansion has a per-article pair budget with a partial-read note", () => {
+  const from = Array.from({ length: 2_000 }, (_, i) => "`a" + i + ".x`").join(", ");
+  const to = Array.from({ length: 2_000 }, (_, i) => "`b" + i + ".y`").join(", ");
+  const start = performance.now();
+  const result = parseJoinArticle("fixture", `| From | To |\n| ${from} | ${to} |`);
+  assert.equal(result.relations.length, 10_000);
+  assert.match(result.unparsed[0] ?? "", /expansion budget/);
+  assert.ok(performance.now() - start < 250);
+});

@@ -27,6 +27,8 @@ interface Side {
   columns: string[];
 }
 
+// One malformed table row can name thousands of tables on each side.
+const MAX_JOIN_ARTICLE_EXPANSION = 10_000;
 const NAME = String.raw`[A-Za-z_][\w$]*`;
 const SIMPLE = new RegExp(String.raw`^\x60(${NAME})\.(${NAME})\x60(?:\s*\([^)]*\))?$`);
 const COMPOSITE = new RegExp(String.raw`^\x60(${NAME})\x60\s*\(\s*(\x60${NAME}\x60(?:\s*(?:,\s*)?\x60${NAME}\x60)*)\s*,?\)$`);
@@ -84,7 +86,7 @@ function parseCell(cell: string, skipped: string[], fromSides?: Side[]): Side[] 
     }
     if (SAME_COLUMNS.test(item) && fromSides?.length === 1 && sides.length > 0) {
       const last = sides.at(-1)!;
-      if (last.columns.length === 0) last.columns = [...fromSides[0]!.columns];
+      if (last.columns.length === 0) last.columns = fromSides[0]!.columns;
       continue;
     }
     // Prose items ("order line `inventdimid`", "one row per `languageid`") are left for the person to read.
@@ -99,6 +101,7 @@ export function parseJoinArticle(id: string, body: string): JoinMap {
   const relations: JoinRelation[] = [];
   const unparsed: string[] = [];
   let inTable = false;
+  let remaining = MAX_JOIN_ARTICLE_EXPANSION;
   for (const { 0: raw } of body.matchAll(/[^\n]+|\n{2,}/g)) {
     const line = raw.trim();
     if (!line.startsWith("|")) {
@@ -124,7 +127,13 @@ export function parseJoinArticle(id: string, body: string): JoinMap {
     }
     for (const f of from) {
       for (const t of to) {
-        if (f.columns.length !== t.columns.length) {
+        const sameArity = f.columns.length === t.columns.length;
+        remaining -= sameArity ? f.columns.length : 1;
+        if (remaining < 0) {
+          unparsed.push(`Stopped reading join-map pairs after the ${MAX_JOIN_ARTICLE_EXPANSION}-pair expansion budget.`);
+          return { relations, unparsed };
+        }
+        if (!sameArity) {
           unparsed.push(`${cells[0]} -> ${cells[1]}`);
           continue;
         }
