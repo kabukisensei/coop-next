@@ -1097,3 +1097,31 @@ test("desktop renderer literal DOM tags are all allowed by mount", async () => {
   assert.ok(tags > 0);
   assert.deepEqual(invalid, []);
 });
+
+test("desktop review statuses mount with their label and stylesheet color", async () => {
+  const fs = await import("node:fs/promises");
+  const css = await fs.readFile(new URL("../apps/desktop/static/app.css", import.meta.url), "utf8");
+  const cases = [
+    ["pass", "passed", "green"], ["warn", "warnings", "yellow"], ["fail", "failed", "red"],
+    ["skipped", "not run", "fg"], ["error", "could not run", "yellow"],
+  ] as const;
+  const review: PendingApproval = {
+    ...approval("review", "review-turn", "require_approval", "command"),
+    changeSet: {
+      hash: "preview", complete: true, omittedLines: 0, hops: [], parts: [],
+      checks: cases.map(([status]) => ({ id: status, label: "Check", status, summary: { text: "Result" }, findings: [] })),
+    },
+  };
+  const root = mountAll(renderStream(run([{ kind: "approval_requested", approval: review }])));
+  const colors = new Map<string, string>();
+  for (const [, selectors, rule] of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    const color = rule!.match(/(?:^|;)\s*color:\s*var\(--([\w-]+)\)/)?.[1];
+    if (color) for (const selector of selectors!.split(",")) colors.set(selector.trim(), color);
+  }
+  for (const [status, label, color] of cases) {
+    const row = elements(root).find((el) => el.attrs.get("data-check") === status)!;
+    assert.equal(row.attrs.get("data-status"), status);
+    assert.equal(textOf(elements(row).find((el) => el.tag === "b")!), "Check: " + label);
+    assert.equal(colors.get(`.review-check[data-status="${status}"] b`) ?? colors.get(".review-check b"), color);
+  }
+});

@@ -84,7 +84,7 @@ test("verify: the SQL check finds a wrong column and a cut-short key in a staged
   const namesOnly = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalog: catalog() })])).checks[0]!;
   assert.match(namesOnly.summary, /no join map, so joins were not checked/);
   const nothing = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalogProblem: "bad JSON" })])).checks[0]!;
-  assert.equal(nothing.status, "skipped");
+  assert.equal(nothing.status, "error");
   assert.match(nothing.summary, /could not be read \(bad JSON\)/);
 });
 
@@ -177,5 +177,44 @@ test("daemon: the review card for a staged change set carries the checks, run be
     assert.match(sql.summary, /no join map, so joins were not checked/, "nothing is synced here, so only the catalog half runs");
   } finally {
     await cleanup(d, fx);
+  }
+});
+
+test("verify S-8: damaged catalog reports its error even when a join map is available", async () => {
+  const set = setOf({ "view.sql": "SELECT j.bogus FROM dbo.custinvoicejour j" });
+  const check = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalogProblem: "bad JSON", joins: JOINS })])).checks[0]!;
+  assert.equal(check.status, "error");
+  assert.match(check.summary, /bad JSON/);
+});
+
+test("verify S-8: catalog-only or join-map-only coverage names the half that could not run", async () => {
+  const names = BAD_SQL.replace("j.invoiceamount", "j.invoiceamountmst");
+  const completeJoin = names.trimEnd() + " AND j.salesid=t.salesid AND j.invoicedate=t.invoicedate AND j.numbersequencegroup=t.numbersequencegroup";
+  const namesOnly = (await verifyChangeSet(setOf({ "view.sql": names }), [sqlCatalogVerifier({ catalog: catalog() })])).checks[0]!;
+  assert.equal(namesOnly.status, "warn");
+  assert.match(namesOnly.summary, /joins were not checked/);
+  const joinsOnly = (await verifyChangeSet(setOf({ "view.sql": completeJoin }), [sqlCatalogVerifier({ joins: JOINS })])).checks[0]!;
+  assert.equal(joinsOnly.status, "warn");
+  assert.match(joinsOnly.summary, /names were not checked/);
+});
+
+test("verify S-8: dynamic SQL is unchecked and empty static SQL checks are skipped", async () => {
+  const verifier = sqlCatalogVerifier({ catalog: catalog(), joins: JOINS });
+  const dynamic = (await verifyChangeSet(setOf({ "view.sql": "EXEC(N'SELECT c.bogus FROM dbo.custinvoicejour c')" }), [verifier])).checks[0]!;
+  assert.equal(dynamic.status, "warn");
+  assert.match(dynamic.summary, /dynamic SQL.*unchecked/i);
+  const empty = (await verifyChangeSet(setOf({ "view.sql": "SELECT 1" }), [verifier])).checks[0]!;
+  assert.equal(empty.status, "skipped");
+});
+
+test("verify S-8: no model found is skipped", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-loose-")));
+  try {
+    const verifier = tabularEditorBpaVerifier({ executablePath: "te", repoRoot: repo, run: async () => assert.fail("loose TMDL has no model") });
+    const result = await verifyChangeSet(setOf({ "loose.tmdl": "table X" }, repo), [verifier]);
+    assert.equal(result.checks[0]?.status, "skipped");
+    assert.match(result.checks[0]!.summary, /0 models analyzed/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
   }
 });

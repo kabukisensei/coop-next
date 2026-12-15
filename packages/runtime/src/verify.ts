@@ -114,12 +114,13 @@ export function sqlCatalogVerifier(input: { catalog?: Catalog | undefined; catal
     label: "SQL names and joins",
     applies: (hop) => /\.sql$/i.test(hop.path),
     async run(hops) {
+      if (catalogProblem !== undefined) {
+        return { status: "error", summary: `The metadata catalog could not be read (${catalogProblem}).`, findings: [] };
+      }
       if (!catalog && !hasJoins) {
         return {
           status: "skipped",
-          summary: catalogProblem
-            ? `The metadata catalog could not be read (${catalogProblem}), and no join map is synced.`
-            : "No metadata catalog for this client and no join map on this machine.",
+          summary: "No metadata catalog for this client and no join map on this machine.",
           findings: [],
         };
       }
@@ -127,12 +128,17 @@ export function sqlCatalogVerifier(input: { catalog?: Catalog | undefined; catal
       let tables = 0;
       let columns = 0;
       let joined = 0;
+      let unchecked = 0;
+      let uncheckedJoins = 0;
+      let dynamic = 0;
       for (const hop of hops) {
         const sql = afterText(hop);
+        if (/\bexec(?:ute)?(?:\s*\(|\s+(?:sys\.)?sp_executesql\b)/i.test(sql)) dynamic++;
         if (catalog) {
           const r = checkSqlAgainstCatalog(sql, catalog);
           tables += r.checkedTables;
           columns += r.checkedColumns;
+          unchecked += r.unchecked;
           for (const p of r.problems) {
             const hint = p.didYouMean?.length ? ` (did you mean ${p.didYouMean.join(", ")}?)` : "";
             findings.push({ path: hop.display, line: p.line, severity: p.severity, message: `${p.kind.replace(/_/g, " ")}: ${p.name}${hint}` });
@@ -141,6 +147,7 @@ export function sqlCatalogVerifier(input: { catalog?: Catalog | undefined; catal
         if (hasJoins) {
           const r = checkSqlJoins(sql, joins!, catalog);
           joined += r.checkedJoins;
+          uncheckedJoins += r.uncheckedJoins;
           for (const p of r.problems) {
             const detail = p.missing?.length ? `; missing ${p.missing.join(" and ")}` : p.expected?.length ? `; the map lists ${p.expected.join(" or ")}` : "";
             findings.push({ path: hop.display, line: p.line, severity: p.severity, message: `${p.kind.replace(/_/g, " ")}: ${p.name}${detail}` });
@@ -153,7 +160,18 @@ export function sqlCatalogVerifier(input: { catalog?: Catalog | undefined; catal
       const checked = [catalog && `${plural(tables, "table")}, ${plural(columns, "column")}`, hasJoins && plural(joined, "join")].filter(Boolean).join(" and ");
       const counts = errors || warnings ? `${plural(errors, "error")}, ${plural(warnings, "warning")}` : "no problems";
       const missing = !catalog ? "; no metadata catalog, so names were not checked" : !hasJoins ? "; no join map, so joins were not checked" : "";
-      return { summary: `${plural(hops.length, "file")}: ${counts}; ${checked} checked${missing}.`, findings };
+      const limits = [
+        unchecked > 0 && `${plural(unchecked, "name reference")} left unchecked`,
+        uncheckedJoins > 0 && `${plural(uncheckedJoins, "join")} left unchecked`,
+        dynamic > 0 && `dynamic SQL in ${plural(dynamic, "file")} left unchecked`,
+      ].filter(Boolean);
+      let status = statusOf(findings);
+      if (status === "pass") {
+        if (dynamic > 0) status = "warn";
+        else if (tables + columns + joined === 0) status = "skipped";
+        else if (missing || limits.length > 0) status = "warn";
+      }
+      return { status, summary: `${plural(hops.length, "file")}: ${counts}; ${checked} checked${missing}${limits.length ? `; ${limits.join("; ")}` : ""}.`, findings };
     },
   };
 }
@@ -317,16 +335,18 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
     label: "Best Practice Analyzer",
     applies: (hop) => /\.(tmdl|bim)$/i.test(hop.path),
     async run(hops) {
+      const unmodeled = "not inside a semantic model folder, so it was not analyzed";
       const byRoot = new Map<string, Hop[]>();
       const findings: CheckFinding[] = [];
       for (const hop of hops) {
         const root = /\.bim$/i.test(hop.path) ? path.dirname(hop.path) : await modelRootOf(hop.path, options.repoRoot);
         if (!root) {
-          findings.push({ path: hop.display, severity: "info", message: "not inside a semantic model folder, so it was not analyzed" });
+          findings.push({ path: hop.display, severity: "info", message: unmodeled });
           continue;
         }
         byRoot.set(root, [...(byRoot.get(root) ?? []), hop]);
       }
+      const partial = findings.length > 0;
       let models = 0;
       for (const [root, rootHops] of byRoot) {
         const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-"));
@@ -368,7 +388,8 @@ export function tabularEditorBpaVerifier(options: { executablePath: string; repo
       }
       const errors = findings.filter((f) => f.severity === "error").length;
       const warnings = findings.filter((f) => f.severity === "warning").length;
-      return { summary: `${plural(models, "model")} analyzed: ${plural(errors, "error")}, ${plural(warnings, "warning")}.`, findings };
+      const status = models === 0 ? "skipped" : partial && !errors ? "warn" : statusOf(findings);
+      return { status, summary: `${plural(models, "model")} analyzed: ${plural(errors, "error")}, ${plural(warnings, "warning")}.`, findings };
     },
   };
 }
