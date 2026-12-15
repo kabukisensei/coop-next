@@ -277,3 +277,43 @@ test("verify S-10: a file in an unrelated directory cannot satisfy a root-level 
   store.record({ ...customerSpec(), file: "scratch/./unrelated/./vw_dim_customer.sql" });
   assert.equal((await verifyChangeSet(setOf({ [file]: sql }), verifiers)).checks[0]!.status, "pass");
 });
+
+test("propose_spec S-11: replaying the same tool call returns the same id", async () => {
+  const store = new SpecStore();
+  const tool = createProposeSpecTool(store, await loadFixture());
+  const first = await tool.execute({ ...customerSpec() }, {} as never) as { specId: string };
+  const second = await tool.execute({ ...customerSpec() }, {} as never) as { specId: string };
+  assert.equal(first.specId, "spec-1");
+  assert.equal(second.specId, first.specId);
+  assert.equal(store.all().length, 1);
+
+  store.record({ ...customerSpec(), goal: "A second spec" });
+  const earlier = await tool.execute({ ...customerSpec() }, {} as never) as { specId: string };
+  assert.equal(earlier.specId, first.specId);
+  assert.equal(store.latest()?.id, "spec-2");
+});
+
+test("SpecStore S-11: retains only the latest 20 entries and keeps ids increasing", () => {
+  const store = new SpecStore();
+  for (let i = 1; i <= 22; i++) store.record({ ...customerSpec(), goal: `Goal ${i}` });
+  assert.equal(store.all().length, 20);
+  assert.equal(store.get("spec-2"), undefined);
+  assert.equal(store.all()[0]?.id, "spec-3");
+  assert.equal(store.latest()?.id, "spec-22");
+});
+
+test("SpecStore S-11: limits retained UTF-8 bytes, including warnings", () => {
+  const store = new SpecStore();
+  const text = "é".repeat(90_000);
+  for (let i = 1; i <= 12; i++) {
+    store.record({ ...customerSpec(), goal: `Goal ${i}` }, [{ severity: "warning", field: "goal", message: text }]);
+  }
+  const entries = store.all();
+  assert.equal(entries.length, 11);
+  assert.equal(entries[0]?.id, "spec-2");
+  assert.equal(store.latest()?.id, "spec-12");
+  assert.ok(entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0) <= 2 * 1024 * 1024);
+
+  assert.throws(() => store.record({ ...customerSpec(), goal: text.repeat(12) }), /too large/);
+  assert.equal(store.latest()?.id, "spec-12");
+});

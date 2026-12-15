@@ -83,30 +83,44 @@ export interface RecordedSpec {
   warnings: SpecProblem[];
 }
 
+const SPEC_HISTORY_COUNT = 20;
+const SPEC_HISTORY_BYTES = 2 * 1024 * 1024;
+
 /**
  * The specs one session recorded, newest last. In memory only: a restarted session starts with
  * none, and the agent proposes the spec again.
  */
 export class SpecStore {
-  private readonly specs: RecordedSpec[] = [];
+  private readonly specs: { entry: RecordedSpec; digest: string; bytes: number }[] = [];
+  private nextId = 1;
+  private bytes = 0;
 
   record(spec: ModelingSpec, warnings: SpecProblem[] = [], at = new Date().toISOString()): RecordedSpec {
-    const hash = createHash("sha256").update(JSON.stringify(spec)).digest("hex").slice(0, 16);
-    const entry: RecordedSpec = { id: `spec-${this.specs.length + 1}`, hash, at, spec, warnings };
-    this.specs.push(entry);
+    const digest = createHash("sha256").update(JSON.stringify(spec)).digest("hex");
+    const existing = this.specs.find((s) => s.digest === digest);
+    if (existing) return existing.entry;
+    const entry: RecordedSpec = { id: `spec-${this.nextId}`, hash: digest.slice(0, 16), at, spec, warnings };
+    const bytes = Buffer.byteLength(JSON.stringify(entry));
+    if (bytes > SPEC_HISTORY_BYTES) throw new Error("The spec and its warnings are too large to record.");
+    this.nextId++;
+    this.specs.push({ entry, digest, bytes });
+    this.bytes += bytes;
+    while (this.specs.length > SPEC_HISTORY_COUNT || this.bytes > SPEC_HISTORY_BYTES) {
+      this.bytes -= this.specs.shift()!.bytes;
+    }
     return entry;
   }
 
   latest(): RecordedSpec | undefined {
-    return this.specs.at(-1);
+    return this.specs.at(-1)?.entry;
   }
 
   get(id: string): RecordedSpec | undefined {
-    return this.specs.find((s) => s.id === id);
+    return this.specs.find((s) => s.entry.id === id)?.entry;
   }
 
   all(): readonly RecordedSpec[] {
-    return this.specs;
+    return this.specs.map((s) => s.entry);
   }
 }
 
@@ -391,7 +405,7 @@ export const PROPOSE_SPEC_DESCRIPTION =
 export function createProposeSpecTool(store: SpecStore, input: SpecCheckInput & { catalogProblem?: string | undefined }): RegisteredCoopTool<Record<string, unknown>, unknown> {
   return {
     // Records only in this session's memory: nothing in the repository or the warehouse changes.
-    contract: { name: "propose_spec", capability: "read", replay: "safe" },
+    contract: { name: "propose_spec", capability: "read", replay: "unsafe" },
     description: PROPOSE_SPEC_DESCRIPTION,
     async execute(args) {
       const spec = readSpec(args);
