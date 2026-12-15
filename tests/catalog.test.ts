@@ -540,3 +540,34 @@ test("catalog read tools bound catalog prompt fields and report incomplete check
   assert.equal((await createCatalogCheckTool(catalog, undefined, joins).execute({ sql: "SELECT 1" }, ctx) as { ok: boolean }).ok, false);
   assert.equal((await createCatalogCheckTool(catalog, undefined, joins).execute({ sql: valid }, ctx) as { ok: boolean }).ok, true);
 });
+
+test("S-5: nested CTE declarations and a catalog script at its exact limit complete within budget", async () => {
+  for (const count of [4_000, 20_000]) {
+    const sql = "WITH q AS (".repeat(count) + "SELECT c.accountnum FROM dbo.custtable c" + ") SELECT * FROM q".repeat(count);
+    const start = performance.now();
+    const names = extractSqlNames(sql);
+    const elapsed = performance.now() - start;
+    assert.equal(names.tables.length, count + 1);
+    assert.deepEqual([...names.local], ["q"]);
+    assert.ok(elapsed < 250, `nested CTE declarations took ${elapsed.toFixed(1)} ms`);
+  }
+  const tool = createCatalogCheckTool(sampleCatalog());
+  const sql = "SELECT c.accountnum FROM dbo.custtable c".padEnd(1_000_000, " ");
+  const start = performance.now();
+  const result = await tool.execute({ sql }, {} as Parameters<typeof tool.execute>[1]);
+  assert.equal((result as { checkedColumns: number }).checkedColumns, 1);
+  assert.ok(performance.now() - start < 2_000);
+});
+
+test("S-2 disk sweep: catalog import rejects oversized CSVs before parsing", async () => {
+  const fx = await makeFixture("coop-catalog-csv-cap-");
+  try {
+    const { MAX_CATALOG_BYTES } = await import("../packages/config/src/catalog.ts");
+    const csv = path.join(fx.tmp, "columns.csv");
+    await fs.writeFile(csv, COLUMNS);
+    await fs.truncate(csv, MAX_CATALOG_BYTES + 1);
+    await assert.rejects(runCatalogImport({ repoRoot: fx.repoRoot, columns: csv, clientBaseDir: fx.clientBaseDir }), /larger than \d+ bytes/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
