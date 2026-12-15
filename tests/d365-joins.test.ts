@@ -231,3 +231,12 @@ test("join checker sweep: a large relation map is indexed once for an entire scr
   assert.equal(checked.checkedJoins, Math.floor(100_000 / statement.length));
   assert.deepEqual(checked.problems, []);
 });
+
+test("join checker sweep: long scripts without any qualified equality skip join extraction", () => {
+  const map = parseJoinArticle("source_d365_fo_joins", FO_JOINS);
+  for (const sql of [",".repeat(99_999) + "!", ".".repeat(99_999) + "!", "=".repeat(99_999) + "!"]) {
+    const start = performance.now();
+    assert.deepEqual(checkSqlJoins(sql, map), { problems: [], checkedJoins: 0, uncheckedJoins: 0 });
+    assert.ok(performance.now() - start < 250, "a script without a possible qualified equality should be cheap");
+  }
+});

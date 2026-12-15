@@ -53,6 +53,7 @@ const relationKey = (a: string, b: string) => JSON.stringify(a <= b ? [a, b] : [
  * a join between two company-specific tables without `dataareaid` is a warning.
  */
 export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): JoinCheckResult {
+  if (!sql.includes("=") || !sql.includes(".")) return { problems: [], checkedJoins: 0, uncheckedJoins: 0 };
   const names = extractSqlNames(sql);
   const index = catalog ? new CatalogIndex(catalog) : undefined;
   const byName = new Map<string, SqlTableRef[]>();
