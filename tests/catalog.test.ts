@@ -255,3 +255,23 @@ test("S-2 disk sweep: catalog import refuses an explicitly named CSV symlink", a
     await cleanup(undefined, fx);
   }
 });
+
+test("S-2 disk sweep: a SQL file must be regular and fit the byte budget before it is read", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-catalog-script-")));
+  try {
+    const tool = createCatalogCheckTool(sampleCatalog());
+    const ctx = {
+      cwd: repo,
+      scope: { allowedWriteRoots: [repo] },
+      env: { readFile: (file: string) => fs.readFile(file, "utf8") },
+    } as Parameters<typeof tool.execute>[1];
+    const target = path.join(repo, "target.sql");
+    await fs.writeFile(target, "SELECT c.accountnum FROM dbo.custtable c");
+    await fs.symlink(target, path.join(repo, "link.sql"), "file");
+    await assert.rejects(tool.execute({ path: "link.sql" }, ctx), /not a regular file/);
+    await fs.writeFile(target, "é".repeat(500_001));
+    await assert.rejects(tool.execute({ path: "target.sql" }, ctx), /larger than 1000000 bytes/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});

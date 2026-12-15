@@ -1,4 +1,4 @@
-import { CatalogIndex, type Catalog, type CatalogTable, type JoinMap } from "@coop/config";
+import { readGuardedText, CatalogIndex, type Catalog, type CatalogTable, type JoinMap } from "@coop/config";
 import { checkSqlJoins } from "./join-check.ts";
 import { extractSqlNames } from "./sql-names.ts";
 import type { RegisteredCoopTool } from "./types.ts";
@@ -196,7 +196,7 @@ export function createCatalogCheckTool(catalog: Catalog | undefined, problem?: s
       let sql: string;
       if (raw.path !== undefined) {
         const file = await dirWithinRoots(raw.path, ctx.cwd, ctx.scope.allowedWriteRoots, "path", ctx.scope.writeAuthority);
-        sql = await ctx.env.readFile(file);
+        sql = await readGuardedText(file, ctx.scope.writeAuthority ? [ctx.scope.writeAuthority.path] : ctx.scope.allowedWriteRoots, CATALOG_CHECK_MAX_CHARS);
       } else sql = raw.sql as string;
       if (sql.length > CATALOG_CHECK_MAX_CHARS) throw new Error(`The script is longer than ${CATALOG_CHECK_MAX_CHARS} characters.`);
       if (!catalog && !hasJoins) return unavailable(problem);
