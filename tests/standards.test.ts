@@ -388,3 +388,22 @@ test("S-7: standards index has independent row and character budgets, with an om
     await cleanup(undefined, fx);
   }
 });
+
+test("S-17: standards skips mixed-case excluded folders and rejects trailing text in loose refs", async () => {
+  const root = await tmpdir("coop-std-revision-sha-");
+  try {
+    const excluded = path.join(root, "Deprecation");
+    const git = path.join(root, ".git");
+    await fs.mkdir(excluded);
+    await fs.mkdir(path.join(git, "refs"), { recursive: true });
+    await fs.writeFile(path.join(excluded, "old.md"), article(fields("old", "sql", "gold", "view", "agnostic"), "old"));
+    await fs.writeFile(path.join(git, "HEAD"), "ref: refs/main\n");
+    await fs.writeFile(path.join(git, "refs", "main"), `${SHA}\nTRAILING-TEXT\n`);
+    await fs.writeFile(path.join(git, "packed-refs"), `${SHA} refs/main\n`);
+    const lib = await loadStandardsLibrary(root);
+    assert.deepEqual(lib?.articles, []);
+    assert.equal(lib?.revision, undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

@@ -60,8 +60,8 @@ function tokenize(sql: string): Token[] {
   let line = 1;
   let i = 0;
   const n = sql.length;
-  const words = /[A-Za-z_][\w$]*/y;
-  const vars = /[@#][\w@#$]*/y;
+  const words = /[\p{L}_][\p{L}\p{N}_$]*/uy;
+  const vars = /[@#][\p{L}\p{N}_@#$]*/uy;
   while (i < n) {
     const c = sql[i]!;
     if (c === "\n") {
@@ -124,7 +124,7 @@ function tokenize(sql: string): Token[] {
       continue;
     }
     tokens.push({ kind: "punct", text: c, line });
-    i++;
+    i += sql.codePointAt(i)! > 0xffff ? 2 : 1;
   }
   return tokens;
 }

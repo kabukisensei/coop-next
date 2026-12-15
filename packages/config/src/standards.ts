@@ -12,6 +12,7 @@ import { isInside } from "./inside.ts";
 
 /** Front matter every article must carry; an article missing one is skipped. */
 export const STANDARDS_REQUIRED_FIELDS = ["id", "title", "domain", "layer", "artifact", "technology", "status"] as const;
+const GIT_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 /** Top-level folders of a coop-standards checkout that hold no articles for the agent. */
 const SKIP_TOP_LEVEL = new Set(["deprecation", "standards", "scripts"]);
 export const STANDARDS_MAX_ARTICLES = 500;
@@ -126,15 +127,15 @@ async function readRevision(root: string): Promise<string | undefined> {
   const gitDir = path.join(root, ".git");
   try {
     const head = (await readGuardedText(path.join(gitDir, "HEAD"), [root], MAX_REF_BYTES)).trim();
-    if (/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) return head;
+    if (GIT_SHA.test(head)) return head;
     const ref = /^ref: (refs\/[A-Za-z0-9._/-]+)$/.exec(head)?.[1];
     if (!ref || ref.includes("..")) return undefined;
     const loose = await readGuardedText(path.join(gitDir, ref), [root], MAX_REF_BYTES).then((s) => s.trim(), () => undefined);
-    if (loose && /^[0-9a-f]{40}/.test(loose)) return loose;
+    if (loose !== undefined) return GIT_SHA.test(loose) ? loose : undefined;
     const packed = await readGuardedText(path.join(gitDir, "packed-refs"), [root], MAX_PACKED_REFS_BYTES).catch(() => "");
     for (const line of packed.split(/\r?\n/)) {
       const [sha, name] = line.split(" ");
-      if (name === ref && sha && /^[0-9a-f]{40}/.test(sha)) return sha;
+      if (name === ref && sha && GIT_SHA.test(sha)) return sha;
     }
   } catch {
     // Not a git checkout (a copied folder, a test fixture): no revision.
@@ -175,7 +176,7 @@ export async function loadStandardsLibrary(
       if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (depth === 0 && SKIP_TOP_LEVEL.has(entry.name)) continue;
+        if (depth === 0 && SKIP_TOP_LEVEL.has(entry.name.toLowerCase())) continue;
         if (depth < MAX_DEPTH) await walk(full, depth + 1);
         continue;
       }

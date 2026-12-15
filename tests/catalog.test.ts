@@ -414,3 +414,9 @@ test("S-15: concurrent catalog saves use separate temp files and a failed rename
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("S-17: SQL names keep Unicode letters and numeric characters together", () => {
+  const names = extractSqlNames("SELECT k.År١, k.𐐀𐒡 FROM dbo.Kunde_Änderung k");
+  assert.equal(names.tables[0]?.parts.join("."), "dbo.Kunde_Änderung");
+  assert.deepEqual(names.columns.map((c) => c.column), ["År١", "𐐀𐒡"]);
+});
