@@ -74,7 +74,8 @@ function scalar(after: string): string {
     }
   }
   if (s[0] === "'") return (s.match(/^'((?:[^']|'')*)'/)?.[1] ?? "").replace(/''/g, "'");
-  return s.replace(/\s+#.*$/, "").trim();
+  const marker = s.search(/[ \t]#/);
+  return (marker < 0 ? s : s.slice(0, marker)).trim();
 }
 
 /** The flat `key: value` front matter of an article (one level, scalars only), and the text after it. */

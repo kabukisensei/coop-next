@@ -321,3 +321,16 @@ test("S-2 disk sweep: standards refuses an outside Git directory and oversized r
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("S-4: unquoted front matter handles long runs without rescanning", async () => {
+  const { parseFrontMatter } = await import("../packages/config/src/standards.ts");
+  for (const gap of [" ", "\t"]) {
+    const title = "a" + gap.repeat(100_000) + "b";
+    const start = performance.now();
+    const { fields } = parseFrontMatter(`---\ntitle: ${title}\ncomment: value${gap}# ignored\n---\n`);
+    const elapsed = performance.now() - start;
+    assert.equal(fields?.title, title);
+    assert.equal(fields?.comment, "value");
+    assert.ok(elapsed < 250, `front matter took ${elapsed.toFixed(1)} ms`);
+  }
+});
