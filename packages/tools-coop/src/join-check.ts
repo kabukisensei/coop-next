@@ -30,9 +30,21 @@ const COMPANY_COLUMNS = new Set(["dataareaid", "partition"]);
 const isCompanyPair = ([a, b]: [string, string]) => COMPANY_COLUMNS.has(a) && COMPANY_COLUMNS.has(b);
 const describe = (r: JoinRelation, cols = r.columns) => cols.map(([a, b]) => `${r.fromTable}.${a} = ${r.toTable}.${b}`).join(" and ");
 
-function tablePair(a: string, b: string): string {
-  return JSON.stringify(a < b ? [a, b] : [b, a]);
+/** The table reference an alias (or an unaliased table name) means at a point in the script. */
+function resolve(byName: Map<string, SqlTableRef[]>, qualifier: string, at: number): SqlTableRef | undefined {
+  const refs = byName.get(qualifier.toLowerCase());
+  if (!refs) return undefined;
+  let lo = 0;
+  let hi = refs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (refs[mid]!.index < at) lo = mid + 1;
+    else hi = mid;
+  }
+  return refs[Math.max(0, lo - 1)];
 }
+
+const relationKey = (a: string, b: string) => JSON.stringify(a <= b ? [a, b] : [b, a]);
 
 /**
  * Holds each join a T-SQL script makes between two source tables against the team's join map:
@@ -41,45 +53,47 @@ function tablePair(a: string, b: string): string {
  * a join between two company-specific tables without `dataareaid` is a warning.
  */
 export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): JoinCheckResult {
+  if (!sql.includes("=") || !sql.includes(".")) return { problems: [], checkedJoins: 0, uncheckedJoins: 0 };
   const names = extractSqlNames(sql);
   const index = catalog ? new CatalogIndex(catalog) : undefined;
+  const byName = new Map<string, SqlTableRef[]>();
+  const usedTables = new Set<string>();
+  for (const ref of names.tables) {
+    const table = ref.parts.at(-1)!.toLowerCase();
+    usedTables.add(table);
+    const key = ref.alias?.toLowerCase() ?? table;
+    const known = byName.get(key);
+    if (known) known.push(ref);
+    else byName.set(key, [ref]);
+  }
+  for (const refs of byName.values()) refs.sort((a, b) => a.index - b.index);
   const mapped = new Set<string>();
   const byPair = new Map<string, JoinRelation[]>();
   for (const r of map.relations) {
-    mapped.add(r.fromTable);
-    mapped.add(r.toTable);
-    const key = tablePair(r.fromTable, r.toTable);
-    const matching = byPair.get(key);
-    if (matching) matching.push(r);
+    const hasFrom = usedTables.has(r.fromTable);
+    const hasTo = usedTables.has(r.toTable);
+    if (hasFrom) mapped.add(r.fromTable);
+    if (hasTo) mapped.add(r.toTable);
+    if (!hasFrom || !hasTo) continue;
+    const key = relationKey(r.fromTable, r.toTable);
+    const known = byPair.get(key);
+    if (known) known.push(r);
     else byPair.set(key, [r]);
   }
-  const byAlias = new Map<string, { refs: SqlTableRef[]; cursor: number }>();
-  for (const r of names.tables) {
-    const key = (r.alias ?? r.parts.at(-1)!).toLowerCase();
-    const entry = byAlias.get(key);
-    if (entry) entry.refs.push(r);
-    else byAlias.set(key, { refs: [r], cursor: 0 });
-  }
-  // Equalities arrive in token order, so each alias's cursor only moves forward.
-  const resolve = (name: string, at: number): SqlTableRef | undefined => {
-    const entry = byAlias.get(name.toLowerCase());
-    if (!entry) return undefined;
-    while (entry.cursor + 1 < entry.refs.length && entry.refs[entry.cursor + 1]!.index < at) entry.cursor++;
-    return entry.refs[entry.cursor];
-  };
 
   // Group the equalities by the pair of references they join.
   interface Join {
     a: SqlTableRef;
     b: SqlTableRef;
-    pairs: [string, string][]; // a.column, b.column
+    pairs: Set<string>; // a.column, b.column
+    companyScoped: boolean;
     line: number;
   }
   const joins = new Map<string, Join>();
   let uncheckedJoins = 0;
   for (const eq of names.equalities) {
-    let a = resolve(eq.left.qualifier, eq.index);
-    let b = resolve(eq.right.qualifier, eq.index);
+    let a = resolve(byName, eq.left.qualifier, eq.index);
+    let b = resolve(byName, eq.right.qualifier, eq.index);
     if (!a || !b) {
       uncheckedJoins++;
       continue;
@@ -91,8 +105,9 @@ export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): Joi
       pair = [pair[1], pair[0]];
     }
     const key = `${a.index}|${b.index}`;
-    const join = joins.get(key) ?? { a, b, pairs: [], line: eq.line };
-    join.pairs.push(pair);
+    const join = joins.get(key) ?? { a, b, pairs: new Set<string>(), companyScoped: false, line: eq.line };
+    join.pairs.add(`${pair[0]}|${pair[1]}`);
+    join.companyScoped ||= pair[0].endsWith("dataareaid") && pair[1].endsWith("dataareaid");
     joins.set(key, join);
   }
 
@@ -106,10 +121,10 @@ export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): Joi
       continue;
     }
     checkedJoins++;
-    const has = new Set(j.pairs.map(([x, y]) => `${x}|${y}`));
+    const has = j.pairs;
     const name = `${ta} -> ${tb}`;
     // Each listed relation for the pair, oriented to the script's order (a, b).
-    const candidates = (byPair.get(tablePair(ta, tb)) ?? []).map((r) => {
+    const candidates = (byPair.get(relationKey(ta, tb)) ?? []).map((r) => {
       const forward = r.fromTable === ta;
       const cols = r.columns.filter((c) => !isCompanyPair(c)).map(([x, y]) => (forward ? `${x}|${y}` : `${y}|${x}`));
       // A self-join (a task and its parent task) can be written either way round.
@@ -154,8 +169,7 @@ export function checkSqlJoins(sql: string, map: JoinMap, catalog?: Catalog): Joi
       const tableB = index.find(tb, j.b.parts.length >= 2 ? j.b.parts.at(-2) : undefined);
       const companyA = tableA.length === 1 && !!index.column(tableA[0]!, "dataareaid");
       const companyB = tableB.length === 1 && !!index.column(tableB[0]!, "dataareaid");
-      const scoped = j.pairs.some(([x, y]) => x.endsWith("dataareaid") && y.endsWith("dataareaid"));
-      if (companyA && companyB && !scoped) {
+      if (companyA && companyB && !j.companyScoped) {
         problems.push({ severity: "warning", kind: "missing_dataareaid", name, line: j.line, missing: [`${ta}.dataareaid = ${tb}.dataareaid`] });
       }
     }

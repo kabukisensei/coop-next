@@ -84,7 +84,7 @@ test("verify: the SQL check finds a wrong column and a cut-short key in a staged
   const namesOnly = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalog: catalog() })])).checks[0]!;
   assert.match(namesOnly.summary, /no join map, so joins were not checked/);
   const nothing = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalogProblem: "bad JSON" })])).checks[0]!;
-  assert.equal(nothing.status, "skipped");
+  assert.equal(nothing.status, "error");
   assert.match(nothing.summary, /could not be read \(bad JSON\)/);
 });
 
@@ -177,5 +177,340 @@ test("daemon: the review card for a staged change set carries the checks, run be
     assert.match(sql.summary, /no join map, so joins were not checked/, "nothing is synced here, so only the catalog half runs");
   } finally {
     await cleanup(d, fx);
+  }
+});
+
+test("verify S-8: damaged catalog reports its error even when a join map is available", async () => {
+  const set = setOf({ "view.sql": "SELECT j.bogus FROM dbo.custinvoicejour j" });
+  const check = (await verifyChangeSet(set, [sqlCatalogVerifier({ catalogProblem: "bad JSON", joins: JOINS })])).checks[0]!;
+  assert.equal(check.status, "error");
+  assert.match(check.summary, /bad JSON/);
+});
+
+test("verify S-8: catalog-only or join-map-only coverage names the half that could not run", async () => {
+  const names = BAD_SQL.replace("j.invoiceamount", "j.invoiceamountmst");
+  const completeJoin = names.trimEnd() + " AND j.salesid=t.salesid AND j.invoicedate=t.invoicedate AND j.numbersequencegroup=t.numbersequencegroup";
+  const namesOnly = (await verifyChangeSet(setOf({ "view.sql": names }), [sqlCatalogVerifier({ catalog: catalog() })])).checks[0]!;
+  assert.equal(namesOnly.status, "warn");
+  assert.match(namesOnly.summary, /joins were not checked/);
+  const joinsOnly = (await verifyChangeSet(setOf({ "view.sql": completeJoin }), [sqlCatalogVerifier({ joins: JOINS })])).checks[0]!;
+  assert.equal(joinsOnly.status, "warn");
+  assert.match(joinsOnly.summary, /names were not checked/);
+});
+
+test("verify S-8: dynamic SQL is unchecked and empty static SQL checks are skipped", async () => {
+  const verifier = sqlCatalogVerifier({ catalog: catalog(), joins: JOINS });
+  const dynamic = (await verifyChangeSet(setOf({ "view.sql": "EXEC(N'SELECT c.bogus FROM dbo.custinvoicejour c')" }), [verifier])).checks[0]!;
+  assert.equal(dynamic.status, "warn");
+  assert.match(dynamic.summary, /dynamic SQL.*unchecked/i);
+  const empty = (await verifyChangeSet(setOf({ "view.sql": "SELECT 1" }), [verifier])).checks[0]!;
+  assert.equal(empty.status, "skipped");
+});
+
+test("verify S-8: no model found is skipped", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-loose-")));
+  try {
+    const verifier = tabularEditorBpaVerifier({ executablePath: "te", repoRoot: repo, run: async () => assert.fail("loose TMDL has no model") });
+    const result = await verifyChangeSet(setOf({ "loose.tmdl": "table X" }, repo), [verifier]);
+    assert.equal(result.checks[0]?.status, "skipped");
+    assert.match(result.checks[0]!.summary, /0 models analyzed/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("BPA S-12: a model in a directory sharing the repository prefix is outside the jail", async () => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-sibling-")));
+  try {
+    const repo = path.join(base, "repo");
+    const sibling = path.join(base, "repo-sibling");
+    await fs.mkdir(repo);
+    await fs.mkdir(path.join(sibling, "sub"), { recursive: true });
+    await fs.writeFile(path.join(sibling, "definition.pbism"), "{}");
+    let calls = 0;
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async () => { calls++; return { stdout: "{}" }; },
+    });
+    const check = (await verifyChangeSet(setOf({ "sub/x.tmdl": "table X" }, sibling), [bpa])).checks[0]!;
+    assert.equal(calls, 0);
+    assert.equal(check.status, "skipped");
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test("BPA S-12: a root BIM is analyzed alone, with no repository files copied alongside it", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-bim-")));
+  try {
+    await fs.mkdir(path.join(repo, ".git"));
+    await fs.writeFile(path.join(repo, ".git", "config"), "# fake");
+    await fs.writeFile(path.join(repo, ".env"), "FAKE=placeholder");
+    await fs.writeFile(path.join(repo, "model.bim"), "{}");
+    await fs.writeFile(path.join(repo, "notes.txt"), "unrelated");
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [model], cwd) => {
+        assert.deepEqual(await fs.readdir(cwd, { recursive: true }).then((names) => names.sort()), ["model.bim"]);
+        assert.equal(await fs.readFile(model!, "utf8"), '{"staged":true}');
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "model.bim": '{"staged":true}' }, repo), [bpa])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("BPA S-12: a folder model skips reserved directories and secret filenames", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-tree-")));
+  try {
+    const model = path.join(repo, "Demo.SemanticModel");
+    for (const name of [".git", ".coop", "node_modules"]) {
+      await fs.mkdir(path.join(model, name), { recursive: true });
+      await fs.writeFile(path.join(model, name, "fake.txt"), "placeholder");
+    }
+    await fs.writeFile(path.join(model, ".env"), "FAKE=placeholder");
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [model]) => {
+        assert.deepEqual(await fs.readdir(model!), ["table.tmdl"]);
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/table.tmdl": "table X" }, repo), [bpa])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("BPA S-12: a deeply nested model exceeds the directory depth limit", async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-depth-")));
+  try {
+    await fs.mkdir(path.join(repo, "Demo.SemanticModel", ...Array<string>(33).fill("a")), { recursive: true });
+    const bpa = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async () => ({ stdout: "{}" }),
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/table.tmdl": "table X" }, repo), [bpa])).checks[0]!;
+    assert.equal(check.status, "error");
+    assert.match(check.summary, /too deeply nested/);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+for (const stage of ["first", "replacement"] as const) {
+  test(`daemon S-18: abort signals the ${stage} check and waits for verifier cleanup`, { timeout: 15_000 }, async () => {
+    const fx = await makeFixture("coop-verify-abort-");
+    let d: Daemon | undefined;
+    const gate = Promise.withResolvers<void>();
+    let calls = 0;
+    let checking = false;
+    let signaled = false;
+    let finished = false;
+    try {
+      const verifier: ChangeSetVerifier = {
+        id: "slow",
+        label: "Slow",
+        applies: () => true,
+        async run(_hops, _set, signal?: AbortSignal) {
+          calls++;
+          if (calls === (stage === "first" ? 1 : 2)) {
+            checking = true;
+            signal?.addEventListener("abort", () => { signaled = true; }, { once: true });
+            await gate.promise;
+          }
+          return { summary: "Finished", findings: [] };
+        },
+      };
+      d = await startDaemon(fx, { hub: { stageFileEdits: true, verifiers: () => [verifier] } });
+      await createSession(d, fx, "s_abort_check");
+      const stream = await openStream(d, "s_abort_check");
+      fx.faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("write", { path: "docs/a.md", content: "# A\n" }), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxToolCall("write", { path: "docs/b.md", content: "# B\n" }), { stopReason: "toolUse" }),
+        fauxAssistantMessage(fauxText("Staged.")),
+      ]);
+      const route = "/v1/sessions/s_abort_check";
+      assert.equal((await call(d, "POST", route + "/turns", { requestId: "t1", text: "Write notes" })).status, 200);
+      let decision: ReturnType<typeof call> | undefined;
+      if (stage === "replacement") {
+        const approval = await waitFor("approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+        assert.equal(approval.changeSet?.hops.length, 2);
+        decision = call(d, "POST", route + "/approvals/" + approval.approvalId, {
+          approved: true, changeSetHash: approval.changeSet!.hash, rejectedHopIds: [approval.changeSet!.hops[0]!.id],
+        });
+      }
+      await waitFor("checks started", () => checking);
+      const abort = d.hub.abortTurn("s_abort_check").then((result) => { finished = true; return result; });
+      try {
+        await waitFor("check signaled or abort returned", () => signaled || finished, 1_000);
+        assert.equal(signaled, true);
+        assert.equal(finished, false);
+        const { setTimeout: delay } = await import("node:timers/promises");
+        const stillChecking = await Promise.race([abort.then(() => false), delay(100, true)]);
+        assert.equal(stillChecking, true, "abort waits until the signaled verifier releases its resources");
+      } finally {
+        gate.resolve();
+        await abort;
+        await decision;
+      }
+      assert.deepEqual(await abort, { ok: true, aborted: true });
+      assert.equal((await waitFor("turn ended", () => opsOf(stream, "turn_ended")[0])).reason, "aborted");
+      assert.equal(opsOf(stream, "approval_requested").length, stage === "first" ? 0 : 1);
+    } finally {
+      gate.resolve();
+      await cleanup(d, fx);
+    }
+  });
+}
+
+test("BPA S-13: the model copy skips links even when they point within the model", async (t) => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-link-")));
+  try {
+    const model = path.join(repo, "Demo.SemanticModel");
+    const definition = path.join(model, "definition");
+    await fs.mkdir(definition, { recursive: true });
+    await fs.writeFile(path.join(definition, "model.tmdl"), "model Demo");
+    try {
+      await fs.symlink(definition, path.join(model, "linked"), process.platform === "win32" ? "junction" : "dir");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      return t.skip("directory links are unavailable");
+    }
+    const verifier = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [modelPath]) => {
+        assert.deepEqual((await fs.readdir(path.dirname(modelPath!))).sort(), ["definition"]);
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/definition/model.tmdl": "model Demo" }, repo), [verifier])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+});
+
+for (const resource of ["files", "bytes"] as const) {
+  test(`BPA S-13: refuses a scratch copy over the ${resource} budget before calling TE`, async () => {
+    const { BPA_MAX_MODEL_FILES, BPA_MAX_MODEL_BYTES } = await import("../packages/runtime/src/verify.ts");
+    const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-budget-")));
+    try {
+      const model = path.join(repo, "Demo.SemanticModel");
+      await fs.mkdir(model);
+      if (resource === "files") {
+        for (let i = 0; i <= BPA_MAX_MODEL_FILES; i += 100) {
+          await Promise.all(Array.from({ length: Math.min(100, BPA_MAX_MODEL_FILES + 1 - i) },
+            (_, offset) => fs.writeFile(path.join(model, `item-${i + offset}.tmdl`), "")));
+        }
+      } else {
+        const file = path.join(model, "large.tmdl");
+        await fs.writeFile(file, "");
+        await fs.truncate(file, BPA_MAX_MODEL_BYTES + 1);
+      }
+      let calls = 0;
+      const verifier = tabularEditorBpaVerifier({
+        executablePath: "te", repoRoot: repo, run: async () => { calls++; return { stdout: "{}" }; },
+      });
+      const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/model.tmdl": "model Demo" }, repo), [verifier])).checks[0]!;
+      assert.equal(calls, 0);
+      assert.equal(check.status, "error");
+      assert.match(check.summary, /too large to copy/);
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
+}
+
+test("verify protocol audit: the number of verifier calls and emitted rows is bounded", async () => {
+  let calls = 0;
+  const verifiers = Array.from({ length: 40 }, (_, i): ChangeSetVerifier => ({
+    id: `check_${i}`, label: "Check", applies: () => true,
+    run: async () => { calls++; return { summary: "OK", findings: [] }; },
+  }));
+  const result = await verifyChangeSet(setOf({ "view.sql": "SELECT 1" }), verifiers);
+  assert.equal(calls, 15);
+  assert.equal(result.checks.length, 16);
+  assert.equal(result.checks.at(-1)?.status, "error");
+  assert.match(result.checks.at(-1)!.summary, /25 checks were omitted/);
+});
+
+test("verify protocol audit: check IDs are bounded wire text and stale results still drop", () => {
+  const set = setOf({ "view.sql": "SELECT 1" });
+  const checks = { hash: set.hash, checks: [{
+    id: "\n" + "a".repeat(2_000), label: "Check", status: "warn" as const, summary: "OK", findings: [],
+  }] };
+  const wire = previewChangeSet(set, checks).checks![0]!;
+  assert.equal(wire.id.length, 2_000);
+  assert.match(wire.id, /^<U\+000A>/);
+  assert.equal(previewChangeSet(set, { ...checks, hash: "stale" }).checks, undefined);
+});
+
+test("BPA audit: analyzer rules must be a bounded regular file inside the repository", async () => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-rules-")));
+  try {
+    const { BPA_MAX_MODEL_BYTES } = await import("../packages/runtime/src/verify.ts");
+    const repo = path.join(base, "repo");
+    await fs.mkdir(repo);
+    await fs.writeFile(path.join(base, "outside.json"), "{}");
+    const rules = path.join(repo, "large.json");
+    await fs.writeFile(rules, "");
+    await fs.truncate(rules, BPA_MAX_MODEL_BYTES + 1);
+    await fs.mkdir(path.join(repo, "directory.json"));
+    await fs.writeFile(path.join(repo, "rules.json"), "{}");
+
+    const set = setOf({ "model.bim": "{}" }, repo);
+    const seen: string[][] = [];
+    const run = async (_bin: string, args: string[]) => { seen.push(args); return { stdout: "{}" }; };
+    for (const rulesPath of ["../outside.json", "large.json", "directory.json"]) {
+      const verifier = tabularEditorBpaVerifier({ executablePath: "te", repoRoot: repo, rulesPath, run });
+      const check = (await verifyChangeSet(set, [verifier])).checks[0]!;
+      assert.equal(check.status, "error");
+      assert.match(check.summary, /rules file/);
+    }
+    assert.deepEqual(seen, []);
+    const verifier = tabularEditorBpaVerifier({ executablePath: "te", repoRoot: repo, rulesPath: "rules.json", run });
+    assert.equal((await verifyChangeSet(set, [verifier])).checks[0]!.status, "pass");
+    assert.equal(seen[0]![2], path.join(repo, "rules.json"));
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test("verify parser sweep: input above the staging file cap never reaches a verifier", async () => {
+  const { MAX_FILE_BYTES } = await import("../packages/runtime/src/change-set.ts");
+  const set = setOf({ "view.sql": " ".repeat(MAX_FILE_BYTES + 1) });
+  let calls = 0;
+  const verifier: ChangeSetVerifier = {
+    id: "bounded", label: "Bounded", applies: () => true,
+    run: async () => { calls++; return { summary: "Scanned", findings: [] }; },
+  };
+  const check = (await verifyChangeSet(set, [verifier])).checks[0]!;
+  assert.equal(calls, 0);
+  assert.equal(check.status, "error");
+  assert.match(check.summary, /staging file size limit/);
+});
+
+test("BPA audit: does not copy names that acquire a different spelling on Windows", { skip: process.platform === "win32" }, async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-bpa-win-names-")));
+  try {
+    const model = path.join(repo, "Demo.SemanticModel");
+    await fs.mkdir(model);
+    for (const name of ["fake.txt.", "fake.txt ", "CON.txt", "extra.txt:stream"]) await fs.writeFile(path.join(model, name), "placeholder");
+    const verifier = tabularEditorBpaVerifier({
+      executablePath: "te", repoRoot: repo,
+      run: async (_bin, [modelPath]) => {
+        assert.deepEqual(await fs.readdir(modelPath!), ["model.tmdl"]);
+        return { stdout: "{}" };
+      },
+    });
+    const check = (await verifyChangeSet(setOf({ "Demo.SemanticModel/model.tmdl": "model Demo" }, repo), [verifier])).checks[0]!;
+    assert.equal(check.status, "pass", check.summary);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
-import { CatalogIndex, type Catalog, type CatalogTable, type JoinMap, type StandardsLibrary } from "@coop/config";
+import { CatalogIndex, localPathProblem, sanitizeField, type Catalog, type CatalogTable, type JoinMap, type StandardsLibrary } from "@coop/config";
 import { checkSqlAgainstCatalog } from "./catalog-tools.ts";
 import { checkSqlJoins } from "./join-check.ts";
 import type { RegisteredCoopTool } from "./types.ts";
@@ -83,30 +83,44 @@ export interface RecordedSpec {
   warnings: SpecProblem[];
 }
 
+const SPEC_HISTORY_COUNT = 20;
+const SPEC_HISTORY_BYTES = 2 * 1024 * 1024;
+
 /**
  * The specs one session recorded, newest last. In memory only: a restarted session starts with
  * none, and the agent proposes the spec again.
  */
 export class SpecStore {
-  private readonly specs: RecordedSpec[] = [];
+  private readonly specs: { entry: RecordedSpec; digest: string; bytes: number }[] = [];
+  private nextId = 1;
+  private bytes = 0;
 
   record(spec: ModelingSpec, warnings: SpecProblem[] = [], at = new Date().toISOString()): RecordedSpec {
-    const hash = createHash("sha256").update(JSON.stringify(spec)).digest("hex").slice(0, 16);
-    const entry: RecordedSpec = { id: `spec-${this.specs.length + 1}`, hash, at, spec, warnings };
-    this.specs.push(entry);
+    const digest = createHash("sha256").update(JSON.stringify(spec)).digest("hex");
+    const existing = this.specs.find((s) => s.digest === digest);
+    if (existing) return existing.entry;
+    const entry: RecordedSpec = { id: `spec-${this.nextId}`, hash: digest.slice(0, 16), at, spec, warnings };
+    const bytes = Buffer.byteLength(JSON.stringify(entry));
+    if (bytes > SPEC_HISTORY_BYTES) throw new Error("The spec and its warnings are too large to record.");
+    this.nextId++;
+    this.specs.push({ entry, digest, bytes });
+    this.bytes += bytes;
+    while (this.specs.length > SPEC_HISTORY_COUNT || this.bytes > SPEC_HISTORY_BYTES) {
+      this.bytes -= this.specs.shift()!.bytes;
+    }
     return entry;
   }
 
   latest(): RecordedSpec | undefined {
-    return this.specs.at(-1);
+    return this.specs.at(-1)?.entry;
   }
 
   get(id: string): RecordedSpec | undefined {
-    return this.specs.find((s) => s.id === id);
+    return this.specs.find((s) => s.entry.id === id)?.entry;
   }
 
   all(): readonly RecordedSpec[] {
-    return this.specs;
+    return this.specs.map((s) => s.entry);
   }
 }
 
@@ -115,7 +129,25 @@ export class SpecStore {
 /** Largest spec, as JSON, the tool reads. */
 export const SPEC_MAX_CHARS = 200_000;
 
-function str(raw: unknown, field: string, required: boolean): string | undefined {
+/** JSON escaping can only increase the size of a string value. Stop before encoding known excess. */
+function exceedsSpecBudget(value: unknown): boolean {
+  let remaining = SPEC_MAX_CHARS;
+  const overBudget = new Error("spec character budget");
+  try {
+    return JSON.stringify(value, (_key, field: unknown) => {
+      if (typeof field === "string") {
+        remaining -= field.length;
+        if (remaining < 0) throw overBudget;
+      }
+      return field;
+    }).length > SPEC_MAX_CHARS;
+  } catch (error) {
+    if (error === overBudget) return true;
+    throw error;
+  }
+}
+
+function str(raw: unknown, field: string, required: boolean, preserve = false): string | undefined {
   if (raw === undefined || raw === null) {
     if (required) throw new Error(`${field} is required.`);
     return undefined;
@@ -123,13 +155,14 @@ function str(raw: unknown, field: string, required: boolean): string | undefined
   if (typeof raw !== "string") throw new Error(`${field} must be a string.`);
   const text = raw.trim();
   if (required && text === "") throw new Error(`${field} must not be empty.`);
-  return text === "" ? undefined : text;
+  return text === "" ? undefined : preserve ? raw : text;
 }
 
-function strList(raw: unknown, field: string): string[] | undefined {
+function strList(raw: unknown, field: string, preserve = false): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw) || raw.some((v) => typeof v !== "string")) throw new Error(`${field} must be a list of strings.`);
-  const list = (raw as string[]).map((v) => v.trim()).filter(Boolean);
+  const values = raw as string[];
+  const list = preserve ? values : values.map((v) => v.trim()).filter(Boolean);
   return list.length ? list : undefined;
 }
 
@@ -146,15 +179,15 @@ function defined<T extends object>(o: T): T {
 /** Reads a spec from tool arguments; throws on a wrong shape (the checks on content come after). */
 export function readSpec(args: unknown): ModelingSpec {
   const raw = (args ?? {}) as Record<string, unknown>;
-  if (JSON.stringify(raw).length > SPEC_MAX_CHARS) throw new Error(`The spec is longer than ${SPEC_MAX_CHARS} characters.`);
+  if (exceedsSpecBudget(raw)) throw new Error(`The spec is longer than ${SPEC_MAX_CHARS} characters.`);
   const kind = str(raw.kind, "kind", true)!;
   if (!(SPEC_KINDS as readonly string[]).includes(kind)) throw new Error(`kind must be one of ${SPEC_KINDS.join(", ")}.`);
   return defined<ModelingSpec>({
     kind: kind as SpecKind,
     goal: str(raw.goal, "goal", true)!,
     object: str(raw.object, "object", true)!,
-    file: str(raw.file, "file", true)!,
-    alsoTouches: strList(raw.alsoTouches, "alsoTouches"),
+    file: str(raw.file, "file", true, true)!,
+    alsoTouches: strList(raw.alsoTouches, "alsoTouches", true),
     grain: str(raw.grain, "grain", false),
     keys: strList(raw.keys, "keys"),
     sources: strList(raw.sources, "sources"),
@@ -199,21 +232,34 @@ export function readSpec(args: unknown): ModelingSpec {
 
 /** A repository-relative path with no way out of the repository. */
 export function isSafeRepoPath(p: string): boolean {
-  if (p === "" || path.isAbsolute(p) || path.win32.isAbsolute(p) || /^[A-Za-z]:/.test(p)) return false;
-  return !p.split(/[\\/]/).some((part) => part === "..");
+  if (p === "" || p.length > SPEC_MAX_CHARS || localPathProblem(p) || path.isAbsolute(p) || path.win32.isAbsolute(p) || /[\x00-\x1f\x7f-\x9f]/.test(p)) return false;
+  return !p.split(/[\\/]/).some((part) => part !== "." && /[. ]$/.test(part));
 }
 
 /** `a/b.sql`, `./a/b.sql` and `a\b.sql` are the same file. */
 export function normalizeRepoPath(p: string): string {
-  return p.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/");
+  return p.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/(^|\/)(?:\.\/)+/g, "$1").replace(/(?:^|\/)\.$/, "");
 }
 
 const plainName = (n: string) => n.replace(/[[\]"]/g, "").trim();
 
+function tableParts(name: string): string[] {
+  const parts: string[] = [];
+  const part = /(?:\s*\[((?:[^\]]|\]\])*)\]\s*|\s*"((?:[^"]|"")*)"\s*|([^.[\]"]+))(?:\.|$)/gy;
+  while (part.lastIndex < name.length) {
+    const match = part.exec(name);
+    if (!match) return plainName(name).split(".").map((p) => p.trim()).filter(Boolean);
+    parts.push(match[1]?.replace(/\]\]/g, "]") ?? match[2]?.replace(/""/g, '"') ?? match[3]!.trim());
+  }
+  return parts;
+}
+
 function splitTable(name: string): { schema?: string; table: string } {
-  const parts = plainName(name).split(".").map((p) => p.trim()).filter(Boolean);
+  const parts = tableParts(name);
   return parts.length >= 2 ? { schema: parts.at(-2)!, table: parts.at(-1)! } : { table: parts[0] ?? "" };
 }
+
+const quoteTable = (name: string) => tableParts(name).map((part) => `[${part.replaceAll("]", "]]")}]`).join(".");
 
 const IDENT = /^[A-Za-z_][\w$]*$/;
 
@@ -235,6 +281,10 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
   const problems: SpecProblem[] = [];
   const unchecked: string[] = [];
   const checked = { sources: 0, columns: 0, joins: 0, standards: 0 };
+  if (exceedsSpecBudget(spec)) {
+    problems.push({ severity: "error", field: "spec", message: `The spec is longer than ${SPEC_MAX_CHARS} characters.` });
+    return { problems, checked, unchecked };
+  }
   const err = (field: string, message: string) => problems.push({ severity: "error", field, message });
   const warn = (field: string, message: string) => problems.push({ severity: "warning", field, message });
 
@@ -328,8 +378,8 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
   // Joins: written out as SQL and put through the same checks as a staged script.
   const hasJoinMap = !!input.joins && input.joins.relations.length > 0;
   if (spec.joins?.length && !hasJoinMap) unchecked.push("joins (no join map synced on this machine)");
+  const sources = new Set((spec.sources ?? []).map((s) => splitTable(s).table.toLowerCase()));
   for (const [i, j] of (spec.joins ?? []).entries()) {
-    const sources = new Set((spec.sources ?? []).map((s) => splitTable(s).table.toLowerCase()));
     for (const side of [j.left, j.right]) {
       if (sources.size && !sources.has(splitTable(side).table.toLowerCase())) err(`joins[${i}]`, `${side} is not one of the spec's sources.`);
     }
@@ -337,7 +387,7 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
       err(`joins[${i}].on`, "each pair names one column on each side (a plain name, no expression).");
       continue;
     }
-    const sql = `SELECT 1\nFROM ${plainName(j.left)} AS l\nJOIN ${plainName(j.right)} AS r ON ${j.on.map((p) => `l.${plainName(p.left)} = r.${plainName(p.right)}`).join(" AND ")};`;
+    const sql = `SELECT 1\nFROM ${quoteTable(j.left)} AS l\nJOIN ${quoteTable(j.right)} AS r ON ${j.on.map((p) => `l.${plainName(p.left)} = r.${plainName(p.right)}`).join(" AND ")};`;
     if (catalog) {
       for (const p of checkSqlAgainstCatalog(sql, catalog).problems) {
         if (p.kind !== "unknown_column") continue; // tables are already checked under sources
@@ -359,19 +409,26 @@ export function checkSpec(spec: ModelingSpec, input: SpecCheckInput): SpecCheckR
 
 // --- what the person reads ------------------------------------------------------------------
 
+const promptText = (value: string | undefined) => sanitizeField(value, SPEC_MAX_CHARS) ?? "";
+
+function promptProblem(problem: SpecProblem): SpecProblem {
+  return { ...problem, field: promptText(problem.field), message: promptText(problem.message) };
+}
+
 /** The spec as the plan the person approves: Markdown, sections in a fixed order. */
 export function renderSpec(entry: RecordedSpec): string {
   const s = entry.spec;
-  const list = (items: string[] | undefined) => (items ?? []).map((i) => `- ${i}`).join("\n");
+  const optional = (prefix: string, value: string | undefined, suffix = "") => value ? prefix + promptText(value) + suffix : "";
+  const list = (items: string[] | undefined) => (items ?? []).map((i) => `- ${promptText(i)}`).join("\n");
   const sections: [string, string][] = [
-    ["Goal", s.goal],
-    ["Object", `${s.object} in \`${s.file}\`${s.alsoTouches?.length ? `; also ${s.alsoTouches.map((p) => `\`${p}\``).join(", ")}` : ""}`],
-    ["Grain", s.grain ?? ""],
-    ["Business key", (s.keys ?? []).join(", ")],
+    ["Goal", promptText(s.goal)],
+    ["Object", `${promptText(s.object)} in \`${promptText(s.file)}\`${s.alsoTouches?.length ? `; also ${s.alsoTouches.map((p) => `\`${promptText(p)}\``).join(", ")}` : ""}`],
+    ["Grain", promptText(s.grain)],
+    ["Business key", (s.keys ?? []).map(promptText).join(", ")],
     ["Sources", list(s.sources)],
-    ["Columns", (s.columns ?? []).map((c) => `- ${c.name}${c.type ? ` (${c.type})` : ""}${c.from ? ` from ${c.from}` : ""}${c.description ? `: ${c.description}` : ""}`).join("\n")],
-    ["Joins", (s.joins ?? []).map((j) => `- ${j.type === "left" ? "LEFT JOIN" : "JOIN"} ${j.right} to ${j.left} on ${j.on.map((p) => `${p.left} = ${p.right}`).join(" and ")}`).join("\n")],
-    ["Measures", (s.measures ?? []).map((m) => `- ${m.name}${m.displayFolder ? ` (folder ${m.displayFolder})` : ""}${m.formatString ? `, format ${m.formatString}` : ""}${m.expression ? `: \`${m.expression.replace(/\s+/g, " ")}\`` : ""}`).join("\n")],
+    ["Columns", (s.columns ?? []).map((c) => `- ${promptText(c.name)}${optional(" (", c.type, ")")}${optional(" from ", c.from)}${optional(": ", c.description)}`).join("\n")],
+    ["Joins", (s.joins ?? []).map((j) => `- ${j.type === "left" ? "LEFT JOIN" : "JOIN"} ${promptText(j.right)} to ${promptText(j.left)} on ${j.on.map((p) => `${promptText(p.left)} = ${promptText(p.right)}`).join(" and ")}`).join("\n")],
+    ["Measures", (s.measures ?? []).map((m) => `- ${promptText(m.name)}${optional(" (folder ", m.displayFolder, ")")}${optional(", format ", m.formatString)}${optional(": \`", m.expression, "\`")}`).join("\n")],
     ["Standards", list(s.standards)],
     ["Edge cases", list(s.edgeCases)],
     ["Done when", list(s.doneWhen)],
@@ -379,9 +436,9 @@ export function renderSpec(entry: RecordedSpec): string {
     ["Assumptions", list(s.assumptions)],
   ];
   return [
-    `## Spec ${entry.id}: ${s.kind} ${s.object}`,
+    `## Spec ${entry.id}: ${s.kind} ${promptText(s.object)}`,
     ...sections.filter(([, body]) => body !== "").map(([title, body]) => `### ${title}\n${body}`),
-    ...(entry.warnings.length ? [`### Warnings\n${entry.warnings.map((w) => `- ${w.field}: ${w.message}`).join("\n")}`] : []),
+    ...(entry.warnings.length ? [`### Warnings\n${entry.warnings.map(promptProblem).map((w) => `- ${w.field}: ${w.message}`).join("\n")}`] : []),
   ].join("\n\n");
 }
 
@@ -391,18 +448,18 @@ export const PROPOSE_SPEC_DESCRIPTION =
 export function createProposeSpecTool(store: SpecStore, input: SpecCheckInput & { catalogProblem?: string | undefined }): RegisteredCoopTool<Record<string, unknown>, unknown> {
   return {
     // Records only in this session's memory: nothing in the repository or the warehouse changes.
-    contract: { name: "propose_spec", capability: "read", replay: "safe" },
+    contract: { name: "propose_spec", capability: "read", replay: "unsafe" },
     description: PROPOSE_SPEC_DESCRIPTION,
     async execute(args) {
       const spec = readSpec(args);
       const result = checkSpec(spec, input);
       const errors = result.problems.filter((p) => p.severity === "error");
-      const warnings = result.problems.filter((p) => p.severity === "warning");
-      const unchecked = [...result.unchecked, ...(input.catalogProblem ? [`the catalog could not be read (${input.catalogProblem})`] : [])];
+      const warnings = result.problems.filter((p) => p.severity === "warning").map(promptProblem);
+      const unchecked = [...result.unchecked, ...(input.catalogProblem ? [`the catalog could not be read (${promptText(input.catalogProblem)})`] : [])];
       if (errors.length > 0) {
         return {
           recorded: false,
-          problems: result.problems,
+          problems: result.problems.map(promptProblem),
           checked: result.checked,
           ...(unchecked.length ? { unchecked } : {}),
           message: "The spec has errors and was not recorded. Fix them (look names up with catalog_describe and standards_lookup) and propose it again.",

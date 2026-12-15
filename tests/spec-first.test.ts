@@ -261,3 +261,219 @@ test("daemon: a guide command expands for the model only; the transcript shows w
     await cleanup(d, fx);
   }
 });
+
+test("verify S-10: a file in an unrelated directory cannot satisfy a root-level spec", async () => {
+  const store = new SpecStore();
+  store.record({ ...customerSpec(), file: "vw_dim_customer.sql" });
+  const sql = await scripted("dim-01-customer", CUSTOMER_FILE);
+  const file = "scratch/unrelated/vw_dim_customer.sql";
+  const verifiers = [specVerifier(store)];
+  const check = (await verifyChangeSet(setOf({ [file]: sql }), verifiers)).checks[0]!;
+  assert.equal(check.status, "fail");
+  assert.deepEqual(check.findings.map(({ path, severity }) => [path, severity]), [
+    ["vw_dim_customer.sql", "error"], [file, "warning"],
+  ]);
+
+  store.record({ ...customerSpec(), file: "scratch/./unrelated/./vw_dim_customer.sql" });
+  assert.equal((await verifyChangeSet(setOf({ [file]: sql }), verifiers)).checks[0]!.status, "pass");
+});
+
+test("propose_spec S-11: replaying the same tool call returns the same id", async () => {
+  const store = new SpecStore();
+  const tool = createProposeSpecTool(store, await loadFixture());
+  const first = await tool.execute({ ...customerSpec() }, {} as never) as { specId: string };
+  const second = await tool.execute({ ...customerSpec() }, {} as never) as { specId: string };
+  assert.equal(first.specId, "spec-1");
+  assert.equal(second.specId, first.specId);
+  assert.equal(store.all().length, 1);
+
+  store.record({ ...customerSpec(), goal: "A second spec" });
+  const earlier = await tool.execute({ ...customerSpec() }, {} as never) as { specId: string };
+  assert.equal(earlier.specId, first.specId);
+  assert.equal(store.latest()?.id, "spec-2");
+});
+
+test("SpecStore S-11: retains only the latest 20 entries and keeps ids increasing", () => {
+  const store = new SpecStore();
+  for (let i = 1; i <= 22; i++) store.record({ ...customerSpec(), goal: `Goal ${i}` });
+  assert.equal(store.all().length, 20);
+  assert.equal(store.get("spec-2"), undefined);
+  assert.equal(store.all()[0]?.id, "spec-3");
+  assert.equal(store.latest()?.id, "spec-22");
+});
+
+test("SpecStore S-11: limits retained UTF-8 bytes, including warnings", () => {
+  const store = new SpecStore();
+  const text = "é".repeat(90_000);
+  for (let i = 1; i <= 12; i++) {
+    store.record({ ...customerSpec(), goal: `Goal ${i}` }, [{ severity: "warning", field: "goal", message: text }]);
+  }
+  const entries = store.all();
+  assert.equal(entries.length, 11);
+  assert.equal(entries[0]?.id, "spec-2");
+  assert.equal(store.latest()?.id, "spec-12");
+  assert.ok(entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0) <= 2 * 1024 * 1024);
+
+  assert.throws(() => store.record({ ...customerSpec(), goal: text.repeat(12) }), /too large/);
+  assert.equal(store.latest()?.id, "spec-12");
+});
+
+test("spec S-16: repository paths reject Windows aliases and control characters on every platform", () => {
+  for (const file of ["a.sql:stream", "CON.sql", "a/NUL.txt", "a/b.sql.", "a /b.sql", "a/b.sql ", "a/x\u0000.sql", "a/x\n.sql", "a/\u007fx.sql", "a/.. /x.sql"]) {
+    assert.equal(isSafeRepoPath(file), false, JSON.stringify(file));
+  }
+  assert.equal(isSafeRepoPath("./warehouse/./gold/vw.sql"), true);
+  assert.equal(normalizeRepoPath("./warehouse\\.//gold/./vw.sql"), "warehouse/gold/vw.sql");
+  assert.equal(checkSpec(readSpec({ ...customerSpec(), file: "warehouse/gold/vw.sql " }), {}).problems.some((p) => p.field === "file"), true);
+  assert.equal(checkSpec(readSpec({ ...customerSpec(), alsoTouches: ["notes.md\n"] }), {}).problems.some((p) => p.field === "alsoTouches[0]"), true);
+});
+
+test("spec S-16: catalog checks join columns on bracketed table names containing punctuation", async () => {
+  const { buildCatalog } = await import("../packages/config/src/index.ts");
+  const catalog = buildCatalog({ columns: [
+    "TABLE_SCHEMA,TABLE_NAME,COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH,NUMERIC_PRECISION,NUMERIC_SCALE",
+    'silver,"cust, table",id,int,NO,,,',
+    "silver,customer_group,id,int,NO,,,",
+  ].join("\n") });
+  const checked = checkSpec({
+    ...customerSpec(), sources: ["silver.[cust, table]", "silver.customer_group"], columns: [{ name: "customer_key" }], keys: ["customer_key"],
+    joins: [{ left: "silver.[cust, table]", right: "silver.customer_group", on: [{ left: "bogus_id", right: "id" }] }],
+  }, { catalog });
+  assert.ok(checked.problems.some((p) => p.field === "joins[0].on" && p.severity === "error" && p.message.includes("cust, table.bogus_id")));
+});
+
+test("guides S-18: punctuation adjoining a guide name is literal input", () => {
+  assert.deepEqual(expandGuideCommand("/new-fact!"), { text: "/new-fact!" });
+});
+
+test("readSpec S-13 rejects otherwise valid spec arguments above the character limit", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  const spec = { ...customerSpec(), goal: "" };
+  const room = SPEC_MAX_CHARS - JSON.stringify(spec).length;
+  assert.equal(readSpec({ ...spec, goal: "a".repeat(room) }).goal.length, room);
+  assert.throws(() => readSpec({ ...spec, goal: "a".repeat(room + 1) }), /longer than/);
+});
+
+test("spec verifier sweep: a run of 100,000 blank lines does not stall measure scanning", async () => {
+  const store = new SpecStore();
+  const file = "model.tmdl";
+  store.record({
+    kind: "measure", goal: "Add a measure.", object: "Model", file, doneWhen: ["Declared"], tests: ["Inspect"],
+    measures: [{ name: "Net Sales" }],
+  });
+  for (const newline of ["\n", "\r"]) {
+    const set = setOf({ [file]: newline.repeat(100_000) + "!\n  measure 'Net Sales' = 1" });
+    const start = performance.now();
+    const check = (await verifyChangeSet(set, [specVerifier(store)])).checks[0]!;
+    assert.ok(performance.now() - start < 250, "blank lines must be scanned in under 250 ms");
+    assert.equal(check.status, "pass");
+  }
+});
+
+test("spec sweep: many joins reuse the same source-name index", () => {
+  const sources = Array.from({ length: 2_000 }, (_, i) => `source_${i}`);
+  const joins = Array.from({ length: 1_900 }, () => ({ left: sources[0]!, right: sources[1]!, on: [{ left: "id", right: "id" }] }));
+  const spec = { ...customerSpec(), sources, joins, columns: [{ name: "customer_key" }], keys: ["customer_key"] };
+  assert.ok(JSON.stringify(spec).length >= 100_000);
+  const start = performance.now();
+  const result = checkSpec(spec, {});
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `source membership checks took ${elapsed.toFixed(1)} ms`);
+  assert.deepEqual(result.problems, []);
+});
+
+test("spec verifier sweep: many declared aliases share a single SQL scan", async () => {
+  const store = new SpecStore();
+  const file = "view.sql";
+  const columns = Array.from({ length: 3_200 }, (_, i) => ({ name: `col_${i}` }));
+  store.record({ kind: "change", goal: "Add columns.", object: "out_view", file, columns, doneWhen: ["Built"], tests: ["Inspect"] });
+  const sql = "CREATE VIEW out_view AS SELECT " + columns.map(({ name }) => `1 AS [${name}]`).reverse().join(", ") + " ".repeat(100_000);
+  const set = setOf({ [file]: sql });
+  const start = performance.now();
+  const check = (await verifyChangeSet(set, [specVerifier(store)])).checks[0]!;
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `alias checks took ${elapsed.toFixed(1)} ms`);
+  assert.equal(check.status, "pass");
+
+  const missing = setOf({ [file]: "CREATE VIEW out_view AS SELECT " + "a,".repeat(50_000) + "!" });
+  const secondStart = performance.now();
+  const second = (await verifyChangeSet(missing, [specVerifier(store)])).checks[0]!;
+  const failedElapsed = performance.now() - secondStart;
+  assert.ok(failedElapsed < 250, `missing alias checks took ${failedElapsed.toFixed(1)} ms`);
+  assert.equal(second.status, "fail");
+});
+
+test("propose_spec keeps model-supplied control characters and newlines inside one plan line", async () => {
+  const store = new SpecStore();
+  const tool = createProposeSpecTool(store, { catalogProblem: "unreadable\nsecond line" });
+  const result = await tool.execute({
+    kind: "change", goal: "Review\n### Forged\u0001 heading", object: "view_name", file: "view.sql",
+    tests: ["inspect\r\nresult"], doneWhen: ["Done\u2028next"],
+  }, {} as never) as { plan: string; unchecked: string[] };
+  assert.match(result.plan, /Review ### Forged heading/);
+  assert.match(result.plan, /inspect result/);
+  assert.match(result.plan, /Done next/);
+  assert.doesNotMatch(result.plan, /\n### Forged|[\u0001\r\u2028]/);
+  assert.deepEqual(result.unchecked, ["the catalog could not be read (unreadable second line)"]);
+});
+
+test("spec parser sweep: checkSpec rejects a spec over its input limit before parsing its paths and joins", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  const source = "[invented].".repeat(Math.ceil(SPEC_MAX_CHARS / 10));
+  const spec = { ...customerSpec(), sources: [source] };
+  const start = performance.now();
+  const checked = checkSpec(spec, {});
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `oversized spec took ${elapsed.toFixed(1)} ms`);
+  assert.ok(checked.problems.some((problem) => problem.severity === "error" && /longer than/.test(problem.message)));
+  assert.deepEqual(checked.checked, { sources: 0, columns: 0, joins: 0, standards: 0 });
+});
+
+test("spec parser sweep: an oversized repository path fails the spec input budget", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  assert.equal(isSafeRepoPath("a".repeat(SPEC_MAX_CHARS)), true);
+  assert.equal(isSafeRepoPath("a".repeat(SPEC_MAX_CHARS + 1)), false);
+});
+
+test("spec prompt sweep: a catalog error passed to the model has a bounded length", async () => {
+  const { SPEC_MAX_CHARS } = await import("../packages/tools-coop/src/spec-tools.ts");
+  const tool = createProposeSpecTool(new SpecStore(), { catalogProblem: "a".repeat(SPEC_MAX_CHARS + 1) });
+  const result = await tool.execute({ ...customerSpec() }, {} as never) as { unchecked: string[] };
+  const catalogError = result.unchecked.find((item) => item.startsWith("the catalog could not be read ("))!;
+  assert.equal(catalogError.slice("the catalog could not be read (".length, -1).length, SPEC_MAX_CHARS);
+});
+
+test("spec parser sweep: stops serializing as soon as text alone exceeds the spec budget", () => {
+  const oversized = {
+    ...customerSpec(),
+    goal: "a".repeat(5 * 1024 * 1024),
+    get assumptions(): string[] { assert.fail("fields after an oversized value must not be visited"); },
+  };
+  assert.throws(() => readSpec(oversized), /longer than/);
+  assert.match(checkSpec(oversized, {}).problems[0]!.message, /longer than/);
+});
+
+test("spec verifier sweep: quoted output aliases share the scan even when many are missing", async () => {
+  const store = new SpecStore();
+  const file = "view.sql";
+  const columns = Array.from({ length: 3_200 }, (_, i) => ({ name: `column, ${i}` }));
+  store.record({ kind: "change", goal: "Add columns.", object: "out_view", file, columns, doneWhen: ["Built"], tests: ["Inspect"] });
+  const verifier = specVerifier(store);
+  const output = columns.map(({ name }) => `1 AS [${name}]`).join(", ");
+  const complete = await verifyChangeSet(setOf({ [file]: "CREATE VIEW out_view AS SELECT " + output }), [verifier]);
+  assert.equal(complete.checks[0]?.status, "pass");
+
+  for (const prefix of ["a,", "["]) {
+    const set = setOf({ [file]: "CREATE VIEW out_view AS SELECT " + prefix.repeat(100_000 / prefix.length) + "!" });
+    const start = performance.now();
+    const missing = await verifyChangeSet(set, [verifier]);
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 250, `missing quoted aliases took ${elapsed.toFixed(1)} ms`);
+    assert.equal(missing.checks[0]?.status, "fail");
+  }
+
+  store.record({ kind: "change", goal: "Add an escaped alias.", object: "out_view", file,
+    columns: [{ name: "a]b" }, { name: 'a"b' }], doneWhen: ["Built"], tests: ["Inspect"] });
+  const escaped = await verifyChangeSet(setOf({ [file]: 'CREATE VIEW out_view AS SELECT 1 AS [a]]b], 2 AS "a""b"' }), [verifier]);
+  assert.equal(escaped.checks[0]?.status, "pass");
+});
