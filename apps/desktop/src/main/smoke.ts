@@ -382,10 +382,12 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(csp.includes("default-src 'none'") && csp.includes("connect-src 'none'"), "the CSP is missing or weak");
   check(await js<boolean>(`window.open("https://example.invalid/") === null`), "window.open was allowed");
   const bridge =
-    "attachClipboard,attachDropped,attachPick,attachPicked,auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,releaseAttachments,request,signIn,signOut,start,themeGet,themeSet";
+    "attachClipboard,attachDropped,attachPick,attachPicked,auth,cancelSignIn,copy,onAuth,onEvent,openClient,openRecent,releaseAttachments,request,reveal,signIn,signOut,start,themeGet,themeSet";
   check((await js<string>("Object.keys(window.coop).sort().join()")) === bridge, "the bridge exposes an unexpected set of calls");
   const refused = await js<{ status: number }>(`window.coop.request({ method: "GET", path: "/v1/health" })`);
   check(refused.status === 0, "the window reached a daemon route outside its allowlist");
+  const revealWithoutSession = await js<{ ok: boolean; message?: string }>(`window.coop.reveal("docs/acme.sql")`);
+  check(!revealWithoutSession.ok && revealWithoutSession.message === "No session is open.", "reveal worked without an open session");
 
   const capture = async (name: string) => {
     if (!opts.captures) return;
