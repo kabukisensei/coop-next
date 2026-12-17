@@ -51,6 +51,11 @@ export class CoopToolRegistry {
         `Tool "${contract.name}" defines classifyArgs and MUST declare replay: "unsafe".`,
       );
     }
+    // A second contract under a name already taken would silently replace the first one's capability,
+    // replay and classifier while its handler may still be the first tool's: refused instead.
+    if (this.contracts.has(contract.name)) {
+      throw new ToolContractError(`Tool "${contract.name}" is already registered; a second tool may not take its name.`);
+    }
     this.contracts.set(contract.name, contract as CoopToolContract);
   }
 

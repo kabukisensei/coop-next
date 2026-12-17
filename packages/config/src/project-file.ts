@@ -117,8 +117,25 @@ function writtenOut(key: string): string {
 }
 
 /**
+ * Refuses a key of `record` that is not in `allowed`. Used for the sections whose keys are safety
+ * settings (guardrails, fabric environments, tools, repositories): a misspelt key there would be
+ * dropped and its setting lost without a word (`guardrails.prodution_targets` dropping every
+ * production target), so it is an error that names the key and, when one is one edit away, the
+ * key that was probably meant.
+ */
+function closedKeys(record: Record<string, unknown>, allowed: readonly string[], file: string, field: string): void {
+  for (const key of Object.keys(record)) {
+    if (allowed.includes(key)) continue;
+    const near = allowed.find((name) => withinOneEdit(key.toLowerCase(), name));
+    const hint = near ? `; did you mean ${near}?` : `; known keys: ${allowed.join(", ")}`;
+    throw invalid(file, `${field}${fieldKey(key)} is not a known key${hint}`);
+  }
+}
+
+/**
  * Checks the fields `resolveScope()` reads and returns a new config holding only those fields:
- * keys it does not read (for example `mcp`) are dropped, never copied. Guardrail monotonicity,
+ * top-level keys it does not read (for example `mcp`) are dropped, never copied. Inside the sections
+ * it reads, an unknown key is an error (closedKeys), as it already was for `models` and `charter`. Guardrail monotonicity,
  * `client_id` characters and repository containment are enforced by `resolveScope()` itself.
  */
 export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"): ProjectConfig {
@@ -133,6 +150,7 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
     if (!isRecord(repo) || typeof repo.name !== "string" || typeof repo.path !== "string") {
       throw invalid(file, `repositories[${i}] needs a name and a path`);
     }
+    closedKeys(repo, ["name", "path", "role"], file, `repositories[${i}]`);
     if (typeof repo.role !== "string" || !REPO_ROLES.has(repo.role as RepoEntry["role"])) {
       throw invalid(file, `repositories[${i}].role must be one of ${[...REPO_ROLES].join(", ")}`);
     }
@@ -142,6 +160,7 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
 
   if (raw.fabric !== undefined) {
     if (!isRecord(raw.fabric)) throw invalid(file, "fabric must be a mapping");
+    closedKeys(raw.fabric, ["tenant_id", "environments"], file, "fabric");
     const tenantId = optionalString(raw.fabric.tenant_id, file, "fabric.tenant_id");
     const envs = raw.fabric.environments;
     let environments: Record<string, FabricEnvironment> | undefined;
@@ -154,6 +173,7 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
           if (!isRecord(env) || typeof env.workspace !== "string" || typeof env.tier !== "string" || !TIERS.has(env.tier)) {
             throw invalid(file, `fabric.environments${fieldKey(key)} needs a workspace and a tier (nonprod or production)`);
           }
+          closedKeys(env, ["workspace", "tier"], file, `fabric.environments${fieldKey(key)}`);
           return [key, { workspace: env.workspace, tier: env.tier as FabricEnvironment["tier"] }];
         }),
       );
@@ -165,16 +185,21 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
   }
   if (raw.tools !== undefined) {
     if (!isRecord(raw.tools)) throw invalid(file, "tools must be a mapping");
+    closedKeys(raw.tools, ["tabular_editor_cli", "data_doc"], file, "tools");
     const tools: NonNullable<ProjectConfig["tools"]> = {};
     const te = raw.tools.tabular_editor_cli;
     if (te !== undefined) {
       if (!isRecord(te)) throw invalid(file, "tools.tabular_editor_cli must be a mapping");
+      // bpa_rules_path is in the starter template; it is accepted (and checked as a string) though nothing reads it yet.
+      closedKeys(te, ["executable_path", "bpa_rules_path"], file, "tools.tabular_editor_cli");
+      optionalString(te.bpa_rules_path, file, "tools.tabular_editor_cli.bpa_rules_path");
       const exe = optionalString(te.executable_path, file, "tools.tabular_editor_cli.executable_path");
       tools.tabular_editor_cli = exe !== undefined ? { executable_path: exe } : {};
     }
     const dd = raw.tools.data_doc;
     if (dd !== undefined) {
       if (!isRecord(dd)) throw invalid(file, "tools.data_doc must be a mapping");
+      closedKeys(dd, ["output_dir", "require_lineage_before_plan"], file, "tools.data_doc");
       const outputDir = optionalString(dd.output_dir, file, "tools.data_doc.output_dir");
       const lineage = optionalBoolean(dd.require_lineage_before_plan, file, "tools.data_doc.require_lineage_before_plan");
       tools.data_doc = {
@@ -187,6 +212,7 @@ export function validateProjectConfig(raw: unknown, file = ".coop/project.yml"):
   if (raw.guardrails !== undefined) {
     const g = raw.guardrails;
     if (!isRecord(g)) throw invalid(file, "guardrails must be a mapping");
+    closedKeys(g, ["committable_doc_paths", "production_targets", "require_out_of_repo_backup", "block_source_commits"], file, "guardrails");
     const committable = optionalStringList(g.committable_doc_paths, file, "guardrails.committable_doc_paths");
     const prod = optionalStringList(g.production_targets, file, "guardrails.production_targets");
     const backup = optionalBoolean(g.require_out_of_repo_backup, file, "guardrails.require_out_of_repo_backup");

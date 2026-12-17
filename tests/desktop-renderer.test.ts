@@ -12,6 +12,9 @@ import { shownWhole } from "../apps/desktop/src/renderer/state.ts";
 import { PageKeys } from "../apps/desktop/src/renderer/page-keys.ts";
 import { reviewDecisionBody } from "../apps/desktop/src/renderer/change-set-card.ts";
 
+import { ArtifactsView } from "../apps/desktop/src/renderer/artifacts.ts";
+import { formatArtifactTime, renderMain, renderArtifacts } from "../apps/desktop/src/renderer/view.ts";
+import type { ArtifactRow, ArtifactsPage, CoopBridge, DaemonResponse, HostStatus } from "../apps/desktop/src/shared/bridge.ts";
 // ---------------------------------------------------------------- helpers
 
 type Op = Extract<StreamFrame, { type: "delta" }>["op"];
@@ -1124,4 +1127,206 @@ test("desktop review statuses mount with their label and stylesheet color", asyn
     assert.equal(textOf(elements(row).find((el) => el.tag === "b")!), "Check: " + label);
     assert.equal(colors.get(`.review-check[data-status="${status}"] b`) ?? colors.get(".review-check b"), color);
   }
+});
+
+// ---------------------------------------------------------------- artifacts
+
+const artifactSession = "s_1";
+const otherArtifactSession = "s_contoso-demo";
+const artifactList = `/v1/sessions/${artifactSession}/artifacts`;
+const artifactCursor = "x".repeat(43);
+const artifactDate = new Date(2026, 11, 16, 9, 5);
+const artifactRow = (path: string, status: ArtifactRow["status"] = "applied", sessionId = artifactSession): ArtifactRow => ({
+  sessionId, path, status, kind: "create", delivery: "staged",
+  at: artifactDate.toISOString(), firstAt: artifactDate.toISOString(), hash: `sha256:${"0".repeat(64)}`, size: 10,
+});
+const artifactResponse = (body: ArtifactsPage): DaemonResponse => ({ status: 200, body });
+
+async function untilArtifacts(check: () => boolean): Promise<void> {
+  const end = Date.now() + 2000;
+  while (!check()) {
+    assert.ok(Date.now() < end, "the artifacts view should reach the expected state");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function artifactHarness(request: CoopBridge["request"]) {
+  const calls: string[] = [];
+  const copied: string[] = [];
+  const revealed: string[] = [];
+  const status: HostStatus = { state: "open", clientId: "acme", environments: [], model: "fake model", sessionId: artifactSession };
+  let chat = reduce(initialViewState(), { type: "frame", frame: snapshot({ messages: [{ id: "m1", ts: "t", role: "user", text: "first chat message" }] }) });
+  const composerSection = { hidden: false };
+  const seenPaths = new Set<string>();
+  const root = {
+    ...mountAll([]),
+    replaceChildren(...nodes: FakeEl["children"]) {
+      this.children = nodes;
+      for (const node of elements(this)) {
+        if (node.attrs.get("class") === "artifact-path") seenPaths.add(textOf(node));
+      }
+    },
+  };
+  let chatDirty = true;
+  let showedArtifacts = false;
+  const paint = () => {
+    if (view.draw(fakeDoc as never, root as never, composerSection as never)) {
+      showedArtifacts = true;
+      return;
+    }
+    if (chatDirty || showedArtifacts) {
+      root.replaceChildren(...mountAll(renderMain(status, chat, { state: "signedOut" })).children);
+      chatDirty = false;
+      showedArtifacts = false;
+    }
+  };
+  const view = new ArtifactsView({
+    request: (req) => { calls.push(req.path); assert.equal(req.method, "GET"); return request(req); },
+    copy: async (path) => { copied.push(path); },
+    reveal: async (path) => {
+      revealed.push(path);
+      return path === "docs/gone.sql" ? { ok: false, message: "The file is gone." } : { ok: true };
+    },
+  }, (rest, sessionId) => `/v1/sessions/${sessionId}${rest}`, paint);
+  view.setSession(artifactSession);
+  paint();
+  const buttons = () => elements(root).filter((node) => node.tag === "button");
+  const click = (label: string) => {
+    const btn = buttons().find((node) => textOf(node) === label || node.attrs.get("aria-label") === label);
+    assert.ok(btn, label);
+    return view.act(btn.attrs.get("data-action") ?? "", btn.attrs.get("data-id") ?? "");
+  };
+  return {
+    calls, copied, revealed, composerSection, root, view, click, buttons, seenPaths,
+    frame: (op: Op) => { chat = run([op], chat); chatDirty = true; paint(); },
+    rows: () => elements(root).filter((node) => node.attrs.get("class") === "artifact-row"),
+  };
+}
+
+test("desktop artifacts show session groups, repo paths, accessible actions, status and local times", async () => {
+  const path = "docs/<acme>.sql";
+  const rows = [artifactRow("docs/gone.sql", "discarded", otherArtifactSession), artifactRow(path, "proposed"),
+    artifactRow("docs/applied.sql", "applied", otherArtifactSession)];
+  const page = { artifacts: rows, total: 3 };
+  const nodes = mountAll(renderArtifacts({ ...page, lastLoaded: 1, loading: false }, artifactSession, new Date(2026, 11, 17)));
+  const groups = elements(nodes).filter((node) => node.tag === "h2");
+  assert.deepEqual(groups.map((node) => [textOf(node), node.attrs.get("title")]), [
+    ["session s_contos", otherArtifactSession], ["this session", artifactSession],
+  ]);
+  const paths = elements(nodes).filter((node) => node.tag === "code");
+  assert.deepEqual(paths.map((node) => [textOf(node), node.attrs.get("title")]), [
+    ["docs/gone.sql", "docs/gone.sql"], ["docs/applied.sql", "docs/applied.sql"], [path, path],
+  ]);
+  assert.deepEqual(elements(nodes).flatMap((node) => node.attrs.get("data-status") ?? []), ["discarded", "applied", "proposed"]);
+  assert.deepEqual(elements(nodes).filter((node) => node.tag === "time").map(textOf), Array(3).fill("2026-12-16 09:05"));
+  assert.equal(formatArtifactTime(artifactDate.toISOString(), new Date(2026, 11, 16, 23, 59)), "09:05");
+
+  const ui = artifactHarness(async () => artifactResponse(page));
+  ui.view.select("artifacts");
+  await untilArtifacts(() => ui.rows().length === 3);
+  assert.match(textOf(ui.root), /Artifacts — 3 files coop wrote in this project/);
+  assert.equal(ui.buttons().filter((node) => textOf(node) === "Copy path").length, 3);
+  assert.equal(ui.buttons().filter((node) => textOf(node) === "Show in folder").length, 3);
+  await ui.click(`Copy path for ${path}`);
+  await ui.click(`Show ${path} in folder`);
+  await ui.click("Show docs/gone.sql in folder");
+  assert.deepEqual(ui.copied, [path]);
+  assert.deepEqual(ui.revealed, [path, "docs/gone.sql"]);
+  assert.equal(elements(ui.rows()[0]!).find((node) => node.attrs.get("role") === "status")?.children.map(textOf).join(""), "The file is gone.");
+});
+
+test("desktop artifacts report loading and daemon errors, retry the failed page, and refresh from the first page", async () => {
+  let count = 0;
+  const ui = artifactHarness(async () => {
+    count++;
+    if (count === 1 || count === 3) return { status: 503, body: { error: "Artifacts are temporarily unavailable." } };
+    if (count === 2) return artifactResponse({ artifacts: [artifactRow("one.sql")], total: 2, nextCursor: artifactCursor });
+    if (count === 4) return artifactResponse({ artifacts: [artifactRow("two.sql")], total: 2 });
+    return artifactResponse({ artifacts: [], total: 0 });
+  });
+  ui.view.select("artifacts");
+  assert.match(textOf(ui.root), /Loading…/);
+  await untilArtifacts(() => textOf(ui.root).includes("Artifacts are temporarily unavailable."));
+  await ui.click("Retry");
+  assert.equal(ui.rows().length, 1);
+  await ui.click("Load more");
+  assert.match(textOf(ui.root), /Artifacts are temporarily unavailable/);
+  await ui.click("Retry");
+  assert.equal(ui.rows().length, 2);
+  assert.deepEqual(ui.rows().map((node) => textOf(node.children[0]!)), ["one.sql", "two.sql"]);
+  assert.ok(!ui.buttons().some((node) => textOf(node) === "Load more"));
+  await ui.click("Refresh");
+  assert.equal(ui.rows().length, 0);
+  assert.match(textOf(ui.root), /No files yet\. coop hasn't written anything in this project\./);
+  assert.deepEqual(ui.calls, [artifactList, artifactList, `${artifactList}/${artifactCursor}`, `${artifactList}/${artifactCursor}`, artifactList]);
+});
+
+test("desktop artifacts mount one 200-row page of a 5,000-file project and preserve chat across tab switches", async () => {
+  const rows = Array.from({ length: 5000 }, (_, i) => artifactRow(`docs/acme-${i}.sql`));
+  const ui = artifactHarness(async () => artifactResponse({ artifacts: rows.slice(0, 200), total: rows.length, nextCursor: artifactCursor }));
+  assert.equal(ui.composerSection.hidden, false);
+  assert.match(textOf(ui.root), /first chat message/);
+  assert.deepEqual(ui.calls, []);
+  ui.view.select("artifacts");
+  assert.equal(ui.composerSection.hidden, true);
+  await untilArtifacts(() => ui.rows().length === 200);
+  assert.deepEqual(ui.calls, [artifactList]);
+  assert.match(textOf(ui.root), /5000 files/);
+  assert.ok(elements(ui.root).length + texts(ui.root).length < 3000);
+  const [panel] = ui.root.children;
+  ui.frame({ kind: "message_added", message: { id: "m2", ts: "t", role: "assistant", text: "chat received while browsing" } });
+  assert.equal(ui.root.children[0], panel, "a chat frame leaves the artifacts DOM in place");
+  ui.view.select("chat");
+  assert.equal(ui.composerSection.hidden, false);
+  assert.match(textOf(ui.root), /first chat message.*chat received while browsing/);
+});
+
+test("desktop artifacts reset on session change and ignore the previous session's pending response", async () => {
+  let finishFirst!: (response: DaemonResponse) => void;
+  const ui = artifactHarness(async (req) => {
+    if (req.path === artifactList) return new Promise((resolve) => { finishFirst = resolve; });
+    return artifactResponse({ artifacts: [artifactRow("new.sql", "applied", otherArtifactSession)], total: 1 });
+  });
+  ui.view.select("artifacts");
+  ui.view.setSession(otherArtifactSession);
+  await untilArtifacts(() => textOf(ui.root).includes("new.sql"));
+  finishFirst(artifactResponse({ artifacts: [artifactRow("old.sql")], total: 1 }));
+  await ui.click("Refresh");
+  assert.equal(ui.rows().length, 1);
+  assert.match(textOf(ui.root), /new.sql/);
+  assert.equal(ui.seenPaths.has("old.sql"), false);
+  const newList = `/v1/sessions/${otherArtifactSession}/artifacts`;
+  assert.deepEqual(ui.calls, [artifactList, newList, newList]);
+  ui.view.select("chat");
+  ui.view.setSession("s_acme-next");
+  assert.deepEqual(ui.calls, [artifactList, newList, newList]);
+});
+
+test("desktop artifacts ignore a malformed next cursor", async () => {
+  const ui = artifactHarness(async () => artifactResponse({
+    artifacts: [artifactRow("one.sql")], total: 2, nextCursor: "../snapshot",
+  }));
+  ui.view.select("artifacts");
+  await untilArtifacts(() => ui.rows().length === 1);
+  await ui.view.act("artifacts-more", "");
+  assert.deepEqual(ui.calls, [artifactList]);
+  assert.ok(!ui.buttons().some((node) => textOf(node) === "Load more"));
+});
+
+test("desktop artifacts merge a backdated update by session and path", async () => {
+  const row = artifactRow("shared.sql", "proposed");
+  const updated = { ...row, status: "discarded", at: "2026-12-15T00:00:00.000Z" } as const;
+  const otherSession = artifactRow(row.path, "applied", otherArtifactSession);
+  const ui = artifactHarness(async (req) => artifactResponse(req.path === artifactList
+    ? { artifacts: [row], total: 2, nextCursor: artifactCursor }
+    : { artifacts: [updated, otherSession], total: 2 }));
+  ui.view.select("artifacts");
+  await untilArtifacts(() => ui.rows().length === 1);
+  await ui.click("Load more");
+  assert.equal(ui.rows().length, 2);
+  assert.deepEqual(elements(ui.root).flatMap((node) => node.attrs.get("data-status") ?? []), ["discarded", "applied"]);
+});
+
+test("desktop artifacts display a placeholder for an invalid timestamp", () => {
+  assert.equal(formatArtifactTime("not-a-date"), "unknown time");
 });

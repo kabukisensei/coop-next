@@ -13,7 +13,8 @@
     <span class="brand">▌coop<i>·</i>next</span>
     <span id="client" class="chips"></span>
     <nav class="tabs" aria-label="views">
-      <span class="tab on" aria-current="page">chat</span>
+      <button id="chat-tab" type="button" class="tab on" data-action="show-chat" aria-current="page">chat</button>
+      <button id="artifacts-tab" type="button" class="tab" data-action="show-artifacts" disabled>artifacts</button>
       <span class="tab off" title="soon" aria-disabled="true">lineage</span>
       <span class="tab off" title="soon" aria-disabled="true">changes</span>
       <span class="tab off" title="soon" aria-disabled="true">runs</span>
@@ -40,7 +41,7 @@
     <main id="stream" class="pane" tabindex="-1" aria-live="polite"></main>
     <aside id="side" class="side"></aside>
   </div>
-  <section class="comp">
+  <section id="composer-section" class="comp">
     <div id="working" class="run" hidden></div>
     <div id="steers"></div>
     <div id="queue"></div>
