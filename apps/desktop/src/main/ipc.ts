@@ -63,6 +63,8 @@ const noBody = (body: unknown) => {
  */
 function routes(sid: string): Route[] {
   return [
+    { method: "GET", pattern: new RegExp(`^/v1/sessions/${sid}/artifacts$`), body: noBody },
+    { method: "GET", pattern: new RegExp(`^/v1/sessions/${sid}/artifacts/[A-Za-z0-9_-]{43}$`), body: noBody },
     { method: "GET", pattern: new RegExp(`^/v1/sessions/${sid}/snapshot$`), body: noBody },
     {
       method: "POST",

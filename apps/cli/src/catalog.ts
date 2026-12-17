@@ -1,4 +1,5 @@
 import path from "node:path";
+import { parseArgs, UsageError } from "./args.ts";
 import { GuardedReadError, localPathProblem, MAX_CATALOG_BYTES, readGuardedText, buildCatalog, loadProjectConfig, resolveScope, saveCatalog } from "@coop/config";
 
 export interface CatalogImportOptions {
@@ -56,31 +57,42 @@ const USAGE = [
   "                           [--global-optionsets <GlobalOptionsetMetadata.csv>] [--source <note>] [--repo <client repo>]",
 ].join("\n");
 
-function flag(argv: string[], name: string): string | undefined {
-  const i = argv.indexOf(name);
-  if (i < 0) return undefined;
-  const v = argv[i + 1];
-  if (v === undefined || v.startsWith("--")) throw new Error(`${name} needs a value`);
-  return v;
-}
+const IMPORT_VALUES = ["--columns", "--targets", "--optionsets", "--global-optionsets", "--source", "--repo"] as const;
 
 export async function main(argv: string[]): Promise<void> {
   const [action, ...rest] = argv;
-  if (action !== "import") {
+  if (action === undefined || action === "--help" || action === "-h") {
     console.log(USAGE);
-    process.exitCode = action === undefined || action === "--help" ? 0 : 2;
+    return;
+  }
+  if (action !== "import") {
+    console.error(`coop catalog: unknown action ${JSON.stringify(action)}\n\n${USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  let values: Map<string, string>;
+  try {
+    const args = parseArgs(rest, { values: IMPORT_VALUES });
+    if (args.help) {
+      console.log(USAGE);
+      return;
+    }
+    if (!args.values.has("--columns")) throw new UsageError("--columns is required");
+    values = args.values;
+  } catch (error) {
+    if (!(error instanceof UsageError)) throw error;
+    console.error(`coop catalog: ${error.message}; nothing was imported.\n\n${USAGE}`);
+    process.exitCode = 2;
     return;
   }
   try {
-    const columns = flag(rest, "--columns");
-    if (!columns) throw new Error("--columns is required");
     const report = await runCatalogImport({
-      repoRoot: path.resolve(flag(rest, "--repo") ?? process.cwd()),
-      columns,
-      targets: flag(rest, "--targets"),
-      optionSets: flag(rest, "--optionsets"),
-      globalOptionSets: flag(rest, "--global-optionsets"),
-      source: flag(rest, "--source"),
+      repoRoot: path.resolve(values.get("--repo") ?? process.cwd()),
+      columns: values.get("--columns")!,
+      targets: values.get("--targets"),
+      optionSets: values.get("--optionsets"),
+      globalOptionSets: values.get("--global-optionsets"),
+      source: values.get("--source"),
     });
     console.log(JSON.stringify(report, null, 2));
   } catch (error) {

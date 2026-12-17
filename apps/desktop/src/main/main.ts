@@ -20,6 +20,7 @@ import { oneAtATime } from "./one-at-a-time.ts";
 import { packagedBuild } from "./packaged.ts";
 import { menuPaste, PasteGate } from "./paste-gate.ts";
 import { MAX_RECENT, RecentClients } from "./recent.ts";
+import { revealArtifact } from "./reveal.ts";
 import { closeSession } from "./shutdown.ts";
 import { claimSingleInstance } from "./single-instance.ts";
 import { longSmokeReview, makeSmokeFixture, runSmoke, smokePng, smokeSecureStorage } from "./smoke.ts";
@@ -82,6 +83,7 @@ function start(): void {
   }
 
   let host: OpenHost | undefined;
+  let openedRepoRoot: string | undefined;
   let attachments: AttachmentStore | undefined;
   let opening = false;
   let status: HostStatus = { state: "none" };
@@ -233,6 +235,7 @@ function start(): void {
         }
         if (result.kind === "open") {
           host = result.host;
+          openedRepoRoot = result.repoRoot;
           status = host.status;
           await recent.add(repoRoot);
         } else {
@@ -274,6 +277,7 @@ function start(): void {
     handle(CHANNELS.copy, (text) => {
       if (typeof text === "string" && text.length <= 64 * 1024) clipboard.writeText(text);
     });
+    handle(CHANNELS.reveal, (raw) => revealArtifact(openedRepoRoot, raw, (file) => shell.showItemInFolder(file)));
     handle(CHANNELS.request, async (req) => {
       if (!host) return { status: 0, body: { error: "No session is open." } };
       const open = host;
@@ -437,6 +441,7 @@ function start(): void {
     const parts = { stopStream, attachments, host };
     stopStream = undefined;
     host = undefined;
+    openedRepoRoot = undefined;
     await closeSession(parts);
   }
 

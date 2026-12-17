@@ -1,4 +1,4 @@
-import type { StreamFrame } from "@coop/daemon";
+import type { ArtifactsResponse, StreamFrame } from "@coop/daemon";
 
 /**
  * The IPC channels between the renderer and the host, and the shapes that cross them. The renderer
@@ -15,6 +15,8 @@ export const CHANNELS = {
   openClient: "app:open-client",
   /** invoke: put text on the clipboard (Copy request). */
   copy: "app:copy",
+  /** invoke: show a repo-relative artifact in the system file manager. */
+  reveal: "app:reveal",
   /** invoke: one daemon request, `{ method, path, body }`. */
   request: "daemon:request",
   /** send (host -> renderer): a stream frame or a connection change. */
@@ -113,6 +115,10 @@ export interface DaemonResponse {
   body: unknown;
 }
 
+export type ArtifactsPage = ArtifactsResponse;
+export type ArtifactRow = ArtifactsPage["artifacts"][number];
+export type RevealResult = { ok: true } | { ok: false; message: string };
+
 export type HostEvent =
   | { kind: "frame"; frame: StreamFrame }
   | { kind: "connection"; state: "connected" | "reconnecting" };
@@ -124,6 +130,7 @@ export interface CoopBridge {
   start(): Promise<HostStatus>;
   openClient(): Promise<HostStatus>;
   copy(text: string): Promise<void>;
+  reveal(path: string): Promise<RevealResult>;
   request(req: DaemonRequest): Promise<DaemonResponse>;
   onEvent(listener: (event: HostEvent) => void): void;
   openRecent(index: number): Promise<HostStatus>;

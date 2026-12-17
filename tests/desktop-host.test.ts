@@ -543,7 +543,9 @@ test("desktop host: packs that fail open in A1 are refused before any session or
   const cases: [string, string[], RegExp][] = [
     ["no environments", [...head], /declares no nonprod environment/],
     ["empty environments", [...head, "fabric:", "  environments: {}"], /declares no nonprod environment/],
-    ["mis-cased guardrails key", [...head, ...dev, "guardrails:", "  Production_Targets: [Acme-Live]"], /"Production_Targets"/],
+    // A mis-cased key inside guardrails is refused by the loader itself now (tests/pack-closed-keys.test.ts);
+    // a mis-cased section name is dropped by the loader, so only this gate sees it.
+    ["mis-cased guardrails section", [...head, ...dev, "Guardrails:", "  production_targets: [Acme-Live]"], /"Guardrails"|"production_targets"/],
     ["mis-cased fabric", [...head, ...dev, "Fabric:", "  environments:", "    live: { workspace: Acme-Live, tier: production }"], /"Fabric"/],
     ["servers key", [...head, ...dev, "servers: [sql-live.example.invalid]"], /"servers"/],
     ["prod-named nonprod", [...head, "fabric:", "  environments:", "    dev: { workspace: Acme-Prod, tier: nonprod }"], /says production/],
@@ -1029,9 +1031,9 @@ test("desktop production gate: the root pack's raw document is read again when t
     const pack = path.join(fx.repoRoot, ".coop", "project.yml");
     const original = await fs.readFile(pack, "utf8");
     // A key the daemon's loader drops: the scope it opened looks the same, so only the raw read sees it.
-    await fs.writeFile(pack, `${original}guardrails:\n  Production_Targets: [Acme-Live]\n`, "utf8");
+    await fs.writeFile(pack, `${original}Guardrails:\n  production_targets: [Acme-Live]\n`, "utf8");
     assert.deepEqual(resolveScope({ repoRoot: realRoot, project: await loadProjectConfig(realRoot), clientBaseDir: fx.clientBaseDir, machineDir: fx.machineDir }).guardrails, scope.guardrails, "the daemon's view is unchanged");
-    await assert.rejects(assertOpenedScope(realRoot, scope), (e: unknown) => e instanceof PackRefusal && /"Production_Targets"/.test(e.message));
+    await assert.rejects(assertOpenedScope(realRoot, scope), (e: unknown) => e instanceof PackRefusal && /"Guardrails"|"production_targets"/.test(e.message));
     // Renamed to look like production: refused, and the refusal carries the pills of that read (red).
     await fs.writeFile(pack, original.replace("dev: { workspace: Acme-Dev", "prod1: { workspace: Acme-Dev"), "utf8");
     await assert.rejects(assertOpenedScope(realRoot, scope), (e: unknown) => e instanceof PackRefusal && /says production/.test(e.message) && JSON.stringify(e.environments) === JSON.stringify([{ name: "prod1", tier: "production" }]));

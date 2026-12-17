@@ -23,6 +23,8 @@ import {
 } from "@coop/config";
 import { namesIgnoreCase, type ExecutionEnv } from "@coop/policy";
 import {
+  ArtifactLedger,
+  InvalidArtifactCursorError,
   CharterAdditionError,
   changeSetHash,
   MAX_CHANGE_TEXT_CHARS,
@@ -65,6 +67,7 @@ import { normaliseAskText, type AskQuestion, type AskResult, type UserDecisionRe
 import { hopId, MAX_CHANGE_FRAME_BYTES, MAX_CHANGE_FRAME_LINES, previewChangeSet } from "./change-set-preview.ts";
 import { displayText, NOTE_TEXT_MAX } from "./display-text.ts";
 import type {
+  ArtifactsResponse,
   AnswerQuestionRequest,
   AnswerQuestionResponse,
   ApprovalDecisionBody,
@@ -649,6 +652,7 @@ interface ManagedSession {
   /** Set for sessions the daemon opened on a durable harness (`openSession`). */
   coop?: CoopHarness | undefined;
   follower?: CoopFollower | undefined;
+  artifacts?: ArtifactLedger;
   repoRoot?: string;
   /** `repoRoot` as sessions compare it (real path; case-folded where its file system ignores case). */
   repoKey?: string;
@@ -716,6 +720,7 @@ interface ManagedSession {
 export class SessionHub {
   /** Open sessions by `sessionKey()`. */
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly artifactLedgers = new Map<string, ArtifactLedger>();
   /** Opens in flight by `sessionKey()`, with the canonical repository they open. */
   private readonly opening = new Map<string, { repoKey: string; promise: Promise<CreateSessionResponse> }>();
   private readonly learningClients = new Map<string, Promise<unknown>>();
@@ -931,8 +936,16 @@ export class SessionHub {
       askPerson: this.createAskHandler(sessionId),
       ...(this.probes ? { probes: this.probes } : {}),
     });
+    const repoHash = crypto.createHash("sha256").update(root.key).digest("hex").slice(0, 16);
+    const ledgerPath = path.join(scope.paths.clientDir, "artifacts", `${repoHash}.jsonl`);
+    let artifacts = this.artifactLedgers.get(ledgerPath);
+    if (!artifacts) {
+      artifacts = new ArtifactLedger(ledgerPath);
+      this.artifactLedgers.set(ledgerPath, artifacts);
+    }
     const coop = await runtime.openDurableHarness({
       models,
+      artifacts,
       ...(model ? { model } : {}),
       ...(reasoning ? { reasoning } : {}),
       sqlitePath,
@@ -960,6 +973,7 @@ export class SessionHub {
         if (boundFormat !== "current") await writeRepoBinding(bindingPath, repoKey);
       }
       managed.coop = coop;
+      managed.artifacts = artifacts;
       managed.model = await coop.rootModel();
       managed.signInProblem = signInProblem;
       managed.modelSource = modelSource;
@@ -1055,6 +1069,7 @@ export class SessionHub {
       await s.follower?.stop().catch(() => undefined);
       await s.coop?.close().catch(() => undefined);
     }
+    await Promise.all([...this.artifactLedgers.values()].map((ledger) => ledger.flush()));
   }
 
   /** Harness events become frames: completed messages, the streamed answer, tool status. */
@@ -1175,6 +1190,18 @@ export class SessionHub {
     const managed = this.newManagedSession(runtime);
     this.sessions.set(this.sessionKey(runtime.sessionId), managed);
     return this.buildSnapshot(managed);
+  }
+
+  async listArtifacts(sessionId: string, before?: string): Promise<ArtifactsResponse> {
+    const { artifacts } = this.requireSession(sessionId);
+    try {
+      if (artifacts) return await artifacts.list(before === undefined ? undefined : { before });
+      if (before !== undefined) throw new InvalidArtifactCursorError();
+      return { artifacts: [], total: 0 };
+    } catch (error) {
+      if (error instanceof InvalidArtifactCursorError) throw new DaemonHttpError(400, error.message, "invalid_artifact_cursor");
+      throw error;
+    }
   }
 
   getSnapshot(sessionId: string): SessionSnapshot | undefined {

@@ -257,6 +257,14 @@ export class CoopDaemonServer {
           return sendJson(res, 200, result);
         }
 
+        const artifactsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/artifacts(?:\/(.*))?$/);
+        if (req.method === "GET" && artifactsMatch) {
+          const sessionId = segment(artifactsMatch[1]!);
+          const cursor = artifactsMatch[2];
+          const page = await opts.hub.listArtifacts(sessionId, cursor === undefined ? undefined : segment(cursor));
+          return sendJson(res, 200, page);
+        }
+
         const modelsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/models$/);
         if (req.method === "GET" && modelsMatch) {
           return sendJson(res, 200, await opts.hub.modelsInfo(segment(modelsMatch[1]!)));
