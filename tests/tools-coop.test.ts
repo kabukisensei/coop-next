@@ -351,6 +351,10 @@ test("coop tool handlers re-validate model arguments at runtime and never run a 
   await assert.rejects(call("sqlsc_mutate", { subcommand: "deploy", environment: "test", target: "uat" }), /name different ones/);
   await assert.rejects(call("sqlsc_mutate", { subcommand: "drop-everything" }), /Invalid subcommand/);
   await assert.rejects(call("te_mutate", { mode: "shell", modelPath: "m" }), /Invalid mode/);
+  // A mode without its own arguments used to run a bare `te <model>` and report success.
+  await assert.rejects(call("te_mutate", { mode: "script", modelPath: "m.bim" }), /te_mutate script needs scriptPath; nothing was run/);
+  await assert.rejects(call("te_mutate", { mode: "deploy", modelPath: "m.bim" }), /deploy needs targetServer and targetDatabase/);
+  await assert.rejects(call("te_mutate", { mode: "deploy", modelPath: "m.bim", targetServer: "Acme-Dev" }), /deploy needs targetDatabase;/);
   assert.deepEqual(executed, [], "no rejected call may reach a subprocess");
 
   // The binary comes from host configuration, not from the arguments.
@@ -1443,3 +1447,13 @@ for (const scenario of ["repository root", "outside directory", "outside directo
     }
   });
 }
+
+test("te_mutate's approval reason says when a deploy is missing its target", async () => {
+  const { teMutateMissingArgs, createTabularEditorMutateTool } = await import("../packages/tools-coop/src/index.ts");
+  assert.deepEqual(teMutateMissingArgs({ mode: "deploy", targetServer: "Acme-Dev" }), ["targetDatabase"]);
+  assert.deepEqual(teMutateMissingArgs({ mode: "script", scriptPath: "fix.csx" }), []);
+  const tool = createTabularEditorMutateTool();
+  const scope = { guardrails: { productionTargets: [] } } as never;
+  const decision = tool.contract.classifyArgs!({ mode: "deploy", modelPath: "m.bim" }, scope);
+  assert.match(decision.reason, /without targetServer and targetDatabase: it will not run/);
+});

@@ -530,3 +530,24 @@ test("discard cancels a run that is already executing and the runs queued behind
   assert.deepEqual(session.changeSet().hops.map(({ path: p }) => p), [path.join(cwd, "after.txt")]);
   assert.equal(await fs.readFile(path.join(cwd, doc), "utf8"), "old\n");
 });
+
+for (const action of ["discard", "retain"] as const) {
+  test(`staging ${action} absorbs a rejecting discard callback and drains its writes`, async (t) => {
+    const root = await tempTree(t);
+    const { env } = await codingFixture(t, root);
+    const discarded: string[] = [];
+    const staged = openStaging(env, undefined, async (status, hop) => {
+      if (status !== "discarded") return;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      discarded.push(path.basename(hop.path));
+      throw new Error("synthetic ledger failure");
+    });
+    await staged.run("write", write("one.txt", "draft").args);
+    await staged.run("write", write("two.txt", "draft").args);
+    await (action === "discard" ? staged.discard() : staged.retain({ hops: [], hash: "" }));
+    assert.deepEqual(staged.changeSet().hops, []);
+    assert.deepEqual(discarded, ["one.txt", "two.txt"]);
+    await staged.run("write", write("after.txt", "draft").args);
+    assert.equal(staged.changeSet().hops.length, 1);
+  });
+}

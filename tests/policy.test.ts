@@ -114,6 +114,18 @@ test("CoopToolRegistry rejects replay: safe on mutating tools", () => {
   );
 });
 
+test("CoopToolRegistry refuses a second tool under a name already registered", () => {
+  const registry = new CoopToolRegistry();
+  registry.register({ name: "fabric_sql_query", capability: "read", replay: "safe" });
+  // A bridged tool that happens to reuse the name must not replace the first contract's capability.
+  assert.throws(
+    () => registry.register({ name: "fabric_sql_query", capability: "write_external", replay: "unsafe" }),
+    (e: unknown) => e instanceof ToolContractError && /already registered/.test(e.message),
+  );
+  assert.equal(registry.get("fabric_sql_query")?.capability, "read", "the first contract stays");
+  assert.equal(registry.list().length, 1);
+});
+
 test("Secret file classifier flags .env and keys but allows .env.example", () => {
   assert.equal(isSecretFile(".env"), true);
   assert.equal(isSecretFile(".env.local"), true);

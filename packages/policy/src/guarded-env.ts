@@ -104,6 +104,27 @@ export async function insideWriteRoots(real: string, roots: readonly string[], a
   return realRoots.some((root) => isPathInside(root, real));
 }
 
+/** The real path of the first allowed write root that holds `real`, or undefined. */
+async function enclosingRealRoot(real: string, roots: readonly string[]): Promise<string | undefined> {
+  for (const root of containmentRoots(roots)) {
+    const realRoot = await realPathOfNearestAncestor(root);
+    if (isPathInside(realRoot, real)) return realRoot;
+  }
+  return undefined;
+}
+
+/**
+ * Whether `real`, below `root`, names or passes through a `.git` entry: the directory git keeps its
+ * objects, config (which may hold a token) and hooks in (a hook is a script git runs on the next
+ * commit), or the `.git` file of a worktree or submodule. Matched without case and, as Windows reads
+ * names, without trailing dots or spaces or an alternate stream (`.git.`, `.git::$DATA`), on every OS.
+ * `.github`, `.gitignore` and `.gitattributes` are ordinary files and stay writable.
+ */
+export function passesThroughGitDir(root: string, real: string, p: path.PlatformPath = path): boolean {
+  const below = pathComponents(real, p).slice(pathComponents(root, p).length);
+  return below.some((c) => c.replace(/:.*$/, "").replace(/[. ]+$/, "").toLowerCase() === ".git");
+}
+
 /**
  * Where a backup of `resolved` goes below `<backups>/<stamp>/`: its path relative to the first
  * allowed root that contains it. Never absolute and never `..`-relative (on Windows `relative()`
@@ -288,6 +309,12 @@ export class GuardedEnv implements ExecutionEnv {
     if (!allowed) {
       throw new GuardedEnvError(
         `Write blocked outside declared repository boundaries: ${resolved}`,
+      );
+    }
+    const root = this.scope.writeAuthority?.path ?? (await enclosingRealRoot(real, this.scope.allowedWriteRoots));
+    if (root !== undefined && passesThroughGitDir(root, real)) {
+      throw new GuardedEnvError(
+        `Write blocked inside the repository's .git directory (git's own state, hooks and config): ${resolved}`,
       );
     }
     return resolved;

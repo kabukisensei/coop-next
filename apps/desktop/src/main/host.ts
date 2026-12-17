@@ -37,7 +37,7 @@ export interface OpenHost {
   close(): Promise<void>;
 }
 
-export type OpenResult = { kind: "open"; host: OpenHost } | { kind: "closed"; status: Exclude<HostStatus, { state: "open" }> };
+export type OpenResult = { kind: "open"; host: OpenHost; repoRoot: string } | { kind: "closed"; status: Exclude<HostStatus, { state: "open" }> };
 
 /** The one line a window shows for a pack it cannot open: never the path or the pack's text. */
 function packProblem(error: unknown): string {
@@ -109,6 +109,7 @@ export async function openHost(opts: HostOptions): Promise<OpenResult> {
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
   return {
     kind: "open",
+    repoRoot: realRoot,
     host: {
       status: {
         state: "open",
