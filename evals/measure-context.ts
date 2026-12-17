@@ -185,6 +185,7 @@ export async function measureContext(options: MeasureOptions = {}) {
   if (measuring) throw new Error("A context measurement is already running in this process.");
   measuring = true;
   const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
   let scratch: string | undefined;
   try {
     scratch = await mkdtemp(path.join(os.tmpdir(), "coop-measure-"));
@@ -210,15 +211,20 @@ export async function measureContext(options: MeasureOptions = {}) {
       return new Response(CANNED_REPLY, { status: 200, headers: { "content-type": "text/event-stream" } });
     };
 
+    globalThis.WebSocket = class {
+      constructor() {
+        throw new Error("WebSocket is blocked during context measurement.");
+      }
+    } as unknown as typeof WebSocket;
+
     const choice = createConfiguredModels({}, { credentials });
     // Pin SSE so the provider cannot try its WebSocket transport before reaching intercepted fetch.
+    const stream = choice.models.stream.bind(choice.models);
     const streamSimple = choice.models.streamSimple.bind(choice.models);
-    choice.models.streamSimple = (model, context, opts) => streamSimple(model, context, {
-      ...opts,
-      transport: "sse",
-      // The cache key is in the body, so give it a stable value for reproducible compression.
-      sessionId: "00000000-0000-0000-0000-000000000000",
-    });
+    // The cache key is in the body, so give it a stable value for reproducible compression.
+    const transportOptions = { transport: "sse", sessionId: "00000000-0000-0000-0000-000000000000" } as const;
+    choice.models.stream = (model, context, opts) => stream(model, context, { ...opts, ...transportOptions });
+    choice.models.streamSimple = (model, context, opts) => streamSimple(model, context, { ...opts, ...transportOptions });
     const coop = await (options.openHarness ?? openCoopHarness)({
       sessionId: "measure-context", scope, cwd, models: choice.models, model: choice.model,
       stageFileEdits: true, storage: "memory",
@@ -234,6 +240,7 @@ export async function measureContext(options: MeasureOptions = {}) {
     }
   } finally {
     globalThis.fetch = originalFetch;
+    globalThis.WebSocket = originalWebSocket;
     measuring = false;
     if (scratch) await rm(scratch, { recursive: true, force: true });
   }

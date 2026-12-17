@@ -363,3 +363,55 @@ test("--check limits full request JSON including text.format", async () => {
   await checkRequest({ ...await bareRequest(), text: { format: { description: oversizedText } } },
     /Budget breach: request measured/);
 });
+
+test("measureContext blocks WebSocket construction, preserves the original, and normally never calls it", async (t) => {
+  const original = globalThis.WebSocket;
+  let connections = 0;
+  class RecordingWebSocket extends original {
+    constructor() {
+      connections++;
+      throw new Error("The original WebSocket must never be constructed.");
+    }
+  }
+  globalThis.WebSocket = RecordingWebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  await measureContext();
+  assert.equal(connections, 0);
+  assert.strictEqual(globalThis.WebSocket, RecordingWebSocket);
+  await measureContext({
+    openHarness: async (options) => {
+      assert.throws(() => new WebSocket("wss://example.invalid"), /WebSocket is blocked during context measurement/);
+      return openCoopHarness(options);
+    },
+  });
+  assert.equal(connections, 0);
+  assert.strictEqual(globalThis.WebSocket, RecordingWebSocket);
+});
+
+for (const method of ["stream", "streamSimple"] as const) {
+  test(`measureContext pins models.${method} to SSE at the provider`, async (t) => {
+    const transports: unknown[] = [];
+    await measureContext({
+      openHarness: async ({ models, model }) => {
+        assert.ok(models && model);
+        const provider = models.getProvider(model.provider);
+        const selected = models.getModel(model.provider, model.modelId);
+        assert.ok(provider && selected);
+        const original = provider[method].bind(provider);
+        t.mock.method(provider, method, (chosen, context, options) => {
+          transports.push(options?.transport);
+          return original(chosen, context, options);
+        });
+        return {
+          prompt: async () => {
+            const result = await models[method](selected, { messages: [] }, { transport: "websocket" }).result();
+            assert.equal(result.stopReason, "stop", result.errorMessage);
+            return { status: "done" };
+          },
+          close: async () => {},
+        };
+      },
+    });
+    assert.deepEqual(transports, ["sse"]);
+  });
+}
