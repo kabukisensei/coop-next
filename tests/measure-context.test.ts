@@ -367,13 +367,13 @@ test("--check limits full request JSON including text.format", async () => {
 test("measureContext blocks WebSocket construction, preserves the original, and normally never calls it", async (t) => {
   const original = globalThis.WebSocket;
   let connections = 0;
-  class RecordingWebSocket extends original {
+  class RecordingWebSocket {
     constructor() {
       connections++;
       throw new Error("The original WebSocket must never be constructed.");
     }
   }
-  globalThis.WebSocket = RecordingWebSocket;
+  globalThis.WebSocket = RecordingWebSocket as unknown as typeof WebSocket;
   t.after(() => { globalThis.WebSocket = original; });
   await measureContext();
   assert.equal(connections, 0);
@@ -398,9 +398,9 @@ for (const method of ["stream", "streamSimple"] as const) {
         const selected = models.getModel(model.provider, model.modelId);
         assert.ok(provider && selected);
         const original = provider[method].bind(provider);
-        t.mock.method(provider, method, (chosen, context, options) => {
-          transports.push(options?.transport);
-          return original(chosen, context, options);
+        t.mock.method(provider, method, (...args: Parameters<typeof original>) => {
+          transports.push(args[2]?.transport);
+          return Reflect.apply(original, undefined, args);
         });
         return {
           prompt: async () => {
@@ -605,4 +605,65 @@ test("--top rejects non-decimal counts and accepts zero", async () => {
   const request = await bareRequest();
   assert.equal(await runMeasureCli(["--json", "--top=0"], io, async () => requestMeasurement(request)), 0);
   assert.deepEqual(JSON.parse(output[0]!).sections.tools.byTool, []);
+});
+
+test("analyzeRequest counts astral characters, lone surrogates and empty text by code point", () => {
+  for (const [text, expected] of [["A🚀🚀Z", 4], ["\uD83D!\uDE80\uD83D", 4], ["", 0]] as const) {
+    const measured = analyzeRequest({ input: [{ role: "user", content: text }] });
+    assert.equal(measured.sections.user.chars, expected);
+  }
+});
+
+test("analyzeRequest labels empty and whitespace-only tool names as unnamed", () => {
+  const tools = [{ ...small, name: "" }, { ...small, name: " \t\n" }];
+  const measured = analyzeRequest({ input: [{ ...declaration, tools }] });
+  assert.deepEqual(measured.sections.tools.byTool.map(({ name }) => name), ["(unnamed tool)", "(unnamed tool)"]);
+});
+
+test("measureContext refuses zstd bodies expanding beyond 64 MiB", async () => {
+  const { zstdCompressSync } = await import("node:zlib");
+  const bytes = zstdCompressSync(Buffer.alloc(64 * 1024 * 1024 + 1, 0x20));
+  await assert.rejects(measureContext({
+    openHarness: async () => ({
+      prompt: async () => {
+        await fetch("https://example.invalid/responses", { method: "POST", body: new Uint8Array(bytes) });
+        return { status: "done" };
+      },
+      close: async () => {},
+    }),
+  }), /zstd body exceeds the 64 MiB decompression limit/);
+});
+
+test("measureContext restores only the globals it replaced when setup fails", async (t) => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+  const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
+  let writes = 0;
+  Object.defineProperty(globalThis, "WebSocket", {
+    configurable: true,
+    get: () => originalWebSocket,
+    set: () => {
+      writes++;
+      throw new Error(`WebSocket setup refused on write ${writes}.`);
+    },
+  });
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", descriptor));
+  await assert.rejects(measureContext(), /WebSocket setup refused on write 1/);
+  assert.equal(writes, 1);
+  assert.strictEqual(globalThis.fetch, originalFetch);
+  assert.strictEqual(globalThis.WebSocket, originalWebSocket);
+  Object.defineProperty(globalThis, "WebSocket", descriptor);
+  assert.equal((await measureContext()).sections.user.chars, 2);
+});
+
+test("measureContext uses the configured daemon reasoning level", async () => {
+  const { createConfiguredModels } = await import("../packages/runtime/src/index.ts");
+  const { reasoning } = createConfiguredModels();
+  const measured = await measureContext({
+    openHarness: async (options) => {
+      assert.equal(options.reasoning, reasoning);
+      return openCoopHarness(options);
+    },
+  });
+  assert.equal(measured.sections.other.count, 0);
 });

@@ -12,7 +12,7 @@ const TOKEN_ESTIMATE = "ceil(chars/4), a character-based estimate rather than a 
 const BUDGET_FILE = new URL("./context-budget.json", import.meta.url);
 const REQUEST_OPTIONS = new Set([
   "model", "store", "stream", "input", "text", "include", "prompt_cache_key",
-  "tool_choice", "parallel_tool_calls", "max_output_tokens",
+  "tool_choice", "parallel_tool_calls", "max_output_tokens", "reasoning",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -20,7 +20,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function chars(text: string): number {
-  return [...text].length;
+  let count = text.length;
+  for (let index = 0; index < text.length - 1; index++) {
+    const lead = text.charCodeAt(index);
+    if (lead < 0xd800 || lead > 0xdbff) continue;
+    const trail = text.charCodeAt(index + 1);
+    if (trail >= 0xdc00 && trail <= 0xdfff) {
+      count--;
+      index++;
+    }
+  }
+  return count;
 }
 
 function jsonChars(value: unknown): number {
@@ -56,7 +66,7 @@ export function analyzeRequest(body: unknown) {
         toolsChars += jsonChars(item);
         for (const tool of item.tools) {
           tools.push({
-            name: isRecord(tool) && typeof tool.name === "string" ? tool.name : "(unnamed tool)",
+            name: isRecord(tool) && typeof tool.name === "string" && tool.name.trim() ? tool.name : "(unnamed tool)",
             ...size(jsonChars(tool)),
           });
         }
@@ -137,9 +147,12 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 function decodeRequest(bytes: Buffer): unknown {
   const zstd = bytes.subarray(0, ZSTD_MAGIC.length).equals(ZSTD_MAGIC);
   try {
-    const json = zstd ? zstdDecompressSync(bytes) : bytes;
+    const json = zstd ? zstdDecompressSync(bytes, { maxOutputLength: 64 * 1024 * 1024 }) : bytes;
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
-  } catch {
+  } catch (error) {
+    if (zstd && isRecord(error) && error.code === "ERR_BUFFER_TOO_LARGE") {
+      throw new Error("Captured zstd body exceeds the 64 MiB decompression limit.");
+    }
     throw new Error(zstd ? "Captured request is not valid zstd-compressed JSON." : "Captured request is not valid JSON.");
   }
 }
@@ -229,8 +242,8 @@ let measuring = false;
 export async function measureContext(options: MeasureOptions = {}) {
   if (measuring) throw new Error("A context measurement is already running in this process.");
   measuring = true;
-  const originalFetch = globalThis.fetch;
-  const originalWebSocket = globalThis.WebSocket;
+  let restoreFetch: (() => void) | undefined;
+  let restoreWebSocket: (() => void) | undefined;
   let scratch: string | undefined;
   try {
     scratch = await mkdtemp(path.join(os.tmpdir(), "coop-measure-"));
@@ -246,6 +259,7 @@ export async function measureContext(options: MeasureOptions = {}) {
       expires: Date.now() + 3600_000,
     }));
     let captured: { bytes: Buffer; contentEncoding: string | null } | undefined;
+    const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input, init) => {
       const request = new Request(input, init);
       const bytes = await readRequestBody(request);
@@ -254,11 +268,15 @@ export async function measureContext(options: MeasureOptions = {}) {
       return new Response(CANNED_REPLY, { status: 200, headers: { "content-type": "text/event-stream" } });
     };
 
+    restoreFetch = () => { globalThis.fetch = originalFetch; };
+
+    const originalWebSocket = globalThis.WebSocket;
     globalThis.WebSocket = class {
       constructor() {
         throw new Error("WebSocket is blocked during context measurement.");
       }
     } as unknown as typeof WebSocket;
+    restoreWebSocket = () => { globalThis.WebSocket = originalWebSocket; };
 
     const choice = createConfiguredModels({}, { credentials });
     // Pin SSE so the provider cannot try its WebSocket transport before reaching intercepted fetch.
@@ -266,11 +284,11 @@ export async function measureContext(options: MeasureOptions = {}) {
     const streamSimple = choice.models.streamSimple.bind(choice.models);
     // The cache key is in the body, so give it a stable value for reproducible compression.
     const transportOptions = { transport: "sse", sessionId: "00000000-0000-0000-0000-000000000000" } as const;
-    choice.models.stream = (model, context, opts) => stream(model, context, { ...opts, ...transportOptions });
+    choice.models.stream = (model, context, opts) => stream(model, context, Object.assign({}, opts, transportOptions));
     choice.models.streamSimple = (model, context, opts) => streamSimple(model, context, { ...opts, ...transportOptions });
     const coop = await (options.openHarness ?? openCoopHarness)({
       sessionId: "measure-context", scope, cwd, models: choice.models, model: choice.model,
-      stageFileEdits: true, storage: "memory",
+      reasoning: choice.reasoning, stageFileEdits: true, storage: "memory",
     });
     const timeoutMs = options.timeoutMs ?? 60_000;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -288,10 +306,16 @@ export async function measureContext(options: MeasureOptions = {}) {
       await coop.close();
     }
   } finally {
-    globalThis.fetch = originalFetch;
-    globalThis.WebSocket = originalWebSocket;
-    measuring = false;
-    if (scratch) await rm(scratch, { recursive: true, force: true });
+    try {
+      try {
+        restoreWebSocket?.();
+      } finally {
+        restoreFetch?.();
+      }
+    } finally {
+      measuring = false;
+      if (scratch) await rm(scratch, { recursive: true, force: true });
+    }
   }
 }
 
@@ -321,7 +345,10 @@ export async function loadContextBudget(file: string | URL = BUDGET_FILE): Promi
   return budget as ContextBudget;
 }
 
-export function checkContextBudget(analysis: ReturnType<typeof analyzeRequest>, budget: ContextBudget) {
+export function checkContextBudget(
+  analysis: ReturnType<typeof analyzeRequest>,
+  budget: ContextBudget | Omit<ContextBudget, "request">,
+) {
   const { tools, charter, other } = analysis.sections;
   const layoutBreaches: Array<{ name: string; message: string }> = [];
   if (other.count > 0 || other.chars > 0) {
@@ -341,7 +368,7 @@ export function checkContextBudget(analysis: ReturnType<typeof analyzeRequest>, 
     { name: "charter", measured: charter.chars, ceiling: budget.charter },
     { name: "fixed", measured: analysis.fixed.chars, ceiling: budget.fixed },
     { name: "toolCount", measured: tools.count, ceiling: budget.toolCount },
-    { name: "request", measured: analysis.requestJson.chars, ceiling: budget.request },
+    ...("request" in budget ? [{ name: "request", measured: analysis.requestJson.chars, ceiling: budget.request }] : []),
     ...tools.byTool.map((tool) => ({ name: `perTool (${tool.name})`, measured: tool.chars, ceiling: budget.perTool })),
   ];
   return [...layoutBreaches, ...candidates.filter(({ measured, ceiling }) => measured > ceiling)];
