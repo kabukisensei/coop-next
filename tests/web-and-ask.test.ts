@@ -6,6 +6,8 @@ import { CoopToolRegistry } from "../packages/policy/src/index.ts";
 import type { ExecutionEnv } from "../packages/policy/src/types.ts";
 import {
   AskUserValidationError,
+  WEB_FETCH_MAX_BODY_BYTES,
+  WEB_FETCH_MAX_REDIRECTS,
   WebFetchSecurityError,
   assertSafePublicUrl,
   createAskUserTool,
@@ -65,6 +67,97 @@ test("web_fetch strips HTML scripts/tags and truncates cleanly", async () => {
   assert.equal(res.status, 200);
   assert.equal(res.title, "MS Learn");
   assert.equal(res.content, "Hello Fabric");
+});
+
+test("web_fetch blocks private addresses in every spelling the URL parser accepts", () => {
+  const blocked = [
+    "https://[::ffff:127.0.0.1]/", // IPv4-mapped IPv6 loopback
+    "https://[::ffff:a9fe:a9fe]/", // IPv4-mapped metadata address, hex form
+    "https://[::]/",
+    "https://[0:0:0:0:0:0:0:1]/",
+    "https://[64:ff9b::a9fe:a9fe]/", // NAT64 metadata
+    "https://[2002:a9fe:a9fe::]/", // 6to4 metadata
+    "https://[fd00::1]/",
+    "https://[fe80::1]/",
+    "https://localhost./", // trailing dot
+    "https://foo.localhost/",
+    "https://2130706433/", // 127.0.0.1 as one number
+    "https://0x7f.1/",
+    "https://100.100.100.200/", // carrier-grade NAT range (some clouds' metadata)
+    "https://224.0.0.1/",
+    "https://intranet/", // single-label name
+    "https://metadata.google.internal/",
+    "https://printer.lan/",
+  ];
+  for (const url of blocked) assert.throws(() => assertSafePublicUrl(url), WebFetchSecurityError, url);
+  assert.throws(() => assertSafePublicUrl("https://user:pw@learn.microsoft.com/"), /credentials/);
+  for (const url of ["https://[2606:4700:4700::1111]/", "https://1.1.1.1/", "https://[::ffff:8.8.8.8]/", "https://learn.microsoft.com./x", "https://fdic.gov/", "https://fc00.example.com/"]) {
+    assert.doesNotThrow(() => assertSafePublicUrl(url), url);
+  }
+});
+
+const fetchCtx = (fetchFn: typeof fetch) => ({ scope: dummyScope, env: dummyEnv, cwd: "/tmp/acme-repo", fetchFn });
+
+test("web_fetch checks every redirect hop and refuses one that points at a private address", async () => {
+  const tool = createWebFetchTool();
+  const asked: string[] = [];
+  const hops: Record<string, Response | (() => Response)> = {};
+  const fetchFn = (async (url: string, init?: RequestInit) => {
+    asked.push(url);
+    assert.equal(init?.redirect, "manual", "redirects are never followed by fetch itself");
+    const next = hops[url];
+    if (!next) throw new Error(`unexpected fetch ${url}`);
+    return typeof next === "function" ? next() : next;
+  }) as typeof fetch;
+  const redirect = (to: string, status = 302) => () => new Response(null, { status, headers: { location: to } });
+
+  hops["https://docs.example.com/a"] = redirect("/b", 301);
+  hops["https://docs.example.com/b"] = () => new Response("landed", { status: 200, headers: { "content-type": "text/plain" } });
+  const ok = await tool.execute({ url: "https://docs.example.com/a" }, fetchCtx(fetchFn));
+  assert.equal(ok.content, "landed");
+  assert.equal(ok.url, "https://docs.example.com/b", "the result names the page that answered");
+
+  asked.length = 0;
+  hops["https://docs.example.com/to-metadata"] = redirect("https://169.254.169.254/metadata/instance");
+  await assert.rejects(() => tool.execute({ url: "https://docs.example.com/to-metadata" }, fetchCtx(fetchFn)), WebFetchSecurityError);
+  assert.deepEqual(asked, ["https://docs.example.com/to-metadata"], "the private hop is never fetched");
+
+  hops["https://docs.example.com/to-http"] = redirect("http://docs.example.com/plain");
+  await assert.rejects(() => tool.execute({ url: "https://docs.example.com/to-http" }, fetchCtx(fetchFn)), /Only https/);
+
+  hops["https://docs.example.com/loop"] = redirect("https://docs.example.com/loop", 307);
+  asked.length = 0;
+  await assert.rejects(() => tool.execute({ url: "https://docs.example.com/loop" }, fetchCtx(fetchFn)), /stopped after 5 redirects/);
+  assert.equal(asked.length, WEB_FETCH_MAX_REDIRECTS + 1);
+
+  hops["https://docs.example.com/not-modified"] = () => new Response(null, { status: 304 });
+  const notModified = await tool.execute({ url: "https://docs.example.com/not-modified" }, fetchCtx(fetchFn));
+  assert.equal(notModified.status, 304, "a 3xx without a location is the answer, not a redirect");
+});
+
+test("web_fetch stops downloading a huge body at its byte cap", async () => {
+  const tool = createWebFetchTool();
+  const chunk = new TextEncoder().encode("a".repeat(64 * 1024));
+  let served = 0;
+  let cancelled = false;
+  const fetchFn = (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          served += chunk.byteLength;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/plain" } },
+    )) as typeof fetch;
+  const res = await tool.execute({ url: "https://docs.example.com/endless", maxChars: 1_000 }, fetchCtx(fetchFn));
+  assert.equal(res.truncated, true);
+  assert.ok(res.content.endsWith("...[truncated]"));
+  assert.ok(cancelled, "the rest of the download is cancelled");
+  assert.ok(served <= WEB_FETCH_MAX_BODY_BYTES + 2 * chunk.byteLength, `served ${served} bytes for an endless body`);
 });
 
 test("ask_user validates options and pauses cleanly via requestUserDecision", async () => {
