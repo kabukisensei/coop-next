@@ -1301,3 +1301,32 @@ test("desktop artifacts reset on session change and ignore the previous session'
   ui.view.setSession("s_acme-next");
   assert.deepEqual(ui.calls, [artifactList, newList, newList]);
 });
+
+test("desktop artifacts ignore a malformed next cursor", async () => {
+  const ui = artifactHarness(async () => artifactResponse({
+    artifacts: [artifactRow("one.sql")], total: 2, nextCursor: "../snapshot",
+  }));
+  ui.view.select("artifacts");
+  await untilArtifacts(() => ui.rows().length === 1);
+  await ui.view.act("artifacts-more", "");
+  assert.deepEqual(ui.calls, [artifactList]);
+  assert.ok(!ui.buttons().some((node) => textOf(node) === "Load more"));
+});
+
+test("desktop artifacts merge a backdated update by session and path", async () => {
+  const row = artifactRow("shared.sql", "proposed");
+  const updated = { ...row, status: "discarded", at: "2026-12-15T00:00:00.000Z" } as const;
+  const otherSession = artifactRow(row.path, "applied", otherArtifactSession);
+  const ui = artifactHarness(async (req) => artifactResponse(req.path === artifactList
+    ? { artifacts: [row], total: 2, nextCursor: artifactCursor }
+    : { artifacts: [updated, otherSession], total: 2 }));
+  ui.view.select("artifacts");
+  await untilArtifacts(() => ui.rows().length === 1);
+  await ui.click("Load more");
+  assert.equal(ui.rows().length, 2);
+  assert.deepEqual(elements(ui.root).flatMap((node) => node.attrs.get("data-status") ?? []), ["discarded", "applied"]);
+});
+
+test("desktop artifacts display a placeholder for an invalid timestamp", () => {
+  assert.equal(formatArtifactTime("not-a-date"), "unknown time");
+});

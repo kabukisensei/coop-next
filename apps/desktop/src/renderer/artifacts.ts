@@ -111,10 +111,15 @@ export class ArtifactsView {
         throw new Error(typeof body?.error === "string" ? body.error : "Could not load artifacts.");
       }
       if (revision !== this.sessionRevision) return;
-      const result = response.body as ArtifactsPage;
+      const { artifacts, total, nextCursor } = response.body as ArtifactsPage;
+      const rows = new Map<string, ArtifactsPage["artifacts"][number]>();
+      for (const row of cursor ? [...this.page.artifacts, ...artifacts] : artifacts) {
+        rows.set(JSON.stringify([row.sessionId, row.path]), row);
+      }
       this.page = {
-        ...result,
-        artifacts: cursor ? [...this.page.artifacts, ...result.artifacts] : result.artifacts,
+        artifacts: [...rows.values()],
+        total,
+        ...(typeof nextCursor === "string" && /^[A-Za-z0-9_-]{43}$/.test(nextCursor) ? { nextCursor } : {}),
         ...(cursor && this.page.revealNotice ? { revealNotice: this.page.revealNotice } : {}),
         loading: false,
         lastLoaded: Date.now(),

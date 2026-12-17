@@ -572,6 +572,7 @@ export interface ArtifactsViewState extends ArtifactsPage {
 /** A 24-hour timestamp in the window's local time zone. */
 export function formatArtifactTime(at: string, now = new Date()): string {
   const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return "unknown time";
   const pad = (value: number) => String(value).padStart(2, "0");
   const day = (value: Date) => `${String(value.getFullYear()).padStart(4, "0")}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
