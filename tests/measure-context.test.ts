@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { analyzeRequest, checkContextBudget, loadContextBudget, measureContext, runMeasureCli } from "../evals/measure-context.ts";
+import { openCoopHarness } from "../packages/runtime/src/index.ts";
+
+const charter = "<coop_charter>\nRules here.\n</coop_charter>";
+const developer = "\n\n<coop_client_material>Client material</coop_client_material>";
+const small = { type: "function", name: "read", description: "read" };
+const large = { type: "function", name: "lookup", description: "a longer tool description" };
+const declaration = { type: "additional_tools", role: "developer", tools: [small, large] };
+const body = {
+  model: "acme-model",
+  tool_choice: "auto",
+  parallel_tool_calls: false,
+  input: [
+    declaration,
+    { role: "developer", content: charter + developer },
+    { role: "user", content: [{ type: "input_text", text: "hi" }] },
+  ],
+};
+
+test("analyzeRequest counts the tool declaration, tagged charter, developer text and user text", () => {
+  const measured = analyzeRequest(body);
+  const { tools, charter: charterSize, otherDeveloper, user, other } = measured.sections;
+  assert.equal(measured.model, body.model);
+  assert.equal(measured.tool_choice, "auto");
+  assert.equal(measured.parallel_tool_calls, false);
+  assert.equal(tools.chars, JSON.stringify(declaration).length);
+  assert.equal(tools.count, 2);
+  assert.deepEqual(tools.byTool.map(({ name, chars }) => [name, chars]), [
+    [large.name, JSON.stringify(large).length],
+    [small.name, JSON.stringify(small).length],
+  ]);
+  assert.equal(charterSize.chars, charter.length);
+  assert.equal(otherDeveloper.chars, developer.length);
+  assert.deepEqual(user, { chars: 2, estimatedTokens: 1 });
+  assert.deepEqual(other, { chars: 0, estimatedTokens: 0, count: 0 });
+  assert.equal(measured.total.chars, measured.fixed.chars + 2);
+  assert.equal(measured.total.estimatedTokens, Math.ceil(measured.total.chars / 4));
+  assert.deepEqual(analyzeRequest({ ...body, input: [...body.input].reverse() }), measured);
+});
+
+test("analyzeRequest accounts for unknown input items in other", () => {
+  const unknown = { type: "future_item", role: "developer", content: "new data" };
+  const measured = analyzeRequest({ ...body, input: [...body.input, unknown] });
+  assert.equal(measured.sections.other.count, 1);
+  assert.equal(measured.sections.other.chars, JSON.stringify(unknown).length);
+  assert.equal(measured.total.chars, analyzeRequest(body).total.chars + JSON.stringify(unknown).length);
+});
+
+test("analyzeRequest recognizes an empty tool declaration", () => {
+  const empty = { ...declaration, tools: [] };
+  const { sections } = analyzeRequest({ ...body, input: [empty] });
+  assert.deepEqual(sections.tools.byTool, []);
+  assert.equal(sections.tools.count, 0);
+  assert.equal(sections.tools.chars, JSON.stringify(empty).length);
+  assert.equal(sections.other.count, 0);
+});
+
+test("analyzeRequest counts Unicode code points in tool JSON", () => {
+  const tool = { ...small, description: "é漢🚀" };
+  const json = JSON.stringify(tool);
+  const { sections } = analyzeRequest({ input: [{ ...declaration, tools: [tool] }] });
+  assert.equal(sections.tools.byTool[0]?.chars, [...json].length);
+  assert.ok(Buffer.byteLength(json) > json.length);
+  assert.ok(json.length > [...json].length);
+});
+
+test("real provider measures registered tools, the charter and hi within the committed budget", async () => {
+  let names: string[] = [];
+  const measured = await measureContext({
+    openHarness: async (options) => {
+      const coop = await openCoopHarness(options);
+      names = coop.registry.list().map(({ name }) => name).sort();
+      return coop;
+    },
+  });
+  assert.equal(measured.contentEncoding, "zstd");
+  assert.ok(measured.wireBytes > 0 && measured.wireBytes < measured.requestJson.chars);
+  assert.ok(names.length > 0, "the harness must register tools for this turn");
+  assert.deepEqual(measured.sections.tools.byTool.map(({ name }) => name).sort(), names);
+  assert.equal(measured.sections.tools.count, names.length);
+  assert.ok(measured.sections.charter.chars > 0, "the tagged charter must reach the provider");
+  assert.deepEqual(measured.sections.user, { chars: "hi".length, estimatedTokens: 1 });
+  assert.equal(measured.sections.other.count, 0);
+  assert.deepEqual(checkContextBudget(measured, await loadContextBudget()), []);
+});
+
+test("--check names the inflated tool and its breached ceiling and passes under budget", async () => {
+  const measured = await measureContext();
+  const budget = await loadContextBudget();
+  const under = structuredClone(measured);
+  const over = structuredClone(measured);
+  const tool = over.sections.tools.byTool[0]!;
+  const increase = budget.perTool + 1 - tool.chars;
+  tool.chars += increase;
+  over.sections.tools.chars += increase;
+  over.fixed.chars += increase;
+  const errors: string[] = [];
+  const io = { out() {}, err: (line: string) => errors.push(line) };
+  assert.equal(await runMeasureCli(["--check"], io, async () => under), 0);
+  assert.deepEqual(errors, []);
+  assert.equal(await runMeasureCli(["--check"], io, async () => over), 1);
+  assert.deepEqual(errors, [`Budget breach: perTool (${tool.name}) measured ${tool.chars}, ceiling ${budget.perTool}.`]);
+});
+
+test("budget checker returns every breached ceiling", () => {
+  const measured = analyzeRequest(body);
+  const breaches = checkContextBudget(measured, { tools: 0, charter: 0, fixed: 0, toolCount: 0, perTool: 0 });
+  assert.deepEqual(breaches.map(({ name }) => name), ["tools", "charter", "fixed", "toolCount", "perTool (lookup)", "perTool (read)"]);
+});
+
+test("measureContext restores fetch after success", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  await measureContext();
+  assert.strictEqual(globalThis.fetch, original);
+});
+
+test("measureContext restores fetch after a thrown error", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  await assert.rejects(measureContext({
+    openHarness: async () => {
+      assert.notStrictEqual(globalThis.fetch, original);
+      throw new Error("test harness open failed");
+    },
+  }), /test harness open failed/);
+  assert.strictEqual(globalThis.fetch, original);
+});
+
+test("measureContext never calls the original fetch while intercepting", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response("unexpected");
+  };
+  await measureContext();
+  assert.equal(calls, 0);
+});
+
+test("measureContext rejects when the harness sends no request", { timeout: 3000 }, async () => {
+  await assert.rejects(measureContext({
+    openHarness: async () => ({
+      prompt: async () => ({ status: "done" }),
+      close: async () => {},
+    }),
+  }), /No provider request captured/);
+});
+
+test("measureContext removes its scratch directory after success", async () => {
+  let scratch: string | undefined;
+  await measureContext({
+    openHarness: async (options) => {
+      scratch = options.cwd;
+      await access(scratch);
+      return openCoopHarness(options);
+    },
+  });
+  assert.ok(scratch);
+  await assert.rejects(access(scratch), { code: "ENOENT" });
+});
+
+test("measureContext removes its scratch directory after failure", async () => {
+  let scratch: string | undefined;
+  await assert.rejects(measureContext({
+    openHarness: async (options) => {
+      scratch = options.cwd;
+      await access(scratch);
+      throw new Error("test harness open failed");
+    },
+  }), /test harness open failed/);
+  assert.ok(scratch);
+  await assert.rejects(access(scratch), { code: "ENOENT" });
+});
+
+test("measureContext decodes a plain JSON request and rejects invalid request bytes", async () => {
+  const fetchBody = (body: string) => measureContext({
+    openHarness: async () => ({
+      prompt: async () => {
+        await fetch("https://chatgpt.com/backend-api/codex/responses", { method: "POST", body });
+        return { status: "done" };
+      },
+      close: async () => {},
+    }),
+  });
+  const json = JSON.stringify(body);
+  const measured = await fetchBody(json);
+  assert.equal(measured.sections.tools.count, 2);
+  assert.equal(measured.wireBytes, Buffer.byteLength(json));
+  assert.equal(measured.contentEncoding, null);
+  await assert.rejects(fetchBody("invalid"), /Captured request is not valid JSON/);
+});
+
+test("--project requires a readable project file and loads architecture and explicit client memory", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "coop-measure-project-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const clientBase = path.join(dir, "clients");
+  const client = path.join(clientBase, "acme-measure");
+  const pack = path.join(dir, ".coop");
+  const errors: string[] = [];
+  const output: string[] = [];
+  const io = { out: (line: string) => output.push(line), err: (line: string) => errors.push(line) };
+  const run = (...args: string[]) => runMeasureCli(["--json", "--project", dir, ...args], io);
+  assert.equal(await run(), 2);
+  assert.match(errors[0]!, /\.coop\/project\.yml/);
+  await mkdir(pack);
+  await writeFile(path.join(pack, "project.yml"), [
+    "schema_version: 1",
+    "client_id: acme-measure",
+    "repositories: [{ name: warehouse, path: ./sql, role: tsql }]",
+  ].join("\n"));
+  const bare = await measureContext();
+  assert.equal(await run("--top", "0"), 0);
+  const project = JSON.parse(output[0]!);
+  assert.deepEqual(project.sections.tools.byTool, []);
+  assert.equal(project.sections.otherDeveloper.chars, bare.sections.otherDeveloper.chars);
+  await mkdir(client, { recursive: true });
+  const architecture = "Example architecture";
+  const memory = "Example approved memory";
+  await writeFile(path.join(pack, "architecture.md"), architecture);
+  await writeFile(path.join(client, "memory.md"), memory);
+  assert.equal(await run("--client-dir", clientBase), 0);
+  const withMaterial = JSON.parse(output[1]!);
+  assert.equal(withMaterial.sections.otherDeveloper.chars, project.sections.otherDeveloper.chars
+    + `\n\n## Client Architecture (.coop/architecture.md)\n${architecture}`.length
+    + `\n\n## Approved Client Memory\n${memory}`.length);
+});

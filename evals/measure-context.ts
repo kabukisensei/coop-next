@@ -1,0 +1,331 @@
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import { zstdDecompressSync } from "node:zlib";
+import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { loadProjectConfig, localPathProblem, resolveScope } from "../packages/config/src/index.ts";
+import { scriptEntry } from "../packages/config/src/script-entry.ts";
+import { createConfiguredModels, openCoopHarness, type OpenCoopHarnessOptions } from "../packages/runtime/src/index.ts";
+
+const TOKEN_ESTIMATE = "ceil(chars/4), a character-based estimate rather than a tokenizer count";
+const BUDGET_FILE = new URL("./context-budget.json", import.meta.url);
+const REQUEST_OPTIONS = new Set([
+  "model", "store", "stream", "input", "text", "include", "prompt_cache_key",
+  "tool_choice", "parallel_tool_calls", "max_output_tokens",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function chars(text: string): number {
+  return [...text].length;
+}
+
+function jsonChars(value: unknown): number {
+  return chars(JSON.stringify(value) ?? "");
+}
+
+function size(chars: number) {
+  return { chars, estimatedTokens: Math.ceil(chars / 4) };
+}
+
+function messageText(content: unknown): string | undefined {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content) || !content.every((part) =>
+    isRecord(part) && part.type === "input_text" && typeof part.text === "string"
+  )) return undefined;
+  return content.map((part) => part.text).join("");
+}
+
+/** Counts text by Unicode code point and tool declarations by compact JSON, including their wrappers. */
+export function analyzeRequest(body: unknown) {
+  if (!isRecord(body)) throw new Error("Expected a provider request JSON object.");
+  const tools: Array<{ name: string; chars: number; estimatedTokens: number }> = [];
+  let toolsChars = 0;
+  let charterChars = 0;
+  let developerChars = 0;
+  let userChars = 0;
+  let otherChars = 0;
+  let otherItems = 0;
+  const inputs = body.input;
+  for (const item of Array.isArray(inputs) ? inputs : []) {
+    if (isRecord(item)) {
+      if (item.type === "additional_tools" && item.role === "developer" && Array.isArray(item.tools)) {
+        toolsChars += jsonChars(item);
+        for (const tool of item.tools) {
+          tools.push({
+            name: isRecord(tool) && typeof tool.name === "string" ? tool.name : "(unnamed tool)",
+            ...size(jsonChars(tool)),
+          });
+        }
+        continue;
+      }
+      const text = item.type === undefined || item.type === "message" ? messageText(item.content) : undefined;
+      if (text !== undefined && item.role === "developer") {
+        const charter = /^<coop_charter>[\s\S]*?<\/coop_charter>/.exec(text)?.[0] ?? "";
+        charterChars += chars(charter);
+        developerChars += chars(text.slice(charter.length));
+        continue;
+      }
+      if (text !== undefined && item.role === "user") {
+        userChars += chars(text);
+        continue;
+      }
+    }
+    otherItems++;
+    otherChars += jsonChars(item);
+  }
+
+  if (inputs !== undefined && !Array.isArray(inputs)) {
+    otherItems++;
+    otherChars += jsonChars(inputs);
+  }
+  for (const [key, value] of Object.entries(body)) {
+    if (REQUEST_OPTIONS.has(key)) continue;
+    otherItems++;
+    otherChars += jsonChars({ [key]: value });
+  }
+
+  tools.sort((a, b) => b.chars - a.chars);
+  const fixed = toolsChars + charterChars + developerChars;
+  return {
+    model: typeof body.model === "string" ? body.model : null,
+    tool_choice: body.tool_choice ?? null,
+    parallel_tool_calls: body.parallel_tool_calls ?? null,
+    tokenEstimate: TOKEN_ESTIMATE,
+    sections: {
+      tools: { ...size(toolsChars), count: tools.length, byTool: tools },
+      charter: size(charterChars),
+      otherDeveloper: size(developerChars),
+      user: size(userChars),
+      other: { ...size(otherChars), count: otherItems },
+    },
+    fixed: size(fixed),
+    total: size(fixed + userChars + otherChars),
+    requestJson: size(jsonChars(body)),
+  };
+}
+
+export interface MeasureOptions {
+  project?: string;
+  /** Directory containing per-client subdirectories. */
+  clientDir?: string;
+  /** Harness seam for tests of capture and cleanup. */
+  openHarness?: (options: OpenCoopHarnessOptions) => Promise<{
+    prompt(text: string): Promise<{ status: string }>;
+    close(): Promise<void>;
+  }>;
+}
+
+const CANNED_REPLY = [
+  'data: {"type":"response.created","response":{"id":"r1"}}',
+  'data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}',
+  "data: [DONE]",
+  "",
+].join("\n\n");
+
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+
+function decodeRequest(bytes: Buffer): unknown {
+  const zstd = bytes.subarray(0, ZSTD_MAGIC.length).equals(ZSTD_MAGIC);
+  try {
+    const json = zstd ? zstdDecompressSync(bytes) : bytes;
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
+  } catch {
+    throw new Error(zstd ? "Captured request is not valid zstd-compressed JSON." : "Captured request is not valid JSON.");
+  }
+}
+
+class UsageError extends Error {}
+
+async function measurementScope(scratch: string, options: MeasureOptions) {
+  if (options.clientDir !== undefined && options.project === undefined) {
+    throw new UsageError("--client-dir requires --project.");
+  }
+  try {
+    for (const dir of [options.project, options.clientDir]) {
+      if (dir === undefined) continue;
+      const problem = localPathProblem(dir);
+      if (problem) throw new Error(problem);
+    }
+    const cwd = options.project === undefined ? scratch : await realpath(options.project);
+    const project = options.project === undefined
+      ? { schema_version: 1 as const, client_id: "acme-measure", repositories: [] }
+      : await loadProjectConfig(cwd);
+    const scope = resolveScope({
+      repoRoot: cwd,
+      project,
+      machineDir: path.join(scratch, "machine"),
+      clientBaseDir: options.clientDir ?? path.join(scratch, "clients"),
+    });
+    // Project and client material are read in place. Keep runtime paths for writes in scratch.
+    scope.paths.auditLogPath = path.join(scratch, "guardrails-audit.jsonl");
+    scope.paths.sqlitePath = path.join(scratch, "agent.sqlite");
+    scope.paths.backupsDir = path.join(scratch, "backups");
+    scope.paths.proposedLearningsPath = path.join(scratch, "proposed-learnings.jsonl");
+    return { cwd, scope };
+  } catch (error) {
+    if (options.project !== undefined) {
+      throw new UsageError(`Cannot load --project with .coop/project.yml: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    throw error;
+  }
+}
+
+let measuring = false;
+
+/** Captures one fresh-session request. The network interceptor is process-wide during the probe. */
+export async function measureContext(options: MeasureOptions = {}) {
+  if (measuring) throw new Error("A context measurement is already running in this process.");
+  measuring = true;
+  const originalFetch = globalThis.fetch;
+  let scratch: string | undefined;
+  try {
+    scratch = await mkdtemp(path.join(os.tmpdir(), "coop-measure-"));
+    const { cwd, scope } = await measurementScope(scratch, options);
+    const credentials = new InMemoryCredentialStore();
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const header = encode({ alg: "none", typ: "JWT" });
+    const payload = encode({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-measure" }, exp: 4102444800 });
+    await credentials.modify("openai-codex", async () => ({
+      type: "oauth",
+      access: `${header}.${payload}.fake-signature`,
+      refresh: "fake-refresh",
+      expires: Date.now() + 3600_000,
+    }));
+    let captured: Promise<{ bytes: Buffer; contentEncoding: string | null }> | undefined;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      captured ??= request.arrayBuffer().then((body) => ({
+        bytes: Buffer.from(body),
+        contentEncoding: request.headers.get("content-encoding"),
+      }));
+      await captured;
+      return new Response(CANNED_REPLY, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+
+    const choice = createConfiguredModels({}, { credentials });
+    // Pin SSE so the provider cannot try its WebSocket transport before reaching intercepted fetch.
+    const streamSimple = choice.models.streamSimple.bind(choice.models);
+    choice.models.streamSimple = (model, context, opts) => streamSimple(model, context, {
+      ...opts,
+      transport: "sse",
+      // The cache key is in the body, so give it a stable value for reproducible compression.
+      sessionId: "00000000-0000-0000-0000-000000000000",
+    });
+    const coop = await (options.openHarness ?? openCoopHarness)({
+      sessionId: "measure-context", scope, cwd, models: choice.models, model: choice.model,
+      stageFileEdits: true, storage: "memory",
+    });
+    try {
+      const result = await coop.prompt("hi");
+      if (!captured) throw new Error("No provider request captured while prompting the harness.");
+      if (result.status !== "done") throw new Error("The harness did not complete the measurement turn.");
+      const { bytes, contentEncoding } = await captured;
+      return { ...analyzeRequest(decodeRequest(bytes)), wireBytes: bytes.length, contentEncoding };
+    } finally {
+      await coop.close();
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    measuring = false;
+    if (scratch) await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+const BUDGET_KEYS = ["tools", "charter", "fixed", "toolCount", "perTool"] as const;
+type BudgetKey = (typeof BUDGET_KEYS)[number];
+type ContextBudget = Record<BudgetKey, number>;
+
+export async function loadContextBudget(): Promise<ContextBudget> {
+  const budget: unknown = JSON.parse(await readFile(BUDGET_FILE, "utf8"));
+  if (!isRecord(budget) || !BUDGET_KEYS.every((key) =>
+    typeof budget[key] === "number" && Number.isSafeInteger(budget[key]) && budget[key] >= 0
+  )) throw new Error("context-budget.json needs a nonnegative integer for every ceiling.");
+  return budget as ContextBudget;
+}
+
+export function checkContextBudget(analysis: ReturnType<typeof analyzeRequest>, budget: ContextBudget) {
+  const { tools, charter } = analysis.sections;
+  const candidates = [
+    { name: "tools", measured: tools.chars, ceiling: budget.tools },
+    { name: "charter", measured: charter.chars, ceiling: budget.charter },
+    { name: "fixed", measured: analysis.fixed.chars, ceiling: budget.fixed },
+    { name: "toolCount", measured: tools.count, ceiling: budget.toolCount },
+    ...tools.byTool.map((tool) => ({ name: `perTool (${tool.name})`, measured: tool.chars, ceiling: budget.perTool })),
+  ];
+  return candidates.filter(({ measured, ceiling }) => measured > ceiling);
+}
+
+function formatMeasurement(measurement: Awaited<ReturnType<typeof measureContext>>, top: number): string {
+  const { sections, model, tool_choice, parallel_tool_calls, wireBytes, contentEncoding } = measurement;
+  const rows = [
+    [`Tools (${sections.tools.count})`, sections.tools],
+    ["Charter", sections.charter],
+    ["Other developer text", sections.otherDeveloper],
+    ["User text", sections.user],
+    [`Other (${sections.other.count} items)`, sections.other],
+    ["Fixed context", measurement.fixed],
+    ["Total context", measurement.total],
+    ["Full request JSON", measurement.requestJson],
+    ...sections.tools.byTool.slice(0, top).map((tool) => [`  ${tool.name}`, tool] as const),
+  ] as const;
+  const width = Math.max("Section".length, ...rows.map(([name]) => name.length));
+  const row = (name: string, count: string | number, tokens: string | number) =>
+    `${name.padEnd(width)}  ${String(count).padStart(8)}  ${String(tokens).padStart(13)}`;
+  return [
+    `Model ${model ?? "(missing)"} | tool_choice=${JSON.stringify(tool_choice)} | parallel_tool_calls=${JSON.stringify(parallel_tool_calls)}`,
+    `Wire body ${wireBytes} bytes (${contentEncoding ?? "identity"})`,
+    `Estimated tokens use ${measurement.tokenEstimate}.`,
+    "",
+    row("Section", "Chars", "Est. tokens"),
+    ...rows.map(([name, { chars, estimatedTokens }]) => row(name, chars, estimatedTokens)),
+  ].join("\n");
+}
+
+export async function runMeasureCli(
+  argv: string[],
+  io: { out: (line: string) => void; err: (line: string) => void } = {
+    out: (line) => process.stdout.write(`${line}\n`),
+    err: (line) => process.stderr.write(`${line}\n`),
+  },
+  measure: typeof measureContext = measureContext,
+): Promise<number> {
+  try {
+    const { values } = parseArgs({
+      args: argv[0] === "--" ? argv.slice(1) : argv,
+      options: {
+        json: { type: "boolean" }, check: { type: "boolean" }, top: { type: "string", default: "8" },
+        project: { type: "string" }, "client-dir": { type: "string" },
+      },
+    });
+    const top = Number(values.top);
+    if (!/^\d+$/.test(values.top) || !Number.isSafeInteger(top)) throw new UsageError("--top requires a nonnegative integer.");
+    if (values.check && values.project !== undefined) throw new UsageError("--check requires the bare scope. Run --project separately.");
+    if (values.project === "" || values["client-dir"] === "") throw new UsageError("Directory arguments must be nonempty.");
+    const measurement = await measure({
+      ...(values.project !== undefined ? { project: values.project } : {}),
+      ...(values["client-dir"] !== undefined ? { clientDir: values["client-dir"] } : {}),
+    });
+    const breaches = values.check ? checkContextBudget(measurement, await loadContextBudget()) : [];
+    const { tools } = measurement.sections;
+    io.out(values.json ? JSON.stringify({
+      ...measurement,
+      sections: { ...measurement.sections, tools: { ...tools, byTool: tools.byTool.slice(0, top) } },
+    }, null, 2) : formatMeasurement(measurement, top));
+    for (const breach of breaches) io.err(`Budget breach: ${breach.name} measured ${breach.measured}, ceiling ${breach.ceiling}.`);
+    return breaches.length > 0 ? 1 : 0;
+  } catch (error) {
+    io.err(error instanceof Error ? error.message : String(error));
+    return 2;
+  }
+}
+
+const entry = scriptEntry(process.argv[1], import.meta.url);
+if (entry === "run") process.exitCode = await runMeasureCli(process.argv.slice(2));
+if (entry === "unrecognised") {
+  process.stderr.write("Cannot identify the measure-context script entry.\n");
+  process.exitCode = 2;
+}
