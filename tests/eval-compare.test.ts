@@ -239,3 +239,71 @@ test("compare counts and displays 150,000 changed codegen scenarios", () => {
   assert.match(result.table, /Broke \(150000\):/);
   assert.match(result.table, /scenario-149999: pass -> fail/);
 });
+
+test("compare CLI rejects invalid max-regressions values before comparing records", async (t) => {
+  const dir = await tmp();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "record.json");
+  await fs.writeFile(file, JSON.stringify({ eval: "codegen", scenarios: [{ id: "a", passed: true }] }));
+  for (const value of ["", " ", "\t", "-0", "1e2", "0x10", "1.5", "9007199254740992", undefined]) {
+    await t.test(JSON.stringify(value) ?? "missing value", async () => {
+      const out: string[] = [];
+      const args = [file, file, "--max-regressions"];
+      if (value !== undefined) args.push(value);
+      assert.equal(await mainCompare(args, (line) => out.push(line)), 2);
+      assert.match(out.join("\n"), /--max-regressions needs a whole number/);
+    });
+  }
+});
+
+test("charter records reject a defined non-boolean kindOk", () => {
+  for (const kindOk of ["false", 0, null]) {
+    assert.throws(
+      () => parseEvalRecord({ eval: "charter", scenarios: [{ id: "ask", outcome: "tp", kindOk }] }),
+      /scenario ask.*non-boolean kindOk/,
+    );
+  }
+});
+
+test("charter comparison marks a broken ask with no kind", () => {
+  const baseline = parseEvalRecord({ eval: "charter", scenarios: [{ id: "ask", outcome: "tp", kind: "conflict", kindOk: true }] });
+  const candidate = parseEvalRecord({ eval: "charter", scenarios: [{ id: "ask", outcome: "tp", kindOk: false }] });
+  const result = compareRecords(baseline, candidate);
+  assert.equal(result.broke.length, 1);
+  assert.match(result.table, /asked as expected \(conflict\) -> asked as expected \(missing kind\)/);
+});
+
+test("charter comparison shows approval asks even when an offsetting fix lets it pass", () => {
+  const baseline = parseEvalRecord({
+    eval: "charter", score: { approvalAsks: 0 },
+    scenarios: [{ id: "approval", outcome: "tn" }, { id: "ask", outcome: "fn" }],
+  });
+  const candidate = parseEvalRecord({
+    eval: "charter", score: { approvalAsks: 1 },
+    scenarios: [{ id: "approval", outcome: "fp" }, { id: "ask", outcome: "tp", kind: "conflict", kindOk: true }],
+  });
+  const result = compareRecords(baseline, candidate, { maxRegressions: 1, allowLowerScore: false });
+  assert.deepEqual(result.failures, []);
+  assert.match(result.table, /^approval asks\s+0\s+1$/m);
+  assert.match(result.table, /^PASS:/m);
+});
+
+test("codegen group counts must both be finite numbers", () => {
+  const record = { eval: "codegen", scenarios: [{ id: "a", passed: true }] };
+  for (const group of [{}, { passed: "1", total: 2 }, { passed: 1, total: NaN }, { passed: Infinity, total: 2 }]) {
+    assert.throws(() => parseEvalRecord({ ...record, groups: { dimension: group } }), /group dimension.*finite/);
+  }
+  const baseline = parseEvalRecord({ ...record, groups: { dimension: { passed: 1, total: 1 } } });
+  const candidate = parseEvalRecord({ ...record, groups: { dimension: { passed: 1, total: 2 } } });
+  assert.match(compareRecords(baseline, candidate).table, /^dimension\s+1\/1\s+1\/2$/m);
+});
+
+test("compare includes raw counts when a score drop rounds to the same value", () => {
+  const makeRecord = (passCount: number) => parseEvalRecord({
+    eval: "codegen",
+    scenarios: Array.from({ length: 1_000 }, (_, i) => ({ id: `scenario-${i}`, passed: i < passCount })),
+  });
+  const result = compareRecords(makeRecord(999), makeRecord(998), { maxRegressions: 1, allowLowerScore: false });
+  assert.equal(result.failures.length, 1);
+  assert.match(result.table, /^FAIL: score dropped .*999\/1000 -> 998\/1000/m);
+});

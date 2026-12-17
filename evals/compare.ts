@@ -37,7 +37,8 @@ export interface EvalRecord {
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const fmt = (n: unknown) => (typeof n === "number" && Number.isFinite(n) ? n.toFixed(2) : "n/a");
+const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const fmt = (n: unknown) => (isFiniteNumber(n) ? n.toFixed(2) : "n/a");
 
 /** Reads a record that `--record` wrote. Throws with a plain reason when the file is not one. */
 export function parseEvalRecord(raw: unknown, label = "record"): EvalRecord {
@@ -61,11 +62,15 @@ export function parseEvalRecord(raw: unknown, label = "record"): EvalRecord {
       const detail = r.passed ? "pass" : typeof r.error === "string" ? "adapter error" : failed.length ? `failed: ${failed.join("; ")}` : "fail";
       return { id: r.id, right: r.passed, detail };
     });
-    const groups = isRecord(raw.groups)
-      ? Object.entries(raw.groups)
-          .filter(([, v]) => isRecord(v))
-          .map(([g, v]) => [g, `${(v as Record<string, unknown>).passed}/${(v as Record<string, unknown>).total}`] as [string, string])
-      : [];
+    const groups: EvalRecord["scores"] = [];
+    if (isRecord(raw.groups)) {
+      for (const [group, value] of Object.entries(raw.groups)) {
+        if (!isRecord(value) || !isFiniteNumber(value.passed) || !isFiniteNumber(value.total)) {
+          throw new Error(`${label}: group ${group} needs finite passed and total counts.`);
+        }
+        groups.push([group, `${value.passed}/${value.total}`]);
+      }
+    }
     const headline = typeof raw.passRate === "number" ? raw.passRate : scenarios.filter((s) => s.right).length / Math.max(1, scenarios.length);
     return { eval: "codegen", adapter, ...(at ? { at } : {}), headline, scores: [["pass rate", fmt(headline)], ...groups], scenarios };
   }
@@ -74,10 +79,13 @@ export function parseEvalRecord(raw: unknown, label = "record"): EvalRecord {
     const scenarios = raw.scenarios.map((s, i) => {
       const r = each(s, i);
       if (r.outcome !== "tp" && r.outcome !== "fp" && r.outcome !== "fn" && r.outcome !== "tn") throw new Error(`${label}: scenario ${r.id} has no outcome.`);
+      if (r.kindOk !== undefined && typeof r.kindOk !== "boolean") throw new Error(`${label}: scenario ${r.id} has a non-boolean kindOk flag.`);
       // An older record has no kindOk: an expected ask then counts as right (the kind can't be told).
       const right = r.outcome === "tn" || (r.outcome === "tp" && r.kindOk !== false);
       const what = { tp: "asked as expected", tn: "proceeded as expected", fp: "asked when it should not", fn: "did not ask" }[r.outcome];
-      const kind = typeof r.kind === "string" ? ` (${r.kind}${r.kindOk === false ? ", wrong kind" : ""})` : "";
+      const kind = typeof r.kind === "string"
+        ? ` (${r.kind}${r.kindOk === false ? ", wrong kind" : ""})`
+        : r.kindOk === false ? " (missing kind)" : "";
       return { id: r.id, right, detail: `${what}${kind}` };
     });
     const sc = isRecord(raw.score) ? raw.score : {};
@@ -92,6 +100,7 @@ export function parseEvalRecord(raw: unknown, label = "record"): EvalRecord {
         ["precision", fmt(sc.precision)],
         ["recall", fmt(sc.recall)],
         ["kind", fmt(sc.kindAccuracy)],
+        ["approval asks", isFiniteNumber(sc.approvalAsks) ? String(sc.approvalAsks) : "n/a"],
       ],
       scenarios,
     };
@@ -147,7 +156,14 @@ export function compareRecords(baseline: EvalRecord, candidate: EvalRecord, opts
 
   const failures: string[] = [];
   if (broke.length > opts.maxRegressions) failures.push(`${broke.length} scenario(s) broke (max ${opts.maxRegressions})`);
-  if (!opts.allowLowerScore && sharedCandidate < sharedBaseline) failures.push(`score dropped ${sharedBaseline.toFixed(2)} -> ${sharedCandidate.toFixed(2)}`);
+  if (!opts.allowLowerScore && sharedCandidate < sharedBaseline) {
+    const roundedBaseline = sharedBaseline.toFixed(2);
+    const roundedCandidate = sharedCandidate.toFixed(2);
+    const drop = roundedBaseline === roundedCandidate
+      ? `${sharedB}/${shared} -> ${sharedC}/${shared}`
+      : `${roundedBaseline} -> ${roundedCandidate}`;
+    failures.push(`score dropped ${drop}`);
+  }
 
   return {
     eval: baseline.eval,
@@ -223,8 +239,9 @@ export function parseCompareArgs(argv: string[]): { baseline: string; candidate:
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--max-regressions") {
-      const n = Number(argv[++i]);
-      if (!Number.isInteger(n) || n < 0) throw new Error("--max-regressions needs a whole number, 0 or more.");
+      const raw = argv[++i];
+      const n = raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (!Number.isSafeInteger(n)) throw new Error("--max-regressions needs a whole number, 0 or more.");
       opts.maxRegressions = n;
     } else if (a === "--allow-lower-score") opts.allowLowerScore = true;
     else if (a.startsWith("--")) throw new Error(`Unknown option ${a}.`);
