@@ -1,5 +1,6 @@
 import type { ModelChangeResponse, SessionModelsInfo } from "@coop/daemon";
 import type { AttachmentView, AuthState, CoopBridge, HostEvent, HostStatus } from "../shared/bridge.ts";
+import { ArtifactsView } from "./artifacts.ts";
 import { REVIEW_COMMENT_MAX, reviewDecisionBody } from "./change-set-card.ts";
 import { connectAuth } from "./auth-sync.ts";
 import { Dialogs, Draft, pastedImageOnly, pickFiles, sendDraft, sendPath, SteerBook, steerKeyLabel } from "./composer.ts";
@@ -19,6 +20,9 @@ const $ = (id: string) => document.getElementById(id)!;
 const modelNote = $("model-note");
 const modelChip = $("model");
 const stream = $("stream");
+const composerSection = $("composer-section");
+const chatTab = $("chat-tab") as HTMLButtonElement;
+const artifactsTab = $("artifacts-tab") as HTMLButtonElement;
 const composer = $("composer") as HTMLTextAreaElement;
 const sendButton = $("send");
 const steerButton = $("steer") as HTMLButtonElement;
@@ -53,7 +57,8 @@ const modelMenu = $("model-menu");
 let ids = 0;
 const newId = () => `d${Date.now().toString(36)}${(ids++).toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
-const sessionPath = (rest: string) => `/v1/sessions/${state.sessionId ?? ""}${rest}`;
+const sessionPath = (rest: string, sessionId = state.sessionId) => `/v1/sessions/${sessionId ?? ""}${rest}`;
+const artifacts = new ArtifactsView(coop, sessionPath, schedule);
 
 const outbox = new Outbox({
   send: (requestId, text, attachments) =>
@@ -74,6 +79,9 @@ function dispatch(action: ViewAction): void {
 // What was last drawn: the stream is redrawn only when the state changed, and the queue only when it
 // changed, so a redraw never takes a person's text selection or a half-edited queued message.
 let drawnState: ViewState | null = null;
+let drewArtifacts = false;
+let chatScrollTop = 0;
+let chatAtBottom = true;
 let drawnStatus: HostStatus | undefined | null = null;
 let drawnAuth: AuthState | null = null;
 let queueDirty = true;
@@ -208,11 +216,28 @@ function render(): void {
   document.body.dataset.auth = auth.state;
   // The host's revision this drawing shows (the smoke waits on it).
   document.body.dataset.authRevision = String(authRevision);
-  if (drawnState !== state || drawnStatus !== status || drawnAuth !== auth) {
+  artifacts.setSession(open ? status.sessionId : undefined);
+  const showingArtifacts = artifacts.active;
+  const inChat = !showingArtifacts;
+  artifactsTab.disabled = !open;
+  for (const [tab, selected] of [[chatTab, inChat], [artifactsTab, showingArtifacts]] as const) {
+    tab.classList.toggle("on", selected);
+    if (selected) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
+  if (showingArtifacts && !drewArtifacts) {
+    chatScrollTop = stream.scrollTop;
+    chatAtBottom = stream.scrollHeight - chatScrollTop - stream.clientHeight < 40;
+  }
+  const artifactScrollTop = drewArtifacts ? stream.scrollTop : 0;
+  keepFocus("data-artifact-focus", () => artifacts.draw(document, stream, composerSection));
+  if (showingArtifacts) {
+    if (stream.scrollTop !== artifactScrollTop) stream.scrollTop = artifactScrollTop;
+  } else if (drewArtifacts || drawnState !== state || drawnStatus !== status || drawnAuth !== auth) {
     drawnState = state;
     drawnStatus = status;
     drawnAuth = auth;
-    const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40;
+    const atBottom = drewArtifacts ? chatAtBottom : stream.scrollHeight - stream.scrollTop - stream.clientHeight < 40;
     const focused = document.activeElement;
     const field = focused instanceof HTMLInputElement ? focused.dataset.reviewComment : undefined;
     const reviewButton = focused instanceof HTMLButtonElement ? focused.dataset : undefined;
@@ -228,11 +253,13 @@ function render(): void {
       )?.focus({ preventScroll: true });
     }
     if (atBottom) stream.scrollTop = stream.scrollHeight;
+    else if (drewArtifacts) stream.scrollTop = chatScrollTop;
     const working = $("working");
     working.hidden = !(status?.state === "open" && state.busy);
     draw(document, working, working.hidden ? [] : renderWorking(state, Date.now() - busySince));
   }
-  const generation = keys.drew(drawnState!, drawnStatus?.state === "open");
+  drewArtifacts = showingArtifacts;
+  const generation = keys.drew(state, inChat && open);
   // The menu never sits over a card: one drawn (or waiting to be) closes it, and nothing is picked.
   if (menu && (menuBlocked(state, { settling: keys.settling, keysFor: keys.keysFor() }) || !open)) {
     closeMenu(false);
@@ -577,9 +604,9 @@ document.addEventListener("keydown", (event) => {
     auth: keyAuth(auth),
     ...(status?.state === "open" ? { modelMenu: menu ? ("open" as const) : ("closed" as const) } : {}),
     dialog: dialogs.open,
-    canAttach: status?.state === "open" && state.ready,
+    canAttach: status?.state === "open" && state.ready && !artifacts.active,
   });
-  if (!cmd) return;
+  if (!cmd || (artifacts.active && cmd.type === "stop")) return;
   event.preventDefault();
   void run(cmd);
 });
@@ -591,6 +618,13 @@ document.addEventListener("click", (event) => {
   if (!btn) return;
   const action = btn.getAttribute("data-action")!;
   const id = btn.getAttribute("data-id") ?? "";
+  if (action === "show-chat" || action === "show-artifacts") {
+    closeMenu(false);
+    artifacts.select(action === "show-chat" ? "chat" : "artifacts");
+    if (artifacts.active) keys.drew(state, false);
+    return;
+  }
+  if (action.startsWith("artifacts-")) return void artifacts.act(action, id);
   if (action === "review-toggle" || action === "review-expand") {
     return dispatch({ type: action, approvalId: id, hopId: btn.getAttribute("data-hop-id") ?? "" });
   }
@@ -630,11 +664,12 @@ coop.onEvent((event: HostEvent) => {
 document.addEventListener("dragover", (event) => {
   if (!event.dataTransfer?.types.includes("Files")) return;
   event.preventDefault();
-  event.dataTransfer.dropEffect = host.current?.state === "open" ? "copy" : "none";
+  event.dataTransfer.dropEffect = host.current?.state === "open" && !artifacts.active ? "copy" : "none";
 });
 document.addEventListener("drop", (event) => {
   if (!event.dataTransfer?.types.includes("Files")) return;
   event.preventDefault();
+  if (artifacts.active) return;
   const files = Array.from(event.dataTransfer.files);
   void attach(() => coop.attachDropped(files, draft.ids()));
 });
@@ -665,7 +700,7 @@ async function start(): Promise<void> {
   const status = await host.take(coop.start());
   await authSync.refresh();
   schedule();
-  if (status.state === "open") composer.focus();
+  if (status.state === "open" && !artifacts.active) composer.focus();
 }
 
 void start();

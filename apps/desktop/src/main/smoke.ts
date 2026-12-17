@@ -388,6 +388,7 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   check(refused.status === 0, "the window reached a daemon route outside its allowlist");
   const revealWithoutSession = await js<{ ok: boolean; message?: string }>(`window.coop.reveal("docs/acme.sql")`);
   check(!revealWithoutSession.ok && revealWithoutSession.message === "No session is open.", "reveal worked without an open session");
+  check(await js<boolean>(`document.querySelector("#artifacts-tab").disabled`), "artifacts were enabled without a session");
 
   const capture = async (name: string) => {
     if (!opts.captures) return;
@@ -553,6 +554,16 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   // From the snapshot's model field: the fake model does not reason, so its level is off.
   check((await text("#model")) === "faux-1 · off", "the top bar shows the session's model and reasoning level");
   check((await count(".tab.off[title='soon']")) === 3, "the three later tabs are disabled with a 'soon' tooltip");
+
+  step("artifacts open by keyboard, show the empty project, and return to chat");
+  await js(`document.querySelector("#artifacts-tab").focus()`);
+  await until("the artifacts tab to have focus", `document.activeElement?.id === "artifacts-tab"`);
+  key("Space");
+  await until("the empty artifacts view", `document.querySelector("#stream .artifact-feedback")?.textContent.startsWith("No files yet.")`);
+  check(await js<boolean>(`document.querySelector("#composer-section").hidden && document.querySelector("#artifacts-tab").getAttribute("aria-current") === "page"`),
+    "artifacts did not hide the composer and select the tab");
+  await clickStable("#chat-tab");
+  await until("the chat view", `!document.querySelector("#composer-section").hidden && document.querySelector("#chat-tab").getAttribute("aria-current") === "page"`);
 
   step("pack theme and stylesheet fields cannot style the window or change its settings");
   check(await js<boolean>(`${hasTheme("light")} && ${lightBackground}`), "The Light palette is not isolated from the pack stylesheet.");
@@ -1017,6 +1028,15 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
     check(tab === "pre/4", `diff whitespace and tab size: ${tab}`);
     check((await read(measure.path)).equals(Buffer.from(measure.before)) && (await read(sql.path)).equals(Buffer.from(sql.before)) &&
       await absent(note.path), "demo staged changes touched disk before approval");
+
+    step("artifacts list the staged files and explain when a proposed file cannot be revealed");
+    await clickStable("#artifacts-tab");
+    await until("three proposed artifacts", `document.querySelectorAll('.artifact-status[data-status="proposed"]').length === 3`);
+    const revealNote = `button[aria-label="Show ${note.path} in folder"]`;
+    await clickStable(revealNote);
+    await until("the inline reveal refusal", `document.querySelector(".artifact-notice")?.textContent === "That file is unavailable in this project."`);
+    await clickStable("#chat-tab");
+    await armed("the restored staged change-set card", card);
 
     step("change-set layout and contrast: System, Light, Dark and Tokyo Night at 744, 1024 and 1440 px");
     for (const theme of ["system", "light", "dark", "tokyo-night"]) {
