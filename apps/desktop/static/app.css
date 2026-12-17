@@ -273,11 +273,14 @@ button.tab:disabled { opacity: .55; cursor: not-allowed; }
 button.tab:focus-visible { outline: 1px solid var(--blue); outline-offset: -1px; }
 
 @media (max-width: 960px) {
+  .top[data-compact] { column-gap: 6px; }
   .top[data-compact] .tabs { flex-direction: column; gap: 0; }
-  .top[data-compact] button.tab { padding: 0 2px; font-size: 12px; line-height: 17px; }
+  .top[data-compact] button.tab { padding: 0 1px; font-size: 12px; line-height: 17px; }
 }
 @media (max-width: 810px) {
-  .top[data-compact] { column-gap: 3px; }
+  .top[data-compact] { column-gap: 2px; }
+  .top[data-compact] .auth { gap: 6px; }
+  .top[data-compact] .auth .btn { padding-inline: 8px; }
 }
 
 .artifacts { font-size: 13px; }
