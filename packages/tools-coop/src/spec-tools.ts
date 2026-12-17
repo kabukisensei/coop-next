@@ -447,7 +447,7 @@ export function renderSpec(entry: RecordedSpec): string {
 }
 
 export const PROPOSE_SPEC_DESCRIPTION =
-  "Writes down what you will build before you build it: a gold dimension, a fact, a measure, or a change to one. Give the goal, the object and its file, the grain and business key, the source tables, every output column with where it comes from, the joins as column pairs, the measures, the standards article ids you follow, edge cases, how the person will know it is done, the test plan and your assumptions. The tool checks the sources and columns against the metadata catalog, the joins against the team's join map and the ids against the standards library. Fix every error and propose again. A clean spec is recorded and returned as a plan: show it to the person and wait for their approval (ask_user, kind decision) before you write or stage any file for it. Then build exactly that spec; the review card holds the change set against it.";
+  "Plan a gold dimension, fact, measure or change using applicable fields. Checks sources/columns in catalog, join pairs in join map and IDs in standards library. Fix errors and retry. Show the recorded plan and get ask_user approval (kind decision) before writing or staging files. Build it exactly. The review card checks the change set against it.";
 
 export function createProposeSpecTool(store: SpecStore, input: SpecCheckInput & { catalogProblem?: string | undefined }): RegisteredCoopTool<Record<string, unknown>, unknown> {
   return {

@@ -17,6 +17,7 @@ import {
   createProposeSpecTool,
   isSafeRepoPath,
   normalizeRepoPath,
+  PROPOSE_SPEC_DESCRIPTION,
   readSpec,
   renderSpec,
   SpecStore,
@@ -147,6 +148,24 @@ test("spec: arguments of the wrong shape are refused before any check", () => {
   assert.equal(isSafeRepoPath("a\\..\\..\\x.sql"), false);
   assert.equal(isSafeRepoPath("./warehouse/gold/x.sql"), true);
   assert.equal(normalizeRepoPath(".\\warehouse\\gold\\x.sql"), "warehouse/gold/x.sql");
+});
+
+test("propose_spec: model-facing text stays compact", () => {
+  // The committed context budget is the real guard on the full provider request.
+  const MAX_DESCRIPTION_CHARS = 350;
+  const MAX_TOTAL_CHARS = 2_700;
+  const descriptionChars = PROPOSE_SPEC_DESCRIPTION.length;
+  const totalChars = JSON.stringify({
+    type: "function",
+    name: "propose_spec",
+    description: PROPOSE_SPEC_DESCRIPTION,
+    parameters: COOP_TOOL_PARAMETERS.propose_spec,
+    strict: null,
+  }).length;
+  assert.ok(
+    descriptionChars <= MAX_DESCRIPTION_CHARS && totalChars <= MAX_TOTAL_CHARS,
+    `propose_spec description: ${descriptionChars}/${MAX_DESCRIPTION_CHARS}; total: ${totalChars}/${MAX_TOTAL_CHARS}`,
+  );
 });
 
 test("propose_spec: errors are not recorded; a clean spec is recorded and comes back as the plan to approve", async () => {
