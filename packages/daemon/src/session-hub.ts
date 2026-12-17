@@ -913,6 +913,7 @@ export class SessionHub {
       sessionId,
       scope,
       rawEnv: NO_IN_PROCESS_ENV,
+      clientAuthority: await verifyRepositoryRoot(scope.paths.clientDir),
       cwd: repoRoot,
       modelCandidates: [],
       // The legacy first form only on an explicit opt-in: without a handler, a first-form call is a
@@ -1218,7 +1219,10 @@ export class SessionHub {
           return response.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
         }
       : undefined;
-    const result = await s.runtime.runPostSessionReflection(turns, complete ? { complete } : {});
+    const result = await s.runtime.runPostSessionReflection(turns, complete ? { complete } : {}).catch((error) => {
+      if (error instanceof LearningConflictError) throw new DaemonHttpError(409, error.message, "learning_conflict");
+      throw error;
+    });
     return {
       source: result.source,
       ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
@@ -1243,10 +1247,9 @@ export class SessionHub {
     const s = this.requireSession(sessionId);
     const decision = (body as { decision?: unknown } | null)?.decision;
     if (decision !== "approved" && decision !== "rejected") throw new DaemonHttpError(400, 'decision must be "approved" or "rejected".', "decision_invalid");
-    const paths = s.runtime.scope.paths;
     try {
       const { learning, file } = await decideLearning(
-        { proposedLearningsPath: paths.proposedLearningsPath, repoDir: paths.repoDir, clientDir: paths.clientDir },
+        s.runtime.learningFiles,
         learningId,
         decision,
       );

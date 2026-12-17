@@ -1,4 +1,4 @@
-import type { ResolvedScope, SkillEntry } from "@coop/config";
+import type { ResolvedScope, SkillEntry, VerifiedRoot } from "@coop/config";
 import {
   CoopToolRegistry,
   GuardedEnv,
@@ -29,10 +29,10 @@ import {
   type OpenCoopHarnessOptions,
 } from "./durable-adapter.ts";
 import { buildSystemPrompt } from "./prompt-builder.ts";
-import fs from "node:fs/promises";
-import path from "node:path";
 import {
   queueProposedLearnings,
+  readLearningFile,
+  type LearningFiles,
   reflectSession,
   type ReflectionResult,
   type ReflectionTurn,
@@ -42,6 +42,7 @@ import {
 export interface CoopRuntimeOptions {
   sessionId: string;
   scope: ResolvedScope;
+  clientAuthority?: VerifiedRoot;
   rawEnv: ExecutionEnv;
   cwd: string;
   modelCandidates: ModelCandidate[];
@@ -79,6 +80,7 @@ export class CoopSessionRuntime {
   readonly registry: CoopToolRegistry;
   readonly kernel: PolicyKernel;
   readonly guardedEnv: GuardedEnv;
+  readonly learningFiles: LearningFiles;
   readonly handlers: Map<string, RegisteredCoopTool<any, any>>;
 
   private readonly modelCandidates: ModelCandidate[];
@@ -94,6 +96,11 @@ export class CoopSessionRuntime {
   constructor(opts: CoopRuntimeOptions) {
     this.sessionId = opts.sessionId;
     this.scope = opts.scope;
+    this.learningFiles = {
+      ...opts.scope.paths,
+      ...(opts.scope.writeAuthority ? { repoAuthority: opts.scope.writeAuthority } : {}),
+      ...(opts.clientAuthority ? { clientAuthority: opts.clientAuthority } : {}),
+    };
     this.cwd = opts.cwd;
     this.modelCandidates = opts.modelCandidates;
     this.routerConfig = opts.routerConfig ?? {};
@@ -255,12 +262,11 @@ export class CoopSessionRuntime {
    * approve; without a model, the cue-word heuristic queues candidates. Writes no rules file.
    */
   async runPostSessionReflection(turns: ReflectionTurn[], options: { complete?: ReflectorComplete } = {}): Promise<ReflectionResult> {
-    const read = (file: string) => fs.readFile(file, "utf8").catch(() => "");
     const result = await reflectSession({
       sessionId: this.sessionId,
       turns,
-      rules: await read(path.join(this.scope.paths.repoDir, "modeling-rules.md")),
-      memory: await read(path.join(this.scope.paths.clientDir, "memory.md")),
+      rules: (await readLearningFile(this.learningFiles, ".coop/modeling-rules.md")) ?? "",
+      memory: (await readLearningFile(this.learningFiles, "memory.md")) ?? "",
       complete: options.complete,
     });
     await queueProposedLearnings(this.scope.paths.proposedLearningsPath, result.learnings);

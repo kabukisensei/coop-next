@@ -216,3 +216,76 @@ test("decisions: an unreadable rules file is preserved and its learning stays pe
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("reflection and approval refuse linked learning files and a swapped repository root", { skip: process.platform === "win32" }, async () => {
+  const fx = await makeFixture("coop-learn-link-", 4000);
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx);
+    const session = "/v1/sessions/s_link";
+    await createSession(d, fx, "s_link");
+    const clientDir = path.join(fx.clientBaseDir, "acme");
+    const queue = path.join(clientDir, "proposed-learnings.jsonl");
+    const rules = path.join(fx.repoRoot, ".coop", "modeling-rules.md");
+    const memory = path.join(clientDir, "memory.md");
+    const outside = path.join(fx.tmp, "outside.md");
+    const missing = path.join(fx.tmp, "absent.md");
+    await fs.writeFile(outside, "Outside file sentinel");
+    const evidence = "Build the vendor dimension";
+    const complete = async () => {
+      throw new Error("reflection must stop before calling the model");
+    };
+    const [rule, fact] = validateProposals([
+      { target: "modeling-rules", text: "Vendor dimensions carry date keys.", evidence },
+      { target: "memory", text: "Reviews happen on Mondays.", evidence },
+    ], base).learnings;
+
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Ready.")), complete]);
+    const stream = await openStream(d, "s_link");
+    assert.equal((await call(d, "POST", session + "/turns", { requestId: "t1", text: evidence })).status, 200);
+    await waitFor("turn ended", () => opsOf(stream, "turn_ended")[0]);
+    stream.close();
+    await queueProposedLearnings(queue, [rule!, fact!]);
+    await fs.symlink(outside, rules);
+    await fs.symlink(missing, memory);
+    assert.equal((await call(d, "POST", session + "/reflect", {})).status, 409);
+    assert.equal((await call(d, "POST", session + "/learnings/" + rule!.id, { decision: "approved" })).status, 409);
+    assert.equal((await call(d, "POST", session + "/learnings/" + fact!.id, { decision: "approved" })).status, 409);
+    assert.equal(await fs.readFile(outside, "utf8"), "Outside file sentinel");
+    await assert.rejects(fs.lstat(missing), { code: "ENOENT" });
+
+    await fs.unlink(rules);
+    await fs.unlink(memory);
+    const moved = path.join(fx.tmp, "moved-repo");
+    await fs.rename(fx.repoRoot, moved);
+    const replacement = path.join(fx.tmp, "other-repo");
+    await fs.mkdir(path.join(replacement, ".coop"), { recursive: true });
+    await fs.symlink(replacement, fx.repoRoot);
+    assert.equal((await call(d, "POST", session + "/reflect", {})).status, 409);
+    assert.equal((await call(d, "POST", session + "/learnings/" + rule!.id, { decision: "approved" })).status, 409);
+    await assert.rejects(fs.lstat(path.join(replacement, ".coop", "modeling-rules.md")), { code: "ENOENT" });
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("decisions: an approved repo edit backs up the original bytes outside the repo", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-learning-backup-"));
+  try {
+    const clientDir = path.join(root, "client");
+    const repoDir = path.join(root, "repo", ".coop");
+    const files = { proposedLearningsPath: path.join(clientDir, "proposed-learnings.jsonl"), repoDir, clientDir };
+    await fs.mkdir(repoDir, { recursive: true });
+    const original = Buffer.concat([Buffer.from(RULES), Buffer.from([0xff])]);
+    await fs.writeFile(path.join(repoDir, "modeling-rules.md"), original);
+    const { learnings } = validateProposals([{ target: "modeling-rules", text: "Vendor dimensions carry date keys.", evidence: "Build the vendor dimension" }], base);
+    await queueProposedLearnings(files.proposedLearningsPath, learnings);
+    await decideLearning(files, learnings[0]!.id, "approved");
+    const backups = path.join(clientDir, "backups");
+    const [stamp] = await fs.readdir(backups);
+    assert.deepEqual(await fs.readFile(path.join(backups, stamp!, ".coop", "modeling-rules.md")), original);
+    assert.deepEqual(await fs.readdir(repoDir), ["modeling-rules.md"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

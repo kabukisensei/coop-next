@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { GuardedReadError, readGuardedText, replaceFile, type VerifiedRoot } from "@coop/config";
+import { assertRootUnchanged, GuardedEnvError, isPathInside } from "@coop/policy";
+import { CLIENT_FILE_CHAR_LIMIT } from "./client-material.ts";
 
 /**
  * Learning from corrections. After a session, a reflector model reads what the person said and
@@ -314,10 +317,121 @@ export interface LearningFiles {
   repoDir: string;
   /** The client directory that holds `memory.md`. */
   clientDir: string;
+  repoAuthority?: VerifiedRoot;
+  clientAuthority?: VerifiedRoot;
+  backupsDir?: string;
 }
 
 export function learningFilePath(files: LearningFiles, target: LearningTarget): string {
   return target === "memory.md" ? path.join(files.clientDir, "memory.md") : path.join(files.repoDir, "modeling-rules.md");
+}
+
+function missing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+/** A direct child may be absent, but a link (including a dangling one) is never a missing child. */
+async function inspectChild(parent: string, name: string, directory: boolean) {
+  const file = path.join(parent, name);
+  const stat = await fs.lstat(file).catch((error) => {
+    if (missing(error)) return undefined;
+    throw error;
+  });
+  if (stat && (!(directory ? stat.isDirectory() : stat.isFile()) || await fs.realpath(file) !== file)) {
+    throw new LearningConflictError("A learning path is not a regular file or directory inside its allowed root.");
+  }
+  return stat;
+}
+
+async function learningDirectory(files: LearningFiles, target: LearningTarget): Promise<string> {
+  const client = target === "memory.md";
+  const dir = client ? files.clientDir : files.repoDir;
+  const authority = client ? files.clientAuthority : files.repoAuthority;
+  try {
+    if (authority) await assertRootUnchanged(authority);
+    const parent = await fs.realpath(path.dirname(dir));
+    const real = path.join(parent, path.basename(dir));
+    if (authority && (client ? real !== authority.path : parent !== await fs.realpath(authority.path))) {
+      throw new LearningConflictError("The learning directory changed since the session opened.");
+    }
+    // lstat the original directory, before regarding it as a root in its own right.
+    await inspectChild(parent, path.basename(dir), true);
+    return real;
+  } catch (error) {
+    if (error instanceof GuardedEnvError) throw new LearningConflictError(error.message);
+    throw error;
+  }
+}
+
+export async function readLearningFile(files: LearningFiles, target: LearningTarget): Promise<string | undefined> {
+  try {
+    const dir = await learningDirectory(files, target);
+    const name = path.basename(learningFilePath(files, target));
+    await inspectChild(dir, name, false);
+    const content = await readGuardedText(path.join(dir, name), [dir], CLIENT_FILE_CHAR_LIMIT);
+    await learningDirectory(files, target);
+    return content;
+  } catch (error) {
+    if (missing(error)) return undefined;
+    if (error instanceof GuardedReadError) throw new LearningConflictError(error.message);
+    throw error;
+  }
+}
+
+async function atomicWrite(file: string, text: string, mode?: number, check?: () => Promise<void>): Promise<void> {
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+  const handle = await fs.open(tmp, "wx", mode);
+  try {
+    try {
+      await handle.writeFile(text, "utf8");
+      if (mode !== undefined) await handle.chmod(mode);
+    } finally {
+      await handle.close();
+    }
+    await replaceFile(tmp, file, check ? {
+      rename: async (from, to) => {
+        await check();
+        await fs.rename(from, to);
+      },
+    } : {});
+  } finally {
+    await fs.unlink(tmp).catch((error) => { if (!missing(error)) throw error; });
+  }
+}
+
+async function writeLearningFile(files: LearningFiles, target: LearningTarget, text: string, existed: boolean): Promise<void> {
+  const dir = await learningDirectory(files, target);
+  await fs.mkdir(dir, { recursive: true });
+  const name = path.basename(learningFilePath(files, target));
+  const file = path.join(dir, name);
+  const original = await inspectChild(dir, name, false);
+  const check = async () => {
+    if (await learningDirectory(files, target) !== dir) throw new LearningConflictError("The learning directory changed.");
+    const current = await inspectChild(dir, name, false);
+    if (current?.dev !== original?.dev || current?.ino !== original?.ino ||
+        current?.mtimeMs !== original?.mtimeMs || current?.ctimeMs !== original?.ctimeMs) {
+      throw new LearningConflictError("The learning file changed while the decision was being applied.");
+    }
+  };
+  if (!!original !== existed) throw new LearningConflictError("The learning file changed while it was being read.");
+  if (original && target === ".coop/modeling-rules.md") {
+    const client = await learningDirectory(files, "memory.md");
+    const backups = path.join(client, path.basename(files.backupsDir ?? "backups"));
+    if (isPathInside(await fs.realpath(path.dirname(dir)), backups)) {
+      throw new LearningConflictError("Learning backups must be outside the repository.");
+    }
+    await inspectChild(client, path.basename(backups), true);
+    await fs.mkdir(backups, { recursive: true });
+    await inspectChild(client, path.basename(backups), true);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const backup = await fs.mkdtemp(path.join(backups, `${stamp}-`));
+    const pack = path.join(backup, ".coop");
+    await fs.mkdir(pack);
+    await check();
+    await fs.copyFile(file, path.join(pack, name));
+  }
+  await check();
+  await atomicWrite(file, text, original && (original.mode & 0o777), check);
 }
 
 /**
@@ -339,12 +453,8 @@ export async function decideLearning(
   let file: string | undefined;
   if (decision === "approved") {
     file = learningFilePath(files, learning.targetFile);
-    let current = "";
-    try {
-      current = await fs.readFile(file, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    const existing = await readLearningFile(files, learning.targetFile);
+    const current = existing ?? "";
     const eol = current.includes("\r\n") ? "\r\n" : "\n";
     const lines = current === "" ? [] : current.replace(/\r?\n$/, "").split(/\r?\n/);
     const action = learning.action ?? "add";
@@ -359,8 +469,7 @@ export async function decideLearning(
       if (action === "replace") lines[at] = learning.proposedAddition;
       else lines.splice(at, 1);
     }
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(file, lines.join(eol) + eol, "utf8");
+    await writeLearningFile(files, learning.targetFile, lines.join(eol) + eol, existing !== undefined);
   }
   learning.status = decision;
   learning.decidedAt = now;
