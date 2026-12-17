@@ -275,7 +275,7 @@ export class CoopSessionRuntime {
       complete: options.complete,
     });
     options.signal?.throwIfAborted();
-    await queueProposedLearnings(this.scope.paths.proposedLearningsPath, result.learnings);
+    await queueProposedLearnings(this.scope.paths.proposedLearningsPath, result.learnings, this.learningFiles);
     return result;
   }
 }

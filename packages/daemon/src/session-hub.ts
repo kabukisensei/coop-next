@@ -1269,7 +1269,7 @@ export class SessionHub {
             try {
               const response = await Promise.race([request, aborted]);
               if (response.stopReason === "error" || response.stopReason === "aborted") {
-                throw new Error(`The reflector's model call failed: ${response.errorMessage ?? "unknown error"}`);
+                throw new Error("The reflector model call failed.");
               }
               return response.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
             } finally {
@@ -1300,7 +1300,10 @@ export class SessionHub {
   async pendingLearnings(sessionId: string): Promise<{ learnings: LearningInfo[] }> {
     const s = this.requireSession(sessionId);
     const files = s.runtime.learningFiles;
-    const pending = await listPendingLearnings(files.proposedLearningsPath);
+    const pending = await listPendingLearnings(files.proposedLearningsPath, files).catch((error) => {
+      if (error instanceof LearningConflictError) throw new DaemonHttpError(409, error.message, "learning_conflict");
+      throw error;
+    });
     const local = pending.filter((learning) => learningMatchesRepo(learning, files));
     if (local.length === 0 && pending.length > 0) {
       throw new DaemonHttpError(409, "The pending learnings belong to another repository.", "learning_conflict");

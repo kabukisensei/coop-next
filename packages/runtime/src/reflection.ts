@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
+import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { GuardedReadError, readGuardedText, replaceFile, type VerifiedRoot } from "@coop/config";
+import { GuardedReadError, readGuardedBytes, readGuardedText, replaceFile, type VerifiedRoot } from "@coop/config";
 import { assertRootUnchanged, GuardedEnvError, isPathInside } from "@coop/policy";
 import { CLIENT_FILE_CHAR_LIMIT } from "./client-material.ts";
 import { SECRET_CONTENT_RULES } from "./secret-content-rules.ts";
@@ -77,6 +78,7 @@ export type ReflectorComplete = (prompt: { system: string; user: string }) => Pr
 
 /** Most transcript characters the reflector reads (the newest are kept). */
 export const REFLECTION_MAX_TRANSCRIPT_CHARS = 60_000;
+const MAX_REFLECTION_TURN_CHARS = 12_000;
 /** Most proposals kept from one reflection. */
 export const REFLECTION_MAX_PROPOSALS = 8;
 /** Longest rule line. */
@@ -100,10 +102,15 @@ export const REFLECTOR_SYSTEM_PROMPT = [
 export function renderReflectionPrompt(input: { turns: ReflectionTurn[]; rules: string; memory: string }): { system: string; user: string } {
   const lines: string[] = [];
   let size = 0;
-  for (const turn of [...input.turns].reverse()) {
-    const line = `[${turn.role === "user" ? "person" : "agent"}] ${turn.text.trim()}`;
-    if (size + line.length > REFLECTION_MAX_TRANSCRIPT_CHARS) break;
-    lines.unshift(line);
+  for (let i = input.turns.length - 1; i >= 0; i--) {
+    const turn = input.turns[i]!;
+    const prefix = `[${turn.role === "user" ? "person" : "agent"}] `;
+    const text = turn.text.trim();
+    const line = prefix + (text.length > MAX_REFLECTION_TURN_CHARS
+      ? text.slice(0, MAX_REFLECTION_TURN_CHARS - 1) + "…"
+      : text);
+    if (size + line.length + 1 > REFLECTION_MAX_TRANSCRIPT_CHARS) break;
+    lines.push(line);
     size += line.length + 1;
   }
   const omitted = input.turns.length - lines.length;
@@ -111,14 +118,14 @@ export function renderReflectionPrompt(input: { turns: ReflectionTurn[]; rules: 
     system: REFLECTOR_SYSTEM_PROMPT,
     user: [
       "## .coop/modeling-rules.md (current)",
-      input.rules.trim() || "(empty)",
+      input.rules.slice(0, CLIENT_FILE_CHAR_LIMIT).trim() || "(empty)",
       "",
       "## memory.md (current)",
-      input.memory.trim() || "(empty)",
+      input.memory.slice(0, CLIENT_FILE_CHAR_LIMIT).trim() || "(empty)",
       "",
       "## The session",
       ...(omitted > 0 ? [`(${omitted} earlier messages left out)`] : []),
-      ...lines,
+      ...lines.reverse(),
     ].join("\n"),
   };
 }
@@ -132,20 +139,47 @@ export interface RawProposal {
   rationale?: unknown;
 }
 
-/** The proposals in a reflector's answer: the last JSON object holding `proposals`, fenced or bare. */
-export function parseReflection(answer: string): RawProposal[] {
-  const candidates = [...answer.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].map((m) => m[1]!);
-  const first = answer.indexOf("{");
-  const last = answer.lastIndexOf("}");
-  if (first >= 0 && last > first) candidates.push(answer.slice(first, last + 1));
-  for (const text of candidates.reverse()) {
-    try {
-      const parsed = JSON.parse(text) as { proposals?: unknown };
-      if (parsed && Array.isArray(parsed.proposals)) return parsed.proposals.filter((p): p is RawProposal => !!p && typeof p === "object");
-    } catch {
-      // try the next candidate
+/** Finds complete object boundaries without treating braces in a JSON string as delimiters. */
+function* objectCandidates(text: string): Generator<string> {
+  let start = 0;
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') quoted = false;
+    } else if (ch === "{") {
+      if (depth++ === 0) start = i;
+    } else if (depth > 0) {
+      if (ch === '"') quoted = true;
+      else if (ch === "}" && --depth === 0) yield text.slice(start, i + 1);
     }
   }
+}
+
+function proposalsIn(texts: Iterable<string>): RawProposal[] | undefined {
+  let proposals: RawProposal[] | undefined;
+  for (const text of texts) {
+    try {
+      const parsed = JSON.parse(text) as { proposals?: unknown } | null;
+      if (Array.isArray(parsed?.proposals)) {
+        proposals = parsed.proposals.filter((p): p is RawProposal => !!p && typeof p === "object" && !Array.isArray(p));
+      }
+    } catch {
+      // A prose example or broken block is not a proposal object.
+    }
+  }
+  return proposals;
+}
+
+/** The last proposals object in the answer, including a fenced object amidst prose. */
+export function parseReflection(answer: string): RawProposal[] {
+  const fenced = answer.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi);
+  const proposals = proposalsIn(objectCandidates(answer)) ?? proposalsIn(Array.from(fenced, (m) => m[1]!));
+  if (proposals !== undefined) return proposals;
   throw new Error("The reflector's answer held no JSON object with a proposals list.");
 }
 
@@ -168,7 +202,8 @@ function fold(text: string): string {
   return text.normalize("NFKC").replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-const ruleText = (line: string) => line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").trim();
+const LIST_ITEM = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+const ruleText = (line: string) => line.replace(LIST_ITEM, "").trim();
 
 function linesOf(file: string): string[] {
   return file.split(/\r?\n/);
@@ -195,8 +230,9 @@ export function validateProposals(
   const rejected: RejectedProposal[] = [];
   const seen = new Set<string>();
   const ts = input.now ?? new Date().toISOString();
-  raw.slice(0, REFLECTION_MAX_PROPOSALS).forEach((p, index) => {
+  raw.forEach((p, index) => {
     const reject = (reason: string) => rejected.push({ index, reason });
+    if (index >= REFLECTION_MAX_PROPOSALS) return reject("past the proposal limit");
     const target: LearningTarget | undefined = p.target === "modeling-rules" ? ".coop/modeling-rules.md" : p.target === "memory" ? "memory.md" : undefined;
     if (!target) return reject("target must be modeling-rules or memory");
     const action = p.action ?? "add";
@@ -226,13 +262,13 @@ export function validateProposals(
     let replaces: string | undefined;
     if (action !== "add") {
       const want = typeof p.replaces === "string" ? fold(ruleText(p.replaces)) : "";
-      replaces = fileLines.find((l) => want !== "" && fold(ruleText(l)) === want);
+      replaces = fileLines.find((l) => want !== "" && LIST_ITEM.test(l) && fold(ruleText(l)) === want);
       if (replaces === undefined) return reject("replaces is not a line in the file");
       if (holdsPrivateData(replaces)) return reject("holds something shaped like a credential or an ID");
       if (LEARNING_HIDDEN.test(replaces)) return reject("holds a control, invisible or direction character");
     }
     if (action !== "remove" && fileLines.some((l) => fold(ruleText(l)) === fold(text))) return reject("the file already says this");
-    const key = `${target}|${action}|${fold(text)}|${replaces ?? ""}`;
+    const key = JSON.stringify(replaces === undefined ? [target, "add", fold(text)] : [target, "edit", replaces]);
     if (seen.has(key)) return reject("repeats another proposal");
     seen.add(key);
     const line = action === "remove" ? "" : `- ${text}`;
@@ -287,40 +323,67 @@ export async function reflectSession(input: {
   });
   if (!input.turns.some((t) => t.role === "user")) return { learnings: [], rejected: [], source: input.complete ? "model" : "heuristic" };
   if (!input.complete) return heuristic("no reflector model");
+  let answer: string;
+  try {
+    answer = await input.complete(renderReflectionPrompt(input));
+  } catch {
+    return heuristic("reflector model call failed");
+  }
   let raw: RawProposal[];
   try {
-    raw = parseReflection(await input.complete(renderReflectionPrompt(input)));
-  } catch (error) {
-    return heuristic(error instanceof Error ? error.message : String(error));
+    raw = parseReflection(answer);
+  } catch {
+    return heuristic("reflector answer had no proposals list");
   }
   return { ...validateProposals(raw, input), source: "model" };
 }
 
 // --- the queue and the decision -------------------------------------------------------------
 
-export async function queueProposedLearnings(proposedLearningsPath: string, candidates: ProposedLearning[]): Promise<number> {
+export async function queueProposedLearnings(
+  proposedLearningsPath: string,
+  candidates: ProposedLearning[],
+  files?: LearningFiles,
+): Promise<number> {
   if (candidates.length === 0) return 0;
-  await fs.mkdir(path.dirname(proposedLearningsPath), { recursive: true });
-  const lines = candidates.map((c) => JSON.stringify(c)).join("\n") + "\n";
-  await fs.appendFile(proposedLearningsPath, lines, "utf8");
+  const queue = await readQueue(proposedLearningsPath, files);
+  await writeQueue(proposedLearningsPath, [...queue, ...candidates], files);
   return candidates.length;
 }
 
-async function readQueue(proposedLearningsPath: string): Promise<ProposedLearning[]> {
+async function readQueue(proposedLearningsPath: string, files?: LearningFiles): Promise<ProposedLearning[]> {
   let raw: string;
   try {
-    raw = await fs.readFile(proposedLearningsPath, "utf8");
-  } catch {
-    return [];
+    const file = await queueLocation(proposedLearningsPath, files);
+    raw = await readGuardedText(file, [path.dirname(file)], Number.MAX_SAFE_INTEGER);
+  } catch (error) {
+    if (missing(error)) return [];
+    throw error;
   }
-  return raw
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => JSON.parse(line) as ProposedLearning);
+  const queue: ProposedLearning[] = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line) as Partial<ProposedLearning> | null;
+      if (isQueueEntry(entry)) queue.push(entry);
+    } catch {
+      // An interrupted write can leave one malformed record; the rest of the queue remains usable.
+    }
+  }
+  return queue;
 }
 
-export async function listPendingLearnings(proposedLearningsPath: string): Promise<ProposedLearning[]> {
-  return (await readQueue(proposedLearningsPath)).filter((item) => item.status === "pending");
+function isQueueEntry(entry: Partial<ProposedLearning> | null): entry is ProposedLearning {
+  return !!entry && typeof entry.id === "string" && typeof entry.sessionId === "string" &&
+    typeof entry.ts === "string" && typeof entry.proposedAddition === "string" && typeof entry.rationale === "string" &&
+    (entry.targetFile === "memory.md" || entry.targetFile === ".coop/modeling-rules.md") &&
+    (entry.status === "pending" || entry.status === "approved" || entry.status === "rejected") &&
+    (entry.action === undefined || entry.action === "add" || entry.action === "replace" || entry.action === "remove") &&
+    [entry.repoKey, entry.replaces, entry.evidence, entry.diff].every((field) => field === undefined || typeof field === "string");
+}
+
+export async function listPendingLearnings(proposedLearningsPath: string, files?: LearningFiles): Promise<ProposedLearning[]> {
+  return (await readQueue(proposedLearningsPath, files)).filter((item) => item.status === "pending");
 }
 
 export class LearningConflictError extends Error {}
@@ -386,14 +449,27 @@ async function learningDirectory(files: LearningFiles, target: LearningTarget): 
   }
 }
 
-export async function readLearningFile(files: LearningFiles, target: LearningTarget): Promise<string | undefined> {
+function sameFile(before: Stats | undefined, after: Stats | undefined): boolean {
+  return before?.dev === after?.dev && before?.ino === after?.ino &&
+    before?.mtimeMs === after?.mtimeMs && before?.ctimeMs === after?.ctimeMs && before?.size === after?.size;
+}
+
+interface LearningSnapshot {
+  bytes: Buffer;
+  stat: Stats;
+}
+
+async function readLearningSnapshot(files: LearningFiles, target: LearningTarget): Promise<LearningSnapshot | undefined> {
   try {
     const dir = await learningDirectory(files, target);
     const name = path.basename(learningFilePath(files, target));
-    await inspectChild(dir, name, false);
-    const content = await readGuardedText(path.join(dir, name), [dir], CLIENT_FILE_CHAR_LIMIT);
-    await learningDirectory(files, target);
-    return content;
+    const stat = await inspectChild(dir, name, false);
+    if (!stat) return undefined;
+    const bytes = await readGuardedBytes(path.join(dir, name), [dir], CLIENT_FILE_CHAR_LIMIT);
+    if (await learningDirectory(files, target) !== dir || !sameFile(stat, await inspectChild(dir, name, false))) {
+      throw new LearningConflictError("The learning file changed while it was being read.");
+    }
+    return { bytes, stat };
   } catch (error) {
     if (missing(error)) return undefined;
     if (error instanceof GuardedReadError) throw new LearningConflictError(error.message);
@@ -401,42 +477,78 @@ export async function readLearningFile(files: LearningFiles, target: LearningTar
   }
 }
 
-async function atomicWrite(file: string, text: string, mode?: number, check?: () => Promise<void>): Promise<void> {
+export async function readLearningFile(files: LearningFiles, target: LearningTarget): Promise<string | undefined> {
+  return (await readLearningSnapshot(files, target))?.bytes.toString("utf8");
+}
+
+async function atomicWrite(
+  file: string,
+  data: string | Buffer,
+  mode?: number,
+  check?: () => Promise<void>,
+  beforeReplace?: () => Promise<void>,
+): Promise<Stats> {
   const tmp = `${file}.${crypto.randomUUID()}.tmp`;
   const handle = await fs.open(tmp, "wx", mode);
+  let replaced = false;
   try {
+    let written: Stats;
     try {
-      await handle.writeFile(text, "utf8");
+      await handle.writeFile(data, "utf8");
       if (mode !== undefined) await handle.chmod(mode);
+      written = await handle.stat();
     } finally {
       await handle.close();
     }
+    await check?.();
+    await beforeReplace?.();
     await replaceFile(tmp, file, check ? {
       rename: async (from, to) => {
         await check();
         await fs.rename(from, to);
       },
     } : {});
+    replaced = true;
+    return written;
   } finally {
-    await fs.unlink(tmp).catch((error) => { if (!missing(error)) throw error; });
+    if (!replaced) await fs.unlink(tmp).catch((error) => { if (!missing(error)) throw error; });
   }
 }
 
-async function writeLearningFile(files: LearningFiles, target: LearningTarget, text: string, existed: boolean): Promise<void> {
+async function queueLocation(file: string, files?: LearningFiles): Promise<string> {
+  const dir = files ? await learningDirectory(files, "memory.md") : await fs.realpath(path.dirname(file));
+  const name = path.basename(file);
+  await inspectChild(dir, name, false);
+  return path.join(dir, name);
+}
+
+async function writeQueue(file: string, queue: ProposedLearning[], files?: LearningFiles, apply?: () => Promise<void>): Promise<void> {
+  // Daemon sessions already have a verified client directory; standalone runtimes may create it.
+  if (!files?.clientAuthority) await fs.mkdir(path.dirname(file), { recursive: true });
+  const destination = await queueLocation(file, files);
+  const check = async () => {
+    if (await queueLocation(file, files) !== destination) throw new LearningConflictError("The learning queue directory changed.");
+  };
+  await atomicWrite(destination, queue.map((item) => JSON.stringify(item)).join("\n") + "\n", 0o600, check, apply);
+}
+
+async function writeLearningFile(
+  files: LearningFiles,
+  target: LearningTarget,
+  text: string,
+  original: LearningSnapshot | undefined,
+): Promise<() => Promise<void>> {
   const dir = await learningDirectory(files, target);
   await fs.mkdir(dir, { recursive: true });
   const name = path.basename(learningFilePath(files, target));
   const file = path.join(dir, name);
-  const original = await inspectChild(dir, name, false);
   const check = async () => {
     if (await learningDirectory(files, target) !== dir) throw new LearningConflictError("The learning directory changed.");
-    const current = await inspectChild(dir, name, false);
-    if (current?.dev !== original?.dev || current?.ino !== original?.ino ||
-        current?.mtimeMs !== original?.mtimeMs || current?.ctimeMs !== original?.ctimeMs) {
+    if (!sameFile(original?.stat, await inspectChild(dir, name, false))) {
       throw new LearningConflictError("The learning file changed while the decision was being applied.");
     }
   };
-  if (!!original !== existed) throw new LearningConflictError("The learning file changed while it was being read.");
+  await check();
   if (original && target === ".coop/modeling-rules.md") {
     const client = await learningDirectory(files, "memory.md");
     const backups = path.join(client, path.basename(files.backupsDir ?? "backups"));
@@ -451,10 +563,25 @@ async function writeLearningFile(files: LearningFiles, target: LearningTarget, t
     const pack = path.join(backup, ".coop");
     await fs.mkdir(pack);
     await check();
-    await fs.copyFile(file, path.join(pack, name));
+    await fs.writeFile(path.join(pack, name), original.bytes, { flag: "wx", mode: 0o600 });
   }
   await check();
-  await atomicWrite(file, text, original && (original.mode & 0o777), check);
+  const mode = original && (original.stat.mode & 0o777);
+  const written = await atomicWrite(file, text, mode, check);
+  return async () => {
+    const checkWritten = async () => {
+      const current = await inspectChild(dir, name, false);
+      // Rename can change ctime. Compare the installed inode, content metadata and mode.
+      if (await learningDirectory(files, target) !== dir || !current || current.dev !== written.dev ||
+          current.ino !== written.ino || current.mtimeMs !== written.mtimeMs || current.size !== written.size ||
+          current.mode !== written.mode) {
+        throw new LearningConflictError("The learning file changed before the decision could be rolled back.");
+      }
+    };
+    await checkWritten();
+    if (original) await atomicWrite(file, original.bytes, mode, checkWritten);
+    else await fs.unlink(file);
+  };
 }
 
 /**
@@ -469,16 +596,18 @@ export async function decideLearning(
   decision: "approved" | "rejected",
   now = new Date().toISOString(),
 ): Promise<{ learning: ProposedLearning; file?: string | undefined }> {
-  const queue = await readQueue(files.proposedLearningsPath);
+  const queue = await readQueue(files.proposedLearningsPath, files);
   const learning = queue.find((l) => l.id === id);
   if (!learning) throw new Error(`No proposed learning ${id}.`);
   if (!learningMatchesRepo(learning, files)) throw new LearningConflictError("The learning belongs to another repository.");
   if (learning.status !== "pending") throw new LearningConflictError(`${id} was already ${learning.status}.`);
   let file: string | undefined;
+  let apply: (() => Promise<void>) | undefined;
+  let undo: (() => Promise<void>) | undefined;
   if (decision === "approved") {
     file = learningFilePath(files, learning.targetFile);
-    const existing = await readLearningFile(files, learning.targetFile);
-    const current = existing ?? "";
+    const existing = await readLearningSnapshot(files, learning.targetFile);
+    const current = existing?.bytes.toString("utf8") ?? "";
     const eol = current.includes("\r\n") ? "\r\n" : "\n";
     const lines = current === "" ? [] : current.replace(/\r?\n$/, "").split(/\r?\n/);
     const action = learning.action ?? "add";
@@ -488,12 +617,15 @@ export async function decideLearning(
         LEARNING_HIDDEN.test(learning.proposedAddition) || holdsPrivateData(learning.proposedAddition))) {
       throw new LearningConflictError("The pending learning is no longer safe to apply; reject it and reflect again.");
     }
+    if (action !== "remove" && lines.some((line) => fold(ruleText(line)) === fold(ruleText(learning.proposedAddition)))) {
+      throw new LearningConflictError("The file already contains this learning.");
+    }
     if (action === "add") {
       if (lines.length === 0) lines.push(learning.targetFile === "memory.md" ? "# Approved client memory" : "# Modeling rules", "");
       lines.push(learning.proposedAddition);
     } else {
       const at = lines.indexOf(learning.replaces ?? "");
-      if (learning.replaces === undefined || at < 0) {
+      if (learning.replaces === undefined || !LIST_ITEM.test(learning.replaces) || at < 0) {
         throw new LearningConflictError(`${learning.targetFile} no longer has the line ${id} changes; reject it and reflect again.`);
       }
       if (action === "replace") lines[at] = learning.proposedAddition;
@@ -501,10 +633,19 @@ export async function decideLearning(
     }
     const updated = lines.join(eol) + eol;
     if (Buffer.byteLength(updated) > CLIENT_FILE_CHAR_LIMIT) throw new LearningConflictError("The change would exceed the learning file's size limit.");
-    await writeLearningFile(files, learning.targetFile, updated, existing !== undefined);
+    apply = async () => { undo = await writeLearningFile(files, learning.targetFile, updated, existing); };
   }
   learning.status = decision;
   learning.decidedAt = now;
-  await atomicWrite(files.proposedLearningsPath, queue.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  try {
+    await writeQueue(files.proposedLearningsPath, queue, files, apply);
+  } catch (error) {
+    try {
+      await undo?.();
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "The learning decision could not be recorded or rolled back.");
+    }
+    throw error;
+  }
   return { learning, ...(file ? { file } : {}) };
 }

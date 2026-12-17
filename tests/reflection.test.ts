@@ -81,7 +81,7 @@ test("reflection: with no model, or a model that fails or answers badly, the cue
   assert.equal(none.fallbackReason, "no reflector model");
   assert.deepEqual(none.learnings.map((l) => l.evidence), [TURNS[2]!.text]);
   const failed = await reflectSession({ ...base, complete: async () => { throw new Error("signed out"); } });
-  assert.equal(failed.fallbackReason, "signed out");
+  assert.equal(failed.fallbackReason, "reflector model call failed");
   const garbled = await reflectSession({ ...base, complete: async () => "I think the prefix should change." });
   assert.equal(garbled.source, "heuristic");
   const model = await reflectSession({ ...base, complete: async () => '{"proposals":[{"target":"modeling-rules","text":"Gold views start with vw_.","evidence":"always start with vw_"}]}' });
@@ -415,6 +415,7 @@ test("daemon: POST reflect returns 409 during a turn and a pending tool approval
 test("daemon: reflection runs once, blocks turns, and aborts on hub close", async (t) => {
   const fx = await makeFixture("coop-reflection-flight-", 4000);
   let d: Daemon | undefined;
+  let first: ReturnType<typeof call> | undefined;
   const provider = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
   try {
     d = await startDaemon(fx);
@@ -437,7 +438,7 @@ test("daemon: reflection runs once, blocks turns, and aborts on hub close", asyn
       timeoutMs = options?.timeoutMs;
       return provider.promise;
     });
-    const first = call(d, "POST", session + "/reflect", {});
+    first = call(d, "POST", session + "/reflect", {});
     await waitFor("reflector entered", () => calls === 1);
     assert.ok(signal);
     assert.ok(maxTokens && maxTokens <= 4096);
@@ -455,6 +456,7 @@ test("daemon: reflection runs once, blocks turns, and aborts on hub close", asyn
     assert.deepEqual(await listPendingLearnings(queue), []);
   } finally {
     provider.resolve(fauxAssistantMessage(fauxText('{"proposals":[]}')));
+    await first?.catch(() => undefined);
     await cleanup(d, fx);
   }
 });
@@ -554,4 +556,128 @@ test("reflection: deduplicates model proposals across a response", () => {
   const { learnings, rejected } = validateProposals([original, { ...original, text: "reviews happen on mondays." }], base);
   assert.equal(learnings.length, 1);
   assert.match(rejected[0]!.reason, /repeats another proposal/);
+});
+
+test("reflection: an oversized newest turn and large material keep the prompt bounded", () => {
+  const prompt = renderReflectionPrompt({
+    turns: [{ role: "user", text: "Build the vendor dimension." }, { role: "user", text: "Newest correction " + "z".repeat(95_000) }],
+    rules: "First rule " + "r".repeat(90_000) + "Omitted rule tail",
+    memory: "First fact " + "m".repeat(90_000) + "Omitted memory tail",
+  });
+  assert.match(prompt.user, /Build the vendor dimension/);
+  assert.match(prompt.user, /Newest correction/);
+  assert.match(prompt.user, /First rule/);
+  assert.match(prompt.user, /First fact/);
+  assert.doesNotMatch(prompt.user, /Omitted (rule|memory) tail/);
+  assert.ok(prompt.user.length < 125_000);
+});
+
+test("reflection: counts overflow proposals and conflicts on a line, and refuses headings", () => {
+  const evidence = "Build the vendor dimension";
+  const overflow = Array.from({ length: 10 }, (_, i) => ({ target: "memory", text: `Review vendor dimension number ${i}.`, evidence }));
+  const capped = validateProposals(overflow, base);
+  assert.deepEqual(capped.rejected.map((entry) => entry.index), [8, 9]);
+
+  const removeHeading = { target: "modeling-rules", evidence, replaces: "# Modeling rules", action: "remove" };
+  for (const action of ["remove", "replace"]) {
+    assert.equal(validateProposals([{ ...removeHeading, action, text: "A new heading" }], base).learnings.length, 0);
+  }
+  const sameLine = { ...removeHeading, replaces: "- Gold views start with v_." };
+  const actions = validateProposals([
+    { ...sameLine, action: "replace", text: "Gold views use prefixes." },
+    sameLine,
+    { ...sameLine, text: "Different placeholder." },
+  ], base);
+  assert.equal(actions.learnings.length, 1);
+  assert.deepEqual(actions.rejected.map((entry) => entry.index), [1, 2]);
+});
+
+test("reflection: extracts uppercase fences and bare JSON before trailing prose", () => {
+  assert.deepEqual(parseReflection('A stray opening brace { in prose.\n```JSON\n{"proposals":[{"text":"holds } and \\"quotes\\""}]}\n```\nDone {x}.'), [
+    { text: 'holds } and "quotes"' },
+  ]);
+  assert.deepEqual(parseReflection('Start {prose}. {"proposals":[{"target":"memory"}]} Then the footnote {later}.'), [{ target: "memory" }]);
+});
+
+test("decisions: a corrupt or truncated JSONL record does not hide valid proposals", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-learning-jsonl-"));
+  try {
+    const file = path.join(tmp, "proposed-learnings.jsonl");
+    const { learnings } = validateProposals([
+      { target: "memory", text: "Reviews happen on Mondays.", evidence: "Build the vendor dimension" },
+      { target: "memory", text: "Reviews are short.", evidence: "Build the vendor dimension" },
+    ], base);
+    await fs.writeFile(file, "not json\nnull\n" + JSON.stringify(learnings[0]) + '\n{"id":');
+    assert.deepEqual(await listPendingLearnings(file), [learnings[0]]);
+    await queueProposedLearnings(file, [learnings[1]!]);
+    assert.deepEqual(await listPendingLearnings(file), learnings);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("reflection: fallback reasons do not expose provider messages", async () => {
+  const result = await reflectSession({ ...base, complete: async () => {
+    throw new Error("ECONNREFUSED /home/example/.coop/private-provider-state");
+  } });
+  assert.equal(result.source, "heuristic");
+  assert.equal(result.fallbackReason, "reflector model call failed");
+  const unparseable = await reflectSession({ ...base, complete: async () => "provider markup, not a proposal" });
+  assert.equal(unparseable.fallbackReason, "reflector answer had no proposals list");
+});
+
+test("decisions: a failure staging the queue does not apply the approved rule", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-learning-stage-"));
+  try {
+    const repoDir = path.join(root, "repo", ".coop");
+    const clientDir = path.join(root, "client");
+    const proposedLearningsPath = path.join(clientDir, "proposed-learnings.jsonl");
+    const files = { repoDir, clientDir, proposedLearningsPath };
+    const rules = path.join(repoDir, "modeling-rules.md");
+    await fs.mkdir(repoDir, { recursive: true });
+    await fs.writeFile(rules, RULES);
+    const { learnings } = validateProposals([{ target: "modeling-rules", text: "Vendor facts carry date keys.", evidence: "Build the vendor dimension" }], base);
+    await queueProposedLearnings(proposedLearningsPath, learnings);
+    const open = fs.open;
+    t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      if (String(args[0]).startsWith(proposedLearningsPath + ".") && args[1] === "wx") {
+        throw Object.assign(new Error("queue is not writable"), { code: "EACCES" });
+      }
+      return open(...args);
+    });
+    await assert.rejects(decideLearning(files, learnings[0]!.id, "approved"), { code: "EACCES" });
+    assert.equal(await fs.readFile(rules, "utf8"), RULES);
+    assert.equal((await listPendingLearnings(proposedLearningsPath)).length, 1);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("decisions: a failed queue replacement restores the original rules and allows a retry", async (t) => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-learning-rollback-")));
+  try {
+    const repoDir = path.join(root, "repo", ".coop");
+    const clientDir = path.join(root, "client");
+    const proposedLearningsPath = path.join(clientDir, "proposed-learnings.jsonl");
+    const files = { repoDir, clientDir, proposedLearningsPath };
+    const rules = path.join(repoDir, "modeling-rules.md");
+    const original = Buffer.concat([Buffer.from(RULES), Buffer.from([0xff])]);
+    await fs.mkdir(repoDir, { recursive: true });
+    await fs.writeFile(rules, original);
+    const { learnings } = validateProposals([{ target: "modeling-rules", text: "Vendor facts carry date keys.", evidence: "Build the vendor dimension" }], base);
+    await queueProposedLearnings(proposedLearningsPath, learnings);
+    const rename = fs.rename;
+    t.mock.method(fs, "rename", async (from: string, to: string) => {
+      if (to === proposedLearningsPath) throw Object.assign(new Error("queue replacement failed"), { code: "EIO" });
+      await rename(from, to);
+    });
+    await assert.rejects(decideLearning(files, learnings[0]!.id, "approved"), { code: "EIO" });
+    t.mock.restoreAll();
+    assert.deepEqual(await fs.readFile(rules), original);
+    assert.equal((await listPendingLearnings(proposedLearningsPath)).length, 1);
+    assert.deepEqual(await fs.readdir(repoDir), ["modeling-rules.md"]);
+    assert.equal((await decideLearning(files, learnings[0]!.id, "approved")).learning.status, "approved");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
