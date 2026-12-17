@@ -432,22 +432,93 @@ export function isCommittableDocPath(relPath: string, scope: ResolvedScope): boo
 }
 
 /**
+ * `sql` with every string literal ('…', N'…'), quoted identifier ("…", […]) and comment (-- to the
+ * end of the line, and block comments, nested as T-SQL nests them) replaced by a neutral placeholder, so the
+ * keyword checks below see only the statement's own words. A comment marker inside a string or a
+ * bracket no longer hides the rest of the line, and a keyword inside a string is not a statement.
+ * `undefined` when a string, identifier or comment is left open: the caller fails closed.
+ */
+export function maskSqlLiterals(sql: string): string | undefined {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+    if (ch === "-" && next === "-") {
+      const end = sql.indexOf("\n", i);
+      out += " ";
+      if (end === -1) break;
+      i = end;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < sql.length && depth > 0) {
+        if (sql[j] === "/" && sql[j + 1] === "*") { depth++; j += 2; }
+        else if (sql[j] === "*" && sql[j + 1] === "/") { depth--; j += 2; }
+        else j++;
+      }
+      if (depth > 0) return undefined;
+      out += " ";
+      i = j;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      let j = i + 1;
+      for (;;) {
+        if (j >= sql.length) return undefined;
+        if (sql[j] === close) {
+          if (sql[j + 1] === close) { j += 2; continue; }
+          break;
+        }
+        j++;
+      }
+      out += ch === "'" ? "''" : ch === "[" ? "[x]" : '"x"';
+      i = j + 1;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** Statements that read: the only ones a statement may start with for the whole text to be `read`. */
+const READ_STATEMENT = /^(SELECT|WITH|EXPLAIN|SHOW)\b/i;
+
+/**
+ * Words that make any statement a write or an execution. INTO covers SELECT … INTO, which creates a
+ * table; the server-level words cover statements that change state without DML or DDL.
+ */
+const SQL_WRITE_KEYWORDS =
+  /\b(INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|EXEC|EXECUTE|GRANT|REVOKE|DENY|INTO|DBCC|BACKUP|RESTORE|KILL|SHUTDOWN|RECONFIGURE)\b/i;
+
+/**
  * Classifies SQL text into read vs. write/destructive/prod_mutation.
- * Unclassifiable SQL fails closed as write_external (or prod_mutation on prod).
+ * Strings, quoted identifiers and comments are masked first (maskSqlLiterals). The text is `read`
+ * only when every statement in it (split on `;` and on GO batch lines) starts as a read and none
+ * contains a write keyword. Unclassifiable SQL fails closed as write_external (or prod_mutation on prod).
  */
 export function classifySqlQuery(
   sql: string,
   targetEnvironment: "nonprod" | "production",
 ): ClassificationResult {
-  // Strip single-line and block comments before classification
-  const stripped = sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .trim();
+  const write = targetEnvironment === "production" ? "prod_mutation" : "write_external";
+  const masked = maskSqlLiterals(sql);
+  if (masked === undefined) {
+    return {
+      effectiveCapability: write,
+      environment: targetEnvironment,
+      reason: "SQL with an unterminated string, identifier or comment fails closed.",
+    };
+  }
+  const stripped = masked.trim();
 
   if (!stripped) {
     return {
-      effectiveCapability: targetEnvironment === "production" ? "prod_mutation" : "write_external",
+      effectiveCapability: write,
       environment: targetEnvironment,
       reason: "Empty or unclassifiable SQL query fails closed.",
     };
@@ -461,18 +532,19 @@ export function classifySqlQuery(
     };
   }
 
-  const writeKeywords =
-    /\b(INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|EXEC|EXECUTE|GRANT|REVOKE|DENY|COPY\s+INTO)\b/i;
-  if (writeKeywords.test(stripped)) {
+  if (SQL_WRITE_KEYWORDS.test(stripped)) {
     return {
-      effectiveCapability: targetEnvironment === "production" ? "prod_mutation" : "write_external",
+      effectiveCapability: write,
       environment: targetEnvironment,
       reason: "SQL contains DML/DDL write or execution statement.",
     };
   }
 
-  // Only pure SELECT / WITH ... SELECT / EXPLAIN / SHOW are treated as read-only
-  if (/^(SELECT|WITH|EXPLAIN|SHOW)\b/i.test(stripped)) {
+  const statements = stripped
+    .split(/;|^\s*GO\s*$/im)
+    .map((part) => part?.trim() ?? "")
+    .filter((part) => part.length > 0);
+  if (statements.length > 0 && statements.every((part) => READ_STATEMENT.test(part))) {
     return {
       effectiveCapability: "read",
       environment: targetEnvironment,
@@ -481,9 +553,11 @@ export function classifySqlQuery(
   }
 
   return {
-    effectiveCapability: targetEnvironment === "production" ? "prod_mutation" : "write_external",
+    effectiveCapability: write,
     environment: targetEnvironment,
-    reason: "Unclassifiable SQL statement fails closed as a write.",
+    reason: statements.length > 1
+      ? "A batch with a statement that is not a read fails closed as a write."
+      : "Unclassifiable SQL statement fails closed as a write.",
   };
 }
 
