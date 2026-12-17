@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { GuardedReadError, readGuardedText } from "./guarded-read.ts";
 
 /**
  * The client's metadata catalog: the tables and columns that really exist in the source warehouse or
@@ -71,28 +74,54 @@ export function parseCsv(text: string): string[][] {
   let field = "";
   let quoted = false;
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
-  for (; i < text.length; i++) {
+  const unquotedRun = /[^,\r\n]+/y;
+  const quoteRun = /"+/y;
+  const lineRun = /[\r\n]+/y;
+  const commas = /,+/y;
+  while (i < text.length) {
     const c = text[i]!;
     if (quoted) {
-      if (c === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i++;
-        } else quoted = false;
-      } else field += c;
-      continue;
-    }
-    if (c === '"' && field === "") quoted = true;
-    else if (c === ",") {
+      const quote = text.indexOf('"', i);
+      if (quote < 0) {
+        field += text.slice(i);
+        break;
+      }
+      field += text.slice(i, quote);
+      quoteRun.lastIndex = quote;
+      const count = quoteRun.exec(text)![0].length;
+      field += '"'.repeat(Math.floor(count / 2));
+      quoted = count % 2 === 0;
+      i = quoteRun.lastIndex;
+    } else if (c === '"' && field === "") {
+      quoted = true;
+      i++;
+    } else if (c === ",") {
       row.push(field);
       field = "";
+      i++;
+      if (text[i] === ",") {
+        commas.lastIndex = i;
+        commas.exec(text);
+        const from = row.length;
+        row.length += commas.lastIndex - i;
+        row.fill("", from);
+        i = commas.lastIndex;
+      }
     } else if (c === "\n" || c === "\r") {
-      if (c === "\r" && text[i + 1] === "\n") i++;
-      row.push(field);
-      if (row.length > 1 || row[0] !== "") rows.push(row);
-      row = [];
-      field = "";
-    } else field += c;
+      if (row.length || field !== "") {
+        row.push(field);
+        rows.push(row);
+        row = [];
+        field = "";
+      }
+      lineRun.lastIndex = i;
+      lineRun.exec(text);
+      i = lineRun.lastIndex;
+    } else {
+      unquotedRun.lastIndex = i;
+      field += unquotedRun.exec(text)![0];
+      i = unquotedRun.lastIndex;
+    }
   }
   if (field !== "" || row.length > 0) {
     row.push(field);
@@ -156,7 +185,7 @@ export function buildCatalog(files: CatalogImportFiles, meta: { capturedAt?: str
         .map((r) => ({ table: r.entityname!, column: r.attributename!, referencedTable: r.referencedentity!, referencedColumn: r.referencedattribute! }))
     : [];
   const lang = meta.languageCode ?? "1033";
-  const sets = new Map<string, CatalogOptionSet & { langs: Map<number, string> }>();
+  const sets = new Map<string, Omit<CatalogOptionSet, "options"> & { options: Map<number, CatalogOption & { language: string }> }>();
   const addOptions = (text: string, file: string, global: boolean) => {
     for (const r of records(text, file, ["entityname", "optionsetname", "option", "localizedlabel"])) {
       const value = Number(r.option);
@@ -164,24 +193,23 @@ export function buildCatalog(files: CatalogImportFiles, meta: { capturedAt?: str
       const key = `${r.entityname}.${r.optionsetname}`.toLowerCase();
       let s = sets.get(key);
       if (!s) {
-        s = { table: r.entityname, column: r.optionsetname, options: [], langs: new Map() };
+        s = { table: r.entityname, column: r.optionsetname, options: new Map() };
         if (global && r.globaloptionsetname) s.globalName = r.globaloptionsetname;
         sets.set(key, s);
       }
       const code = r.localizedlabellanguagecode ?? "";
-      const existing = s.options.find((o) => o.value === value);
-      if (!existing) {
-        s.options.push({ value, label: r.localizedlabel ?? "" });
-        s.langs.set(value, code);
-      } else if (code === lang && s.langs.get(value) !== lang) {
-        existing.label = r.localizedlabel ?? "";
-        s.langs.set(value, code);
+      const existing = s.options.get(value);
+      if (!existing || (code === lang && existing.language !== lang)) {
+        s.options.set(value, { value, label: r.localizedlabel ?? "", language: code });
       }
     }
   };
   if (files.optionSets) addOptions(files.optionSets, "optionSets", false);
   if (files.globalOptionSets) addOptions(files.globalOptionSets, "globalOptionSets", true);
-  const optionSets = [...sets.values()].map(({ langs: _langs, ...s }) => ({ ...s, options: s.options.sort((a, b) => a.value - b.value) }));
+  const optionSets = [...sets.values()].map(({ options, ...s }) => ({
+    ...s,
+    options: [...options.values()].sort((a, b) => a.value - b.value).map(({ value, label }) => ({ value, label })),
+  }));
   return {
     version: CATALOG_VERSION,
     ...(meta.capturedAt ? { capturedAt: meta.capturedAt } : {}),
@@ -248,25 +276,53 @@ export function validateCatalog(raw: unknown): Catalog {
 /** Reads a client's snapshot. Answers `undefined` when there is none; a damaged one is an error. */
 export async function loadCatalog(clientDir: string): Promise<Catalog | undefined> {
   const file = catalogPath(clientDir);
-  let stat;
   try {
-    stat = await fs.stat(file);
-  } catch {
-    return undefined;
+    return validateCatalog(JSON.parse(await readGuardedText(file, [clientDir], MAX_CATALOG_BYTES)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (error instanceof GuardedReadError) throw new CatalogImportError(`catalog.json: ${error.message}`);
+    throw error;
   }
-  if (!stat.isFile()) throw new CatalogImportError("catalog.json is not a regular file");
-  if (stat.size > MAX_CATALOG_BYTES) throw new CatalogImportError(`catalog.json is larger than ${MAX_CATALOG_BYTES} bytes`);
-  return validateCatalog(JSON.parse(await fs.readFile(file, "utf8")));
 }
 
 /** Writes a client's snapshot (atomically: a temp file renamed into place). */
 export async function saveCatalog(clientDir: string, catalog: Catalog): Promise<string> {
-  const file = catalogPath(clientDir);
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(catalog)}\n`, "utf8");
-  await fs.rename(tmp, file);
-  return file;
+  await fs.mkdir(clientDir, { recursive: true });
+  const root = await fs.realpath(clientDir);
+  const file = catalogPath(root);
+  const dir = path.dirname(file);
+  await fs.mkdir(dir, { recursive: true });
+  if (!(await fs.lstat(dir)).isDirectory() || await fs.realpath(dir) !== dir) {
+    throw new CatalogImportError("catalog directory must be a regular directory inside the client root");
+  }
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  const handle = await fs.open(tmp, "wx");
+  try {
+    try {
+      await handle.writeFile(`${JSON.stringify(catalog)}\n`, "utf8");
+    } finally {
+      await handle.close();
+    }
+    let firstError: unknown;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await fs.rename(tmp, file);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") throw error;
+        firstError ??= error;
+        if (attempt === 8) throw firstError;
+        // Windows can report a permission error for both a busy file and an existing directory.
+        if ((await fs.lstat(file).catch(() => undefined))?.isDirectory()) throw error;
+        await wait(Math.min(attempt * 10, 50) + Math.floor(Math.random() * 10));
+      }
+    }
+  } catch (error) {
+    await fs.unlink(tmp).catch(() => undefined);
+    throw error;
+  }
+  return catalogPath(clientDir);
 }
 
 // --- lookups ------------------------------------------------------------------------------------
@@ -276,6 +332,7 @@ export class CatalogIndex {
   readonly catalog: Catalog;
   private readonly byQualified = new Map<string, CatalogTable>();
   private readonly byName = new Map<string, CatalogTable[]>();
+  private readonly byColumn = new WeakMap<CatalogTable, Map<string, CatalogColumn>>();
   readonly schemas: ReadonlySet<string>;
 
   constructor(catalog: Catalog) {
@@ -301,8 +358,16 @@ export class CatalogIndex {
   }
 
   column(table: CatalogTable, name: string): CatalogColumn | undefined {
-    const n = name.toLowerCase();
-    return table.columns.find((c) => c.name.toLowerCase() === n);
+    let columns = this.byColumn.get(table);
+    if (!columns) {
+      columns = new Map();
+      for (const col of table.columns) {
+        const key = col.name.toLowerCase();
+        if (!columns.has(key)) columns.set(key, col);
+      }
+      this.byColumn.set(table, columns);
+    }
+    return columns.get(name.toLowerCase());
   }
 
   lookupsOf(table: CatalogTable): CatalogLookup[] {
@@ -336,17 +401,35 @@ export class CatalogIndex {
 /** Levenshtein distance, stopping early once it is over `limit` (answers `limit + 1` then). */
 export function editDistance(a: string, b: string, limit = Infinity): number {
   if (Math.abs(a.length - b.length) > limit) return limit + 1;
-  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    const cur = [i];
-    let rowMin = i;
-    for (let j = 1; j <= b.length; j++) {
-      const v = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
-      cur.push(v);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let aEnd = a.length;
+  let bEnd = b.length;
+  while (aEnd > start && bEnd > start && a[aEnd - 1] === b[bEnd - 1]) {
+    aEnd--;
+    bEnd--;
+  }
+  const rows = aEnd - start;
+  const cols = bEnd - start;
+  if (!rows || !cols) return rows + cols;
+
+  const band = Math.floor(limit);
+  let prev = Array.from({ length: Math.min(cols, band) + 1 }, (_, j) => j);
+  let cur: number[] = [];
+  prev.push(Infinity);
+  for (let i = 1; i <= rows; i++) {
+    const lo = Math.max(1, i - band);
+    const hi = Math.min(cols, i + band);
+    cur[lo - 1] = lo === 1 ? i : Infinity;
+    cur[hi + 1] = Infinity;
+    let rowMin = cur[lo - 1]!;
+    for (let j = lo; j <= hi; j++) {
+      const v = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[start + i - 1] === b[start + j - 1] ? 0 : 1));
+      cur[j] = v;
       if (v < rowMin) rowMin = v;
     }
     if (rowMin > limit) return limit + 1;
-    prev = cur;
+    [prev, cur] = [cur, prev];
   }
-  return prev[b.length]!;
+  return Math.min(prev[cols]!, limit + 1);
 }

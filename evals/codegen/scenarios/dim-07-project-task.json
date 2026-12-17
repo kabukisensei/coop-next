@@ -34,9 +34,9 @@
       ]
     },
     {
-      "type": "match",
+      "type": "match_sequence",
       "path": "warehouse/gold/vw_dim_project_task.sql",
-      "pattern": "(?:[\\s\\S]*?isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0){2}",
+      "patterns": ["isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0", "isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0"],
       "label": "leaves out deleted rows on all 2 Dataverse tables"
     }
   ],

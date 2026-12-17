@@ -1,4 +1,4 @@
-import { CatalogIndex, type Catalog, type CatalogTable, type JoinMap } from "@coop/config";
+import { readGuardedText, CatalogIndex, type Catalog, type CatalogTable, type JoinMap } from "@coop/config";
 import { checkSqlJoins } from "./join-check.ts";
 import { extractSqlNames } from "./sql-names.ts";
 import type { RegisteredCoopTool } from "./types.ts";
@@ -8,7 +8,7 @@ function unavailable(problem: string | undefined) {
   return {
     unavailable: true as const,
     message: problem
-      ? `The client's metadata catalog could not be read (${problem}). Tell the person; do not guess table or column names.`
+      ? `The client's metadata catalog could not be read (${catalogText(problem)}). Tell the person; do not guess table or column names.`
       : "No metadata catalog for this client on this machine (`coop catalog import` makes one from the warehouse's column list and the D365 metadata tables). Tell the person; do not guess table or column names.",
   };
 }
@@ -32,15 +32,19 @@ function splitName(name: string): { schema?: string; table: string } {
   return parts.length >= 2 ? { schema: parts.at(-2)!, table } : { table };
 }
 
+function catalogText(value: string): string {
+  return value.slice(0, 256).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
+}
+
 function describeTable(index: CatalogIndex, t: CatalogTable) {
   return {
-    table: `${t.schema}.${t.name}`,
-    columns: t.columns.map((c) => ({ name: c.name, type: c.type, ...(c.nullable !== undefined ? { nullable: c.nullable } : {}) })),
-    lookups: index.lookupsOf(t).map((l) => ({ column: l.column, references: `${l.referencedTable}.${l.referencedColumn}` })),
+    table: catalogText(`${t.schema}.${t.name}`),
+    columns: t.columns.map((c) => ({ name: catalogText(c.name), type: catalogText(c.type), ...(c.nullable !== undefined ? { nullable: c.nullable } : {}) })),
+    lookups: index.lookupsOf(t).map((l) => ({ column: catalogText(l.column), references: catalogText(`${l.referencedTable}.${l.referencedColumn}`) })),
     optionSets: index.optionSetsOf(t).map((s) => ({
-      column: s.column,
-      ...(s.globalName ? { globalName: s.globalName } : {}),
-      options: s.options.slice(0, CATALOG_MAX_OPTIONS),
+      column: catalogText(s.column),
+      ...(s.globalName ? { globalName: catalogText(s.globalName) } : {}),
+      options: s.options.slice(0, CATALOG_MAX_OPTIONS).map(({ value, label }) => ({ value, label: catalogText(label) })),
       ...(s.options.length > CATALOG_MAX_OPTIONS ? { moreOptions: s.options.length - CATALOG_MAX_OPTIONS } : {}),
     })),
   };
@@ -61,32 +65,32 @@ export function createCatalogDescribeTool(catalog: Catalog | undefined, problem?
       const search = (raw.search as string | undefined)?.trim().toLowerCase();
       if (names.length === 0 && !search) throw new Error("Give tables, or a search.");
       if (!index || !catalog) return unavailable(problem);
-      const out: Record<string, unknown> = { ...(catalog.capturedAt ? { capturedAt: catalog.capturedAt } : {}) };
+      const out: Record<string, unknown> = { ...(catalog.capturedAt ? { capturedAt: catalogText(catalog.capturedAt) } : {}) };
       if (names.length > 0) {
         const found: unknown[] = [];
         const notFound: { name: string; didYouMean: string[] }[] = [];
         for (const name of names.slice(0, CATALOG_DESCRIBE_MAX_TABLES)) {
           const { schema, table } = splitName(name);
           const hits = index.find(table, schema);
-          if (hits.length === 0) notFound.push({ name, didYouMean: index.suggest(table, catalog.tables.map((t) => t.name)) });
+          if (hits.length === 0) notFound.push({ name: catalogText(name), didYouMean: index.suggest(table, catalog.tables.map((t) => t.name)).map(catalogText) });
           for (const t of hits) found.push(describeTable(index, t));
         }
         out.tables = found;
         if (notFound.length) out.notFound = notFound;
-        if (names.length > CATALOG_DESCRIBE_MAX_TABLES) out.omitted = names.slice(CATALOG_DESCRIBE_MAX_TABLES);
+        if (names.length > CATALOG_DESCRIBE_MAX_TABLES) out.omitted = names.slice(CATALOG_DESCRIBE_MAX_TABLES).map(catalogText);
       }
       if (search) {
         const hits: { table: string; column?: string; type?: string }[] = [];
         let more = 0;
         for (const t of catalog.tables) {
-          const qualified = `${t.schema}.${t.name}`;
+          const qualified = catalogText(`${t.schema}.${t.name}`);
           if (t.name.toLowerCase().includes(search)) {
             if (hits.length < CATALOG_SEARCH_MAX_HITS) hits.push({ table: qualified });
             else more++;
           }
           for (const c of t.columns) {
             if (!c.name.toLowerCase().includes(search)) continue;
-            if (hits.length < CATALOG_SEARCH_MAX_HITS) hits.push({ table: qualified, column: c.name, type: c.type });
+            if (hits.length < CATALOG_SEARCH_MAX_HITS) hits.push({ table: qualified, column: catalogText(c.name), type: catalogText(c.type) });
             else more++;
           }
         }
@@ -120,9 +124,9 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
   const index = new CatalogIndex(catalog);
   const names = extractSqlNames(sql);
   const problems: CatalogProblem[] = [];
-  const aliases = new Map<string, CatalogTable | null>(); // null: known alias, not a catalog table
+  const bindings = new Map<number, Map<string, CatalogTable | null>>();
   const allNames = catalog.tables.map((t) => t.name);
-  const aliasNames = new Set(names.tables.map((r) => r.alias?.toLowerCase()).filter((a): a is string => !!a));
+  const aliasNames = new Set(names.tables.flatMap((r) => r.alias ? [`${r.statement}:${r.alias.toLowerCase()}`] : []));
   let checkedTables = 0;
   let unchecked = 0;
 
@@ -130,11 +134,18 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
     const table = ref.parts.at(-1)!;
     const schema = ref.parts.length >= 2 ? ref.parts.at(-2)! : undefined;
     const key = table.toLowerCase();
-    const bind = (t: CatalogTable | null) => {
-      aliases.set(key, aliases.has(key) && aliases.get(key) !== t ? null : t);
-      if (ref.alias) aliases.set(ref.alias.toLowerCase(), t);
+    let aliases = bindings.get(ref.statement);
+    if (!aliases) bindings.set(ref.statement, (aliases = new Map()));
+    const put = (name: string, t: CatalogTable | null) => {
+      // An alias shadowed by a nested query is ambiguous in this statement.
+      aliases.set(name, aliases.has(name) && aliases.get(name) !== t ? null : t);
     };
-    if (ref.parts.length > 3 || (!schema && (names.local.has(key) || aliasNames.has(key)))) {
+    const bind = (t: CatalogTable | null) => {
+      put(key, t);
+      if (ref.alias) put(ref.alias.toLowerCase(), t);
+    };
+    if (!schema && !ref.alias && aliasNames.has(`${ref.statement}:${key}`)) continue;
+    if (ref.parts.length > 3 || (!schema && names.local.has(key))) {
       bind(null);
       if (ref.parts.length > 3) unchecked++;
       continue;
@@ -162,7 +173,8 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
   let checkedColumns = 0;
   for (const col of names.columns) {
     const q = col.qualifier.toLowerCase();
-    if (!aliases.has(q)) continue; // not a table or alias of this script (a schema-qualified call, a variable)
+    const aliases = bindings.get(col.statement);
+    if (!aliases?.has(q)) continue; // not a table or alias of this script (a schema-qualified call, a variable)
     const t = aliases.get(q);
     if (!t) {
       unchecked++;
@@ -174,6 +186,10 @@ export function checkSqlAgainstCatalog(sql: string, catalog: Catalog): { problem
     }
     const didYouMean = index.suggest(col.column, t.columns.map((c) => c.name));
     problems.push({ severity: "error", kind: "unknown_column", name: `${t.schema}.${t.name}.${col.column}`, line: col.line, ...(didYouMean.length ? { didYouMean } : {}) });
+  }
+  for (const p of problems) {
+    p.name = catalogText(p.name);
+    if (p.didYouMean) p.didYouMean = p.didYouMean.map(catalogText);
   }
   return { problems, checkedTables, checkedColumns, unchecked };
 }
@@ -196,16 +212,24 @@ export function createCatalogCheckTool(catalog: Catalog | undefined, problem?: s
       let sql: string;
       if (raw.path !== undefined) {
         const file = await dirWithinRoots(raw.path, ctx.cwd, ctx.scope.allowedWriteRoots, "path", ctx.scope.writeAuthority);
-        sql = await ctx.env.readFile(file);
+        sql = await ctx.readStagedSql?.(file, CATALOG_CHECK_MAX_CHARS) ?? await readGuardedText(file, ctx.scope.writeAuthority ? [ctx.scope.writeAuthority.path] : ctx.scope.allowedWriteRoots, CATALOG_CHECK_MAX_CHARS);
       } else sql = raw.sql as string;
       if (sql.length > CATALOG_CHECK_MAX_CHARS) throw new Error(`The script is longer than ${CATALOG_CHECK_MAX_CHARS} characters.`);
       if (!catalog && !hasJoins) return unavailable(problem);
       const names = catalog ? checkSqlAgainstCatalog(sql, catalog) : undefined;
       const joinResult = hasJoins ? checkSqlJoins(sql, joins!, catalog) : undefined;
-      const problems = [...(names?.problems ?? []), ...(joinResult?.problems ?? [])].sort((a, b) => a.line - b.line);
+      const joinProblems = joinResult?.problems.map((p) => ({
+        ...p, name: catalogText(p.name),
+        ...(p.expected ? { expected: p.expected.map(catalogText) } : {}),
+        ...(p.missing ? { missing: p.missing.map(catalogText) } : {}),
+        ...(p.source ? { source: catalogText(p.source) } : {}),
+      }));
+      const problems = [...(names?.problems ?? []), ...(joinProblems ?? [])].sort((a, b) => a.line - b.line);
+      const complete = names && joinResult && names.checkedTables + names.checkedColumns > 0 &&
+        names.unchecked === 0 && joinResult.uncheckedJoins === 0;
       return {
-        ...(catalog?.capturedAt ? { capturedAt: catalog.capturedAt } : {}),
-        ok: !problems.some((p) => p.severity === "error"),
+        ...(catalog?.capturedAt ? { capturedAt: catalogText(catalog.capturedAt) } : {}),
+        ok: !!complete && !problems.some((p) => p.severity === "error"),
         problems,
         ...(names ? { checkedTables: names.checkedTables, checkedColumns: names.checkedColumns, unchecked: names.unchecked } : { catalog: unavailable(problem).message }),
         ...(joinResult ? { checkedJoins: joinResult.checkedJoins, uncheckedJoins: joinResult.uncheckedJoins } : { joins: "No join map: the team's join-map standards are not on this machine." }),

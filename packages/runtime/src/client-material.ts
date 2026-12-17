@@ -1,6 +1,5 @@
-import fs from "node:fs/promises";
 import path from "node:path";
-import { loadStandardsLibrary, upstreamCheckoutDir, type ResolvedScope, type StandardsArticle, type StandardsLibrary } from "@coop/config";
+import { GuardedReadError, readGuardedText, loadStandardsLibrary, upstreamCheckoutDir, type ResolvedScope, type StandardsArticle, type StandardsLibrary } from "@coop/config";
 import { CLIENT_MATERIAL_HEADER } from "./prompt-builder.ts";
 
 /** The upstream id `coop sync` checks the team's standards out under (config/upstreams.yml). */
@@ -9,7 +8,11 @@ export const STANDARDS_SOURCE_ID = "coop-standards";
 /** The most text of always-shown standards articles; past it they are listed in the index only. */
 export const ALWAYS_SHOWN_CHAR_LIMIT = 24_000;
 
-/** Largest pack or memory file put into the section; a bigger one is cut with a note. */
+/** Keep the index within half the full-article budget, even with hundreds of short entries. */
+const INDEX_CHAR_LIMIT = 12_000;
+const INDEX_LOOKUP_ARTICLE_LIMIT = 60;
+
+/** Largest pack or memory file put into the section, in bytes. */
 export const CLIENT_FILE_CHAR_LIMIT = 32_000;
 
 /**
@@ -21,13 +24,12 @@ export function alwaysShown(article: StandardsArticle): boolean {
   return article.layer === "agnostic" && article.technology === "agnostic";
 }
 
-async function readOptional(file: string): Promise<string | undefined> {
+async function readOptional(file: string, root: string): Promise<string | undefined> {
   try {
-    const text = (await fs.readFile(file, "utf8")).trim();
-    if (!text) return undefined;
-    return text.length > CLIENT_FILE_CHAR_LIMIT ? `${text.slice(0, CLIENT_FILE_CHAR_LIMIT)}\n...[truncated]` : text;
-  } catch {
-    return undefined;
+    return (await readGuardedText(file, [root], CLIENT_FILE_CHAR_LIMIT)).trim() || undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return `[Omitted: ${error instanceof GuardedReadError ? error.message : "could not read the file"}.]`;
   }
 }
 
@@ -45,12 +47,14 @@ function standardsText(library: StandardsLibrary | undefined): string {
     ].join("\n");
   }
   const rev = library.revision ? ` at ${library.revision.slice(0, 12)}` : "";
-  const shown: StandardsArticle[] = [];
+  const shown = new Map<StandardsArticle, string>();
   let total = 0;
   for (const a of library.articles.filter(alwaysShown)) {
-    if (total + a.body.length > ALWAYS_SHOWN_CHAR_LIMIT) continue;
-    shown.push(a);
-    total += a.body.length;
+    const file = a.file.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
+    const article = `\n### ${a.title} (${a.id}, ${file})\n${a.body}`;
+    if (total + article.length + 1 > ALWAYS_SHOWN_CHAR_LIMIT) continue;
+    shown.set(a, article);
+    total += article.length + 1;
   }
   const lines = [
     `## Team standards (coop-standards${rev})`,
@@ -58,9 +62,24 @@ function standardsText(library: StandardsLibrary | undefined): string {
     `Source systems for this client: ${library.sourceSystems.length ? library.sourceSystems.join(", ") : "none"}.`,
     "",
     "### Index (id: title [domain / layer / artifact / technology])",
-    ...library.articles.map((a) => `- ${a.id}: ${a.title} [${a.domain} / ${a.layer} / ${a.artifact} / ${a.technology}]${shown.includes(a) ? " (shown below)" : ""}`),
   ];
-  for (const a of shown) lines.push("", `### ${a.title} (${a.id}, ${a.file})`, a.body);
+  const more = (count: number) => `(+${count} more, use standards_lookup)`;
+  let indexSize = lines.at(-1)!.length + more(library.articles.length).length + 1;
+  let omitted = 0;
+  let lookupCount = 0;
+  for (const a of library.articles) {
+    const visible = shown.has(a);
+    const line = `- ${a.id}: ${a.title} [${a.domain} / ${a.layer} / ${a.artifact} / ${a.technology}]${visible ? " (shown below)" : ""}`;
+    if (indexSize + line.length + 1 > INDEX_CHAR_LIMIT || (!visible && lookupCount >= INDEX_LOOKUP_ARTICLE_LIMIT)) {
+      omitted++;
+      continue;
+    }
+    lines.push(line);
+    indexSize += line.length + 1;
+    if (!visible) lookupCount++;
+  }
+  if (omitted) lines.push(more(omitted));
+  lines.push(...shown.values());
   return lines.join("\n");
 }
 
@@ -71,11 +90,11 @@ function standardsText(library: StandardsLibrary | undefined): string {
  */
 export async function buildClientMaterial(scope: ResolvedScope, library: StandardsLibrary | undefined): Promise<string> {
   const parts = [CLIENT_MATERIAL_HEADER, standardsText(library)];
-  const arch = await readOptional(path.join(scope.paths.repoDir, "architecture.md"));
+  const arch = await readOptional(path.join(scope.paths.repoDir, "architecture.md"), path.dirname(scope.paths.repoDir));
   if (arch) parts.push(`## Client Architecture (.coop/architecture.md)\n${arch}`);
-  const rules = await readOptional(path.join(scope.paths.repoDir, "modeling-rules.md"));
+  const rules = await readOptional(path.join(scope.paths.repoDir, "modeling-rules.md"), path.dirname(scope.paths.repoDir));
   if (rules) parts.push(`## Client Modeling Rules (.coop/modeling-rules.md)\n${rules}`);
-  const memory = await readOptional(path.join(scope.paths.clientDir, "memory.md"));
+  const memory = await readOptional(path.join(scope.paths.clientDir, "memory.md"), scope.paths.clientDir);
   if (memory) parts.push(`## Approved Client Memory\n${memory}`);
   return parts.join("\n\n");
 }

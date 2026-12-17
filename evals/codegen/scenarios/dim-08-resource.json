@@ -30,7 +30,7 @@
     {
       "type": "match",
       "path": "warehouse/gold/vw_dim_resource.sql",
-      "pattern": "(?:[\\s\\S]*?isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0){1}",
+      "pattern": "isnull\\s*\\(\\s*\\w+\\.isdelete\\s*,\\s*0\\s*\\)\\s*=\\s*0",
       "label": "leaves out deleted rows"
     }
   ],

@@ -64,7 +64,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createCodingTools, type createEditTool, type createWriteTool } from "@earendil-works/pi-durable/tools";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { buildClientMaterial, loadSessionStandards } from "./client-material.ts";
-import { sqlCatalogVerifier, verifyChangeSet, type ChangeSetChecks, type ChangeSetVerifier } from "./verify.ts";
+import { specVerifier, sqlCatalogVerifier, verifyChangeSet, type ChangeSetChecks, type ChangeSetVerifier } from "./verify.ts";
 import { buildJoinMap, loadCatalog, localPathProblem, type Catalog, type ResolvedScope, type StandardsLibrary } from "@coop/config";
 import { renderCharter } from "./charter.ts";
 import { sanitizeChangeText } from "./change-text.ts";
@@ -100,8 +100,11 @@ import {
   PBI_REPORT_READ_SUBCOMMANDS,
   createCatalogCheckTool,
   createCatalogDescribeTool,
+  createProposeSpecTool,
   createStandardsLookupTool,
   registerAllCoopCliTools,
+  SPEC_KINDS,
+  SpecStore,
   SQLSC_MUTATE_SUBCOMMANDS,
   SQLSC_READ_SUBCOMMANDS,
   TE_MUTATE_MODES,
@@ -1166,6 +1169,53 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     sql: opt(str({ description: "The script's text." })),
     path: opt(str({ description: "A .sql file in the repository." })),
   }),
+  propose_spec: obj({
+    kind: oneOf(SPEC_KINDS),
+    goal: str({ description: "What it is for, in a sentence." }),
+    object: str({ description: "The view, table or procedure built or changed; for measures, their home table." }),
+    file: str({ description: "The repository file the work goes in." }),
+    alsoTouches: opt(arr(str(), { description: "Other repository files the work changes (a test query, a model table file)." })),
+    grain: opt(str({ description: "One row per what (dimensions and facts)." })),
+    keys: opt(arr(str(), { description: "The business key columns a dimension is unique on." })),
+    sources: opt(arr(str(), { description: "Source tables, schema-qualified." })),
+    columns: opt(
+      arr(
+        obj({
+          name: str(),
+          from: opt(str({ description: "table.column, or the expression in words or SQL." })),
+          type: opt(str()),
+          description: opt(str()),
+        }),
+        { description: "Every output column, in order." },
+      ),
+    ),
+    joins: opt(
+      arr(
+        obj({
+          left: str(),
+          right: str(),
+          on: arr(obj({ left: str(), right: str() }), { description: "Column pairs, the left table's column first." }),
+          type: opt(oneOf(["inner", "left"] as const)),
+        }),
+      ),
+    ),
+    measures: opt(
+      arr(
+        obj({
+          name: str(),
+          expression: opt(str()),
+          formatString: opt(str()),
+          displayFolder: opt(str()),
+          description: opt(str()),
+        }),
+      ),
+    ),
+    standards: opt(arr(str(), { description: "Ids of the standards articles the work follows." })),
+    edgeCases: opt(arr(str())),
+    doneWhen: arr(str(), { description: "How the person will know it is done." }),
+    tests: arr(str(), { description: "The test and validation plan: queries or checks." }),
+    assumptions: opt(arr(str())),
+  }),
   standards_lookup: obj({
     ids: opt(arr(str(), { description: "Article ids from the standards index." })),
     domain: opt(str({ description: "sql, dax, semantic_model, source, or powerbi for both Power BI domains." })),
@@ -1653,7 +1703,7 @@ export interface CoopHarness {
   retainChangeSet(set: ChangeSet): void;
   reviewChangeSet(set: ChangeSet): PolicyDecision;
   /** The verify step: deterministic checks on a staged change set, for its review card. Writes nothing. */
-  verifyChangeSet(set: ChangeSet): Promise<ChangeSetChecks>;
+  verifyChangeSet(set: ChangeSet, signal?: AbortSignal): Promise<ChangeSetChecks>;
   applyApprovedChangeSet(turnId: string, set: ChangeSet, approvedHash: string): Promise<ApplyChangeSetResult>;
   root(): Promise<Conversation>;
   /**
@@ -1751,8 +1801,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   } else catalog = opts.catalog ?? undefined;
   // Known joins: the join-map articles of the pinned standards, plus the catalog's D365 lookups.
   const joinMap = buildJoinMap(standards, catalog?.lookups ?? []);
+  // Specs this session proposed (`propose_spec`); the verify step holds each change set against the latest.
+  const specs = new SpecStore();
   const verifiers = [
     ...(opts.verifiers ?? [sqlCatalogVerifier({ catalog, catalogProblem, joins: joinMap })]),
+    specVerifier(specs),
     ...(opts.extraVerifiers ?? []),
   ];
 
@@ -1766,6 +1819,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     ...(has("standards_lookup") ? [] : [createStandardsLookupTool(standards)]),
     ...(has("catalog_describe") ? [] : [createCatalogDescribeTool(catalog, catalogProblem)]),
     ...(has("catalog_check_sql") ? [] : [createCatalogCheckTool(catalog, catalogProblem, joinMap)]),
+    ...(has("propose_spec") ? [] : [createProposeSpecTool(specs, { catalog, catalogProblem, joins: joinMap, standards })]),
   ];
   const includeCoding = opts.codingTools ?? true;
   const stagedTools = new Set(opts.stageFileEdits && includeCoding
@@ -1871,6 +1925,16 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
             scope,
             env: toCoopEnv(api.env, ctx),
             cwd: api.env.cwd,
+            ...(staging && contract.name === "catalog_check_sql" &&
+              api.conversationId === ROOT_CONVERSATION_ID && api.env.cwd === opts.cwd ? {
+                readStagedSql: async (file: string, maxBytes: number) => {
+                  const overlay = await staging.overlayForRead(file);
+                  if (!overlay) return undefined;
+                  const info = getOrThrow(await overlay.fileInfo(file, ctx));
+                  if (info.size > maxBytes) throw new Error(`The staged SQL file is larger than ${maxBytes} bytes.`);
+                  return toCoopEnv(overlay, ctx).readFile(file);
+                },
+              } : {}),
             onLineageVerified: (target) => {
               // Coding-tool paths reach the kernel normalised; record both spellings.
               workflow.recordLineage(target);
@@ -2075,7 +2139,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     discardChangeSet: discardStaging,
     retainChangeSet: (set) => staging?.retain(set),
     reviewChangeSet: (set) => kernel.reviewChangeSet(set.hash, set.hops.map((hop) => hop.path), scope),
-    verifyChangeSet: (set) => verifyChangeSet(set, verifiers),
+    verifyChangeSet: (set, signal) => verifyChangeSet(set, verifiers, { signal }),
     async applyApprovedChangeSet(turnId, set, approvedHash) {
       if (!stagedEnv) return { ok: false, stage: "preflight", failedHop: null, reason: "Staging is disabled." };
       const decision = await kernel.evaluateChangeSet(set.hash, set.hops.map((hop) => hop.path), {

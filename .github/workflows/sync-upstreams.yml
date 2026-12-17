@@ -63,10 +63,22 @@ jobs:
   open-pull-request:
     needs: sync-upstreams
     runs-on: ubuntu-latest
+    # The built-in token is not allowed to create pull requests in this repository, and it should
+    # not be: the push and the pull request use SYNC_PR_TOKEN, a fine-grained personal access token
+    # limited to this repository (Contents and Pull requests: read and write). The built-in token
+    # therefore only needs to read.
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
+      - name: Require SYNC_PR_TOKEN
+        env:
+          SYNC_PR_TOKEN: ${{ secrets.SYNC_PR_TOKEN }}
+        run: |
+          if [ -z "$SYNC_PR_TOKEN" ]; then
+            echo "::error::Secret SYNC_PR_TOKEN is not set. Create a fine-grained token for this repository (Contents and Pull requests: read and write) and store it with: gh secret set SYNC_PR_TOKEN"
+            exit 1
+          fi
+
       # create-pull-request authenticates with its own token input, so none is kept in .git/config.
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -79,9 +91,30 @@ jobs:
           name: upstreams-lock
           path: config
 
+      - name: Validate the downloaded lockfile
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const file = "config/upstreams.lock.json";
+            const limit = 2 * 1024 * 1024;
+            const stat = fs.lstatSync(file);
+            if (!stat.isFile() || stat.size >= limit) {
+              throw new Error("Expected a regular upstreams.lock.json file under 2 MiB");
+            }
+            const bytes = fs.readFileSync(file);
+            if (bytes.length >= limit) throw new Error("upstreams.lock.json exceeds the size limit");
+            const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+            const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+            if (!isObject(data) || data.schema_version !== 1 || !isObject(data.skill_repos)
+                || !Object.values(data.skill_repos).every((entry) => isObject(entry) && typeof entry.commitSha === "string")) {
+              throw new Error("upstreams.lock.json has an invalid schema");
+            }
+          '
+
       - name: Create Pull Request if upstreams changed
         uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
+          token: ${{ secrets.SYNC_PR_TOKEN }}
           commit-message: "chore(sync): update upstream Microsoft & coop skill locks"
           branch: "chore/sync-upstreams"
           delete-branch: true

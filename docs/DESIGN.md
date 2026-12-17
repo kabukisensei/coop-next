@@ -335,8 +335,15 @@ When a turn ends with staged edits, the daemon runs `CoopHarness.verifyChangeSet
 
 - **`sql_catalog`** (built in): every staged `.sql` file through the catalog check and the join check, from the catalog and join map read when the session opened. It is `skipped`, with the reason, when neither exists.
 - **`tabular_editor_bpa`** (`tabularEditorBpaVerifier`, opt-in): copies each touched semantic model folder (`*.SemanticModel` or a `definition.pbism` folder; at most 5,000 files and 64 MiB) to a scratch directory, lays the staged files over it and runs the analyzer the way `te_bpa_check` does. A host passes it through `SessionHubOptions.verifiers` with the analyzer's path from machine configuration.
+- **`spec`** (built in, once a spec is recorded): the change set held against the session's latest `propose_spec`. The spec's file must be in the set (error otherwise); a SQL file outputs every spec column with an explicit `AS` (error when the column is missing, warning when it is there without `AS`), reads every listed source and no unlisted one (warnings); a TMDL file declares every spec measure (error). A file the spec does not name is a warning.
 
 The desktop card lists the checks above the files. Checks of another change set (a stale result) are never shown.
+
+#### Spec-first modeling (`propose_spec`, guides)
+
+Before it builds a gold dimension, fact, measure or a change to one, the agent writes the work down as a structured spec and calls `propose_spec`: kind, goal, object, file (and `alsoTouches`), grain, business key, sources, every output column with where it comes from, joins as column pairs, measures, standards ids, edge cases, done-when, the test plan and assumptions. The tool reads the shape strictly, then checks what the session can check for sure: what each kind needs (a dimension's grain and key, a fact's grain, sources and columns, a measure spec's measures, always done-when and tests), a path inside the repository, keys among the columns, sources and `table.column` sources against the catalog (with did-you-mean), each join written out as SQL and put through the catalog and join-map checks, standards ids against the library, and `/` in a DAX expression. What it cannot check (no catalog, no join map, no standards) it names. A spec with errors is not recorded; a clean one is recorded in the session's `SpecStore` (memory only: a restarted session proposes again) and comes back as Markdown, the plan the person approves through `ask_user` before anything is written. The verify step's `spec` check then holds the staged change set against it.
+
+Guides: a message that starts with `/spec`, `/new-dimension`, `/new-fact` or `/dax-measure` reaches the model as the guide (look first, settle what the sources settle, propose the spec and wait for approval, build exactly that, check it) followed by the person's words; the transcript shows what they typed. The guides defer to the team's standards for names and layers. The TUI completes the commands.
 
 #### Team standards (`coop_client_material`)
 
@@ -422,8 +429,8 @@ Sessions stay on ChatGPT Business (`openai-codex`); the evals may also run a sec
 | :--- | :--- | :--- | :--- | :--- |
 | **Core CodingTools** (`read`, `write`, `edit`, `bash`) | Built-in `pi-durable` | `read` = read; `write`/`edit` = `write_local`; `bash` = classified per command | `read`: safe; others: unsafe | Routed through `GuardedEnv` |
 | [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc) | Python CLI (`--json` / Markdown) | `lineage_impact`, `data_doc_generate` = `read` (or `write_local` to docs dir) | safe | Powers mandatory pre-plan impact checks |
-| [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control) (`sqlsc`) | Python CLI (`--json`) | `status`/`diff` = `read`; `checkout`/`checkin`/`commit` = `write_local`; `deploy` = `write_external`/`prod_mutation` | read: safe; mutations: unsafe | Parses deterministic `--json` output |
-| [`coop-schema-compare`](https://pypi.org/user/kabukisensei/) | Python CLI | `compare` / promotion script generation = `read` (reads only; applies nothing) | safe | Feeds `/schema-compare` and `/deploy-brief` |
+| [`coop-sql-source-control`](https://github.com/kabukisensei/coop-sql-source-control) (`sqlsc`) | Python CLI (`--json`) | `status`/`diff` = `read`; `checkout`/`checkin`/`commit`/`data-add` = `write_local`; `deploy` = `write_external`; any named production database = `prod_mutation` with a permit for that destination | read: safe; mutations: unsafe | Parses deterministic `--json` output. Checkout, checkin, commit and data-add require `environment`, the database target in `sqlsc.yml`. Their `target` argument names a SQL object. |
+| [`coop-schema-compare`](https://pypi.org/user/kabukisensei/) | Python CLI | `compare` uses read-only database intent and requires a destination permit for production | unsafe | Writes reports and promotion scripts under the repository’s `schema-compare` folder |
 | **Tabular Editor CLI (`te`)** | Local CLI | `te_bpa_check` = `read`; `te_script` = `write_local`; `te_deploy` = `destructive`/`prod_mutation` | BPA: safe; mutations: unsafe | Auto-runs BPA in Verification phase |
 | **Microsoft Fabric CLI (`fab`)** | Local CLI | Metadata/list/get = `read`; create/import/deploy = `write_external`/`destructive` | read: safe; mutations: unsafe | Uses active `az` login |
 | **Microsoft Learn MCP** | `@earendil-works/pi-mcp` | All tools = `read` | safe | Up-to-date Fabric/Power BI/Azure docs |
@@ -433,6 +440,8 @@ Sessions stay on ChatGPT Business (`openai-codex`); the evals may also run a sec
 | **Code-Mode** | `@earendil-works/pi-durable/codemode` | Sandboxed JS calling only injected read-only tools | safe | Collapses multi-step lineage/metadata queries into one turn |
 
 ### 5.2 Teaching Lineage & Impact Analysis via `coop-data-doc`
+
+Both `lineage_impact` and `data_doc lineage` accept graph node IDs such as `gold_table:dbo.Orders` as well as object names.
 
 Expose a dedicated `lineage_impact` tool over [`coop-data-doc`](https://github.com/kabukisensei/coop-data-doc)'s machine-readable output:
 
@@ -444,9 +453,11 @@ interface LineageImpactInput {
 }
 ```
 
-1. **Staleness detection:** Compares the Git HEAD + dirty SQL/TMDL/PBIR file mtimes against the last `coop-data-doc` build timestamp. If stale, automatically runs `coop-data-doc` in read-only/docs-only mode before answering.
+1. **Staleness detection:** Compares Git HEAD and dirty model files with the marker under the CLI config’s `output.dir`. Automatic refresh requires a readable CLI config and checks that the working directory, output directory and site directory are inside the write roots. If that check fails, the result is stale and the lineage target stays unverified. The tool does not know whether the CLI resolves relative output and cache paths against the config directory or the working directory, so it checks those paths relative to the printed config directory, the real config directory, and the working directory.
 2. **Compact graph return:** Returns structured JSON listing impacted objects grouped by layer (`stored_procs`, `gold_tables`, `views`, `semantic_tables`, `measures`, `report_pages`) plus file paths—so the model gets complete blast-radius visibility in under 1,000 tokens.
 3. **Policy coupling:** The Policy Kernel checks that every SQL/TMDL/DAX target in an edit `PLAN` has a corresponding `lineage_impact` call in the active turn before unlocking edit approval.
+
+**Accepted limit.** The tool checks the config reported by `show-config` and passes its real path to `build --config`. Someone who can swap the config between those calls already has write access to the repository. The build writes to the locations specified by the config it reads at startup.
 
 ## 6. Enforced 6-Phase Analytics Workflow
 

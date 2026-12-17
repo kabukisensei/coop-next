@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isInside } from "./inside.ts";
 
 export type SkillTrustTier = "first_party" | "client_repo" | "upstream";
 
@@ -82,5 +83,10 @@ export function diffUpstreamShas(
 }
 
 export function upstreamCheckoutDir(machineDir: string, sourceId: string): string {
-  return path.join(machineDir, "upstreams", sourceId);
+  const root = path.join(machineDir, "upstreams");
+  const checkout = path.join(root, sourceId);
+  if (path.relative(root, checkout) === "" || !isInside(root, checkout)) {
+    throw new Error("The checkout must be inside the upstreams directory.");
+  }
+  return checkout;
 }

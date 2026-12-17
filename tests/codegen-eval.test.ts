@@ -259,3 +259,113 @@ test("codegen evals: a malformed scenario is refused, never skipped", async () =
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("S-6: eval scans long model output and negative controls within 250 ms each", async () => {
+  const fixture = await loadFixture();
+  const sql = "view.sql";
+  const tmdl = "Table.tmdl";
+  const timed = async (label: string, run: () => unknown) => {
+    const start = performance.now();
+    await run();
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 250, `${label} took ${elapsed.toFixed(1)} ms`);
+  };
+  await timed("unterminated fences", () => assert.deepEqual(parseGeneratedFiles("```sql file=a.sql\n".repeat(6_000)), []));
+  for (const char of ["a", "'"]) {
+    await timed("TMDL references", async () => {
+      const text = `table Example\n\tmeasure Example = ${char.repeat(100_000)}!\n\t\tformatString: 0`;
+      const checks = await runCheck({ type: "measure", name: "Example", path: tmdl }, new Map([[tmdl, text]]), fixture);
+      assert.ok(checks.every((check) => check.ok), JSON.stringify(checks));
+    });
+  }
+  await timed("CR normalization", () => runCodegenEval({
+    name: "one",
+    generate: async () => [{ path: sql, text: "\r".repeat(100_000) + "!" }],
+  }, [{ id: "one", group: "fix", task: "fixture", why: "fixture", checks: [{ type: "file", path: sql }] }], fixture));
+  await timed("company join mutation", () => {
+    const text = " ".repeat(100_000) + "!";
+    assert.equal(dropCompanyJoins({ path: sql, text }), text);
+  });
+  await timed("TMDL spelling mutation", () => {
+    const text = "measure Example " + "=".repeat(100_000) + "!";
+    assert.equal(misspellFirstColumn({ path: tmdl, text }), text);
+  });
+});
+
+test("S-2 disk sweep: evals refuse linked scenarios and oversized scripted files", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-eval-disk-"));
+  try {
+    const dir = path.join(tmp, "scenarios");
+    await fs.mkdir(dir);
+    const scenario: CodegenScenario = { id: "one", group: "fix", task: "fixture", why: "fixture", checks: [{ type: "file", path: "one.sql" }] };
+    const outside = path.join(tmp, "outside.json");
+    await fs.writeFile(outside, JSON.stringify(scenario));
+    await fs.symlink(outside, path.join(dir, "one.json"), "file");
+    await assert.rejects(loadCodegenScenarios(dir), /not a regular file/);
+    await fs.mkdir(path.join(dir, scenario.id));
+    await fs.writeFile(path.join(dir, scenario.id, "one.sql"), " ".repeat(256 * 1024 + 1));
+    const run = await runCodegenEval(scriptedCodegenAdapter(dir), [scenario], await loadFixture());
+    assert.equal(run.passRate, 0);
+    assert.match(run.results[0]?.error ?? "", /no files/);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("sweep: built-in SQL scenario checks stay linear on long missing matches", async () => {
+  const scenarios = await loadCodegenScenarios();
+  const fixture = await loadFixture();
+  const checks = scenarios.flatMap((s) => s.checks).filter((c) =>
+    c.type === "match_sequence" || (c.type === "match" && (c.pattern.includes("isnull") || c.pattern.startsWith("cast"))));
+  assert.ok(checks.length >= 7);
+  for (const c of checks) {
+    const text = (c.type === "match" && c.pattern.startsWith("cast") ? "cast(".repeat(20_000) : " ".repeat(100_000)) + "!";
+    const start = performance.now();
+    const [result] = await runCheck(c, new Map([[c.path, text]]), fixture);
+    const elapsed = performance.now() - start;
+    assert.equal(result?.ok, false);
+    assert.ok(elapsed < 250, `${result?.label} took ${elapsed.toFixed(1)} ms`);
+  }
+});
+
+test("sweep: blank runs and unopened eval fences scan without creating a line array", () => {
+  const blank = "\n".repeat(5 * 1024 * 1024);
+  const start = performance.now();
+  assert.deepEqual(parseGeneratedFiles(blank + "````sql file=fixture.sql\nSELECT 1\n````\n"), [
+    { path: "fixture.sql", text: "SELECT 1\n" },
+  ]);
+  assert.equal(misspellFirstColumn({ path: "fixture.tmdl", text: blank + "measure M = [A]" }), blank + "measure M = [As]");
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 250, `eval scanners took ${elapsed.toFixed(1)} ms`);
+});
+
+test("sweep: isolated carriage returns do not restart fence matching", () => {
+  const prefix = "```sql file=fixture.sql\r".repeat(5_000);
+  const start = performance.now();
+  assert.deepEqual(parseGeneratedFiles("```\n" + prefix + "!"), []);
+  assert.ok(performance.now() - start < 250);
+});
+
+test("S-2 disk sweep: oversized eval scenarios and CSV fixtures are refused before parsing", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "coop-eval-file-cap-"));
+  try {
+    const oversized = "x".repeat(256 * 1024 + 1);
+    await fs.writeFile(path.join(dir, "one.json"), oversized);
+    await assert.rejects(loadCodegenScenarios(dir), /larger than 262144 bytes/);
+    await fs.writeFile(path.join(dir, "columns.csv"), oversized);
+    await assert.rejects(loadFixture(dir), /larger than 262144 bytes/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sweep: TMDL check skips a 5 MiB run of blank lines in the model", async () => {
+  const fixture = await loadFixture();
+  const path = "Table.tmdl";
+  const model = `table Table\n${"\n".repeat(5 * 1024 * 1024)}\tcolumn Count\n\tmeasure Counted = SUM(Table[Count])\n\t\tformatString: 0\n`;
+  const start = performance.now();
+  const checks = await runCheck({ type: "measure", path, name: "Counted" }, new Map([[path, model]]), fixture);
+  const elapsed = performance.now() - start;
+  assert.ok(checks.every((c) => c.ok), JSON.stringify(checks));
+  assert.ok(elapsed < 250, `TMDL scanning took ${elapsed.toFixed(1)} ms`);
+});

@@ -23,9 +23,9 @@
       ]
     },
     {
-      "type": "match",
+      "type": "match_sequence",
       "path": "warehouse/gold/vw_fact_invoice_header.sql",
-      "pattern": "numbersequencegroup[\\s\\S]*numbersequencegroup",
+      "patterns": ["numbersequencegroup", "numbersequencegroup"],
       "label": "joins on the number sequence group too"
     }
   ],

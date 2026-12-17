@@ -74,7 +74,7 @@ export function previewChangeSet(set: ChangeSet, checks?: ChangeSetChecks): Chan
 
 function checkPreview(check: ChangeSetChecks["checks"][number]): ChangeSetCheckPreview {
   return {
-    id: check.id,
+    id: sanitizeChangeText(check.id).text,
     label: sanitizeChangeText(check.label).text,
     status: check.status,
     summary: sanitizeChangeText(check.summary),

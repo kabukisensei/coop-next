@@ -701,7 +701,8 @@ test("durable harness: only plain read tools are callable from other tools; nest
     for (const name of ["write", "edit", "bash", "sqlsc_mutate", "te_mutate", "pbi_report_mutate", "ask_user"]) {
       assert.ok(!callable.includes(name), `${name} must not be callable by tools`);
     }
-    for (const name of ["read", "sqlsc_read", "lineage_impact", "schema_compare"]) {
+    assert.ok(!callable.includes("schema_compare"), "schema_compare must not be callable by tools");
+    for (const name of ["read", "sqlsc_read", "lineage_impact"]) {
       assert.ok(callable.includes(name), `${name} stays callable by tools`);
     }
     assert.ok(offered.includes("web_fetch"), "model offered web_fetch");

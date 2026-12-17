@@ -16,6 +16,9 @@ import {
   buildCatalog,
   buildJoinMap,
   loadStandardsLibrary,
+  localPathProblem,
+  readGuardedText,
+  STANDARDS_MAX_ARTICLE_BYTES,
   type Catalog,
   type JoinMap,
   type StandardsLibrary,
@@ -41,6 +44,8 @@ export type CodegenCheck =
   | { type: "outputs"; path: string; all: string[] }
   /** A regular expression (case-insensitive) the file must, or must not, match. `label` says what it means. */
   | { type: "match" | "no_match"; path: string; pattern: string; label: string }
+  /** Each pattern must occur after the preceding match. */
+  | { type: "match_sequence"; path: string; patterns: string[]; label: string }
   /** A TMDL measure: it exists, has a format string and the display folder, uses no `/`, and refers only to columns and measures the model has. */
   | { type: "measure"; path: string; name: string; displayFolder?: string; expression?: string };
 
@@ -109,7 +114,7 @@ export const SCENARIO_DIR = path.join(HERE, "codegen", "scenarios");
 
 /** Reads the fixture: the catalog from its CSV exports, the standards through the product's own loader, the join map from both. */
 export async function loadFixture(dir: string = FIXTURE_DIR): Promise<CodegenFixture> {
-  const read = (f: string) => fs.readFile(path.join(dir, f), "utf8");
+  const read = (f: string) => readGuardedText(path.join(dir, f), [dir], STANDARDS_MAX_ARTICLE_BYTES);
   const catalog = buildCatalog(
     { columns: await read("columns.csv"), targets: await read("targets.csv"), optionSets: await read("optionsets.csv") },
     { capturedAt: "2026-01-01T00:00:00.000Z", source: "codegen eval fixture (made up)" },
@@ -121,16 +126,17 @@ export async function loadFixture(dir: string = FIXTURE_DIR): Promise<CodegenFix
 
 // --- scenarios -------------------------------------------------------------------------------
 
-const CHECK_TYPES = new Set(["file", "view", "sql_clean", "tables", "outputs", "match", "no_match", "measure"]);
+const CHECK_TYPES = new Set(["file", "view", "sql_clean", "tables", "outputs", "match", "no_match", "match_sequence", "measure"]);
 
 /** Reads and checks every `*.json` scenario in `dir` (sorted by file name). A malformed file, or none, throws. */
 export async function loadCodegenScenarios(dir: string = SCENARIO_DIR): Promise<CodegenScenario[]> {
+  if (localPathProblem(dir)) throw new Error("Expected a local codegen scenarios directory.");
   const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".json")).sort();
   if (files.length === 0) throw new Error(`${dir}: no scenario (*.json) to run.`);
   const out: CodegenScenario[] = [];
   const seen = new Set<string>();
   for (const file of files) {
-    const s = JSON.parse(await fs.readFile(path.join(dir, file), "utf8")) as CodegenScenario;
+    const s = JSON.parse(await readGuardedText(path.join(dir, file), [dir], STANDARDS_MAX_ARTICLE_BYTES)) as CodegenScenario;
     const bad = (why: string) => new Error(`${file}: ${why}`);
     if (typeof s.id !== "string" || `${s.id}.json` !== file) throw bad("id must equal the file name");
     if (seen.has(s.id)) throw bad("duplicate id");
@@ -142,6 +148,12 @@ export async function loadCodegenScenarios(dir: string = SCENARIO_DIR): Promise<
       if (!c || !CHECK_TYPES.has(c.type) || typeof c.path !== "string" || c.path === "") throw bad(`bad check ${JSON.stringify(c)}`);
       if ((c.type === "match" || c.type === "no_match") && (typeof c.pattern !== "string" || typeof c.label !== "string")) throw bad("match needs pattern and label");
       if (c.type === "match" || c.type === "no_match") new RegExp(c.pattern, "i");
+      if (c.type === "match_sequence") {
+        if (!Array.isArray(c.patterns) || !c.patterns.length || c.patterns.some((p) => typeof p !== "string" || !p) || typeof c.label !== "string") {
+          throw bad("match_sequence needs non-empty patterns and label");
+        }
+        for (const pattern of c.patterns) new RegExp(pattern, "i");
+      }
     }
     if (s.files && (typeof s.files !== "object" || Object.values(s.files).some((v) => typeof v !== "string"))) throw bad("files maps paths to text");
     out.push(s);
@@ -188,12 +200,42 @@ export function renderCodegenPrompt(scenario: CodegenScenario, fixture: CodegenF
 /** Reads the files out of a model's answer: fenced blocks whose info string has `file=<path>`. A later block for a path wins. */
 export function parseGeneratedFiles(answer: string): GeneratedFile[] {
   const out = new Map<string, string>();
-  const re = /^(`{3,})[^\n`]*?\bfile=([^\s`]+)[^\n]*\n([\s\S]*?)^\1[ \t]*$/gm;
-  for (const m of answer.matchAll(re)) {
-    const raw = m[2]!.replace(/^["']|["']$/g, "");
-    if (raw.split(/[\\/]/).includes("..") || path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) continue;
-    const p = raw.replace(/^\.\//, "");
-    out.set(p, m[3]!);
+  if (!/(?:^|\n)`{3,}[ \t]*\r?(?:\n|$)/.test(answer)) return [];
+  const closes = new Map<number, { offsets: number[]; cursor: number }>();
+  const openings: { width: number; path: string; start: number }[] = [];
+  const ticks = /`{3,}/y;
+  for (let i = answer.indexOf("```"); i >= 0; i = answer.indexOf("```", i)) {
+    ticks.lastIndex = i;
+    const width = ticks.exec(answer)![0].length;
+    const ownLine = i === 0 || answer[i - 1] === "\n";
+    const offset = i;
+    i = ticks.lastIndex;
+    if (!ownLine) continue;
+    const lf = answer.indexOf("\n", i);
+    const info = answer.slice(i, lf < 0 ? undefined : lf);
+    i = lf < 0 ? answer.length : lf + 1;
+    if (/^[ \t]*\r?$/.test(info)) {
+      const positions = closes.get(width);
+      if (positions) positions.offsets.push(offset);
+      else closes.set(width, { offsets: [offset], cursor: 0 });
+    } else if (lf >= 0) {
+      const file = /\bfile=([^\s`]+)/.exec(info.split("`", 1)[0]!)?.[1];
+      if (file) openings.push({ width, path: file.replace(/^["']|["']$/g, ""), start: lf + 1 });
+    }
+  }
+  let consumed = -1;
+  for (const block of openings) {
+    if (block.start <= consumed) continue;
+    const positions = closes.get(block.width);
+    if (!positions) continue;
+    while (positions.offsets[positions.cursor] !== undefined && positions.offsets[positions.cursor]! < block.start) positions.cursor++;
+    const end = positions.offsets[positions.cursor];
+    if (end === undefined) continue;
+    consumed = end;
+    const raw = block.path;
+    if (!raw.split(/[\\/]/).includes("..") && !path.isAbsolute(raw) && !/^[A-Za-z]:/.test(raw)) {
+      out.set(raw.replace(/^\.\//, ""), answer.slice(block.start, end));
+    }
   }
   return [...out].map(([p, text]) => ({ path: p, text }));
 }
@@ -226,20 +268,26 @@ const unquote = (n: string) => (n.startsWith("'") ? n.slice(1, -1).replace(/''/g
 function readTmdlModel(files: Map<string, string>): TmdlModel {
   const columns = new Map<string, Set<string>>();
   const measures = new Set<string>();
+  const declaration = new RegExp(`^(table|\\s+(?:column|measure))\\s+${TMDL_NAME}`);
   for (const [p, text] of files) {
     if (!p.endsWith(".tmdl")) continue;
     let table: string | undefined;
-    for (const line of text.split("\n")) {
-      const t = new RegExp(`^table\\s+${TMDL_NAME}`).exec(line);
-      if (t) {
-        table = unquote(t[1]!).toLowerCase();
-        if (!columns.has(table)) columns.set(table, new Set());
-        continue;
+    for (const { 0: line } of text.matchAll(/[^\n]+/g)) {
+      const match = declaration.exec(line);
+      if (!match) continue;
+      const name = unquote(match[2]!).toLowerCase();
+      switch (match[1]!.trimStart()) {
+        case "table":
+          table = name;
+          if (!columns.has(table)) columns.set(table, new Set());
+          break;
+        case "column":
+          if (table) columns.get(table)!.add(name);
+          break;
+        case "measure":
+          measures.add(name);
+          break;
       }
-      const c = new RegExp(`^\\s+column\\s+${TMDL_NAME}`).exec(line);
-      if (c && table) columns.get(table)!.add(unquote(c[1]!).toLowerCase());
-      const m = new RegExp(`^\\s+measure\\s+${TMDL_NAME}`).exec(line);
-      if (m) measures.add(unquote(m[1]!).toLowerCase());
     }
   }
   return { columns, measures };
@@ -247,20 +295,20 @@ function readTmdlModel(files: Map<string, string>): TmdlModel {
 
 /** One measure's expression and properties in a TMDL table file. */
 function findMeasure(text: string, name: string): { expression: string; props: Map<string, string> } | undefined {
-  const lines = text.split("\n");
-  const head = new RegExp(`^(\\s+)measure\\s+${TMDL_NAME}\\s*=\\s*(.*)$`);
-  for (let i = 0; i < lines.length; i++) {
-    const m = head.exec(lines[i]!);
-    if (!m || unquote(m[2]!).toLowerCase() !== name.toLowerCase()) continue;
+  const lines = text.matchAll(/[^\n]+/g);
+  const head = new RegExp(`^(\\s+)measure\\s+${TMDL_NAME}\\s*=\\s*([^\\n]*)$`);
+  const target = name.toLowerCase();
+  for (const { 0: line } of lines) {
+    const m = head.exec(line);
+    if (!m || unquote(m[2]!).toLowerCase() !== target) continue;
     const indent = m[1]!.length;
     const expr: string[] = [m[3]!];
     const props = new Map<string, string>();
-    for (let j = i + 1; j < lines.length; j++) {
-      const line = lines[j]!;
+    for (const { 0: line } of lines) {
       if (line.trim() === "") continue;
       const depth = line.length - line.trimStart().length;
       if (depth <= indent) break;
-      const prop = /^\s+(formatString|displayFolder|description|lineageTag|isHidden)\s*:\s*(.*)$/.exec(line);
+      const prop = /^\s+(formatString|displayFolder|description|lineageTag|isHidden)\s*:\s*([^\n]*)$/.exec(line);
       if (prop) props.set(prop[1]!, prop[2]!.trim());
       else if (props.size === 0) expr.push(line.trim());
     }
@@ -288,10 +336,40 @@ function checkMeasure(c: Extract<CodegenCheck, { type: "measure" }>, files: Map<
   }
   const model = readTmdlModel(files);
   const missing: string[] = [];
-  for (const ref of code.matchAll(/('(?:[^']|'')+'|[A-Za-z_][\w]*)?\[([^\]]+)\]/g)) {
-    const table = ref[1] ? unquote(ref[1]).toLowerCase() : undefined;
-    const col = ref[2]!.toLowerCase();
-    if (table ? !model.columns.get(table)?.has(col) : !model.measures.has(col)) missing.push(ref[0]);
+  const word = /[A-Za-z_][\w]*/y;
+  let qualifier: string | undefined;
+  let qualifierEnd = -1;
+  for (let i = 0; i < code.length;) {
+    if (code[i] === "[") {
+      const end = code.indexOf("]", i + 1);
+      if (end < 0) break;
+      if (end > i + 1) {
+        const table = qualifierEnd === i ? qualifier : undefined;
+        const col = code.slice(i + 1, end).toLowerCase();
+        if (table ? !model.columns.get(table.toLowerCase())?.has(col) : !model.measures.has(col)) {
+          missing.push(`${table ?? ""}${code.slice(i, end + 1)}`);
+        }
+      }
+      i = end + 1;
+    } else if (code[i] === "'") {
+      const start = i++;
+      while (i < code.length) {
+        if (code[i++] !== "'") continue;
+        if (code[i] !== "'") break;
+        i++;
+      }
+      if (code[i - 1] === "'" && i > start + 2) {
+        qualifier = unquote(code.slice(start, i));
+        qualifierEnd = i;
+      }
+    } else {
+      word.lastIndex = i;
+      const token = word.exec(code);
+      if (token) {
+        qualifier = token[0];
+        qualifierEnd = i = word.lastIndex;
+      } else i++;
+    }
   }
   out.push({ label: label("refers only to what the model has"), ok: missing.length === 0, ...(missing.length ? { detail: `unknown ${missing.join(", ")}` } : {}) });
   return out;
@@ -336,6 +414,18 @@ export async function runCheck(c: CodegenCheck, files: Map<string, string>, fixt
       const hit = new RegExp(c.pattern, "i").test(text);
       return [{ label, ok: c.type === "match" ? hit : !hit }];
     }
+    case "match_sequence": {
+      const label = `${c.path}: ${c.label}`;
+      if (text === undefined) return missingFile(label);
+      let next = 0;
+      for (const pattern of c.patterns) {
+        const re = new RegExp(pattern, "gi");
+        re.lastIndex = next;
+        if (!re.test(text)) return [{ label, ok: false }];
+        next = re.lastIndex;
+      }
+      return [{ label, ok: true }];
+    }
     case "measure":
       return checkMeasure(c, files);
   }
@@ -368,7 +458,7 @@ export async function runCodegenEval(
       error = (e as Error).message;
     }
     // Checks read LF text, whatever a Windows checkout or a model's answer used.
-    const lf = (t: string) => t.replace(/\r+\n/g, "\n");
+    const lf = (t: string) => t.replace(/(?<!\r)\r+\n/g, "\n");
     const files = new Map(Object.entries(scenario.files ?? {}).map(([p, t]) => [p, lf(t)]));
     for (const f of generated) files.set(f.path, lf(f.text));
     const checks: CheckResult[] = [];
@@ -437,13 +527,17 @@ export function scriptedCodegenAdapter(dir: string, name = "scripted"): CodegenE
   return {
     name,
     async generate(scenario) {
+      if (localPathProblem(dir) || localPathProblem(scenario.id) || /[\\/]/.test(scenario.id) || !scenario.id || scenario.id === "." || scenario.id === "..") {
+        throw new Error("Invalid scripted scenario id.");
+      }
       const root = path.join(dir, scenario.id);
       const out: GeneratedFile[] = [];
       const walk = async (d: string) => {
+        if (!(await fs.lstat(d)).isDirectory()) throw new Error("Expected a regular scripted directory.");
         for (const e of await fs.readdir(d, { withFileTypes: true })) {
           const full = path.join(d, e.name);
           if (e.isDirectory()) await walk(full);
-          else out.push({ path: path.relative(root, full).split(path.sep).join("/"), text: await fs.readFile(full, "utf8") });
+          else out.push({ path: path.relative(root, full).split(path.sep).join("/"), text: await readGuardedText(full, [dir], STANDARDS_MAX_ARTICLE_BYTES) });
         }
       };
       try {
@@ -451,6 +545,7 @@ export function scriptedCodegenAdapter(dir: string, name = "scripted"): CodegenE
       } catch {
         throw new Error(`The script has no files for ${scenario.id}.`);
       }
+      if (out.length === 0) throw new Error(`The script has no files for ${scenario.id}.`);
       return out.sort((a, b) => (a.path < b.path ? -1 : 1));
     },
   };
@@ -466,9 +561,9 @@ export function mutatingAdapter(inner: CodegenEvalAdapter, name: string, mutate:
 
 /** Negative control: drops the company (`dataareaid`) half of every join. Must fail the F&O scenarios. */
 export function dropCompanyJoins(f: GeneratedFile): string {
-  if (!f.path.endsWith(".sql")) return f.text;
+  if (!f.path.endsWith(".sql") || !f.text.toLowerCase().includes("dataareaid")) return f.text;
   return f.text
-    .replace(/\s+AND\s+\w+\.dataareaid\s*=\s*\w+\.dataareaid\b/gi, "")
+    .replace(/(?<!\s)\s+AND\s+\w+\.dataareaid\s*=\s*\w+\.dataareaid\b/gi, "")
     .replace(/\b\w+\.dataareaid\s*=\s*\w+\.dataareaid\s+AND\s+/gi, "");
 }
 
@@ -479,6 +574,31 @@ export function misspellFirstColumn(f: GeneratedFile): string {
     if (select < 0) return f.text;
     return f.text.slice(0, select) + f.text.slice(select).replace(/\b([a-z]\w*)\.([a-z_]\w*)\b/i, "$1.$2s");
   }
-  if (f.path.endsWith(".tmdl")) return f.text.replace(/(\bmeasure\b[^\n]*?=[^\n]*?\[)([^\]]+)\]/, "$1$2s]");
+  if (f.path.endsWith(".tmdl")) {
+    const header = /\bmeasure\b/g;
+    for (let match = header.exec(f.text); match; match = header.exec(f.text)) {
+      const lf = f.text.indexOf("\n", header.lastIndex);
+      const end = lf < 0 ? f.text.length : lf;
+      if (end === f.text.length) header.lastIndex = end;
+      else header.lastIndex = end + 1;
+      const expression = f.text.slice(match.index + match[0].length, end);
+      const assignment = expression.indexOf("=");
+      if (assignment < 0) continue;
+      let open = expression.indexOf("[", assignment + 1);
+      if (open < 0) continue;
+      open += match.index + match[0].length;
+      // The control changes the first non-empty bracketed reference in the expression.
+      while (f.text[open + 1] === "]") {
+        open += 2;
+        while (open < f.text.length && f.text[open] !== "[" && f.text[open] !== "\n") open++;
+        if (f.text[open] !== "[") break;
+      }
+      if (f.text[open] === "[") {
+        const close = f.text.indexOf("]", open + 1);
+        if (close < 0) break;
+        return f.text.slice(0, close) + "s" + f.text.slice(close);
+      }
+    }
+  }
   return f.text;
 }

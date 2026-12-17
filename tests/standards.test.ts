@@ -262,3 +262,211 @@ test("daemon: every model request carries the standards section, and standards_l
     await cleanup(d, fx);
   }
 });
+
+test("S-2: client material refuses outside links, inside links and oversized memory with section notes", async () => {
+  const fx = await makeFixture("coop-material-guard-");
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const outside = path.join(fx.tmp, "outside.md");
+    const inside = path.join(fx.repoRoot, "inside.md");
+    await fs.writeFile(outside, "OUTSIDE-MARKER");
+    await fs.writeFile(inside, "INSIDE-MARKER");
+    await fs.symlink(outside, path.join(scope.paths.repoDir, "architecture.md"), "file");
+    await fs.symlink(inside, path.join(scope.paths.repoDir, "modeling-rules.md"), "file");
+    await fs.mkdir(scope.paths.clientDir, { recursive: true });
+    await fs.writeFile(path.join(scope.paths.clientDir, "memory.md"), "OVERSIZED-MARKER".padEnd(32_001, "x"));
+    const text = await buildClientMaterial(scope, undefined);
+    assert.match(text, /Client Architecture[^\n]*\n\[Omitted: file is not a regular file/);
+    assert.match(text, /Client Modeling Rules[^\n]*\n\[Omitted: file is not a regular file/);
+    assert.match(text, /Approved Client Memory\n\[Omitted: file is larger than 32000 bytes/);
+    assert.doesNotMatch(text, /OUTSIDE-MARKER|INSIDE-MARKER|OVERSIZED-MARKER/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("S-2: client material refuses a FIFO before opening it", { skip: process.platform === "win32" }, async () => {
+  const { execFileSync } = await import("node:child_process");
+  const fx = await makeFixture("coop-material-fifo-");
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    execFileSync("mkfifo", [path.join(scope.paths.repoDir, "architecture.md")]);
+    const text = await buildClientMaterial(scope, undefined);
+    assert.match(text, /Client Architecture[^\n]*\n\[Omitted: file is not a regular file/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("S-2 disk sweep: standards refuses an outside Git directory and oversized revision metadata", async () => {
+  const root = await tmpdir("coop-std-refs-");
+  try {
+    const checkout = path.join(root, "checkout");
+    const other = path.join(root, "other");
+    await fs.mkdir(checkout);
+    await fs.mkdir(other);
+    await fs.writeFile(path.join(other, "HEAD"), SHA);
+    const git = path.join(checkout, ".git");
+    await fs.symlink(other, git, "junction");
+    assert.equal((await loadStandardsLibrary(checkout))?.revision, undefined);
+    await fs.rm(git, { recursive: true });
+    await fs.mkdir(path.join(git, "refs"), { recursive: true });
+    await fs.writeFile(path.join(git, "HEAD"), `ref: refs/main\n`);
+    await fs.writeFile(path.join(git, "refs", "main"), SHA.padEnd(1025, " "));
+    await fs.writeFile(path.join(git, "packed-refs"), `${SHA} refs/main\n`.padEnd(1024 * 1024 + 1, " "));
+    assert.equal((await loadStandardsLibrary(checkout))?.revision, undefined);
+    await fs.writeFile(path.join(git, "HEAD"), SHA.padEnd(1025, " "));
+    assert.equal((await loadStandardsLibrary(checkout))?.revision, undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S-4: unquoted front matter handles long runs without rescanning", async () => {
+  const { parseFrontMatter } = await import("../packages/config/src/standards.ts");
+  for (const gap of [" ", "\t"]) {
+    const title = "a" + gap.repeat(100_000) + "b";
+    const start = performance.now();
+    const { fields } = parseFrontMatter(`---\ntitle: ${title}\ncomment: value${gap}# ignored\n---\n`);
+    const elapsed = performance.now() - start;
+    assert.equal(fields?.title, title);
+    assert.equal(fields?.comment, "value");
+    assert.ok(elapsed < 250, `front matter took ${elapsed.toFixed(1)} ms`);
+  }
+});
+
+test("S-7: standards metadata is single-line and capped before entering the prompt", async () => {
+  const root = await tmpdir("coop-std-metadata-");
+  const fx = await makeFixture("coop-std-index-");
+  try {
+    const big = {
+      ...fields("x", "sql", "gold", "view", "agnostic"),
+      id: JSON.stringify("id\u0000\nid" + "x".repeat(200)),
+      title: JSON.stringify("Title\n\n## Injected Section\n" + "x".repeat(200_000)),
+      layer: JSON.stringify("gold\tview" + "x".repeat(100)),
+      artifact: JSON.stringify("view\u2028type" + "x".repeat(100)),
+      technology: JSON.stringify("sql\u0085dialect" + "İ".repeat(100)),
+    };
+    await fs.writeFile(path.join(root, "long.md"), article(big, "body"));
+    const lib = (await loadStandardsLibrary(root))!;
+    const [a] = lib.articles;
+    assert.ok(a);
+    assert.equal(a.id.length, 128);
+    assert.equal(a.title.length, 200);
+    assert.deepEqual([a.layer.length, a.artifact.length, a.technology.length], [64, 64, 64]);
+    assert.match(a.title, /^Title ## Injected Section x/);
+    assert.match(a.id, /^id id/);
+    assert.match(a.layer, /^gold view/);
+    assert.match(a.artifact, /^view type/);
+    assert.match(a.technology, /^sql dialect/);
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    assert.doesNotMatch(await buildClientMaterial(scope, lib), /\n## Injected Section/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await cleanup(undefined, fx);
+  }
+});
+
+test("S-7: standards index has independent row and character budgets, with an omission count", async () => {
+  const fx = await makeFixture("coop-std-index-budget-");
+  try {
+    const root = path.join(fx.tmp, "standards");
+    await writeLibrary(root);
+    const lib = (await loadStandardsLibrary(root))!;
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const template = lib.articles.find((a) => a.layer === "gold")!;
+    const entries = Array.from({ length: 72 }, (_, i) => ({ ...template, id: `row-${i}`, title: "x" }));
+    const short = await buildClientMaterial(scope, { ...lib, articles: entries });
+    assert.equal(short.match(/^- row-/gm)?.length, 60);
+    assert.match(short, /\(\+12 more, use standards_lookup\)/);
+    const long = await buildClientMaterial(scope, { ...lib, articles: entries.map((a) => ({ ...a, title: "x".repeat(200) })) });
+    const index = long.slice(long.indexOf("### Index"));
+    const listed = index.match(/^- row-/gm)?.length ?? 0;
+    assert.ok(index.length <= 12_000 && listed > 0 && listed < 60);
+    assert.ok(index.includes(`(+${72 - listed} more, use standards_lookup)`));
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("S-17: standards skips mixed-case excluded folders and rejects trailing text in loose refs", async () => {
+  const root = await tmpdir("coop-std-revision-sha-");
+  try {
+    const excluded = path.join(root, "Deprecation");
+    const git = path.join(root, ".git");
+    await fs.mkdir(excluded);
+    await fs.mkdir(path.join(git, "refs"), { recursive: true });
+    await fs.writeFile(path.join(excluded, "old.md"), article(fields("old", "sql", "gold", "view", "agnostic"), "old"));
+    await fs.writeFile(path.join(git, "HEAD"), "ref: refs/main\n");
+    await fs.writeFile(path.join(git, "refs", "main"), `${SHA}\nTRAILING-TEXT\n`);
+    await fs.writeFile(path.join(git, "packed-refs"), `${SHA} refs/main\n`);
+    const lib = await loadStandardsLibrary(root);
+    assert.deepEqual(lib?.articles, []);
+    assert.equal(lib?.revision, undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S-13: an article above the byte budget is omitted and reported", async () => {
+  const root = await tmpdir("coop-std-article-budget-");
+  try {
+    await fs.writeFile(path.join(root, "large.md"), article(fields("large", "sql", "gold", "view", "agnostic"), "x".repeat(256 * 1024)));
+    const lib = await loadStandardsLibrary(root);
+    assert.deepEqual(lib?.articles, []);
+    assert.match(lib?.warnings[0] ?? "", /larger than 262144 bytes/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("S-13: the always-shown budget applies to the sum of articles", async () => {
+  const fx = await makeFixture("coop-std-always-budget-");
+  try {
+    const root = path.join(fx.tmp, "standards");
+    await fs.mkdir(root);
+    for (const id of ["first", "second"]) {
+      await fs.writeFile(path.join(root, id + ".md"), article(fields(id, "sql", "agnostic", "view", "agnostic"), `BODY-${id}`.padEnd(13_000, "x")));
+    }
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const text = await buildClientMaterial(scope, await loadStandardsLibrary(root));
+    assert.match(text, /BODY-first/);
+    assert.doesNotMatch(text, /BODY-second/);
+    assert.match(text, /^- second:/m);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("S-2 disk sweep: a linked pack directory outside the repo gets a refusal note even for missing files", async () => {
+  const fx = await makeFixture("coop-material-parent-");
+  try {
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const outside = path.join(fx.tmp, "outside-pack");
+    await fs.mkdir(outside);
+    await fs.rename(scope.paths.repoDir, scope.paths.repoDir + "-original");
+    await fs.symlink(outside, scope.paths.repoDir, "junction");
+    const text = await buildClientMaterial(scope, undefined);
+    assert.match(text, /Client Architecture[^\n]*\n\[Omitted: file is outside the allowed roots/);
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
+
+test("sweep: front matter with a 5 MiB run of blank lines avoids creating per-line arrays", async () => {
+  const { parseFrontMatter } = await import("../packages/config/src/standards.ts");
+  const text = "---\ntitle: Example\n" + "\n".repeat(5 * 1024 * 1024) + "---\nBody";
+  const start = performance.now();
+  assert.deepEqual(parseFrontMatter(text), { fields: { title: "Example" }, body: "Body" });
+  assert.ok(performance.now() - start < 250);
+});
+
+test("S-2 disk sweep: a network spelling is refused even when it names a real local checkout on POSIX", { skip: process.platform === "win32" }, async () => {
+  const root = await tmpdir("coop-std-local-");
+  try {
+    await writeLibrary(root);
+    assert.equal(await loadStandardsLibrary("/" + root), undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

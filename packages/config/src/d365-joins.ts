@@ -27,27 +27,32 @@ interface Side {
   columns: string[];
 }
 
+// One malformed table row can name thousands of tables on each side.
+const MAX_JOIN_ARTICLE_EXPANSION = 10_000;
 const NAME = String.raw`[A-Za-z_][\w$]*`;
 const SIMPLE = new RegExp(String.raw`^\x60(${NAME})\.(${NAME})\x60(?:\s*\([^)]*\))?$`);
-const COMPOSITE = new RegExp(String.raw`^\x60(${NAME})\x60\s*\(((?:\s*\x60${NAME}\x60\s*,?)+)\)$`);
+const COMPOSITE = new RegExp(String.raw`^\x60(${NAME})\x60\s*\(\s*(\x60${NAME}\x60(?:\s*(?:,\s*)?\x60${NAME}\x60)*)\s*,?\)$`);
 const COLUMN_ON = new RegExp(String.raw`^\x60(${NAME})\x60 on (.+)$`);
 const SAME_COLUMNS = /^same (?:\w+ )?columns$/i;
 const BACKTICKED = new RegExp(String.raw`\x60(${NAME})\x60`, "g");
 
 /** Splits a cell at commas outside parentheses. */
 function items(cell: string): string[] {
+  if (!cell.includes(",")) return cell ? [cell] : [];
   const out: string[] = [];
   let depth = 0;
-  let cur = "";
-  for (const c of cell) {
-    if (c === "(") depth++;
-    else if (c === ")") depth--;
-    if (c === "," && depth === 0) {
-      out.push(cur.trim());
-      cur = "";
-    } else cur += c;
+  let start = 0;
+  for (const { 0: mark, index } of cell.matchAll(/[()]|,+/g)) {
+    if (mark === "(") depth++;
+    else if (mark === ")") depth--;
+    else if (depth === 0) {
+      out.push(cell.slice(start, index).trim());
+      if (mark.length > 1) out.push(""); // A run has an empty separator, reported as a partial cell.
+      start = index + mark.length;
+    }
   }
-  if (cur.trim()) out.push(cur.trim());
+  const rest = cell.slice(start).trim();
+  if (rest) out.push(rest);
   return out;
 }
 
@@ -67,7 +72,7 @@ function parseCell(cell: string, skipped: string[], fromSides?: Side[]): Side[] 
       sides.push({ table: simple[1]!.toLowerCase(), columns: [simple[2]!.toLowerCase()] });
       continue;
     }
-    const composite = COMPOSITE.exec(item);
+    const composite = item.endsWith(")") ? COMPOSITE.exec(item) : null;
     if (composite) {
       const columns = [...composite[2]!.matchAll(BACKTICKED)].map((m) => m[1]!.toLowerCase());
       sides.push({ table: composite[1]!.toLowerCase(), columns });
@@ -81,7 +86,7 @@ function parseCell(cell: string, skipped: string[], fromSides?: Side[]): Side[] 
     }
     if (SAME_COLUMNS.test(item) && fromSides?.length === 1 && sides.length > 0) {
       const last = sides.at(-1)!;
-      if (last.columns.length === 0) last.columns = [...fromSides[0]!.columns];
+      if (last.columns.length === 0) last.columns = fromSides[0]!.columns;
       continue;
     }
     // Prose items ("order line `inventdimid`", "one row per `languageid`") are left for the person to read.
@@ -96,7 +101,8 @@ export function parseJoinArticle(id: string, body: string): JoinMap {
   const relations: JoinRelation[] = [];
   const unparsed: string[] = [];
   let inTable = false;
-  for (const raw of body.split("\n")) {
+  let remaining = MAX_JOIN_ARTICLE_EXPANSION;
+  for (const { 0: raw } of body.matchAll(/[^\n]+|\n{2,}/g)) {
     const line = raw.trim();
     if (!line.startsWith("|")) {
       inTable = false;
@@ -121,7 +127,13 @@ export function parseJoinArticle(id: string, body: string): JoinMap {
     }
     for (const f of from) {
       for (const t of to) {
-        if (f.columns.length !== t.columns.length) {
+        const sameArity = f.columns.length === t.columns.length;
+        remaining -= sameArity ? f.columns.length : 1;
+        if (remaining < 0) {
+          unparsed.push(`Stopped reading join-map pairs after the ${MAX_JOIN_ARTICLE_EXPANSION}-pair expansion budget.`);
+          return { relations, unparsed };
+        }
+        if (!sameArity) {
           unparsed.push(`${cells[0]} -> ${cells[1]}`);
           continue;
         }

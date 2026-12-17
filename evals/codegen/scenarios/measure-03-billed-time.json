@@ -12,7 +12,7 @@
       "path": "definition/tables/_Measures.tmdl",
       "name": "Time Hours",
       "displayFolder": "Projects",
-      "expression": "\\\"time\\\"[\\s\\S]*\\\"cost\\\"|\\\"cost\\\"[\\s\\S]*\\\"time\\\""
+      "expression": "^(?=[\\s\\S]*\\\"time\\\")(?=[\\s\\S]*\\\"cost\\\")"
     },
     {
       "type": "measure",
