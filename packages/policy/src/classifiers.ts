@@ -368,43 +368,106 @@ function foldProductionName(text: string): string {
   return text.normalize("NFC").toLowerCase();
 }
 
+/** Characters a reader does not see: a name is read both with them dropped and with them as separators. */
+const UNSEEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+/**
+ * The words of a text: compatibility forms folded and accents dropped, then split at anything that
+ * is not a letter or digit, at camelCase humps and at letter-digit changes (both ways), lowercased.
+ * `Acme_ProdSales2` is `acme prod sales 2`; `products` stays one word.
+ */
+function productionWords(text: string): string[] {
+  return text
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2")
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, "$1 $2")
+    .replace(/(\p{L})(\p{N})/gu, "$1 $2")
+    .replace(/(\p{N})(\p{L})/gu, "$1 $2")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
+
+/** Both readings of a text's words: unseen characters dropped (`p<ZWSP>rod` is `prod`) and as separators. */
+function productionReadings(text: string): string[][] {
+  const dropped = text.replace(UNSEEN, "");
+  return dropped === text ? [productionWords(text)] : [productionWords(dropped), productionWords(text.replace(UNSEEN, " "))];
+}
+
+/** Where `needle`'s words occur as whole consecutive words of `words`, as [start, end) word spans. */
+function wordSpans(words: readonly string[], needle: readonly string[]): { start: number; end: number }[] {
+  const spans: { start: number; end: number }[] = [];
+  if (needle.length === 0) return spans;
+  for (let at = 0; at + needle.length <= words.length; at++) {
+    if (needle.every((w, k) => words[at + k] === w)) spans.push({ start: at, end: at + needle.length });
+  }
+  return spans;
+}
+
+/**
+ * Whether `text` names a production destination: a configured target as whole words (`prod` names
+ * `prod-sales`, `acme_prod`, `AcmeProd` and `prod01`, never `products` or `reproduce`), or the word
+ * `prod` or `production` itself. A target with no letters or digits is matched as written.
+ */
 export function matchesProductionTarget(text: string, scope: ResolvedScope): string | undefined {
-  const lower = foldProductionName(text);
+  const readings = productionReadings(text);
+  let lower: string | undefined;
   for (const target of scope.guardrails.productionTargets) {
-    if (target && lower.includes(foldProductionName(target))) {
+    if (!target) continue;
+    const needle = productionWords(target);
+    if (needle.length === 0) {
+      lower ??= foldProductionName(text);
+      if (lower.includes(foldProductionName(target))) return target;
+    } else if (readings.some((words) => wordSpans(words, needle).length > 0)) {
       return target;
     }
   }
-  if (/\b(prod|production)\b/.test(lower)) {
+  if (readings.some((words) => words.includes("prod") || words.includes("production"))) {
     return "production";
   }
   return undefined;
 }
 
 /**
- * The configured production destinations that `texts` name, each once (case ignored, spelled as
- * configured). Within one text, an occurrence that lies inside a longer occurrence of another
- * destination counts as the longer one: an environment key `east` inside its workspace `Acme-East`
- * names `Acme-East` only. More than one result means the texts name more than one destination.
+ * The configured production destinations that `texts` name as whole words, each once (case and
+ * accents ignored, spelled as configured). Within one reading of a text, an occurrence that lies
+ * inside a longer occurrence of another destination counts as the longer one: an environment key
+ * `east` inside its workspace `Acme-East` names `Acme-East` only. More than one result means the
+ * texts name more than one destination.
  */
 export function productionDestinationsIn(texts: readonly string[], scope: ResolvedScope): string[] {
   const named = new Map<string, string>();
+  const name = (target: string) => {
+    const key = foldProductionName(target);
+    if (!named.has(key)) named.set(key, target);
+  };
+  const keepOutermost = (spans: readonly { start: number; end: number; target: string }[]) => {
+    for (const span of spans) {
+      const inside = spans.some((other) =>
+        other.end - other.start > span.end - span.start && other.start <= span.start && span.end <= other.end);
+      if (!inside) name(span.target);
+    }
+  };
   for (const text of texts) {
+    for (const words of productionReadings(text)) {
+      const spans: { start: number; end: number; target: string }[] = [];
+      for (const target of scope.guardrails.productionTargets) {
+        for (const span of wordSpans(words, productionWords(target))) spans.push({ ...span, target });
+      }
+      keepOutermost(spans);
+    }
+    // A target with no letters or digits has no words: it is found as written.
     const lower = foldProductionName(text);
     const spans: { start: number; end: number; target: string }[] = [];
     for (const target of scope.guardrails.productionTargets) {
       const needle = foldProductionName(target);
-      if (!needle) continue;
+      if (!needle || productionWords(target).length > 0) continue;
       for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) {
         spans.push({ start: at, end: at + needle.length, target });
       }
     }
-    for (const span of spans) {
-      const inside = spans.some((other) =>
-        other.end - other.start > span.end - span.start && other.start <= span.start && span.end <= other.end);
-      const key = foldProductionName(span.target);
-      if (!inside && !named.has(key)) named.set(key, span.target);
-    }
+    keepOutermost(spans);
   }
   return [...named.values()];
 }
