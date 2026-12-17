@@ -64,9 +64,13 @@ export function analyzeRequest(body: unknown) {
       }
       const text = item.type === undefined || item.type === "message" ? messageText(item.content) : undefined;
       if (text !== undefined && item.role === "developer") {
-        const charter = /^<coop_charter>[\s\S]*?<\/coop_charter>/.exec(text)?.[0] ?? "";
-        charterChars += chars(charter);
-        developerChars += chars(text.slice(charter.length));
+        let end = 0;
+        for (const match of text.matchAll(/<coop_charter>[\s\S]*?(?:<\/coop_charter>|$)/g)) {
+          developerChars += chars(text.slice(end, match.index));
+          charterChars += chars(match[0]);
+          end = match.index + match[0].length;
+        }
+        developerChars += chars(text.slice(end));
         continue;
       }
       if (text !== undefined && item.role === "user") {
@@ -235,7 +239,7 @@ export async function measureContext(options: MeasureOptions = {}) {
   }
 }
 
-const BUDGET_KEYS = ["tools", "charter", "fixed", "toolCount", "perTool"] as const;
+const BUDGET_KEYS = ["tools", "charter", "fixed", "toolCount", "perTool", "request"] as const;
 type BudgetKey = (typeof BUDGET_KEYS)[number];
 type ContextBudget = Record<BudgetKey, number>;
 
@@ -248,15 +252,29 @@ export async function loadContextBudget(): Promise<ContextBudget> {
 }
 
 export function checkContextBudget(analysis: ReturnType<typeof analyzeRequest>, budget: ContextBudget) {
-  const { tools, charter } = analysis.sections;
+  const { tools, charter, other } = analysis.sections;
+  const layoutBreaches: Array<{ name: string; message: string }> = [];
+  if (other.count > 0 || other.chars > 0) {
+    layoutBreaches.push({
+      name: "other",
+      message: `unrecognised request layout: ${other.count} item(s), ${other.chars} chars; update analyzeRequest on purpose`,
+    });
+  }
+  if (charter.chars === 0 || tools.count === 0) {
+    layoutBreaches.push({ name: "incomplete", message: "measurement incomplete: expected a charter and at least one tool" });
+  }
+  if (tools.count < budget.toolCount) {
+    layoutBreaches.push({ name: "toolCount", message: `tools: measured ${tools.count}, budget ${budget.toolCount}` });
+  }
   const candidates = [
     { name: "tools", measured: tools.chars, ceiling: budget.tools },
     { name: "charter", measured: charter.chars, ceiling: budget.charter },
     { name: "fixed", measured: analysis.fixed.chars, ceiling: budget.fixed },
     { name: "toolCount", measured: tools.count, ceiling: budget.toolCount },
+    { name: "request", measured: analysis.requestJson.chars, ceiling: budget.request },
     ...tools.byTool.map((tool) => ({ name: `perTool (${tool.name})`, measured: tool.chars, ceiling: budget.perTool })),
   ];
-  return candidates.filter(({ measured, ceiling }) => measured > ceiling);
+  return [...layoutBreaches, ...candidates.filter(({ measured, ceiling }) => measured > ceiling)];
 }
 
 function formatMeasurement(measurement: Awaited<ReturnType<typeof measureContext>>, top: number): string {
@@ -315,7 +333,9 @@ export async function runMeasureCli(
       ...measurement,
       sections: { ...measurement.sections, tools: { ...tools, byTool: tools.byTool.slice(0, top) } },
     }, null, 2) : formatMeasurement(measurement, top));
-    for (const breach of breaches) io.err(`Budget breach: ${breach.name} measured ${breach.measured}, ceiling ${breach.ceiling}.`);
+    for (const breach of breaches) {
+      io.err("message" in breach ? breach.message : `Budget breach: ${breach.name} measured ${breach.measured}, ceiling ${breach.ceiling}.`);
+    }
     return breaches.length > 0 ? 1 : 0;
   } catch (error) {
     io.err(error instanceof Error ? error.message : String(error));

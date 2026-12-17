@@ -295,3 +295,71 @@ test("--project requires a readable project file and loads architecture and expl
     + `\n\n## Client Architecture (.coop/architecture.md)\n${architecture}`.length
     + `\n\n## Approved Client Memory\n${memory}`.length);
 });
+
+async function bareRequest(toolCount?: number) {
+  const budget = await loadContextBudget();
+  const tools = Array.from({ length: toolCount ?? budget.toolCount }, (_, index) => ({
+    ...small, name: `tool_${index}`,
+  }));
+  return { ...body, input: [{ ...declaration, tools }, ...body.input.slice(1)] };
+}
+
+function requestMeasurement(request: unknown) {
+  return {
+    ...analyzeRequest(request),
+    wireBytes: Buffer.byteLength(JSON.stringify(request)),
+    contentEncoding: null,
+  };
+}
+
+async function checkRequest(request: unknown, diagnostic: RegExp) {
+  const errors: string[] = [];
+  const exit = await runMeasureCli(["--check"], { out() {}, err: (line) => errors.push(line) },
+    async () => requestMeasurement(request));
+  assert.equal(exit, 1, errors.join("\n"));
+  assert.match(errors.join("\n"), diagnostic);
+}
+
+const oversizedText = "x".repeat(50_000);
+
+test("--check rejects unrecognised top-level tools", async () => {
+  await checkRequest({ ...await bareRequest(), tools: [oversizedText] },
+    /unrecognised request layout: 1 item\(s\), \d+ chars; update analyzeRequest on purpose/);
+});
+
+test("--check rejects unrecognised instructions", async () => {
+  await checkRequest({ ...await bareRequest(), instructions: oversizedText }, /unrecognised request layout/);
+});
+
+test("--check rejects unrecognised system messages", async () => {
+  const request = await bareRequest();
+  await checkRequest({ ...request, input: [...request.input, { role: "system", content: oversizedText }] },
+    /unrecognised request layout/);
+});
+
+test("--check rejects unrecognised tool_search_output items", async () => {
+  const request = await bareRequest();
+  await checkRequest({ ...request, input: [...request.input, { type: "tool_search_output", output: oversizedText }] },
+    /unrecognised request layout/);
+});
+
+test("--check rejects empty input as an incomplete measurement", async () => {
+  await checkRequest({ input: [] }, /measurement incomplete/);
+});
+
+test("--check rejects fewer tools than the exact budget count", async () => {
+  const { toolCount } = await loadContextBudget();
+  await checkRequest(await bareRequest(toolCount - 1), new RegExp(`tools: measured ${toolCount - 1}, budget ${toolCount}`));
+});
+
+test("--check measures a charter after leading whitespace", async () => {
+  const request = await bareRequest();
+  const content = `\n<coop_charter>${"x".repeat(5000)}</coop_charter>`;
+  await checkRequest({ ...request, input: [request.input[0], { role: "developer", content }] },
+    /Budget breach: charter measured/);
+});
+
+test("--check limits full request JSON including text.format", async () => {
+  await checkRequest({ ...await bareRequest(), text: { format: { description: oversizedText } } },
+    /Budget breach: request measured/);
+});
