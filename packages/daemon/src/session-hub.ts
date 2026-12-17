@@ -688,6 +688,21 @@ interface ManagedSession {
  * manages durable pending approvals / ask_user questions, and streams
  * hello -> snapshot -> delta frames to TUI, Desktop, and CI clients.
  */
+/** Longest provider error text a turn_ended line quotes, in characters. */
+export const MODEL_ERROR_DETAIL_MAX = 300;
+
+/**
+ * The turn_ended line for a model error with no sign-in problem to report: the provider's own message,
+ * on one line, hidden characters written out and cut at MODEL_ERROR_DETAIL_MAX. A message that looks
+ * like it holds a credential (a key echoed back in an error, say) is not quoted at all.
+ */
+export function modelErrorLine(detail: string): string {
+  if (secretContentRule(detail)) {
+    return "The model service returned an error. Its text is not shown because it looked like it held a credential.";
+  }
+  return `The model service returned an error: ${displayText(detail.trim(), MODEL_ERROR_DETAIL_MAX)}`;
+}
+
 export class SessionHub {
   /** Open sessions by `sessionKey()`. */
   private readonly sessions = new Map<string, ManagedSession>();
@@ -1493,6 +1508,11 @@ export class SessionHub {
           turn.message = await Promise.resolve()
             .then(() => signInProblem())
             .catch(() => undefined);
+        }
+        if (outcome.reason === "model_error" && turn.message === undefined && outcome.detail !== undefined) {
+          // No sign-in problem to report: say what the model service said, so the person can tell a rate
+          // limit or a context overflow from a broken request instead of seeing a bare "model_error".
+          turn.message = modelErrorLine(outcome.detail);
         }
         await s.follower?.flush(); // every stored message is out before the turn ends
         turn.inflight -= 1;

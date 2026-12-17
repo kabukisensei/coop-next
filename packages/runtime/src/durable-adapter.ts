@@ -1629,6 +1629,11 @@ export interface CoopRunOutcome {
   reason?: string;
   /** Set when the input settled unanswered without ever reaching the transcript (withdrawn while queued). */
   withdrawn?: true;
+  /**
+   * For a `model_error` run, pi-durable's stored text for it: the provider's own error message (a rate limit, a context overflow, an unsupported parameter). It is
+   * outside text: a host shows it only escaped and bounded.
+   */
+  detail?: string;
 }
 
 /**
@@ -2317,9 +2322,11 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
 
 function runOutcome(record: SettledSubmissionRecord): CoopRunOutcome {
   const reason = (record as { reason?: unknown }).reason;
+  const detail = (record as { detail?: unknown }).detail;
   return {
     status: record.status,
     ...(typeof reason === "string" ? { reason } : {}),
+    ...(record.status === "unanswered" && reason === "model_error" && typeof detail === "string" && detail.trim() !== "" ? { detail } : {}),
     ...(record.status === "unanswered" && record.entry === undefined ? { withdrawn: true as const } : {}),
   };
 }

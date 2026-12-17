@@ -906,7 +906,8 @@ test("daemon turns: a sign-in lookup that throws before returning a promise stil
     assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "e1", text: "Hello" })).status, 200);
     const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
     assert.equal(ended.reason, "model_error");
-    assert.equal(ended.message, undefined, "no sign-in message could be found");
+    // No sign-in message could be found, so the line is the provider's own error (escaped, bounded).
+    assert.equal(ended.message, "The model service returned an error: Bad request: unsupported parameter");
     assert.equal(lookups, 1, "the sign-in lookup was made (and threw) once");
     assert.equal((await snapshotOf(d, sessionId)).busy, false);
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
@@ -943,4 +944,30 @@ test("client pack: DEL, C1 controls and line separators in an echoed pack value 
   } finally {
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test("daemon turns: a model error with no sign-in problem ends the turn with the provider's text, escaped and bounded", async () => {
+  const fx = await makeFixture("coop-r5-modelerr-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText(""), { stopReason: "error", errorMessage: "Bad request: context length exceeded\u001b[2J: 412000 tokens " + "x".repeat(400) })]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "e1", text: "Hello" })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "model_error");
+    assert.ok(ended.message?.startsWith("The model service returned an error: Bad request: context length exceeded<U+001B>[2J: 412000 tokens"), ended.message);
+    assert.ok([...ended.message!].length < 360, "bounded");
+    assert.equal(CONTROL_CHARACTERS.test(ended.message!), false);
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon turns: a provider error that looks like it holds a credential is not quoted", async () => {
+  const { modelErrorLine } = await import("../packages/daemon/src/index.ts");
+  const line = modelErrorLine("Invalid key sk-proj-" + "A".repeat(48));
+  assert.doesNotMatch(line, /sk-proj/);
+  assert.match(line, /looked like it held a credential/);
 });
