@@ -1,4 +1,4 @@
-import type { ResolvedScope, SkillEntry } from "@coop/config";
+import type { ResolvedScope, SkillEntry, VerifiedRoot } from "@coop/config";
 import {
   CoopToolRegistry,
   GuardedEnv,
@@ -30,15 +30,20 @@ import {
 } from "./durable-adapter.ts";
 import { buildSystemPrompt } from "./prompt-builder.ts";
 import {
-  extractCandidateLearnings,
   queueProposedLearnings,
-  type ProposedLearning,
+  readLearningFile,
+  type LearningFiles,
+  reflectSession,
+  type ReflectionResult,
   type ReflectionTurn,
+  type ReflectorComplete,
 } from "./reflection.ts";
 
 export interface CoopRuntimeOptions {
   sessionId: string;
   scope: ResolvedScope;
+  clientAuthority?: VerifiedRoot;
+  repoKey?: string;
   rawEnv: ExecutionEnv;
   cwd: string;
   modelCandidates: ModelCandidate[];
@@ -76,6 +81,7 @@ export class CoopSessionRuntime {
   readonly registry: CoopToolRegistry;
   readonly kernel: PolicyKernel;
   readonly guardedEnv: GuardedEnv;
+  readonly learningFiles: LearningFiles;
   readonly handlers: Map<string, RegisteredCoopTool<any, any>>;
 
   private readonly modelCandidates: ModelCandidate[];
@@ -91,6 +97,13 @@ export class CoopSessionRuntime {
   constructor(opts: CoopRuntimeOptions) {
     this.sessionId = opts.sessionId;
     this.scope = opts.scope;
+    this.learningFiles = {
+      ...opts.scope.paths,
+      sessionId: opts.sessionId,
+      ...(opts.repoKey !== undefined ? { repoKey: opts.repoKey } : {}),
+      ...(opts.scope.writeAuthority ? { repoAuthority: opts.scope.writeAuthority } : {}),
+      ...(opts.clientAuthority ? { clientAuthority: opts.clientAuthority } : {}),
+    };
     this.cwd = opts.cwd;
     this.modelCandidates = opts.modelCandidates;
     this.routerConfig = opts.routerConfig ?? {};
@@ -246,10 +259,23 @@ export class CoopSessionRuntime {
     });
   }
 
-  /** Post-session reflection hook queueing reviewable learnings into proposed-learnings.jsonl. */
-  async runPostSessionReflection(turns: ReflectionTurn[]): Promise<ProposedLearning[]> {
-    const candidates = extractCandidateLearnings(this.sessionId, turns);
-    await queueProposedLearnings(this.scope.paths.proposedLearningsPath, candidates);
-    return candidates;
+  /**
+   * Post-session reflection: the reflector model (when `complete` is given) proposes changes to the
+   * client's modeling rules and memory, checked and queued in proposed-learnings.jsonl for a person to
+   * approve; without a model, the cue-word heuristic queues candidates. Writes no rules file.
+   */
+  async runPostSessionReflection(turns: ReflectionTurn[], options: { complete?: ReflectorComplete; signal?: AbortSignal } = {}): Promise<ReflectionResult> {
+    options.signal?.throwIfAborted();
+    const result = await reflectSession({
+      sessionId: this.sessionId,
+      ...(this.learningFiles.repoKey !== undefined ? { repoKey: this.learningFiles.repoKey } : {}),
+      turns,
+      rules: (await readLearningFile(this.learningFiles, ".coop/modeling-rules.md")) ?? "",
+      memory: (await readLearningFile(this.learningFiles, "memory.md")) ?? "",
+      complete: options.complete,
+    });
+    options.signal?.throwIfAborted();
+    await queueProposedLearnings(this.scope.paths.proposedLearningsPath, result.learnings, this.learningFiles);
+    return result;
   }
 }

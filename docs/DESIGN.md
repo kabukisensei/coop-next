@@ -405,6 +405,13 @@ Does an agent write the SQL views and DAX measures the team would write, against
 - **Real model** (costs money; never in CI): `pnpm eval:codegen --adapter pi-ai --provider <provider> --model <model id> [--reasoning <level>] --min-pass-rate 0 --record evals/baselines/<name>.json`. Each scenario is one request: the team's standards as the system prompt; the task, the listed tables with their columns and choices, their joins and the files there now as the user message. Files are read from fenced blocks whose info string names them (`file=<path>`). This measures what a model writes when handed the right material in one shot; it does not run the agent's loop (looking names up with `catalog_describe`, the verify step's findings, a fix round). A record holds the scores and the failed checks, not the generated code.
 - **Rerun before a change:** record a run on the current model and reasoning level, record one on the candidate, and compare pass rates by group before switching.
 
+#### Comparing models (`pnpm eval:compare`)
+
+Sessions stay on ChatGPT Business (`openai-codex`); the evals may also run a second provider, so a change of model, provider or reasoning level is measured before it is made. `pnpm eval:compare <baseline.json> <candidate.json>` reads two records of the same eval (`--record` from `eval:charter` or `eval:codegen`) and prints both scores, every scenario that broke or was fixed (with what happened on each side), and the scenarios only one side ran. The headline it gates on is taken over the shared scenarios only (codegen: pass rate; charter: the share of scenarios that asked or proceeded as expected, with the right kind). It exits 1 when more scenarios broke than `--max-regressions` (default 0) or the headline dropped (unless `--allow-lower-score`), 2 on a usage or file error. Charter records now keep `kindOk`; an older record without it counts an expected ask as right.
+
+- **What a second provider may see:** a provider other than `openai-codex` runs only the synthetic scenarios under `evals/` (`evals/providers.ts`); the runners refuse a `--scenarios` folder anywhere else before loading a model, because it could hold material from a client's project, which must not reach a provider without the Business terms.
+- **Not built:** running `openai-codex` itself from the eval CLI. pi-ai's built-in providers take keys from environment variables, and the Business sign-in is stored by the desktop app, which the CLI does not read; a custom adapter module (`--adapter ./my-adapter.ts`) can supply one.
+
 #### Known limits (Slice 1d)
 
 - **Open questions and the anti-nag store are memory only.** A restart loses the open question (above), the answered questions the anti-nag rule compares against, and the answers' requestIds.
@@ -493,7 +500,7 @@ Configure `@earendil-works/pi-ai` (`createModels()`) with cloud providers and a 
 | `planner` | Frontier cloud (high reasoning) | Multi-file `PLAN` synthesis, complex T-SQL/DAX refactoring, `/deploy-brief` |
 | `coder` | Frontier cloud (coding-tuned) | Targeted file edits, TMDL/DAX authoring, standards diff self-checks |
 | `explorer` | Local MLX (fast) or lightweight cloud | Read-only child subagents scanning large repos, summarizing `coop-data-doc` lineage, searching pre-compaction history |
-| `reflector` | Local MLX (fast) | Post-session extraction of candidate user corrections into `proposed-learnings.jsonl` |
+| `reflector` | Local MLX (fast) | Post-session extraction of candidate user corrections into `proposed-learnings.jsonl` (as built: the session's own model; see section 9) |
 
 ### Default model and reasoning (pi-ai 1.8.0)
 
@@ -558,6 +565,10 @@ Memory is strictly partitioned by client and never silently modifies permanent r
    - Target file (`<client>/memory.md` or `<repo>/.coop/modeling-rules.md`)
    - Proposed diff + one-sentence rationale + source session/turn ID
    - Reviewed via `coop learnings review` (Approve / Edit / Reject) before anything is written.
+
+   **As built.** `POST /v1/sessions/:id/reflect` gives the session's model a bounded transcript and guarded reads of `modeling-rules.md` and `memory.md`. It refuses a busy session or a second reflection (409), limits the model call, and cancels it on shutdown. A proposal needs an exact, single-line quote of at least three words and 12 characters from one user message. Text is limited to 400 characters. Credential and private-data checks cover the proposal, evidence and rationale. Changes replace or remove existing list items, or add a new line. Up to eight proposals are kept, with a count of rejected proposals. The cue-word fallback runs the same checks when the model is unavailable or the response cannot be parsed.
+
+   `GET /v1/sessions/:id/learnings` shows client-wide memory proposals and rules for the current checkout. It returns 409 if pending entries are only for other repositories. `POST /v1/sessions/:id/learnings/:learningId` accepts `"approved"` or `"rejected"` as its `decision`. Approval preserves line endings and takes an out-of-repo backup of an existing repo rules file. A stale change or one for another repository returns 409 and stays pending. Edit-before-approve, the CLI review and a UI are planned.
 3. **Tier 3 — Cross-Client Standards Promotion (Manual / Periodic):** Patterns that recur across two or more clients (Fabric T-SQL quirks, TMDL BPA lessons) are manually promoted to the shared `coop-standards` repo, preserving strict client confidentiality.
 
 ## 10. Local Daemon & Client Protocol (`@coop/daemon`)

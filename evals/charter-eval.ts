@@ -7,6 +7,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { readGuardedText, STANDARDS_MAX_ARTICLE_BYTES } from "../packages/config/src/index.ts";
 import { ASK_KINDS, CHARTER_VERSION, renderCharter, type AskKind } from "../packages/runtime/src/charter.ts";
 
 export interface CharterScenario {
@@ -77,7 +78,7 @@ export async function loadScenarios(dir: string): Promise<CharterScenario[]> {
   const seen = new Set<string>();
   const out: CharterScenario[] = [];
   for (const file of files) {
-    const s = JSON.parse(await fs.readFile(path.join(dir, file), "utf8")) as CharterScenario;
+    const s = JSON.parse(await readGuardedText(path.join(dir, file), [dir], STANDARDS_MAX_ARTICLE_BYTES)) as CharterScenario;
     const bad = (why: string) => new Error(`${file}: ${why}`);
     if (typeof s.id !== "string" || `${s.id}.json` !== file) throw bad("id must equal the file name");
     if (seen.has(s.id)) throw bad("duplicate id");

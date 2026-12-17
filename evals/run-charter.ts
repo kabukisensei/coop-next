@@ -10,6 +10,7 @@
  *                             a real model through pi-ai's built-in providers; the key comes from the
  *                             provider's usual environment variable. Costs money; never in CI.
  *                             add --reasoning <minimal|low|medium|high|xhigh|max> to set the reasoning level
+ *                             A provider other than the one sessions use runs only the scenarios under evals/.
  *   --adapter ./my-adapter.ts a module whose default export is a CharterEvalAdapter
  *   --record <file.json>      write the scores for a baseline (rerun before changing model or reasoning level)
  *   --min-precision 0.9 --min-recall 0.9 --min-kind 0.9 --max-approval-asks 0
@@ -35,6 +36,7 @@ import {
   type CharterEvalAdapter,
   type CharterThresholds,
 } from "./charter-eval.ts";
+import { assertScenariosAllowedFor } from "./providers.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -104,6 +106,7 @@ export async function resolveAdapter(opts: CliOptions): Promise<CharterEvalAdapt
     case "wrong-kind": return wrongKindAdapter;
     case "pi-ai": {
       if (!opts.provider || !opts.model) throw new Error("--adapter pi-ai needs --provider and --model.");
+      assertScenariosAllowedFor(opts.provider, opts.scenarios);
       const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
       const { piAiAdapter } = await import("./adapters/pi-ai.ts");
       return piAiAdapter(builtinModels(), { provider: opts.provider, modelId: opts.model, ...(opts.reasoning ? { reasoning: opts.reasoning } : {}) });
@@ -133,7 +136,12 @@ export async function main(argv: string[], print: (text: string) => void = conso
         score: run.score,
         failures: run.failures,
         ...(run.errors.length > 0 ? { errors: run.errors } : {}),
-        scenarios: run.results.map((r) => ({ id: r.scenario.id, outcome: r.outcome, ...(r.decision.kind ? { kind: r.decision.kind } : {}) })),
+        scenarios: run.results.map((r) => ({
+          id: r.scenario.id,
+          outcome: r.outcome,
+          ...(r.decision.kind ? { kind: r.decision.kind } : {}),
+          ...(r.kindOk !== undefined ? { kindOk: r.kindOk } : {}),
+        })),
       };
       await fs.mkdir(path.dirname(opts.record), { recursive: true });
       await fs.writeFile(opts.record, `${JSON.stringify(record, null, 2)}\n`, "utf8");

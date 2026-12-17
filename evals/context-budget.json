@@ -1,9 +1,9 @@
 {
   "_comment": "Bare-scope character ceilings use the measured character counts times 1.05, rounded up to a multiple of 100. perTool uses the largest measured tool times 1.10, rounded up to a multiple of 100. request covers the full request JSON. --check requires toolCount to match the measured count exactly, so adding or removing a tool requires an explicit edit to this file.",
-  "tools": 14400,
+  "tools": 13800,
   "charter": 3300,
-  "fixed": 18300,
+  "fixed": 17700,
   "toolCount": 19,
-  "perTool": 3700,
-  "request": 18800
+  "perTool": 3000,
+  "request": 18100
 }
