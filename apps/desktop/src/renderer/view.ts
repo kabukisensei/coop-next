@@ -424,6 +424,11 @@ export function renderSteers(rows: SteerRow[]): VNode[] {
   });
 }
 
+/** How many rows the queued-message editor opens with: one per line of the text, at least 1, at most 6. */
+export function queuedEditRows(text: string): number {
+  return Math.min(6, Math.max(1, text.split("\n").length));
+}
+
 export function renderQueue(items: QueuedMessage[], editingId: string | null): VNode[] {
   return items.map((m, i) => {
     const label = h("span", { class: "t" }, `queued ${i + 1}`);
@@ -432,7 +437,9 @@ export function renderQueue(items: QueuedMessage[], editingId: string | null): V
         "div",
         { class: "q", "data-queue-edit": m.id },
         label,
-        h("input", { class: "qe", type: "text", value: m.text, "aria-label": "Edit queued message" }),
+        // A textarea, not an input: an input drops the line breaks of a multi-line message on save.
+        // Its text is a child text node (a textarea's starting value), never parsed as HTML.
+        h("textarea", { class: "qe", rows: String(queuedEditRows(m.text)), "aria-label": "Edit queued message" }, m.text),
         button("save-queued", "Save", "↵", "", m.id),
         button("cancel-edit", "Cancel", "esc", "no", m.id),
       );

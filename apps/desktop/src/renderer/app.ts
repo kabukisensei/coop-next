@@ -284,7 +284,7 @@ function render(): void {
   if (queueDirty) {
     queueDirty = false;
     draw(document, $("queue"), renderQueue(outbox.items, editingId));
-    if (editingId) (document.querySelector("[data-queue-edit] input") as HTMLInputElement | null)?.focus();
+    if (editingId) (document.querySelector("[data-queue-edit] .qe") as HTMLTextAreaElement | null)?.focus();
   }
   if (draftDirty) {
     draftDirty = false;
@@ -504,7 +504,7 @@ async function run(cmd: Command): Promise<void> {
       editingId = cmd.id;
       return redrawQueue();
     case "save-queued": {
-      const input = document.querySelector("[data-queue-edit] input") as HTMLInputElement | null;
+      const input = document.querySelector("[data-queue-edit] .qe") as HTMLTextAreaElement | null;
       if (input) outbox.edit(cmd.id, input.value);
       editingId = null;
       return redrawQueue();

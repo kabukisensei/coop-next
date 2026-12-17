@@ -787,12 +787,13 @@ export async function runSmoke(win: BrowserWindow, opts: SmokeOptions): Promise<
   await until("the second row removed", `document.querySelectorAll("[data-queued]").length === 1`);
   await js(`document.querySelector("[data-queued]").focus()`);
   key("e");
-  await until("the edit box", `document.activeElement?.matches("[data-queue-edit] input")`);
+  await until("the edit box", `document.activeElement?.matches("[data-queue-edit] textarea")`);
   await js(`document.activeElement.select()`);
-  await wc.insertText("after the demo, say hi");
-  await until("the edited text", `document.activeElement?.value === "after the demo, say hi"`);
+  // Two lines: the editor keeps the line break through Save (an input used to drop it).
+  await wc.insertText("after the demo, say hi\nthen stop");
+  await until("the edited text", `document.activeElement?.value === "after the demo, say hi\\nthen stop"`);
   key("Enter");
-  await until("the edited row", `document.querySelector("[data-queued] .qt")?.textContent === "after the demo, say hi"`);
+  await until("the edited row", `document.querySelector("[data-queued] .qt")?.textContent === "after the demo, say hi\\nthen stop"`);
   if (opts.screenshot) {
     await js(`document.getElementById("composer").blur()`);
     const image = await wc.capturePage();
