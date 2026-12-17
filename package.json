@@ -12,6 +12,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "test:package": "node --experimental-strip-types --test tests/desktop-package.test.ts",
+    "measure:context": "node --experimental-strip-types evals/measure-context.ts",
     "eval:charter": "node --experimental-strip-types evals/run-charter.ts",
     "eval:codegen": "node --experimental-strip-types evals/run-codegen.ts",
     "eval:codegen:controls": "node --experimental-strip-types evals/run-codegen.ts --adapter writes-nothing --expect-fail && node --experimental-strip-types evals/run-codegen.ts --adapter drop-company --expect-fail && node --experimental-strip-types evals/run-codegen.ts --adapter misspell --expect-fail",
