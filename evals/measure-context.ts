@@ -116,6 +116,8 @@ export interface MeasureOptions {
   project?: string;
   /** Directory containing per-client subdirectories. */
   clientDir?: string;
+  /** Maximum duration of the measurement prompt. */
+  timeoutMs?: number;
   /** Harness seam for tests of capture and cleanup. */
   openHarness?: (options: OpenCoopHarnessOptions) => Promise<{
     prompt(text: string): Promise<{ status: string }>;
@@ -178,6 +180,33 @@ async function measurementScope(scratch: string, options: MeasureOptions) {
   }
 }
 
+function checkRequestAbort(signal: AbortSignal) {
+  if (signal.aborted) throw new DOMException("Measurement fetch was aborted.", "AbortError");
+}
+
+async function readRequestBody(request: Request): Promise<Buffer> {
+  const { signal, body } = request;
+  checkRequestAbort(signal);
+  if (!body) return Buffer.alloc(0);
+
+  const reader = body.getReader();
+  const abort = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    const chunks: Uint8Array[] = [];
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      chunks.push(chunk.value);
+    }
+    return Buffer.concat(chunks);
+  } catch (error) {
+    checkRequestAbort(signal);
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    reader.releaseLock();
+  }
+}
+
 let measuring = false;
 
 /** Captures one fresh-session request. The network interceptor is process-wide during the probe. */
@@ -200,14 +229,12 @@ export async function measureContext(options: MeasureOptions = {}) {
       refresh: "fake-refresh",
       expires: Date.now() + 3600_000,
     }));
-    let captured: Promise<{ bytes: Buffer; contentEncoding: string | null }> | undefined;
+    let captured: { bytes: Buffer; contentEncoding: string | null } | undefined;
     globalThis.fetch = async (input, init) => {
       const request = new Request(input, init);
-      captured ??= request.arrayBuffer().then((body) => ({
-        bytes: Buffer.from(body),
-        contentEncoding: request.headers.get("content-encoding"),
-      }));
-      await captured;
+      const bytes = await readRequestBody(request);
+      checkRequestAbort(request.signal);
+      captured ??= { bytes, contentEncoding: request.headers.get("content-encoding") };
       return new Response(CANNED_REPLY, { status: 200, headers: { "content-type": "text/event-stream" } });
     };
 
@@ -229,13 +256,19 @@ export async function measureContext(options: MeasureOptions = {}) {
       sessionId: "measure-context", scope, cwd, models: choice.models, model: choice.model,
       stageFileEdits: true, storage: "memory",
     });
+    const timeoutMs = options.timeoutMs ?? 60_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await coop.prompt("hi");
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Context measurement timed out after ${timeoutMs} ms.`)), timeoutMs);
+      });
+      const result = await Promise.race([coop.prompt("hi"), deadline]);
       if (!captured) throw new Error("No provider request captured while prompting the harness.");
       if (result.status !== "done") throw new Error("The harness did not complete the measurement turn.");
-      const { bytes, contentEncoding } = await captured;
+      const { bytes, contentEncoding } = captured;
       return { ...analyzeRequest(decodeRequest(bytes)), wireBytes: bytes.length, contentEncoding };
     } finally {
+      clearTimeout(timer);
       await coop.close();
     }
   } finally {

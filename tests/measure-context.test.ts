@@ -415,3 +415,61 @@ for (const method of ["stream", "streamSimple"] as const) {
     assert.deepEqual(transports, ["sse"]);
   });
 }
+
+test("measureContext times out a stalled prompt, closes it, restores globals and permits another run", { timeout: 3000 }, async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWebSocket = globalThis.WebSocket;
+  let closes = 0;
+  let scratch: string | undefined;
+  await assert.rejects(measureContext({
+    timeoutMs: 10,
+    openHarness: async ({ cwd }) => {
+      scratch = cwd;
+      await access(cwd);
+      assert.notStrictEqual(globalThis.fetch, originalFetch);
+      assert.notStrictEqual(globalThis.WebSocket, originalWebSocket);
+      return {
+        prompt: () => new Promise(() => {}),
+        close: async () => { closes++; },
+      };
+    },
+  }), /timed out.*10 ms/);
+  assert.equal(closes, 1);
+  assert.strictEqual(globalThis.fetch, originalFetch);
+  assert.strictEqual(globalThis.WebSocket, originalWebSocket);
+  assert.ok(scratch);
+  await assert.rejects(access(scratch), { code: "ENOENT" });
+  assert.equal((await measureContext()).sections.user.chars, 2);
+});
+
+test("intercepted fetch rejects AbortError before and during request capture", { timeout: 3000 }, async () => {
+  await measureContext({
+    openHarness: async () => ({
+      prompt: async () => {
+        const url = "https://example.invalid/responses";
+        const json = JSON.stringify(body);
+        const aborted = AbortSignal.abort(new Error("caller-specific reason"));
+        await assert.rejects(fetch(url, { method: "POST", body: json, signal: aborted }), { name: "AbortError" });
+        await assert.rejects(fetch(new Request(url, { method: "POST", body: json, signal: aborted })), { name: "AbortError" });
+        const controller = new AbortController();
+        const started = Promise.withResolvers<void>();
+        const cancelled = Promise.withResolvers<void>();
+        const request = new Request(url, {
+          method: "POST", duplex: "half", signal: controller.signal,
+          body: new ReadableStream<Uint8Array>({
+            pull() { started.resolve(); },
+            cancel() { cancelled.resolve(); },
+          }),
+        });
+        const pending = assert.rejects(fetch(request), { name: "AbortError" });
+        await started.promise;
+        controller.abort();
+        await pending;
+        await cancelled.promise;
+        assert.equal((await fetch(url, { method: "POST", body: json })).status, 200);
+        return { status: "done" };
+      },
+      close: async () => {},
+    }),
+  });
+});
