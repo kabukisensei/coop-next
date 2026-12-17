@@ -141,8 +141,9 @@ test("CoopSessionRuntime enforces lineage_impact -> approvePlan -> GuardedEnv ba
   const queued = await rt.runPostSessionReflection([
     { role: "user", text: "Actually, at this client we prefix all gold views with vw_." },
   ]);
-  assert.equal(queued.length, 1);
-  assert.equal(queued[0]?.targetFile, ".coop/modeling-rules.md");
+  assert.equal(queued.source, "heuristic");
+  assert.equal(queued.learnings.length, 1);
+  assert.equal(queued.learnings[0]?.targetFile, ".coop/modeling-rules.md");
   const pending = await listPendingLearnings(scope.paths.proposedLearningsPath);
   assert.equal(pending.length, 1);
 
