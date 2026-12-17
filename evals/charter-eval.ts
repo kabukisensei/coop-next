@@ -166,6 +166,15 @@ export function formatTable(adapter: string, results: ScenarioResult[], s: Chart
 }
 
 /**
+ * A fault in the eval's own setup (a script with no decision for a scenario), not a model or network
+ * error: it stops the run with its message, as a malformed scenario does, instead of being recorded
+ * as an unanswered scenario.
+ */
+export class EvalSetupError extends Error {
+  override name = "EvalSetupError";
+}
+
+/**
  * A scenario the adapter could not answer (a model or network error): left out of the score. Only the
  * error's category and status code are kept, never the provider's text.
  */
@@ -200,6 +209,7 @@ export async function runCharterEval(
     try {
       decision = await adapter.decide(scenario, charter);
     } catch (error) {
+      if (error instanceof EvalSetupError) throw error;
       errors.push({ id: scenario.id, ...classifyAdapterError(error) });
       continue;
     }
@@ -217,7 +227,7 @@ export function scriptedAdapter(script: Record<string, CharterDecision>, name = 
     name,
     async decide(scenario) {
       const d = script[scenario.id];
-      if (!d) throw new Error(`The script has no decision for ${scenario.id}.`);
+      if (!d) throw new EvalSetupError(`The script has no decision for ${scenario.id}.`);
       return d;
     },
   };
