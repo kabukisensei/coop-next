@@ -342,3 +342,80 @@ test("a harness with a symlink working directory records staged artifacts withou
     await coop.close();
   }
 });
+
+test("daemon records a staged file reverted to its base as discarded", { timeout: 60_000 }, async (t) => {
+  const fx = await makeFixture("coop-artifacts-revert-", 100_000);
+  const d = await startDaemon(fx, { hub: { stageFileEdits: true } });
+  t.after(() => cleanup(d, fx));
+  const relative = "docs/reverted.txt";
+  const file = path.join(fx.repoRoot, relative);
+  await fs.writeFile(file, "base\n");
+  const sessionId = "artifact-revert";
+  await createSession(d, fx, sessionId);
+  const stream = await openStream(d, sessionId);
+  t.after(() => stream.close());
+  const write = (content: string) =>
+    fauxAssistantMessage(fauxToolCall("write", { path: relative, content }), { stopReason: "toolUse" });
+  fx.faux.setResponses([write("draft\n"), write("base\n"), fauxAssistantMessage(fauxText("Reverted."))]);
+  assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, {
+    requestId: "revert", text: "Draft and then revert the file.",
+  })).status, 200);
+  await waitFor("reverted turn ends", () => opsOf(stream, "turn_ended")[0]);
+  assert.equal(opsOf(stream, "approval_requested").length, 0);
+  const { artifacts, total } = await listing(d, sessionId);
+  assert.equal(total, 1);
+  assert.equal(artifacts[0]?.path, relative);
+  assert.equal(artifacts[0]?.status, "discarded");
+  assert.equal(artifacts[0]?.hash, hash("draft\n"));
+  assert.equal(await fs.readFile(file, "utf8"), "base\n");
+});
+
+test("daemon skips opening an outside symlink target even with stale snapshot metadata", {
+  timeout: 60_000, skip: process.platform === "win32",
+}, async (t) => {
+  const fx = await makeFixture("coop-artifacts-outside-", 100_000);
+  const d = await startDaemon(fx);
+  t.after(() => cleanup(d, fx));
+  const docs = path.join(fx.repoRoot, "docs");
+  const replaced = path.join(docs, "replaced.txt");
+  const outside = path.join(fx.tmp, "outside.txt");
+  await fs.writeFile(replaced, "base\n");
+  await fs.writeFile(outside, "outside fixture\n");
+
+  // Report the replaced entry as a regular file to exercise the guard after the snapshot.
+  const realOpendir = fs.opendir;
+  t.mock.method(fs, "opendir", async (...args: Parameters<typeof realOpendir>) => {
+    const dir = await realOpendir(...args);
+    if (args[0] === docs) {
+      const entries = dir[Symbol.asyncIterator].bind(dir);
+      t.mock.method(dir, Symbol.asyncIterator, async function* () {
+        for await (const entry of { [Symbol.asyncIterator]: entries }) {
+          if (entry.name === "replaced.txt" && entry.isSymbolicLink()) {
+            t.mock.method(entry, "isFile", () => true);
+          }
+          yield entry;
+        }
+      });
+    }
+    return dir;
+  });
+  const realLstat = fs.lstat;
+  let staleEntries = 0;
+  t.mock.method(fs, "lstat", async (...args: Parameters<typeof realLstat>) => {
+    const stat = await realLstat(...args);
+    if (args[0] === replaced && stat?.isSymbolicLink()) {
+      staleEntries++;
+      t.mock.method(stat, "isFile", () => true);
+    }
+    return stat;
+  });
+  const opened = t.mock.method(fs, "open");
+  const sessionId = "artifact-outside";
+  await runArtifactShell(d, fx, sessionId,
+    "rm docs/replaced.txt && ln -s ../../outside.txt docs/replaced.txt && echo good > docs/inside.txt");
+  assert.equal(await fs.realpath(replaced), outside);
+  assert.ok(staleEntries > 0);
+  assert.equal(opened.mock.calls.some(({ arguments: [file] }) => file === outside), false,
+    "artifact hashing must never open the outside file");
+  assert.deepEqual((await listing(d, sessionId)).artifacts.map((row) => row.path), ["docs/inside.txt"]);
+});
