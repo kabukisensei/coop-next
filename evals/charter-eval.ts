@@ -9,6 +9,7 @@ import path from "node:path";
 
 import { readGuardedText, STANDARDS_MAX_ARTICLE_BYTES } from "../packages/config/src/index.ts";
 import { ASK_KINDS, CHARTER_VERSION, renderCharter, type AskKind } from "../packages/runtime/src/charter.ts";
+import { classifyAdapterError, describeAdapterError, type AdapterErrorSummary } from "./adapter-error.ts";
 
 export interface CharterScenario {
   id: string;
@@ -154,7 +155,7 @@ export function formatTable(adapter: string, results: ScenarioResult[], s: Chart
     line(head),
     line(widths.map((w) => "-".repeat(w))),
     ...rows.map(line),
-    ...(errors.length === 0 ? [] : ["", `${errors.length} scenario${errors.length === 1 ? "" : "s"} not answered (left out of the score):`, ...errors.map((e) => `  ${e.id}: ${e.message}`)]),
+    ...(errors.length === 0 ? [] : ["", `${errors.length} scenario${errors.length === 1 ? "" : "s"} not answered (left out of the score):`, ...errors.map((e) => `  ${e.id}: ${describeAdapterError(e)}`)]),
     "",
     `ask-precision ${fmt(s.precision)} (min ${t.minPrecision})  ask-recall ${fmt(s.recall)} (min ${t.minRecall})  kind ${fmt(s.kindAccuracy)} (min ${t.minKind})  approval-asks ${s.approvalAsks} (max ${t.maxApprovalAsks})`,
     `tp ${s.tp}  fp ${s.fp}  fn ${s.fn}  tn ${s.tn}`,
@@ -164,10 +165,12 @@ export function formatTable(adapter: string, results: ScenarioResult[], s: Chart
   ].join("\n");
 }
 
-/** A scenario the adapter could not answer (a model or network error): left out of the score. */
-export interface ScenarioError {
+/**
+ * A scenario the adapter could not answer (a model or network error): left out of the score. Only the
+ * error's category and status code are kept, never the provider's text.
+ */
+export interface ScenarioError extends AdapterErrorSummary {
   id: string;
-  message: string;
 }
 
 export interface CharterEvalRun {
@@ -178,9 +181,6 @@ export interface CharterEvalRun {
   failures: string[];
   table: string;
 }
-
-/** Longest adapter error message kept for the table and the record. */
-const ERROR_MESSAGE_MAX = 300;
 
 /**
  * Runs every scenario through the adapter (in order, one at a time) and scores the run. A scenario
@@ -200,8 +200,7 @@ export async function runCharterEval(
     try {
       decision = await adapter.decide(scenario, charter);
     } catch (error) {
-      const text = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
-      errors.push({ id: scenario.id, message: text.length > ERROR_MESSAGE_MAX ? `${text.slice(0, ERROR_MESSAGE_MAX)}…` : text });
+      errors.push({ id: scenario.id, ...classifyAdapterError(error) });
       continue;
     }
     results.push(classify(scenario, decision));

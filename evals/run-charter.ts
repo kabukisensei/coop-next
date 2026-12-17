@@ -74,7 +74,13 @@ export function parseArgs(argv: string[]): CliOptions {
       case "--reasoning": opts.reasoning = value(); break;
       case "--record": opts.record = path.resolve(value()); break;
       case "--scenarios": opts.scenarios = path.resolve(value()); break;
-      case "--only": opts.only.push(...value().split(",").map((id) => id.trim()).filter((id) => id !== "")); break;
+      case "--only": {
+        const ids = value().split(",").map((id) => id.trim()).filter((id) => id !== "");
+        // A blank or comma-only value would otherwise leave `only` empty: a full run, past the --record guard.
+        if (ids.length === 0) throw new Error("--only needs at least one scenario id.");
+        opts.only.push(...ids);
+        break;
+      }
       case "--min-precision": opts.thresholds.minPrecision = num(flag, argv[++i]); break;
       case "--min-recall": opts.thresholds.minRecall = num(flag, argv[++i]); break;
       case "--min-kind": opts.thresholds.minKind = num(flag, argv[++i]); break;
