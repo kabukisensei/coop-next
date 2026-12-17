@@ -8,6 +8,11 @@ export class GuardedReadError extends Error {}
 
 /** Read a regular local file within an allowed root, with a byte limit before and during the read. */
 export async function readGuardedText(file: string, roots: readonly string[], maxBytes: number): Promise<string> {
+  return (await readGuardedBytes(file, roots, maxBytes)).toString("utf8");
+}
+
+/** Keep the exact bytes when a guarded change needs a backup or rollback. */
+export async function readGuardedBytes(file: string, roots: readonly string[], maxBytes: number): Promise<Buffer> {
   if (localPathProblem(file) || /[\p{Cc}]/u.test(file) ||
     file.split(/[\\/]/).some((part) => part !== "." && part !== ".." && /[. ]$/.test(part))) {
     throw new GuardedReadError("invalid local file path");
@@ -56,7 +61,7 @@ export async function readGuardedText(file: string, roots: readonly string[], ma
       if (total > maxBytes) throw tooLarge();
       chunks.push(chunk.subarray(0, bytesRead));
     }
-    return Buffer.concat(chunks, total).toString("utf8");
+    return Buffer.concat(chunks, total);
   } finally {
     await handle.close();
   }

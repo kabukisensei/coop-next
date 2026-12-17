@@ -17,3 +17,4 @@ export * from "./client-material.ts";
 export * from "./verify.ts";
 export * from "./guides.ts";
 export * from "./artifacts.ts";
+export * from "./secret-content-rules.ts";

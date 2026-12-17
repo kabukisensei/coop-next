@@ -277,6 +277,23 @@ export class CoopDaemonServer {
           return sendJson(res, 200, await opts.hub.changeModel(sessionId, body));
         }
 
+        const reflectMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/reflect$/);
+        if (req.method === "POST" && reflectMatch) {
+          await readJsonBody<unknown>(req, maxBody);
+          return sendJson(res, 200, await opts.hub.reflectSession(segment(reflectMatch[1]!)));
+        }
+
+        const learningsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/learnings$/);
+        if (req.method === "GET" && learningsMatch) {
+          return sendJson(res, 200, await opts.hub.pendingLearnings(segment(learningsMatch[1]!)));
+        }
+
+        const learningMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/learnings\/([^/]+)$/);
+        if (req.method === "POST" && learningMatch) {
+          const body = await readJsonBody<unknown>(req, maxBody);
+          return sendJson(res, 200, await opts.hub.decideLearning(segment(learningMatch[1]!), segment(learningMatch[2]!), body));
+        }
+
         const abortMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/abort$/);
         if (req.method === "POST" && abortMatch) {
           // The body is not used, but the same limits apply before anything is aborted (413 first).
