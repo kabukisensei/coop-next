@@ -712,6 +712,8 @@ export class SessionHub {
   private readonly sessions = new Map<string, ManagedSession>();
   /** Opens in flight by `sessionKey()`, with the canonical repository they open. */
   private readonly opening = new Map<string, { repoKey: string; promise: Promise<CreateSessionResponse> }>();
+  private readonly learningClients = new Map<string, Promise<unknown>>();
+  private readonly learningRepos = new Map<string, Promise<unknown>>();
   private closed = false;
   private readonly modelFactory: SessionModelFactory;
   private readonly clientBaseDir: string;
@@ -1195,6 +1197,24 @@ export class SessionHub {
     };
   }
 
+  private async withLearningLock<T>(locks: Map<string, Promise<unknown>>, key: string, step: () => Promise<T>): Promise<T> {
+    const previous = locks.get(key);
+    const current = (previous?.catch(() => undefined) ?? Promise.resolve()).then(step);
+    locks.set(key, current);
+    try {
+      return await current;
+    } finally {
+      if (locks.get(key) === current) locks.delete(key);
+    }
+  }
+
+  /** A client queue can span repos, and a repo file can be reached by sessions opened for different clients. */
+  private learningMutation<T>(s: ManagedSession, step: () => Promise<T>): Promise<T> {
+    const { clientAuthority, clientDir, repoDir } = s.runtime.learningFiles;
+    return this.withLearningLock(this.learningClients, clientAuthority?.path ?? clientDir, () =>
+      this.withLearningLock(this.learningRepos, s.repoKey ?? repoDir, step));
+  }
+
   /**
    * Reflection over the session so far: the session's own model, as the reflector, proposes changes to
    * the client's modeling rules and memory from what the person said; checked proposals are queued for
@@ -1219,7 +1239,7 @@ export class SessionHub {
           return response.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
         }
       : undefined;
-    const result = await s.runtime.runPostSessionReflection(turns, complete ? { complete } : {}).catch((error) => {
+    const result = await this.learningMutation(s, () => s.runtime.runPostSessionReflection(turns, complete ? { complete } : {})).catch((error) => {
       if (error instanceof LearningConflictError) throw new DaemonHttpError(409, error.message, "learning_conflict");
       throw error;
     });
@@ -1248,11 +1268,7 @@ export class SessionHub {
     const decision = (body as { decision?: unknown } | null)?.decision;
     if (decision !== "approved" && decision !== "rejected") throw new DaemonHttpError(400, 'decision must be "approved" or "rejected".', "decision_invalid");
     try {
-      const { learning, file } = await decideLearning(
-        s.runtime.learningFiles,
-        learningId,
-        decision,
-      );
+      const { learning, file } = await this.learningMutation(s, () => decideLearning(s.runtime.learningFiles, learningId, decision));
       return { learning: learningInfo(learning), ...(file ? { file: learning.targetFile } : {}) };
     } catch (error) {
       if (error instanceof LearningConflictError) throw new DaemonHttpError(409, error.message, "learning_conflict");

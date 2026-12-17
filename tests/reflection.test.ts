@@ -289,3 +289,31 @@ test("decisions: an approved repo edit backs up the original bytes outside the r
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("daemon: concurrent approvals across sessions retain both rules and apply an ID once", async () => {
+  const fx = await makeFixture("coop-learning-race-", 4000);
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx);
+    const a = "/v1/sessions/s_race_a";
+    const b = "/v1/sessions/s_race_b";
+    await createSession(d, fx, "s_race_a");
+    await createSession(d, fx, "s_race_b");
+    const files = path.join(fx.clientBaseDir, "acme");
+    const { learnings } = validateProposals([
+      { target: "modeling-rules", text: "Vendor dimensions carry date keys.", evidence: "Build the vendor dimension" },
+      { target: "modeling-rules", text: "Vendor facts carry date keys.", evidence: "Build the vendor dimension" },
+    ], base);
+    const [first, second] = learnings;
+    await queueProposedLearnings(path.join(files, "proposed-learnings.jsonl"), learnings);
+    const approve = (session: string, id: string) => call(d!, "POST", session + "/learnings/" + id, { decision: "approved" });
+    const responses = await Promise.all([approve(a, first!.id), approve(b, second!.id), approve(b, first!.id), approve(a, second!.id)]);
+    assert.deepEqual(responses.map((r) => r.status).sort(), [200, 200, 409, 409]);
+    const rules = await fs.readFile(path.join(fx.repoRoot, ".coop", "modeling-rules.md"), "utf8");
+    for (const item of learnings) assert.equal(rules.split("\n").filter((line) => line === item.proposedAddition).length, 1);
+    assert.deepEqual((await call(d, "GET", a + "/learnings")).json.learnings, []);
+    assert.equal((await fs.readdir(files)).some((file) => file.endsWith(".tmp")), false);
+  } finally {
+    await cleanup(d, fx);
+  }
+});

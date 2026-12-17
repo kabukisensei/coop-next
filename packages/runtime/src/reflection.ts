@@ -473,8 +473,6 @@ export async function decideLearning(
   }
   learning.status = decision;
   learning.decidedAt = now;
-  const tmp = `${files.proposedLearningsPath}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, queue.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
-  await fs.rename(tmp, files.proposedLearningsPath);
+  await atomicWrite(files.proposedLearningsPath, queue.map((l) => JSON.stringify(l)).join("\n") + "\n");
   return { learning, ...(file ? { file } : {}) };
 }
