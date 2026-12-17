@@ -906,7 +906,10 @@ test("daemon turns: a sign-in lookup that throws before returning a promise stil
     assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "e1", text: "Hello" })).status, 200);
     const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
     assert.equal(ended.reason, "model_error");
-    assert.equal(ended.message, undefined, "no sign-in message could be found");
+    // No sign-in message could be found, so the line names the kind of error, never the provider's text.
+    assert.equal(ended.message, "The model service rejected the request.");
+    assert.deepEqual(ended.error, { category: "bad_request" });
+    assert.equal(ended.signIn, undefined, "not a sign-in line");
     assert.equal(lookups, 1, "the sign-in lookup was made (and threw) once");
     assert.equal((await snapshotOf(d, sessionId)).busy, false);
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
@@ -942,5 +945,49 @@ test("client pack: DEL, C1 controls and line separators in an echoed pack value 
     await hub.close();
   } finally {
     await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("daemon turns: a model error with no sign-in problem ends the turn with its category and status, not the provider's text", async () => {
+  const fx = await makeFixture("coop-r5-modelerr-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText(""), { stopReason: "error", errorMessage: "Bad request: context length exceeded\u001b[2J: 412000 tokens " + "x".repeat(400) })]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "e1", text: "Hello" })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.equal(ended.reason, "model_error");
+    assert.equal(ended.message, "The conversation is too long for this model. Start a new session, or pick a model with a larger context.");
+    assert.deepEqual(ended.error, { category: "context_too_long" });
+    assert.doesNotMatch(JSON.stringify(ended), /412000|Bad request|xxxx/, "none of the provider's text is sent");
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon turns: a provider error that echoes a key or a credential path sends none of it", async () => {
+  const fx = await makeFixture("coop-r5-modelerr-echo-");
+  const d = await startDaemon(fx);
+  try {
+    const { sessionId } = await createSession(d, fx.repoRoot);
+    const stream = await openStream(d, sessionId);
+    const fakeKey = "sk-ant-api03-" + "Z".repeat(40);
+    fx.faux.setResponses([fauxAssistantMessage(fauxText(""), {
+      stopReason: "error",
+      errorMessage: `401 {"error":{"message":"invalid x-api-key","request":"https://api.example.test/v1/messages?key=${fakeKey}","api_key":"${fakeKey}","file":"/home/acme/.config/acme/credentials.json"}}`,
+    })]);
+    assert.equal((await call(d, "POST", `/v1/sessions/${sessionId}/turns`, { requestId: "e1", text: "Hello" })).status, 200);
+    const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
+    assert.deepEqual(ended.error, { category: "auth", status: 401 });
+    assert.equal(ended.message, "The model service refused the credentials for this provider. (HTTP 401)");
+    const sent = JSON.stringify(opsOf(stream, "turn_ended"));
+    for (const leak of ["sk-ant", "ZZZZ", "credentials.json", "/home/acme", "api.example.test", "x-api-key"]) {
+      assert.ok(!sent.includes(leak), `${leak} is not sent`);
+    }
+    stream.close();
+  } finally {
+    await cleanup(d, fx);
   }
 });

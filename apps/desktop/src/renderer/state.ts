@@ -122,9 +122,12 @@ function notice(state: ViewState, tone: "info" | "error", text: string, signIn =
 /** What the window says while a question is open: it has no question card yet (slice A4). */
 const QUESTION_NOTICE = "The model asked a question. This version of the app cannot answer questions yet; Stop ends the turn.";
 
-/** A model error whose line is the daemon's sign-in message: the window offers Sign in right there. */
-export function isSignInEnd(reason: string, message: string | undefined): boolean {
-  return reason === "model_error" && typeof message === "string" && /\bsign[- ]in\b/i.test(message);
+/**
+ * A model error whose line the daemon marks as its sign-in line (`signIn: true`): the window offers Sign
+ * in right there. The flag decides, never the words: another error's line may say "sign in" too.
+ */
+export function isSignInEnd(op: { reason: string; message?: string; signIn?: true }): boolean {
+  return op.reason === "model_error" && op.signIn === true && typeof op.message === "string";
 }
 
 /**
@@ -353,7 +356,7 @@ function applyDelta(state: ViewState, frame: Extract<StreamFrame, { type: "delta
         items: next.items.map((item) => (item.kind === "message" && item.streaming ? { ...item, streaming: false } : item)),
       };
       const line = turnEndLine(op.reason, op.message);
-      return line ? notice(ended, line.tone, line.text, isSignInEnd(op.reason, op.message)) : ended;
+      return line ? notice(ended, line.tone, line.text, isSignInEnd(op)) : ended;
     }
     default:
       // workflow_updated, question_resolved, and ops added later: nothing to draw in A1.

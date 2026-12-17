@@ -659,6 +659,8 @@ test("daemon turns: with the default model factory and no stored login, the turn
     const ended = await waitFor("turn_ended", () => opsOf(stream, "turn_ended")[0]);
     assert.equal(ended.reason, "model_error");
     assert.equal(ended.message, SIGN_IN_MESSAGE);
+    assert.equal(ended.signIn, true, "marked as the sign-in line for a client's Sign in action");
+    assert.equal(ended.error, undefined, "a sign-in line carries no error category");
     assert.ok(!ended.message!.includes("\n"), "one line");
     assert.ok(reads.includes("openai-codex"), "the daemon read the host's credential store");
     assert.deepEqual(external, [], "nothing went to the network");
