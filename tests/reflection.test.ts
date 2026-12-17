@@ -181,3 +181,38 @@ test("daemon: reflect runs the session's model as the reflector, queues what pas
     await cleanup(d, fx);
   }
 });
+
+test("decisions: an unreadable rules file is preserved and its learning stays pending", { skip: process.platform === "win32" }, async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "coop-unreadable-learning-"));
+  try {
+    const clientDir = path.join(tmp, "client");
+    const files = { proposedLearningsPath: path.join(clientDir, "proposed-learnings.jsonl"), repoDir: path.join(tmp, ".coop"), clientDir };
+    await fs.mkdir(files.repoDir, { mode: 0o777 });
+    const file = path.join(files.repoDir, "modeling-rules.md");
+    await fs.writeFile(file, RULES);
+    const [learning] = validateProposals([{ target: "modeling-rules", text: "Vendor dimensions carry date keys.", evidence: "Build the vendor dimension" }], base).learnings;
+    await queueProposedLearnings(files.proposedLearningsPath, [learning!]);
+    await fs.chmod(file, 0o200);
+    if (process.getuid?.() === 0) {
+      // Root can bypass the mode bits. Inject the same OS error at either read entry point.
+      const denied = Object.assign(new Error("permission denied"), { code: "EACCES" });
+      const readFile = fs.readFile;
+      const open = fs.open;
+      t.mock.method(fs, "readFile", async (...args: Parameters<typeof readFile>) => {
+        if (args[0] === file) throw denied;
+        return readFile(...args);
+      });
+      t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+        if (args[0] === file) throw denied;
+        return open(...args);
+      });
+    }
+    await assert.rejects(decideLearning(files, learning!.id, "approved"), { code: "EACCES" });
+    t.mock.restoreAll();
+    await fs.chmod(file, 0o600);
+    assert.equal(await fs.readFile(file, "utf8"), RULES);
+    assert.equal((await listPendingLearnings(files.proposedLearningsPath)).length, 1);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

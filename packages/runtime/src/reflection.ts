@@ -342,8 +342,8 @@ export async function decideLearning(
     let current = "";
     try {
       current = await fs.readFile(file, "utf8");
-    } catch {
-      // a new file
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const eol = current.includes("\r\n") ? "\r\n" : "\n";
     const lines = current === "" ? [] : current.replace(/\r?\n$/, "").split(/\r?\n/);
