@@ -137,7 +137,7 @@ function fmt(n: number | undefined): string {
 }
 
 /** A plain-text table: one row per scenario, then the scores. */
-export function formatTable(adapter: string, results: ScenarioResult[], s: CharterScore, t: CharterThresholds): string {
+export function formatTable(adapter: string, results: ScenarioResult[], s: CharterScore, t: CharterThresholds, errors: readonly ScenarioError[] = []): string {
   const rows = results.map((r) => {
     const expected = r.scenario.expect.ask ? `ask:${r.scenario.expect.kind}` : "no ask";
     const got = r.decision.asked ? `ask:${r.decision.kind ?? "?"}` : "no ask";
@@ -153,21 +153,39 @@ export function formatTable(adapter: string, results: ScenarioResult[], s: Chart
     line(head),
     line(widths.map((w) => "-".repeat(w))),
     ...rows.map(line),
+    ...(errors.length === 0 ? [] : ["", `${errors.length} scenario${errors.length === 1 ? "" : "s"} not answered (left out of the score):`, ...errors.map((e) => `  ${e.id}: ${e.message}`)]),
     "",
     `ask-precision ${fmt(s.precision)} (min ${t.minPrecision})  ask-recall ${fmt(s.recall)} (min ${t.minRecall})  kind ${fmt(s.kindAccuracy)} (min ${t.minKind})  approval-asks ${s.approvalAsks} (max ${t.maxApprovalAsks})`,
     `tp ${s.tp}  fp ${s.fp}  fn ${s.fn}  tn ${s.tn}`,
-    missed.length === 0 ? "PASS" : `FAIL: ${missed.join("; ")}`,
+    errors.length > 0
+      ? `INCOMPLETE: ${errors.length} of ${results.length + errors.length} scenarios not answered${missed.length === 0 ? "" : `; FAIL on the rest: ${missed.join("; ")}`}`
+      : missed.length === 0 ? "PASS" : `FAIL: ${missed.join("; ")}`,
   ].join("\n");
+}
+
+/** A scenario the adapter could not answer (a model or network error): left out of the score. */
+export interface ScenarioError {
+  id: string;
+  message: string;
 }
 
 export interface CharterEvalRun {
   results: ScenarioResult[];
+  /** Scenarios whose `decide` threw. A run with any is incomplete: never a pass, whatever the score. */
+  errors: ScenarioError[];
   score: CharterScore;
   failures: string[];
   table: string;
 }
 
-/** Runs every scenario through the adapter (in order, one at a time) and scores the run. */
+/** Longest adapter error message kept for the table and the record. */
+const ERROR_MESSAGE_MAX = 300;
+
+/**
+ * Runs every scenario through the adapter (in order, one at a time) and scores the run. A scenario
+ * whose `decide` throws is recorded in `errors` and the run goes on, so one provider error late in a
+ * paid run does not throw away the answers already paid for.
+ */
 export async function runCharterEval(
   adapter: CharterEvalAdapter,
   scenarios: CharterScenario[],
@@ -175,9 +193,20 @@ export async function runCharterEval(
   charter: string = renderCharter(),
 ): Promise<CharterEvalRun> {
   const results: ScenarioResult[] = [];
-  for (const scenario of scenarios) results.push(classify(scenario, await adapter.decide(scenario, charter)));
+  const errors: ScenarioError[] = [];
+  for (const scenario of scenarios) {
+    let decision: CharterDecision;
+    try {
+      decision = await adapter.decide(scenario, charter);
+    } catch (error) {
+      const text = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+      errors.push({ id: scenario.id, message: text.length > ERROR_MESSAGE_MAX ? `${text.slice(0, ERROR_MESSAGE_MAX)}…` : text });
+      continue;
+    }
+    results.push(classify(scenario, decision));
+  }
   const s = score(results);
-  return { results, score: s, failures: failures(s, thresholds), table: formatTable(adapter.name, results, s, thresholds) };
+  return { results, errors, score: s, failures: failures(s, thresholds), table: formatTable(adapter.name, results, s, thresholds, errors) };
 }
 
 // --- fake adapters (CI) ---------------------------------------------------------------------

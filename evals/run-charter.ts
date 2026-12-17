@@ -1,6 +1,6 @@
 /**
  * `pnpm eval:charter`: runs the charter scenarios through an adapter, prints a table, and exits 1 below
- * the thresholds (2 on a usage or adapter error).
+ * the thresholds (2 on a usage or adapter error, or when any scenario went unanswered).
  *
  *   --adapter scripted        (default) plays back evals/charter-scripted.json: proves plumbing and scoring
  *   --adapter over-asker      negative control: asks on everything (must FAIL)
@@ -14,6 +14,7 @@
  *   --record <file.json>      write the scores for a baseline (rerun before changing model or reasoning level)
  *   --min-precision 0.9 --min-recall 0.9 --min-kind 0.9 --max-approval-asks 0
  *   --scenarios <dir>         default evals/charter
+ *   --only <id>[,<id>...]     run only these scenarios (repeatable), e.g. to rerun the ones a paid run missed
  *   --expect-fail             exit 0 only if the thresholds are missed (for the negative controls)
  */
 import fs from "node:fs/promises";
@@ -44,12 +45,14 @@ export interface CliOptions {
   reasoning?: string;
   record?: string;
   scenarios: string;
+  /** Scenario ids to run; empty runs them all. */
+  only: string[];
   thresholds: CharterThresholds;
   expectFail: boolean;
 }
 
 export function parseArgs(argv: string[]): CliOptions {
-  const opts: CliOptions = { adapter: "scripted", scenarios: path.join(HERE, "charter"), thresholds: { ...DEFAULT_THRESHOLDS }, expectFail: false };
+  const opts: CliOptions = { adapter: "scripted", scenarios: path.join(HERE, "charter"), only: [], thresholds: { ...DEFAULT_THRESHOLDS }, expectFail: false };
   const num = (flag: string, v: string | undefined) => {
     const n = Number(v);
     if (v === undefined || !Number.isFinite(n) || n < 0) throw new Error(`${flag} needs a number.`);
@@ -69,6 +72,7 @@ export function parseArgs(argv: string[]): CliOptions {
       case "--reasoning": opts.reasoning = value(); break;
       case "--record": opts.record = path.resolve(value()); break;
       case "--scenarios": opts.scenarios = path.resolve(value()); break;
+      case "--only": opts.only.push(...value().split(",").map((id) => id.trim()).filter((id) => id !== "")); break;
       case "--min-precision": opts.thresholds.minPrecision = num(flag, argv[++i]); break;
       case "--min-recall": opts.thresholds.minRecall = num(flag, argv[++i]); break;
       case "--min-kind": opts.thresholds.minKind = num(flag, argv[++i]); break;
@@ -77,7 +81,16 @@ export function parseArgs(argv: string[]): CliOptions {
       default: throw new Error(`Unknown option ${flag}.`);
     }
   }
+  if (opts.only.length > 0 && opts.record) throw new Error("--record needs every scenario; leave out --only to record a baseline.");
   return opts;
+}
+
+/** The scenarios `--only` names, in their usual order; an id that matches none is a usage error. */
+export function selectScenarios<T extends { id: string }>(all: T[], only: readonly string[]): T[] {
+  if (only.length === 0) return all;
+  const unknown = only.filter((id) => !all.some((s) => s.id === id));
+  if (unknown.length > 0) throw new Error(`--only names no scenario ${unknown.map((id) => JSON.stringify(id)).join(", ")}.`);
+  return all.filter((s) => only.includes(s.id));
 }
 
 export async function resolveAdapter(opts: CliOptions): Promise<CharterEvalAdapter> {
@@ -109,7 +122,8 @@ export async function main(argv: string[], print: (text: string) => void = conso
   try {
     opts = parseArgs(argv);
     const adapter = await resolveAdapter(opts);
-    const run = await runCharterEval(adapter, await loadScenarios(opts.scenarios), opts.thresholds);
+    const scenarios = selectScenarios(await loadScenarios(opts.scenarios), opts.only);
+    const run = await runCharterEval(adapter, scenarios, opts.thresholds);
     print(run.table);
     if (opts.record) {
       const record = {
@@ -118,11 +132,16 @@ export async function main(argv: string[], print: (text: string) => void = conso
         at: new Date().toISOString(),
         score: run.score,
         failures: run.failures,
+        ...(run.errors.length > 0 ? { errors: run.errors } : {}),
         scenarios: run.results.map((r) => ({ id: r.scenario.id, outcome: r.outcome, ...(r.decision.kind ? { kind: r.decision.kind } : {}) })),
       };
       await fs.mkdir(path.dirname(opts.record), { recursive: true });
       await fs.writeFile(opts.record, `${JSON.stringify(record, null, 2)}\n`, "utf8");
       print(`Recorded to ${opts.record}.`);
+    }
+    if (run.errors.length > 0) {
+      print(`Rerun the unanswered scenarios with --only ${run.errors.map((e) => e.id).join(",")}.`);
+      return 2;
     }
     const passed = run.failures.length === 0;
     if (opts.expectFail) {
