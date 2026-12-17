@@ -96,9 +96,9 @@ test("committed toolCount equals the measured bare-scope tool count", async () =
     "Update toolCount in evals/context-budget.json on purpose when adding or removing a tool.");
 });
 
-test("--check reports 20 tools against a toolCount ceiling of 19", async () => {
-  const tools = Array.from({ length: 20 }, (_, index) => ({ ...small, name: `tool_${index}` }));
-  const request = { ...body, input: [{ ...declaration, tools }] };
+test("--check reports one tool above the current toolCount ceiling", async () => {
+  const budget = await loadContextBudget();
+  const request = await bareRequest(budget.toolCount + 1);
   const measured = {
     ...analyzeRequest(request),
     wireBytes: Buffer.byteLength(JSON.stringify(request)),
@@ -107,7 +107,7 @@ test("--check reports 20 tools against a toolCount ceiling of 19", async () => {
   const errors: string[] = [];
   const io = { out() {}, err: (line: string) => errors.push(line) };
   assert.equal(await runMeasureCli(["--check"], io, async () => measured), 1);
-  assert.deepEqual(errors, ["Budget breach: toolCount measured 20, ceiling 19."]);
+  assert.deepEqual(errors, [`Budget breach: toolCount measured ${budget.toolCount + 1}, ceiling ${budget.toolCount}.`]);
 });
 
 test("--check names the inflated tool and its breached ceiling and passes under budget", async () => {
@@ -533,3 +533,76 @@ for (const flag of ["--project", "--client-dir"]) {
     });
   }
 }
+
+test("analyzeRequest counts unexpected top-level fields and their compact JSON", () => {
+  const unexpected = { future_option: { value: "🚀" }, instructions: "brief" };
+  const baseline = analyzeRequest(body);
+  const measured = analyzeRequest({ ...body, ...unexpected });
+  const chars = [...JSON.stringify({ future_option: unexpected.future_option })].length
+    + JSON.stringify({ instructions: unexpected.instructions }).length;
+  assert.deepEqual(measured.sections.other, { count: 2, chars, estimatedTokens: Math.ceil(chars / 4) });
+  assert.equal(measured.total.chars - baseline.total.chars, chars);
+});
+
+test("measureContext rejects a captured request when the turn does not finish", async () => {
+  await assert.rejects(measureContext({
+    openHarness: async () => ({
+      prompt: async () => {
+        await fetch("https://example.invalid/responses", { method: "POST", body: JSON.stringify(body) });
+        return { status: "failed" };
+      },
+      close: async () => {},
+    }),
+  }), /harness did not complete the measurement turn/);
+});
+
+for (const [kind, raw, diagnostic] of [
+  ["non-JSON", () => "plain text", /not valid JSON/],
+  ["an array", () => "[]", /nonnegative integer/],
+  ["null", () => "null", /nonnegative integer/],
+  ["a fractional ceiling", (budget) => JSON.stringify({ ...budget, tools: 0.5 }), /nonnegative integer/],
+  ["a negative ceiling", (budget) => JSON.stringify({ ...budget, tools: -1 }), /nonnegative integer/],
+  ["a missing request ceiling", (budget) => JSON.stringify({ ...budget, request: undefined }), /nonnegative integer/],
+  ["an infinite ceiling", (budget) => JSON.stringify({ ...budget, tools: null }).replace('"tools":null', '"tools":1e999'), /nonnegative integer/],
+  ["a NaN ceiling", (budget) => JSON.stringify({ ...budget, tools: null }).replace('"tools":null', '"tools":NaN'), /not valid JSON/],
+] satisfies Array<[string, (budget: Awaited<ReturnType<typeof loadContextBudget>>) => string, RegExp]>) {
+  test(`--check rejects a budget containing ${kind}`, async (t) => {
+    await checkBudgetFile(t, raw(await loadContextBudget()), diagnostic);
+  });
+}
+
+test("--check refuses a valid --project directory", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "coop-measure-dir-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await makeProject(dir);
+  await expectUsageError(["--check", "--project", dir], /--check requires the bare scope/);
+});
+
+test("--client-dir requires --project even for an existing directory", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "coop-measure-dir-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await expectUsageError(["--client-dir", dir], /--client-dir requires --project/);
+});
+
+test("measurementScope rejects a local path with an embedded colon", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "coop-measure-dir-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const project = path.join(dir, "bad:name", "project");
+  if (process.platform !== "win32") await makeProject(project);
+  await expectUsageError(["--project", project], /--project may hold ':' only after a leading drive letter/);
+});
+
+test("--top rejects non-decimal counts and accepts zero", async () => {
+  const errors: string[] = [];
+  const output: string[] = [];
+  const io = { out: (line: string) => output.push(line), err: (line: string) => errors.push(line) };
+  for (const value of ["-1", "1.5", "", "Infinity", "0x10", "1e5"]) {
+    assert.equal(await runMeasureCli([`--top=${value}`], io, async () => {
+      assert.fail("--top validation must run before measurement.");
+    }), 2, JSON.stringify(value));
+    assert.match(errors.pop()!, /--top requires a nonnegative integer/);
+  }
+  const request = await bareRequest();
+  assert.equal(await runMeasureCli(["--json", "--top=0"], io, async () => requestMeasurement(request)), 0);
+  assert.deepEqual(JSON.parse(output[0]!).sections.tools.byTool, []);
+});
