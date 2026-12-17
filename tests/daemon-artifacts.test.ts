@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ArtifactsResponse, PendingApproval } from "../packages/daemon/src/index.ts";
+import { namesIgnoreCase } from "../packages/policy/src/guarded-env.ts";
+import { ArtifactLedger } from "../packages/runtime/src/artifacts.ts";
+import { call, cleanup, createSession, makeFixture, openStream, opsOf, startDaemon, waitFor, type Daemon } from "./daemon-helpers.ts";
+
+const artifactRoute = (sessionId: string) => `/v1/sessions/${sessionId}/artifacts`;
+const hash = (bytes: string | Buffer) => "sha256:" + createHash("sha256").update(bytes).digest("hex");
+
+async function listing(d: Daemon, sessionId: string, cursor?: string): Promise<ArtifactsResponse> {
+  const response = await call(d, "GET", artifactRoute(sessionId) + (cursor ? `/${cursor}` : ""));
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  return response.json;
+}
+
+test("daemon lists proposed, discarded and applied hops across sessions and a restart", { timeout: 60_000 }, async (t) => {
+  const fx = await makeFixture("coop-artifacts-staged-", 100_000);
+  const start = () => startDaemon(fx, { hub: { stageFileEdits: true } });
+  let d = await start();
+  t.after(() => cleanup(d, fx));
+  const first = "artifact-first";
+  const second = "artifact-second";
+  const firstRoute = `/v1/sessions/${first}`;
+  await createSession(d, fx, first);
+  const stream = await openStream(d, first);
+  t.after(() => stream.close());
+  const card = (index: number) => waitFor("artifact change review", () => opsOf(stream, "approval_requested")[index]?.approval);
+  const decide = (approval: PendingApproval, body: Record<string, unknown>) => call(d, "POST",
+    `${firstRoute}/approvals/${approval.approvalId}`, { changeSetHash: approval.changeSet?.hash, ...body });
+
+  fx.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("write", { path: "docs/shared.txt", content: "first draft\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("edit", {
+      path: "docs/shared.txt", edits: [{ oldText: "first draft", newText: "revised draft" }],
+    }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("write", { path: "docs/drop.txt", content: "discard this\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxText("Ready for review.")),
+  ]);
+  assert.equal((await call(d, "POST", `${firstRoute}/turns`, { requestId: "stage", text: "Draft two files." })).status, 200);
+  const initial = await card(0);
+  const proposed = await listing(d, first);
+  assert.equal(proposed.total, 2);
+  const shared = proposed.artifacts.find((row) => row.path === "docs/shared.txt")!;
+  assert.equal(shared.sessionId, first);
+  assert.equal(shared.status, "proposed");
+  assert.equal(shared.delivery, "staged");
+  assert.equal(shared.kind, "create");
+  assert.equal(shared.hash, hash("revised draft\n"));
+  assert.equal(shared.size, Buffer.byteLength("revised draft\n"));
+  assert.equal(proposed.artifacts.find((row) => row.path === "docs/drop.txt")?.changeSetHash, initial.changeSet?.hash);
+  await assert.rejects(fs.stat(path.join(fx.repoRoot, "docs", "shared.txt")), { code: "ENOENT" });
+
+  const rejected = initial.changeSet!.hops.find((hop) => hop.path === "docs/drop.txt")!;
+  fx.faux.setResponses([fauxAssistantMessage(fauxText("Acknowledged.")), fauxAssistantMessage(fauxText("Applied."))]);
+  assert.equal((await decide(initial, { approved: true, rejectedHopIds: [rejected.id] })).status, 200);
+  const revised = await card(1);
+  const afterDrop = (await listing(d, first)).artifacts;
+  assert.equal(afterDrop.find((row) => row.path === "docs/drop.txt")?.status, "discarded");
+  assert.equal(afterDrop.find((row) => row.path === "docs/shared.txt")?.status, "proposed");
+  assert.equal((await decide(revised, { approved: true })).status, 200);
+  await waitFor("applied turn ends", () => d.hub.getSnapshot(first)?.busy === false);
+  const applied = (await listing(d, first)).artifacts.find((row) => row.path === "docs/shared.txt")!;
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.hash, shared.hash);
+  assert.equal(applied.firstAt, shared.firstAt);
+  assert.equal(applied.changeSetHash, revised.changeSet?.hash);
+  assert.equal(await fs.readFile(path.join(fx.repoRoot, "docs", "shared.txt"), "utf8"), "revised draft\n");
+
+  await createSession(d, fx, second);
+  const secondStream = await openStream(d, second);
+  t.after(() => secondStream.close());
+  fx.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("write", { path: "docs/shared.txt", content: "another draft\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxText("Ready for review.")),
+  ]);
+  const secondRoute = `/v1/sessions/${second}`;
+  assert.equal((await call(d, "POST", `${secondRoute}/turns`, { requestId: "stage", text: "Replace the draft." })).status, 200);
+  const secondCard = await waitFor("second session review", () => opsOf(secondStream, "approval_requested")[0]?.approval);
+  fx.faux.setResponses([fauxAssistantMessage(fauxText("Acknowledged."))]);
+  assert.equal((await call(d, "POST", `${secondRoute}/approvals/${secondCard.approvalId}`, {
+    approved: false, changeSetHash: secondCard.changeSet?.hash,
+  })).status, 200);
+  await waitFor("rejected turn ends", () => d.hub.getSnapshot(second)?.busy === false);
+
+  const beforeRestart = await listing(d, second);
+  assert.equal(beforeRestart.total, 3);
+  assert.deepEqual(beforeRestart, await listing(d, first));
+  assert.deepEqual(beforeRestart.artifacts.filter((row) => row.path === shared.path).map((row) =>
+    [row.sessionId, row.kind, row.status]).sort(), [
+    [first, "create", "applied"], [second, "overwrite", "discarded"],
+  ]);
+  const wire = JSON.stringify(beforeRestart);
+  assert.ok(!wire.includes(JSON.stringify(fx.repoRoot).slice(1, -1)));
+  assert.ok(!wire.includes("revised draft"));
+  stream.close();
+  secondStream.close();
+  await d.stop();
+  d = await start();
+  await createSession(d, fx, first);
+  assert.deepEqual(await listing(d, first), beforeRestart);
+});
+
+test("aborting a staged turn discards its proposed hops", { timeout: 60_000 }, async (t) => {
+  const fx = await makeFixture("coop-artifacts-abort-", 100_000);
+  const d = await startDaemon(fx, { hub: { stageFileEdits: true } });
+  t.after(() => cleanup(d, fx));
+  const sessionId = "artifact-abort";
+  await createSession(d, fx, sessionId);
+  const stream = await openStream(d, sessionId);
+  t.after(() => stream.close());
+  const route = `/v1/sessions/${sessionId}`;
+  fx.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("write", { path: "docs/abort.txt", content: "draft" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxText("Ready for review.")),
+  ]);
+  assert.equal((await call(d, "POST", `${route}/turns`, { requestId: "stage", text: "Draft a file." })).status, 200);
+  await waitFor("abortable review", () => opsOf(stream, "approval_requested")[0]?.approval);
+  const proposed = (await listing(d, sessionId)).artifacts[0]!;
+  assert.equal(proposed.status, "proposed");
+  assert.equal((await call(d, "POST", `${route}/abort`, {})).status, 200);
+  await waitFor("aborted turn ends", () => opsOf(stream, "turn_ended")[0]);
+  const { artifacts, total } = await listing(d, sessionId);
+  assert.equal(total, 1);
+  assert.deepEqual(artifacts, [{ ...proposed, status: "discarded", at: artifacts[0]?.at }]);
+  await assert.rejects(fs.stat(path.join(fx.repoRoot, "docs", "abort.txt")), { code: "ENOENT" });
+});
+
+test("daemon captures successful shell creates and overwrites and omits failed calls", { timeout: 60_000 }, async (t) => {
+  const fx = await makeFixture("coop-artifacts-direct-", 100_000);
+  const d = await startDaemon(fx, { hub: { stageFileEdits: true } });
+  t.after(() => cleanup(d, fx));
+  const sessionId = "artifact-direct";
+  await createSession(d, fx, sessionId);
+  const stream = await openStream(d, sessionId);
+  t.after(() => stream.close());
+  const route = `/v1/sessions/${sessionId}`;
+
+  async function shell(command: string, index: number) {
+    const tool = () => fauxAssistantMessage(fauxToolCall("bash", { command }), { stopReason: "toolUse" });
+    const waiting = `Waiting for approval ${index}.`;
+    fx.faux.setResponses([tool(), fauxAssistantMessage(fauxText(waiting)), tool(), fauxAssistantMessage(fauxText("Finished."))]);
+    assert.equal((await call(d, "POST", `${route}/turns`, { requestId: `shell-${index}`, text: "Run the command." })).status, 200);
+    const approval = await waitFor("shell approval", () => opsOf(stream, "approval_requested")[index]?.approval);
+    await waitFor("waiting answer", () => opsOf(stream, "message_added").some((op) => op.message.text === waiting));
+    assert.equal((await call(d, "POST", `${route}/approvals/${approval.approvalId}`, { approved: true })).status, 200);
+    await waitFor("shell turn ends", () => opsOf(stream, "turn_ended")[index]);
+  }
+
+  const relative = "docs/direct.txt";
+  const file = path.join(fx.repoRoot, relative);
+  await shell(`echo draft > ${relative} && echo ignored > .coop/ignored.txt`, 0);
+  const created = await listing(d, sessionId);
+  const bytes = await fs.readFile(file);
+  assert.equal(created.total, 1);
+  assert.deepEqual(created.artifacts.map(({ path, kind, delivery, status, size, hash }) =>
+    ({ path, kind, delivery, status, size, hash })), [{
+    path: relative, kind: "create", delivery: "direct", status: "applied", size: bytes.length, hash: hash(bytes),
+  }]);
+  assert.equal(created.artifacts[0]?.changeSetHash, undefined);
+
+  await shell(`echo longer draft > ${relative}`, 1);
+  const updated = await listing(d, sessionId);
+  assert.equal(updated.total, 1);
+  assert.equal(updated.artifacts[0]?.kind, "overwrite");
+  assert.equal(updated.artifacts[0]?.hash, hash(await fs.readFile(file)));
+
+  await shell("echo incomplete > docs/failed.txt && exit 7", 2);
+  assert.match(await fs.readFile(path.join(fx.repoRoot, "docs", "failed.txt"), "utf8"), /incomplete/);
+  assert.deepEqual(await listing(d, sessionId), updated);
+});
+
+test("daemon pages a 5,000-row repository ledger and rejects invalid cursors", { timeout: 60_000 }, async (t) => {
+  const fx = await makeFixture("coop-artifacts-pages-", 100_000);
+  const d = await startDaemon(fx);
+  t.after(() => cleanup(d, fx));
+  const sessionId = "artifact-pages";
+  await createSession(d, fx, sessionId);
+  const route = artifactRoute(sessionId);
+  assert.deepEqual(await listing(d, sessionId), { artifacts: [], total: 0 });
+  assert.equal((await call(d, "GET", artifactRoute("missing"))).status, 404);
+  for (const invalid of ["invalid!", "%2F", "x".repeat(129), "x".repeat(43)]) {
+    assert.equal((await call(d, "GET", `${route}/${invalid}`)).status, 400);
+  }
+
+  const rootKey = await namesIgnoreCase(fx.repoRoot) ? fx.repoRoot.toLowerCase() : fx.repoRoot;
+  const repoHash = createHash("sha256").update(rootKey).digest("hex").slice(0, 16);
+  const ledger = new ArtifactLedger(path.join(fx.clientBaseDir, "acme", "artifacts", `${repoHash}.jsonl`));
+  const paths = Array.from({ length: 5000 }, (_, i) => `docs/page-${String(i).padStart(4, "0")}.txt`);
+  await Promise.all(paths.map((path) => ledger.record({
+    sessionId, path, kind: "create", status: "applied", delivery: "direct",
+    at: "2026-01-01T00:00:00.000Z", hash: hash(""), size: 0,
+  })));
+  let cursor: string | undefined;
+  const seen: string[] = [];
+  do {
+    const page = await listing(d, sessionId, cursor);
+    assert.equal(page.total, 5000);
+    assert.equal(page.artifacts.length, 200);
+    seen.push(...page.artifacts.map((row) => row.path));
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(seen, paths);
+
+  const otherRoot = path.join(fx.tmp, "acme-other-repo");
+  await fs.mkdir(path.join(otherRoot, ".coop"), { recursive: true });
+  await fs.mkdir(path.join(otherRoot, "docs"));
+  await fs.copyFile(path.join(fx.repoRoot, ".coop", "project.yml"), path.join(otherRoot, ".coop", "project.yml"));
+  const other = "artifact-other";
+  await createSession(d, { ...fx, repoRoot: otherRoot }, other);
+  assert.deepEqual(await listing(d, other), { artifacts: [], total: 0 });
+});

@@ -1,4 +1,4 @@
-import type { Hunk, HunkLine } from "@coop/runtime";
+import type { ArtifactRecord, Hunk, HunkLine } from "@coop/runtime";
 import type { PolicyDecision, WorkflowState } from "@coop/policy";
 import type { AskKind, AskOption, UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 
@@ -400,4 +400,11 @@ export interface SessionModelsInfo {
   notes: string[];
   /** Where the settings are edited: they are files, not something the window changes. */
   files: { pack: string; user: string };
+}
+
+/** A page of the repository's artifact ledger, including rows from all its sessions. */
+export interface ArtifactsResponse {
+  artifacts: ArtifactRecord[];
+  total: number;
+  nextCursor?: string;
 }
