@@ -176,15 +176,39 @@ function formatComparison(
   sharedCandidate: number,
   failures: string[],
 ): string {
-  const labels = [...new Set([...baseline.scores.map(([k]) => k), ...candidate.scores.map(([k]) => k)])];
-  const get = (r: EvalRecord, k: string) => r.scores.find(([l]) => l === k)?.[1] ?? "";
-  const rows = [["", "baseline", "candidate"], ["adapter", baseline.adapter, candidate.adapter], ...labels.map((k) => [k, get(baseline, k), get(candidate, k)])];
-  const w0 = Math.max(...rows.map((r) => r[0]!.length));
-  const w1 = Math.max(...rows.map((r) => r[1]!.length));
-  const lines = [`Eval comparison (${baseline.eval})`, ...rows.map((r) => `${r[0]!.padEnd(w0)}  ${r[1]!.padEnd(w1)}  ${r[2]}`.trimEnd()), ""];
-  const change = (title: string, list: Comparison["fixed"]) =>
-    list.length === 0 ? [] : [`${title} (${list.length}):`, ...list.map((x) => `  ${x.id}: ${x.before} -> ${x.after}`)];
-  lines.push(...change("Broke", broke), ...change("Fixed", fixed));
+  const labels = new Set<string>();
+  const index = (scores: EvalRecord["scores"]) => {
+    const byLabel = new Map<string, string>();
+    for (const [label, value] of scores) {
+      labels.add(label);
+      if (!byLabel.has(label)) byLabel.set(label, value);
+    }
+    return byLabel;
+  };
+  const baselineScores = index(baseline.scores);
+  const candidateScores = index(candidate.scores);
+  const rows: Array<[string, string, string]> = [["", "baseline", "candidate"], ["adapter", baseline.adapter, candidate.adapter]];
+  for (const label of labels) {
+    rows.push([label, baselineScores.get(label) ?? "", candidateScores.get(label) ?? ""]);
+  }
+  let w0 = 0;
+  let w1 = 0;
+  for (const [label, value] of rows) {
+    w0 = Math.max(w0, label.length);
+    w1 = Math.max(w1, value.length);
+  }
+  const lines = [`Eval comparison (${baseline.eval})`];
+  for (const [label, before, after] of rows) {
+    lines.push(`${label.padEnd(w0)}  ${before.padEnd(w1)}  ${after}`.trimEnd());
+  }
+  lines.push("");
+  const change = (title: string, list: Comparison["fixed"]) => {
+    if (list.length === 0) return;
+    lines.push(`${title} (${list.length}):`);
+    for (const { id, before, after } of list) lines.push(`  ${id}: ${before} -> ${after}`);
+  };
+  change("Broke", broke);
+  change("Fixed", fixed);
   if (broke.length === 0 && fixed.length === 0) lines.push("No scenario changed result.");
   if (onlyBaseline.length) lines.push(`Only in the baseline: ${onlyBaseline.join(", ")}`);
   if (onlyCandidate.length) lines.push(`Only in the candidate: ${onlyCandidate.join(", ")}`);

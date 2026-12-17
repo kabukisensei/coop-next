@@ -224,3 +224,18 @@ test("Windows containment accepts case differences but refuses drive and directo
   assert.equal(isInside(root, "D:\\Repo\\evals\\charter", path.win32), false);
   assert.equal(isInside(root, "C:\\Repo\\evals-copy", path.win32), false);
 });
+
+test("compare counts and displays 150,000 changed codegen scenarios", () => {
+  const count = 150_000;
+  const makeRecord = (passed: boolean) => parseEvalRecord({
+    eval: "codegen",
+    scenarios: Array.from({ length: count }, (_, i) => ({ id: `scenario-${i}`, passed })),
+  });
+  const result = compareRecords(makeRecord(true), makeRecord(false));
+  assert.equal(result.broke.length, count);
+  assert.equal(result.fixed.length, 0);
+  assert.equal(result.sharedBaseline, 1);
+  assert.equal(result.sharedCandidate, 0);
+  assert.match(result.table, /Broke \(150000\):/);
+  assert.match(result.table, /scenario-149999: pass -> fail/);
+});
