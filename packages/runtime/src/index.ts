@@ -16,3 +16,4 @@ export * from "./change-text.ts";
 export * from "./client-material.ts";
 export * from "./verify.ts";
 export * from "./guides.ts";
+export * from "./artifacts.ts";
