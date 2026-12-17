@@ -261,7 +261,8 @@ export class CoopSessionRuntime {
    * client's modeling rules and memory, checked and queued in proposed-learnings.jsonl for a person to
    * approve; without a model, the cue-word heuristic queues candidates. Writes no rules file.
    */
-  async runPostSessionReflection(turns: ReflectionTurn[], options: { complete?: ReflectorComplete } = {}): Promise<ReflectionResult> {
+  async runPostSessionReflection(turns: ReflectionTurn[], options: { complete?: ReflectorComplete; signal?: AbortSignal } = {}): Promise<ReflectionResult> {
+    options.signal?.throwIfAborted();
     const result = await reflectSession({
       sessionId: this.sessionId,
       turns,
@@ -269,6 +270,7 @@ export class CoopSessionRuntime {
       memory: (await readLearningFile(this.learningFiles, "memory.md")) ?? "",
       complete: options.complete,
     });
+    options.signal?.throwIfAborted();
     await queueProposedLearnings(this.scope.paths.proposedLearningsPath, result.learnings);
     return result;
   }

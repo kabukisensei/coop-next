@@ -9,7 +9,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 
 import {
   decideLearning,
@@ -380,4 +380,77 @@ test("reflection: evidence is capped before credential scanning", () => {
   });
   assert.equal(learnings.length, 0);
   assert.match(rejected[0]!.reason, /evidence is longer than 1000/);
+});
+
+test("daemon: POST reflect returns 409 during a turn and a pending tool approval", async () => {
+  const fx = await makeFixture("coop-reflection-busy-", 4000);
+  let d: Daemon | undefined;
+  const gate = Promise.withResolvers<void>();
+  let submitted = false;
+  try {
+    d = await startDaemon(fx, { hub: { beforeSubmit: async () => { submitted = true; await gate.promise; } } });
+    const session = "/v1/sessions/s_busy";
+    await createSession(d, fx, "s_busy");
+    const stream = await openStream(d, "s_busy");
+    fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "fixture=1" }), { stopReason: "toolUse" })]);
+    const turn = call(d, "POST", session + "/turns", { requestId: "t1", text: "Build the vendor dimension" });
+    await waitFor("turn admitted", () => submitted);
+    const busy = await call(d, "POST", session + "/reflect", {});
+    gate.resolve();
+    assert.equal(busy.status, 409);
+    assert.equal((await turn).status, 200);
+    await waitFor("approval requested", () => opsOf(stream, "approval_requested")[0]);
+    assert.equal((await call(d, "POST", session + "/reflect", {})).status, 409);
+    stream.close();
+  } finally {
+    gate.resolve();
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon: reflection runs once, blocks turns, and aborts on hub close", async (t) => {
+  const fx = await makeFixture("coop-reflection-flight-", 4000);
+  let d: Daemon | undefined;
+  const provider = Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>();
+  try {
+    d = await startDaemon(fx);
+    const session = "/v1/sessions/s_flight";
+    await createSession(d, fx, "s_flight");
+    const stream = await openStream(d, "s_flight");
+    fx.faux.setResponses([fauxAssistantMessage(fauxText("Ready."))]);
+    assert.equal((await call(d, "POST", session + "/turns", { requestId: "t1", text: "Actually, use SQL for facts." })).status, 200);
+    await waitFor("turn ended", () => opsOf(stream, "turn_ended")[0]);
+    stream.close();
+
+    let calls = 0;
+    let signal: AbortSignal | undefined;
+    let maxTokens: number | undefined;
+    let timeoutMs: number | undefined;
+    t.mock.method(fx.models, "completeSimple", async (_model: unknown, _context: unknown, options?: { signal?: AbortSignal; maxTokens?: number; timeoutMs?: number }) => {
+      calls++;
+      signal = options?.signal;
+      maxTokens = options?.maxTokens;
+      timeoutMs = options?.timeoutMs;
+      return provider.promise;
+    });
+    const first = call(d, "POST", session + "/reflect", {});
+    await waitFor("reflector entered", () => calls === 1);
+    assert.ok(signal);
+    assert.ok(maxTokens && maxTokens <= 4096);
+    assert.ok(timeoutMs && timeoutMs <= 30_000);
+    const concurrent = await Promise.all(Array.from({ length: 4 }, () => call(d!, "POST", session + "/reflect", {})));
+    assert.deepEqual(concurrent.map((r) => r.status), [409, 409, 409, 409]);
+    const turn = await call(d, "POST", session + "/turns", { requestId: "t2", text: "Continue." });
+    assert.equal(turn.status, 409);
+    assert.equal(calls, 1);
+    const closing = d.hub.close();
+    assert.equal((await first).status, 503);
+    await closing;
+    assert.equal(signal.aborted, true);
+    const queue = path.join(fx.clientBaseDir, "acme", "proposed-learnings.jsonl");
+    assert.deepEqual(await listPendingLearnings(queue), []);
+  } finally {
+    provider.resolve(fauxAssistantMessage(fauxText('{"proposals":[]}')));
+    await cleanup(d, fx);
+  }
 });

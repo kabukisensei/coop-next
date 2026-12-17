@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { addAbortListener } from "node:events";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -359,6 +360,9 @@ const CLOSING_MESSAGE = "The daemon is shutting down; open the session again onc
 const PROD_PERMIT_MESSAGE =
   "A production permit is never given through the daemon. It is a person's separate go-ahead, given outside this session; nothing was run.";
 
+const REFLECTION_TIMEOUT_MS = 30_000;
+const REFLECTION_MAX_TOKENS = 4_096;
+
 const BUSY_MESSAGE =
   "Session is busy: a turn is running or waiting for an approval. Wait for it to end, or abort it, then submit again.";
 
@@ -648,6 +652,7 @@ interface ManagedSession {
   /** `repoRoot` as sessions compare it (real path; case-folded where its file system ignores case). */
   repoKey?: string;
   turn?: ActiveTurn | undefined;
+  reflection?: AbortController | undefined;
   /** The model and reasoning level the session's calls use, read from the harness when it opened. */
   model?: SessionModel | undefined;
   /** From the session's model choice: why a model error may be a missing sign-in. */
@@ -1018,9 +1023,11 @@ export class SessionHub {
     for (const s of this.sessions.values()) {
       s.closing = true;
       s.turn?.checksAbort?.abort();
+      s.reflection?.abort();
     }
     // Opens still in flight finish first; each sees `closed` and closes its own harness.
     await Promise.allSettled([...this.opening.values()].map((o) => o.promise));
+    await Promise.allSettled(this.learningClients.values());
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     for (const s of sessions) {
@@ -1212,7 +1219,10 @@ export class SessionHub {
   private learningMutation<T>(s: ManagedSession, step: () => Promise<T>): Promise<T> {
     const { clientAuthority, clientDir, repoDir } = s.runtime.learningFiles;
     return this.withLearningLock(this.learningClients, clientAuthority?.path ?? clientDir, () =>
-      this.withLearningLock(this.learningRepos, s.repoKey ?? repoDir, step));
+      this.withLearningLock(this.learningRepos, s.repoKey ?? repoDir, () => {
+        if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+        return step();
+      }));
   }
 
   /**
@@ -1222,33 +1232,66 @@ export class SessionHub {
    * Writes no rules file. Refused while a turn runs, so the transcript it reads is settled.
    */
   async reflectSession(sessionId: string): Promise<ReflectSessionResponse> {
+    if (this.closed) throw new DaemonHttpError(503, CLOSING_MESSAGE);
     const s = this.requireSession(sessionId);
-    if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
-    const turns = s.messages
-      .filter((m): m is TranscriptMessage & { role: "user" | "assistant" } => m.role === "user" || m.role === "assistant")
-      .map((m) => ({ role: m.role, text: m.text }));
-    const src = s.modelSource;
-    const model = s.model;
-    const complete = src && model && s.noUsableModel === undefined
-      ? async (prompt: { system: string; user: string }) => {
-          const m = src.models.getModel(model.provider, model.modelId);
-          if (!m) throw new Error(`The session's model ${model.provider}/${model.modelId} is not in the catalog.`);
-          const reasoning = model.reasoning && model.reasoning !== "off" ? { reasoning: model.reasoning as Exclude<ReasoningLevel, "off"> } : {};
-          const response = await src.models.completeSimple(m, { systemPrompt: prompt.system, messages: [{ role: "user", content: prompt.user, timestamp: Date.now() }] }, reasoning);
-          if (response.stopReason === "error") throw new Error(`The reflector's model call failed: ${response.errorMessage ?? "unknown error"}`);
-          return response.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
-        }
-      : undefined;
-    const result = await this.learningMutation(s, () => s.runtime.runPostSessionReflection(turns, complete ? { complete } : {})).catch((error) => {
+    const checkIdle = () => {
+      if (s.turn || s.pendingApprovals.size > 0 || s.reflection) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
+    };
+    checkIdle();
+    const controller = await this.locked(s, () => {
+      checkIdle();
+      return s.reflection = new AbortController();
+    });
+    try {
+      const turns = s.messages
+        .filter((m): m is TranscriptMessage & { role: "user" | "assistant" } => m.role === "user" || m.role === "assistant")
+        .map((m) => ({ role: m.role, text: m.text }));
+      const src = s.modelSource;
+      const model = s.model;
+      const complete = src && model && s.noUsableModel === undefined
+        ? async (prompt: { system: string; user: string }) => {
+            const m = src.models.getModel(model.provider, model.modelId);
+            if (!m) throw new Error("The session's model is not in the catalog.");
+            const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(REFLECTION_TIMEOUT_MS)]);
+            signal.throwIfAborted();
+            const reasoning = model.reasoning && model.reasoning !== "off" ? { reasoning: model.reasoning as Exclude<ReasoningLevel, "off"> } : {};
+            const request = src.models.completeSimple(m, {
+              systemPrompt: prompt.system,
+              messages: [{ role: "user", content: prompt.user, timestamp: Date.now() }],
+            }, { ...reasoning, signal, timeoutMs: REFLECTION_TIMEOUT_MS, maxTokens: REFLECTION_MAX_TOKENS });
+            // Settle on abort even if a provider delays handling the signal.
+            let listener: ReturnType<typeof addAbortListener> | undefined;
+            const aborted = new Promise<never>((_, reject) => {
+              listener = addAbortListener(signal, () => reject(signal.reason));
+            });
+            try {
+              const response = await Promise.race([request, aborted]);
+              if (response.stopReason === "error" || response.stopReason === "aborted") {
+                throw new Error(`The reflector's model call failed: ${response.errorMessage ?? "unknown error"}`);
+              }
+              return response.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+            } finally {
+              listener?.[Symbol.dispose]();
+            }
+          }
+        : undefined;
+      const result = await this.learningMutation(s, () => s.runtime.runPostSessionReflection(turns, {
+        ...(complete ? { complete } : {}),
+        signal: controller.signal,
+      }));
+      return {
+        source: result.source,
+        ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+        proposals: result.learnings.map(learningInfo),
+        rejected: result.rejected.length,
+      };
+    } catch (error) {
+      if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
       if (error instanceof LearningConflictError) throw new DaemonHttpError(409, error.message, "learning_conflict");
       throw error;
-    });
-    return {
-      source: result.source,
-      ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
-      proposals: result.learnings.map(learningInfo),
-      rejected: result.rejected.length,
-    };
+    } finally {
+      s.reflection = undefined;
+    }
   }
 
   /** The learnings waiting for a person's decision, for this session's client (any session's proposals). */
@@ -1296,6 +1339,7 @@ export class SessionHub {
     // event loop between rules, so other sessions keep running; a request without attachments does not wait.
     const attached = req.attachments === undefined ? prepareAttachments(undefined) : await prepareAttachmentsAsync(req.attachments);
     if (s.closing) throw new DaemonHttpError(503, CLOSING_MESSAGE);
+    if (s.reflection) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
     // A message that starts with a guide's command (`/new-fact ...`) reaches the model as the guide
     // followed by the person's words; the transcript keeps what they typed.
     const expanded = expandGuideCommand(req.text);
@@ -1380,7 +1424,7 @@ export class SessionHub {
   private async submitHarnessTurn(s: ManagedSession, coop: CoopHarness, input: SessionInput): Promise<SubmitTurnResponse> {
     const duplicate = await this.duplicateOf(s, coop, input.requestId);
     if (duplicate) return duplicate;
-    if (s.turn || s.pendingApprovals.size > 0) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
+    if (s.turn || s.pendingApprovals.size > 0 || s.reflection) throw new DaemonHttpError(409, BUSY_MESSAGE, "session_busy");
     if (s.noUsableModel !== undefined) {
       throw new DaemonHttpError(422, `No turn was started: ${s.noUsableModel} ${NO_USABLE_MODEL_HINT}`, "model_none_usable");
     }
