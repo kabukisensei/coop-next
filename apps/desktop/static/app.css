@@ -57,8 +57,8 @@ button, textarea, input, kbd { font: inherit; }
 .chip { padding: 1px 9px; border: 1px solid var(--bd); border-radius: 4px; color: var(--fg2); font-size: 12px; white-space: nowrap; }
 .env { color: var(--green); border-color: var(--ok-bd); background: var(--env-bg); }
 .envp { color: var(--red); border-color: var(--danger-bd); background: var(--danger-bg); }
-.tabs { display: flex; gap: 2px; margin-left: 18px; }
-.tab { padding: 6px 14px; color: var(--dim); border-bottom: 2px solid transparent; user-select: none; }
+.tabs { display: flex; gap: 2px; margin-left: 8px; }
+.tab { padding: 6px 5px; color: var(--dim); border-bottom: 2px solid transparent; user-select: none; }
 .tab.on { color: var(--fg); border-color: var(--blue); }
 .tab.off { opacity: .55; cursor: not-allowed; }
 .sp { flex: 1; } .dim { color: var(--dim); } .fg2 { color: var(--fg2); }
@@ -223,7 +223,7 @@ button, textarea, input, kbd { font: inherit; }
    pushed the theme chip into the right padding (signing-in, Tokyo Night, a model note). */
 @media (max-width: 810px) {
   .top { gap: 4px; padding-inline: 8px; }
-  .top .tab { padding-inline: 8px; }
+  .top .tab { padding-inline: 4px; }
 }
 
 /* Change-set review uses the window palette and keeps long lines inside the diff. */
@@ -268,8 +268,17 @@ button, textarea, input, kbd { font: inherit; }
 
 button.tab { border: 0; border-bottom: 2px solid transparent; background: transparent; cursor: pointer; }
 button.tab.on { border-bottom-color: var(--blue); }
+button.tab:not(.on):not(:disabled) { color: var(--fg2); }
 button.tab:disabled { opacity: .55; cursor: not-allowed; }
 button.tab:focus-visible { outline: 1px solid var(--blue); outline-offset: -1px; }
+
+@media (max-width: 960px) {
+  .top[data-compact] .tabs { flex-direction: column; gap: 0; }
+  .top[data-compact] button.tab { padding: 0 2px; font-size: 12px; line-height: 17px; }
+}
+@media (max-width: 810px) {
+  .top[data-compact] { column-gap: 3px; }
+}
 
 .artifacts { font-size: 13px; }
 .artifacts-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
