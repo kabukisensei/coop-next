@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -146,17 +146,33 @@ function decodeRequest(bytes: Buffer): unknown {
 
 class UsageError extends Error {}
 
+function validateDirectoryPath(flag: "--project" | "--client-dir", dir: string) {
+  const problem = localPathProblem(dir);
+  if (problem) throw new UsageError(`${flag} ${problem}.`);
+  if (dir.split(/[\\/]/).some((part) => part !== "." && part !== ".." && /[. ]$/.test(part))) {
+    throw new UsageError(`${flag} has a path component ending in a dot or space.`);
+  }
+}
+
 async function measurementScope(scratch: string, options: MeasureOptions) {
   if (options.clientDir !== undefined && options.project === undefined) {
     throw new UsageError("--client-dir requires --project.");
   }
-  try {
-    for (const dir of [options.project, options.clientDir]) {
-      if (dir === undefined) continue;
-      const problem = localPathProblem(dir);
-      if (problem) throw new Error(problem);
+  if (options.project !== undefined) validateDirectoryPath("--project", options.project);
+  let clientBaseDir = path.join(scratch, "clients");
+  if (options.clientDir !== undefined) {
+    validateDirectoryPath("--client-dir", options.clientDir);
+    try {
+      clientBaseDir = await realpath(options.clientDir);
+      if (!(await stat(clientBaseDir)).isDirectory()) throw new Error("Expected a directory.");
+    } catch (error) {
+      throw new UsageError(`--client-dir must be an existing directory: ${error instanceof Error ? error.message : String(error)}`);
     }
+    validateDirectoryPath("--client-dir", clientBaseDir);
+  }
+  try {
     const cwd = options.project === undefined ? scratch : await realpath(options.project);
+    if (options.project !== undefined) validateDirectoryPath("--project", cwd);
     const project = options.project === undefined
       ? { schema_version: 1 as const, client_id: "acme-measure", repositories: [] }
       : await loadProjectConfig(cwd);
@@ -164,7 +180,7 @@ async function measurementScope(scratch: string, options: MeasureOptions) {
       repoRoot: cwd,
       project,
       machineDir: path.join(scratch, "machine"),
-      clientBaseDir: options.clientDir ?? path.join(scratch, "clients"),
+      clientBaseDir,
     });
     // Project and client material are read in place. Keep runtime paths for writes in scratch.
     scope.paths.auditLogPath = path.join(scratch, "guardrails-audit.jsonl");
@@ -283,11 +299,25 @@ const BUDGET_KEYS = ["tools", "charter", "fixed", "toolCount", "perTool", "reque
 type BudgetKey = (typeof BUDGET_KEYS)[number];
 type ContextBudget = Record<BudgetKey, number>;
 
-export async function loadContextBudget(): Promise<ContextBudget> {
-  const budget: unknown = JSON.parse(await readFile(BUDGET_FILE, "utf8"));
+export async function loadContextBudget(file: string | URL = BUDGET_FILE): Promise<ContextBudget> {
+  const json = await readFile(file, "utf8");
+  let budget: unknown;
+  try {
+    budget = JSON.parse(json);
+  } catch {
+    throw new Error("context-budget.json is not valid JSON.");
+  }
   if (!isRecord(budget) || !BUDGET_KEYS.every((key) =>
     typeof budget[key] === "number" && Number.isSafeInteger(budget[key]) && budget[key] >= 0
   )) throw new Error("context-budget.json needs a nonnegative integer for every ceiling.");
+  for (const key of Object.keys(budget)) {
+    if (key !== "_comment" && !BUDGET_KEYS.some((known) => known === key)) {
+      throw new Error(`context-budget.json has unknown budget key ${JSON.stringify(key)}.`);
+    }
+  }
+  if ("_comment" in budget && typeof budget._comment !== "string") {
+    throw new Error("context-budget.json _comment must be a string.");
+  }
   return budget as ContextBudget;
 }
 
@@ -350,6 +380,7 @@ export async function runMeasureCli(
     err: (line) => process.stderr.write(`${line}\n`),
   },
   measure: typeof measureContext = measureContext,
+  budgetFile: string | URL = BUDGET_FILE,
 ): Promise<number> {
   try {
     const { values } = parseArgs({
@@ -363,11 +394,12 @@ export async function runMeasureCli(
     if (!/^\d+$/.test(values.top) || !Number.isSafeInteger(top)) throw new UsageError("--top requires a nonnegative integer.");
     if (values.check && values.project !== undefined) throw new UsageError("--check requires the bare scope. Run --project separately.");
     if (values.project === "" || values["client-dir"] === "") throw new UsageError("Directory arguments must be nonempty.");
+    const budget = values.check ? await loadContextBudget(budgetFile) : undefined;
     const measurement = await measure({
       ...(values.project !== undefined ? { project: values.project } : {}),
       ...(values["client-dir"] !== undefined ? { clientDir: values["client-dir"] } : {}),
     });
-    const breaches = values.check ? checkContextBudget(measurement, await loadContextBudget()) : [];
+    const breaches = budget ? checkContextBudget(measurement, budget) : [];
     const { tools } = measurement.sections;
     io.out(values.json ? JSON.stringify({
       ...measurement,

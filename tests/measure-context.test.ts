@@ -473,3 +473,63 @@ test("intercepted fetch rejects AbortError before and during request capture", {
     }),
   });
 });
+
+async function checkBudgetFile(t: import("node:test").TestContext, raw: string, diagnostic: RegExp) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "coop-measure-budget-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const budgetFile = path.join(dir, "context-budget.json");
+  await writeFile(budgetFile, raw);
+  const request = await bareRequest();
+  const errors: string[] = [];
+  const exit = await runMeasureCli(["--check"], { out() {}, err: (line) => errors.push(line) },
+    async () => requestMeasurement(request), budgetFile);
+  assert.equal(exit, 2, errors.join("\n"));
+  assert.match(errors.join("\n"), diagnostic);
+}
+
+test("--check rejects an unknown budget key and names it", async (t) => {
+  await checkBudgetFile(t, JSON.stringify({ ...await loadContextBudget(), other: 0 }), /unknown budget key "other"/);
+});
+
+test("--check requires a string budget _comment", async (t) => {
+  await checkBudgetFile(t, JSON.stringify({ ...await loadContextBudget(), _comment: 0 }), /_comment must be a string/);
+});
+
+async function makeProject(dir: string) {
+  const pack = path.join(dir, ".coop");
+  await mkdir(pack, { recursive: true });
+  await writeFile(path.join(pack, "project.yml"), "schema_version: 1\nclient_id: acme-measure\nrepositories: []\n");
+}
+
+async function expectUsageError(args: string[], diagnostic: RegExp) {
+  const errors: string[] = [];
+  const exit = await runMeasureCli(args, { out() {}, err: (line) => errors.push(line) });
+  assert.equal(exit, 2, errors.join("\n"));
+  assert.match(errors.join("\n"), diagnostic);
+}
+
+for (const kind of ["missing directory", "regular file"]) {
+  test(`--client-dir rejects a ${kind}`, async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "coop-measure-dir-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await makeProject(dir);
+    const clientDir = path.join(dir, "clients");
+    if (kind === "regular file") await writeFile(clientDir, "");
+    await expectUsageError(["--project", dir, "--client-dir", clientDir], /--client-dir must be an existing directory/);
+  });
+}
+
+for (const flag of ["--project", "--client-dir"]) {
+  for (const [description, suffix] of [["dot", "."], ["space", " "]] as const) {
+    test(`${flag} rejects a path component ending in a ${description}`, async (t) => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "coop-measure-dir-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const spelled = path.join(dir, `parent${suffix}`, "child");
+      const onDisk = process.platform === "win32" ? path.join(dir, "parent", "child") : spelled;
+      await makeProject(onDisk);
+      await makeProject(dir);
+      const args = flag === "--project" ? [flag, spelled] : ["--project", dir, flag, spelled];
+      await expectUsageError(args, new RegExp(`${flag}.*ending in a dot or space`));
+    });
+  }
+}
