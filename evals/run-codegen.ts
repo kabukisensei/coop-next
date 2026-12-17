@@ -38,7 +38,7 @@ import {
   type CodegenEvalAdapter,
   type CodegenThresholds,
 } from "./codegen-eval.ts";
-import { assertScenariosAllowedFor } from "./providers.ts";
+import { assertScenariosAllowedFor, EVALS_DIR, SESSION_PROVIDER_ID } from "./providers.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTED = path.join(HERE, "codegen", "scripted");
@@ -112,7 +112,8 @@ export async function mainCodegen(argv: string[], print: (text: string) => void 
   try {
     opts = parseCodegenArgs(argv);
     const adapter = await resolveCodegenAdapter(opts);
-    let scenarios = await loadCodegenScenarios(opts.scenarios);
+    const root = opts.adapter === "pi-ai" && opts.provider !== SESSION_PROVIDER_ID ? EVALS_DIR : opts.scenarios;
+    let scenarios = await loadCodegenScenarios(opts.scenarios, root);
     if (opts.only) {
       const unknown = opts.only.filter((id) => !scenarios.some((s) => s.id === id));
       if (unknown.length) throw new Error(`No scenario ${unknown.join(", ")}.`);

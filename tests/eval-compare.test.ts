@@ -5,14 +5,18 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import syncFs from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { loadScenarios } from "../evals/charter-eval.ts";
+import { loadCodegenScenarios } from "../evals/codegen-eval.ts";
 import { compareRecords, mainCompare, parseEvalRecord } from "../evals/compare.ts";
 import { assertScenariosAllowedFor, SESSION_PROVIDER_ID } from "../evals/providers.ts";
 import { mainCodegen } from "../evals/run-codegen.ts";
 import { main as mainCharter } from "../evals/run-charter.ts";
+import { isInside } from "../packages/config/src/inside.ts";
 
 const quiet = () => undefined;
 
@@ -134,4 +138,89 @@ test("a second provider is sent only the synthetic scenarios in this repository"
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("both model runners refuse a scenario directory linked outside evals", async (t) => {
+  const outside = await tmp();
+  const inside = await fs.mkdtemp(path.join(path.resolve("evals"), "test-dir-"));
+  t.after(async () => {
+    await fs.rm(inside, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
+  });
+  const link = path.join(inside, "scenarios");
+  await fs.symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
+
+  // An empty target guarantees that a missing guard cannot lead to a model call.
+  const args = ["--adapter", "pi-ai", "--provider", "anthropic", "--model", "m", "--scenarios", link];
+  for (const [name, run] of [["codegen", mainCodegen], ["charter", mainCharter]] as const) {
+    await t.test(name, async () => {
+      const out: string[] = [];
+      assert.equal(await run(args, (line) => out.push(line)), 2);
+      assert.match(out.join("\n"), /runs only the synthetic scenarios under evals\//);
+    });
+  }
+});
+
+test("codegen scenario reads enforce the supplied root", async (t) => {
+  const dir = await tmp();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const outside = path.join(dir, "outside");
+  const root = path.join(dir, "evals");
+  await fs.mkdir(outside);
+  await fs.mkdir(root);
+  const link = path.join(root, "scenarios");
+  await fs.symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
+  await fs.writeFile(path.join(outside, "test.json"), "{");
+
+  await assert.rejects(loadCodegenScenarios(link, root), /outside the allowed roots/);
+});
+
+test("charter refuses a scenario file symlink", async (t) => {
+  const outside = await tmp();
+  const inside = await fs.mkdtemp(path.join(path.resolve("evals", "charter"), "test-file-"));
+  t.after(async () => {
+    await fs.rm(inside, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
+  });
+  const target = path.join(outside, "test.json");
+  await fs.writeFile(target, "{");
+  try {
+    await fs.symlink(target, path.join(inside, "test.json"), "file");
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    t.skip("creating a file symlink requires Windows Developer Mode or elevated permissions");
+    return;
+  }
+  await assert.rejects(loadScenarios(inside), /not a regular file/);
+});
+
+test("provider policy allows dot-prefixed child names", async (t) => {
+  const root = await tmp();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const child = path.join(root, "..foo");
+  await fs.mkdir(child);
+  assert.doesNotThrow(() => assertScenariosAllowedFor("anthropic", child, root));
+});
+
+test("provider policy fails closed when canonical paths cannot be resolved", async (t) => {
+  const root = await tmp();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const missing = path.join(root, "missing");
+  assert.throws(() => assertScenariosAllowedFor("anthropic", missing, root), /runs only the synthetic scenarios/);
+  assert.throws(() => assertScenariosAllowedFor("anthropic", missing, missing), /runs only the synthetic scenarios/);
+});
+
+test("provider policy rejects Windows network and device paths before touching the filesystem", (t) => {
+  const realpath = t.mock.method(syncFs, "realpathSync", () => { throw new Error("unexpected realpath"); });
+  for (const unsafe of [String.raw`\\server\share\evals`, String.raw`\\?\C:\repo\evals`]) {
+    assert.throws(() => assertScenariosAllowedFor("anthropic", unsafe, unsafe), /runs only the synthetic scenarios/);
+  }
+  assert.equal(realpath.mock.callCount(), 0);
+});
+
+test("Windows containment accepts case differences but refuses drive and directory escapes", () => {
+  const root = "C:\\Repo\\evals";
+  assert.equal(isInside(root, "c:\\repo\\evals\\..foo", path.win32), true);
+  assert.equal(isInside(root, "D:\\Repo\\evals\\charter", path.win32), false);
+  assert.equal(isInside(root, "C:\\Repo\\evals-copy", path.win32), false);
 });
