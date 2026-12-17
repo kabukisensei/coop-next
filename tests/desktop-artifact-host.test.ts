@@ -24,8 +24,9 @@ test("desktop artifacts IPC forwards only its own session's list and cursor GETs
 });
 
 test("desktop artifact reveal shows only a resolved regular file in the open repository", async (t) => {
-  const temp = await mkdtemp(path.join(os.tmpdir(), "coop-reveal-"));
+  const temp = await realpath(await mkdtemp(path.join(os.tmpdir(), "coop-reveal-")));
   t.after(() => rm(temp, { recursive: true, force: true }));
+  const tempInJson = JSON.stringify(temp).slice(1, -1);
   const repo = path.join(temp, "repo");
   await mkdir(path.join(repo, "docs"), { recursive: true });
   const file = path.join(repo, "docs", "acme.sql");
@@ -38,13 +39,13 @@ test("desktop artifact reveal shows only a resolved regular file in the open rep
   for (const raw of [undefined, 1, file, "/acme.sql", "../repo/docs/acme.sql", "docs/../acme.sql", "./docs/acme.sql", "docs//acme.sql", "docs/", "docs\\acme.sql", "C:acme.sql", "docs/acme.sql\0", "", "a".repeat(1025), "docs", "missing.sql"]) {
     const result = revealArtifact(repo, raw, show);
     assert.equal(result.ok, false, JSON.stringify(raw));
-    assert.ok(!JSON.stringify(result).includes(temp));
+    assert.ok(!JSON.stringify(result).includes(tempInJson));
   }
   assert.equal(revealArtifact(undefined, "docs/acme.sql", show).ok, false);
   assert.deepEqual(shown, [absolute]);
   const result = revealArtifact(repo, "docs/acme.sql", () => { throw new Error(absolute); });
   assert.equal(result.ok, false);
-  assert.ok(!JSON.stringify(result).includes(temp));
+  assert.ok(!JSON.stringify(result).includes(tempInJson));
 });
 
 test("desktop artifact reveal rejects a symlink escaping the repository", {

@@ -57,7 +57,8 @@ test("daemon lists proposed, discarded and applied hops across sessions and a re
   assert.equal(proposed.artifacts.find((row) => row.path === "docs/drop.txt")?.changeSetHash, initial.changeSet?.hash);
   await assert.rejects(fs.stat(path.join(fx.repoRoot, "docs", "shared.txt")), { code: "ENOENT" });
 
-  const rejected = initial.changeSet!.hops.find((hop) => hop.path === "docs/drop.txt")!;
+  const rejected = initial.changeSet!.hops.find((hop) =>
+    path.relative(fx.repoRoot, path.resolve(fx.repoRoot, hop.path)).split(path.sep).join("/") === "docs/drop.txt")!;
   fx.faux.setResponses([fauxAssistantMessage(fauxText("Acknowledged.")), fauxAssistantMessage(fauxText("Applied."))]);
   assert.equal((await decide(initial, { approved: true, rejectedHopIds: [rejected.id] })).status, 200);
   const revised = await card(1);
