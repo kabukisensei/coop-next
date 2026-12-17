@@ -12,6 +12,15 @@ const SECRET_PATTERNS: RegExp[] = [
   /(^|[\\/])credentials(\.[^\\/]+)?$/i,
   /(^|[\\/])\.npmrc$/i,
   /(^|[\\/])secrets\.[^\\/]+$/i,
+  // Additions for an Azure / Windows shop (not in coop-guardrails): certificate bundles, the other SSH
+  // key types and PuTTY keys, stored git and HTTP credentials, publish profiles, Azure Functions local
+  // settings, the Azure CLI / MSAL token caches, and kubectl and docker credentials.
+  /\.(pfx|ppk|publishsettings|pubxml\.user)$/i,
+  /(^|[\\/])id_(ecdsa|dsa|ecdsa_sk|ed25519_sk)(\.pub)?$/i,
+  /(^|[\\/])(\.git-credentials|[._]netrc|\.pgpass|local\.settings\.json)$/i,
+  /(^|[\\/])(msal_token_cache\.(json|bin)|accessTokens\.json|service_principal_entries\.json)$/i,
+  /(^|[\\/])\.kube[\\/]config$/i,
+  /(^|[\\/])\.docker[\\/]config\.json$/i,
 ];
 
 /** Source file extensions that require lineage check before edit and cannot be committed. */
