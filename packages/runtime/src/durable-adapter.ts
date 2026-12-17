@@ -1992,7 +1992,8 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     new GuardedDurableEnv(makeRaw(cwd ?? opts.cwd), guard);
 
   const stagedEnv = opts.stageFileEdits ? envFor(opts.cwd) : undefined;
-  const writeRoot = scope.writeAuthority?.path ?? opts.cwd;
+  const requestedWriteRoot = scope.writeAuthority?.path ?? opts.cwd;
+  const writeRoot = await fsp.realpath(requestedWriteRoot).catch(() => requestedWriteRoot);
   const artifacts = opts.artifacts;
   // Ledger I/O must not reinterpret an already-staged or already-applied change as a tool failure.
   const recordArtifact = artifacts && ((event: Omit<ArtifactEvent, "sessionId" | "at">) =>

@@ -312,3 +312,33 @@ test("an unreadable directory does not disable direct artifact snapshots", { tim
   assert.ok(denied > 0);
   assert.deepEqual((await listing(d, sessionId)).artifacts.map((row) => row.path), ["docs/after-locked.txt"]);
 });
+
+test("a harness with a symlink working directory records staged artifacts without write authority", async (t) => {
+  const fx = await makeFixture("coop-artifacts-link-", 100_000);
+  t.after(() => cleanup(undefined, fx));
+  const cwd = path.join(fx.tmp, "repo-link");
+  await fs.symlink(fx.repoRoot, cwd, "junction");
+  const scope = resolveScope({
+    repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir,
+    project: { schema_version: 1, client_id: "acme", repositories: [] },
+  });
+  assert.equal(scope.writeAuthority, undefined);
+  const ledger = new ArtifactLedger(path.join(fx.tmp, "artifacts.jsonl"));
+  const coop = await openCoopHarness({
+    sessionId: "artifact-link", scope, cwd, models: fx.models, model: fx.model,
+    storage: "memory", stageFileEdits: true, artifacts: ledger,
+  });
+  try {
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: "docs/link.txt", content: "draft" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxText("Ready for review.")),
+    ]);
+    assert.equal((await coop.prompt("Draft a file.")).status, "done");
+    assert.equal(coop.changeSet().hops.length, 1);
+    const { artifacts, total } = await ledger.list();
+    assert.equal(total, 1);
+    assert.equal(artifacts[0]?.path, "docs/link.txt");
+  } finally {
+    await coop.close();
+  }
+});

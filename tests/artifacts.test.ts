@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { syncBuiltinESMExports } from "node:module";
+import fs from "node:fs/promises";
 import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -85,4 +87,45 @@ test("a ledger cursor still pages from its original boundary after a row moves",
   await ledger.record({ ...base, at: "2026-01-02T00:00:00.000Z" });
   assert.deepEqual((await ledger.list({ before: nextCursor })).artifacts.map((row) => row.path), ["docs/next.md"]);
   await assert.rejects(ledger.list({ before: "x".repeat(43) }), InvalidArtifactCursorError);
+});
+
+test("ledger reuses its 5,000-row index across pages and local records, then reloads external appends", { timeout: 30_000 }, async (t) => {
+  const { file, ledger } = await fixture(t);
+  const events = Array.from({ length: 5000 }, (_, i) => ({
+    ...base, path: `docs/${String(i).padStart(4, "0")}.md`,
+  }));
+  await Promise.all(events.map((event) => ledger.record(event)));
+  const originalRead = fs.readFile;
+  let reads = 0;
+  const spy = t.mock.method(fs, "readFile", (...args: Parameters<typeof originalRead>) => {
+    if (args[0] === file) reads++;
+    return originalRead(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const first = await ledger.list();
+    assert.ok(first.nextCursor);
+    const readsAfterFirst = reads;
+    const second = await ledger.list({ before: first.nextCursor });
+    assert.deepEqual(second.artifacts, events.slice(200, 400).map((event) => ({ ...event, firstAt: event.at })));
+    assert.equal(second.total, 5000);
+    assert.equal(reads, readsAfterFirst, "page two should reuse the index");
+    assert.deepEqual(second, await new ArtifactLedger(file).list({ before: first.nextCursor }));
+
+    const readsBeforeRecord = reads;
+    const applied = { ...events[0]!, at: "2026-01-02T00:00:00.000Z", status: "applied" } as const;
+    await ledger.record(applied);
+    assert.deepEqual((await ledger.list()).artifacts[0], { ...applied, firstAt: base.at });
+    assert.equal(reads, readsBeforeRecord, "a local append should update the cached index");
+
+    const external = { ...applied, path: "docs/external.md", at: "2026-01-03T00:00:00.000Z" };
+    await appendFile(file, JSON.stringify({ v: 1, ...external }) + "\n");
+    const updated = await ledger.list();
+    assert.equal(updated.total, 5001);
+    assert.deepEqual(updated.artifacts[0], { ...external, firstAt: external.at });
+    assert.ok(reads > readsBeforeRecord, "an external append should reload the index");
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
