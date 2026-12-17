@@ -1520,6 +1520,11 @@ function artifactRelativePath(root: string, target: string): string | undefined 
   return relative.split(path.sep).join("/");
 }
 
+function unavailableArtifactEntry(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "EACCES" || code === "EPERM";
+}
+
 async function artifactSnapshot(root: string, scope: ResolvedScope): Promise<ArtifactSnapshot> {
   if (scope.writeAuthority) await assertRootUnchanged(scope.writeAuthority);
   const files: ArtifactSnapshot = new Map();
@@ -1527,15 +1532,23 @@ async function artifactSnapshot(root: string, scope: ResolvedScope): Promise<Art
   let visited = 0;
   while (dirs.length > 0) {
     const dir = dirs.pop()!;
-    for await (const entry of await fsp.opendir(dir)) {
-      if (++visited > ARTIFACT_SNAPSHOT_LIMIT) throw new Error("Artifact snapshot entry limit exceeded.");
-      if (ARTIFACT_SKIP_NAMES.has(entry.name.toLowerCase())) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) dirs.push(full);
-      if (entry.isFile()) {
-        const stat = await fsp.lstat(full);
-        if (stat.isFile()) files.set(artifactRelativePath(root, full)!, { size: stat.size, mtimeMs: stat.mtimeMs });
+    try {
+      for await (const entry of await fsp.opendir(dir)) {
+        if (++visited > ARTIFACT_SNAPSHOT_LIMIT) throw new Error("Artifact snapshot entry limit exceeded.");
+        if (ARTIFACT_SKIP_NAMES.has(entry.name.toLowerCase())) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) dirs.push(full);
+        if (entry.isFile()) {
+          try {
+            const stat = await fsp.lstat(full);
+            if (stat.isFile()) files.set(artifactRelativePath(root, full)!, { size: stat.size, mtimeMs: stat.mtimeMs });
+          } catch (error) {
+            if (!unavailableArtifactEntry(error)) throw error;
+          }
+        }
       }
+    } catch (error) {
+      if (dir === root || !unavailableArtifactEntry(error)) throw error;
     }
   }
   return files;
@@ -1552,30 +1565,35 @@ async function directArtifactChanges(
   for (const [relative, metadata] of after) {
     const prev = before.get(relative);
     if (prev && prev.size === metadata.size && prev.mtimeMs === metadata.mtimeMs) continue;
-    const candidate = path.join(root, relative);
-    const real = await fsp.realpath(candidate);
-    if (artifactRelativePath(realRoot, real) === undefined) continue;
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-    const file = await fsp.open(real, flags);
     try {
-      const stat = await file.stat();
-      const { size, mtimeMs } = stat;
-      if (!stat.isFile() || size !== metadata.size || mtimeMs !== metadata.mtimeMs) {
-        throw new Error("Artifact changed during the snapshot.");
+      const candidate = path.join(root, relative);
+      const real = await fsp.realpath(candidate);
+      if (artifactRelativePath(realRoot, real) === undefined) continue;
+      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+      const file = await fsp.open(real, flags);
+      try {
+        const stat = await file.stat();
+        const { size, mtimeMs } = stat;
+        if (!stat.isFile() || size !== metadata.size || mtimeMs !== metadata.mtimeMs) {
+          throw new Error("Artifact changed during the snapshot.");
+        }
+        const hash = createHash("sha256");
+        let bytes = 0;
+        for await (const chunk of file.createReadStream({ autoClose: false })) {
+          hash.update(chunk);
+          bytes += chunk.length;
+        }
+        if (bytes !== size || (await file.stat()).mtimeMs !== mtimeMs) throw new Error("Artifact changed during hashing.");
+        events.push({
+          path: relative, kind: prev ? "overwrite" : "create", delivery: "direct", status: "applied",
+          hash: `sha256:${hash.digest("hex")}`, size,
+        });
+      } finally {
+        await file.close();
       }
-      const hash = createHash("sha256");
-      let bytes = 0;
-      for await (const chunk of file.createReadStream({ autoClose: false })) {
-        hash.update(chunk);
-        bytes += chunk.length;
-      }
-      if (bytes !== size || (await file.stat()).mtimeMs !== mtimeMs) throw new Error("Artifact changed during hashing.");
-      events.push({
-        path: relative, kind: prev ? "overwrite" : "create", delivery: "direct", status: "applied",
-        hash: `sha256:${hash.digest("hex")}`, size,
-      });
-    } finally {
-      await file.close();
+    } catch {
+      // An unreadable or changing file must not hide the other changes from this call.
+      continue;
     }
   }
   if (scope.writeAuthority) await assertRootUnchanged(scope.writeAuthority);

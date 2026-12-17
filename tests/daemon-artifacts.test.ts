@@ -245,3 +245,70 @@ test("harness close persists all ten staged discards before returning", async (t
   const persisted = (await fs.readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(persisted.filter(({ status }) => status === "discarded").map(({ path }) => path).sort(), paths);
 });
+
+async function runArtifactShell(d: Daemon, fx: Awaited<ReturnType<typeof makeFixture>>, sessionId: string, command: string) {
+  await createSession(d, fx, sessionId);
+  const stream = await openStream(d, sessionId);
+  try {
+    const route = `/v1/sessions/${sessionId}`;
+    const tool = () => fauxAssistantMessage(fauxToolCall("bash", { command }), { stopReason: "toolUse" });
+    const waiting = "Waiting for approval.";
+    fx.faux.setResponses([tool(), fauxAssistantMessage(fauxText(waiting)), tool(), fauxAssistantMessage(fauxText("Finished."))]);
+    assert.equal((await call(d, "POST", `${route}/turns`, { requestId: "shell", text: "Run the command." })).status, 200);
+    const approval = await waitFor("shell approval", () => opsOf(stream, "approval_requested")[0]?.approval);
+    await waitFor("waiting answer", () => opsOf(stream, "message_added").some((op) => op.message.text === waiting));
+    assert.equal((await call(d, "POST", `${route}/approvals/${approval.approvalId}`, { approved: true })).status, 200);
+    await waitFor("shell turn ends", () => opsOf(stream, "turn_ended")[0]);
+  } finally {
+    stream.close();
+  }
+}
+
+test("an unreadable changed file does not drop a good direct artifact", { timeout: 60_000 }, async (t) => {
+  const fx = await makeFixture("coop-artifacts-unreadable-", 100_000);
+  const d = await startDaemon(fx);
+  const unreadable = path.join(fx.repoRoot, "docs", "unreadable.txt");
+  t.after(async () => {
+    if (process.platform !== "win32") await fs.chmod(unreadable, 0o600).catch(() => undefined);
+    await cleanup(d, fx);
+  });
+  const realOpen = fs.open;
+  let denied = 0;
+  t.mock.method(fs, "open", (...args: Parameters<typeof realOpen>) => {
+    // Inject the denial even on runners that can read through chmod 000.
+    if (args[0] === unreadable && typeof args[1] === "number") {
+      denied++;
+      throw Object.assign(new Error("Unreadable fixture file"), { code: "EACCES" });
+    }
+    return realOpen(...args);
+  });
+  const sessionId = "artifact-unreadable";
+  const chmod = process.platform === "win32" ? "" : " && chmod 000 docs/unreadable.txt";
+  await runArtifactShell(d, fx, sessionId, `echo nope > docs/unreadable.txt && echo good > docs/good2.txt${chmod}`);
+  assert.equal(denied, 1);
+  assert.deepEqual((await listing(d, sessionId)).artifacts.map((row) => row.path), ["docs/good2.txt"]);
+});
+
+test("an unreadable directory does not disable direct artifact snapshots", { timeout: 60_000 }, async (t) => {
+  const fx = await makeFixture("coop-artifacts-locked-", 100_000);
+  const d = await startDaemon(fx);
+  const locked = path.join(fx.repoRoot, "locked-dir");
+  t.after(async () => {
+    if (process.platform !== "win32") await fs.chmod(locked, 0o700).catch(() => undefined);
+    await cleanup(d, fx);
+  });
+  await fs.mkdir(locked, { mode: 0o000 });
+  const realOpendir = fs.opendir;
+  let denied = 0;
+  t.mock.method(fs, "opendir", (...args: Parameters<typeof realOpendir>) => {
+    if (args[0] === locked) {
+      denied++;
+      throw Object.assign(new Error("Unreadable fixture directory"), { code: "EACCES" });
+    }
+    return realOpendir(...args);
+  });
+  const sessionId = "artifact-locked";
+  await runArtifactShell(d, fx, sessionId, "echo good > docs/after-locked.txt");
+  assert.ok(denied > 0);
+  assert.deepEqual((await listing(d, sessionId)).artifacts.map((row) => row.path), ["docs/after-locked.txt"]);
+});
