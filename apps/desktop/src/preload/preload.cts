@@ -69,6 +69,7 @@ const bridge: CoopBridge = {
   start: () => ipcRenderer.invoke("app:start"),
   openClient: () => ipcRenderer.invoke("app:open-client"),
   copy: (text: string) => ipcRenderer.invoke("app:copy", String(text)),
+  reveal: (path) => ipcRenderer.invoke("app:reveal", path),
   // Only the three fields cross; the host validates them again.
   request: (req: DaemonRequest) =>
     ipcRenderer.invoke("daemon:request", { method: req.method, path: req.path, body: req.body }),

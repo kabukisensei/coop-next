@@ -1,4 +1,4 @@
-import type { Hunk, HunkLine } from "@coop/runtime";
+import type { ArtifactRecord, Hunk, HunkLine } from "@coop/runtime";
 import type { PolicyDecision, WorkflowState } from "@coop/policy";
 import type { AskKind, AskOption, UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
 
@@ -400,4 +400,36 @@ export interface SessionModelsInfo {
   notes: string[];
   /** Where the settings are edited: they are files, not something the window changes. */
   files: { pack: string; user: string };
+}
+
+/** A page of the repository's artifact ledger, including rows from all its sessions. */
+export interface ArtifactsResponse {
+  artifacts: ArtifactRecord[];
+  total: number;
+  nextCursor?: string;
+}
+
+/** `POST /v1/sessions/:id/reflect`: what a reflection queued for a person to approve. */
+export interface ReflectSessionResponse {
+  /** `model`: the session's model proposed them; `heuristic`: the cue-word fallback did. */
+  source: "model" | "heuristic";
+  /** Why the model was not used, when the heuristic ran. */
+  fallbackReason?: string;
+  proposals: LearningInfo[];
+  /** Model proposals the checks dropped (no evidence in the person's words, a duplicate, a secret shape). */
+  rejected: number;
+}
+
+/** A proposed change to the client's modeling rules or memory (`GET /v1/sessions/:id/learnings`). */
+export interface LearningInfo {
+  id: string;
+  /** `.coop/modeling-rules.md` or `memory.md` (the client directory's). */
+  targetFile: string;
+  action: "add" | "replace" | "remove";
+  /** The change as a small diff: `-` the current line, `+` the new one. */
+  diff: string;
+  rationale: string;
+  status: "pending" | "approved" | "rejected";
+  /** The person's own words the proposal rests on. */
+  evidence?: string;
 }

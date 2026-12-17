@@ -9,6 +9,8 @@
  * - data plane: `env: () => GuardedDurableEnv`, which routes every file mutation through the
  *   coop `GuardedEnv` jail + out-of-repo backup and strips credentials from subprocesses.
  */
+import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -67,6 +69,7 @@ import { buildClientMaterial, loadSessionStandards } from "./client-material.ts"
 import { specVerifier, sqlCatalogVerifier, verifyChangeSet, type ChangeSetChecks, type ChangeSetVerifier } from "./verify.ts";
 import { buildJoinMap, loadCatalog, localPathProblem, type Catalog, type ResolvedScope, type StandardsLibrary } from "@coop/config";
 import { renderCharter } from "./charter.ts";
+import type { ArtifactEvent, ArtifactKind, ArtifactLedger, ArtifactStatus } from "./artifacts.ts";
 import { sanitizeChangeText } from "./change-text.ts";
 import {
   changePathKey, changeSetHash, hashBytes, makeHop, MAX_CHANGE_SET_BYTES, MAX_CHANGE_SET_HOPS, MAX_FILE_BYTES,
@@ -75,10 +78,12 @@ import {
 import {
   allowedCallers,
   appendAuditEntry,
+  assertRootUnchanged,
   CoopToolRegistry,
   GuardedEnv,
   GuardedEnvError,
   isSecretFile,
+  maxCapability,
   namesIgnoreCase,
   PolicyKernel,
   realPathAsOpened,
@@ -564,6 +569,7 @@ const stagingRefusal = async (): Promise<Result<never, FileError>> =>
 export interface StagedFile {
   base: Uint8Array | undefined;
   hop: Hop;
+  artifactKind?: ArtifactKind;
 }
 
 function checkFileSize(size: number): void {
@@ -658,6 +664,7 @@ export class StagingEnv implements DurableExecutionEnv {
     const kind = this.base === undefined ? "create" : this.tool === "write" ? "overwrite" : "edit";
     this.pending = {
       base: this.base,
+      artifactKind: kind,
       hop: makeHop(destination, path.relative(this.cwd, destination), this.ignoreCase, kind, this.base, Buffer.from(content)),
     };
     return ok(undefined);
@@ -817,7 +824,11 @@ function freezeShown(hop: Hop): Hop {
 }
 
 /** Run the real coding registrations over a private overlay. No registration is installed here. */
-export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUND_CONTEXT) {
+export function openStaging(
+  env: GuardedDurableEnv,
+  context: Context = BACKGROUND_CONTEXT,
+  onArtifact?: (status: ArtifactStatus, hop: Hop, setHash: string, kind?: ArtifactKind) => Promise<void>,
+) {
   const tools = createCodingTools().tools ?? [];
   const editTool = tools.find((tool): tool is ReturnType<typeof createEditTool> => tool.name === "edit");
   const writeTool = tools.find((tool): tool is ReturnType<typeof createWriteTool> => tool.name === "write");
@@ -825,6 +836,13 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
   const files = new Map<string, StagedFile>();
   let tail = Promise.resolve();
   let generation = 0;
+  let discardedWrites = Promise.resolve();
+  const recordDiscard = (hop: Hop, setHash: string, kind: ArtifactKind | undefined) => {
+    // Enqueue the ledger write immediately so readers see it before taking the ledger tail.
+    const write = (async () => onArtifact?.("discarded", hop, setHash, kind))().catch(() => undefined);
+    discardedWrites = Promise.all([discardedWrites, write]).then(() => undefined);
+  };
+  const currentHash = () => changeSetHash([...files.values()].map(({ hop }) => hop));
   return {
     run(name: string, args: ModelToolArguments, expectedPath?: string) {
       const started = generation;
@@ -853,8 +871,16 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
         if (started !== generation) throw new Error("Staging session was discarded");
         if (!output.isError && overlay.pending) {
           // A file written back to its base is no change: it leaves the set and stops counting toward the limits.
-          if (overlay.pending.hop.baseHash === overlay.pending.hop.afterHash) files.delete(key);
-          else files.set(key, { base: overlay.pending.base, hop: freezeShown(overlay.pending.hop) });
+          const pending = overlay.pending;
+          if (pending.hop.baseHash === pending.hop.afterHash) {
+            const oldHash = onArtifact && prior ? currentHash() : undefined;
+            files.delete(key);
+            if (prior && oldHash !== undefined) await onArtifact?.("discarded", prior.hop, oldHash, prior.artifactKind);
+          } else {
+            const hop = freezeShown(pending.hop);
+            files.set(key, { ...pending, hop });
+            if (onArtifact) await onArtifact("proposed", hop, currentHash(), pending.artifactKind);
+          }
         }
         return output;
       });
@@ -873,7 +899,21 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
     },
     retain(set: ChangeSet) {
       const kept = new Set(set.hops.map((hop) => changePathKey(hop.path, hop.ignorePathCase)));
-      for (const key of files.keys()) if (!kept.has(key)) files.delete(key);
+      const oldHash = onArtifact && files.size ? currentHash() : undefined;
+      for (const [key, file] of files) {
+        if (kept.has(key)) continue;
+        files.delete(key);
+        if (oldHash !== undefined) recordDiscard(file.hop, oldHash, file.artifactKind);
+      }
+      return discardedWrites;
+    },
+    applied(setHash: string, hops: Hop[]) {
+      return Promise.all(hops.map((hop) => {
+        const key = changePathKey(hop.path, hop.ignorePathCase);
+        const file = files.get(key);
+        if (file?.hop.afterHash === hop.afterHash) files.delete(key);
+        return onArtifact?.("applied", hop, setHash, file?.artifactKind);
+      }));
     },
     /** Each call returns its own hops and bytes. Their hunks and formats are shared and frozen. */
     changeSet(): ChangeSet {
@@ -883,7 +923,12 @@ export function openStaging(env: GuardedDurableEnv, context: Context = BACKGROUN
     },
     discard() {
       generation++;
+      if (onArtifact && files.size) {
+        const oldHash = currentHash();
+        for (const { hop, artifactKind } of files.values()) recordDiscard(hop, oldHash, artifactKind);
+      }
       files.clear();
+      return discardedWrites;
     },
   };
 }
@@ -1171,22 +1216,22 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
   }),
   propose_spec: obj({
     kind: oneOf(SPEC_KINDS),
-    goal: str({ description: "What it is for, in a sentence." }),
-    object: str({ description: "The view, table or procedure built or changed; for measures, their home table." }),
-    file: str({ description: "The repository file the work goes in." }),
-    alsoTouches: opt(arr(str(), { description: "Other repository files the work changes (a test query, a model table file)." })),
-    grain: opt(str({ description: "One row per what (dimensions and facts)." })),
-    keys: opt(arr(str(), { description: "The business key columns a dimension is unique on." })),
-    sources: opt(arr(str(), { description: "Source tables, schema-qualified." })),
+    goal: str({ description: "One-sentence purpose" }),
+    object: str({ description: "View/table/procedure built or changed, or measure home table" }),
+    file: str({ description: "Target repo path" }),
+    alsoTouches: opt(arr(str(), { description: "Other changed repo files (test query, model table file)" })),
+    grain: opt(str({ description: "One row per what (dim/fact)" })),
+    keys: opt(arr(str(), { description: "Business key columns (dim unique on)" })),
+    sources: opt(arr(str(), { description: "Schema-qualified source tables" })),
     columns: opt(
       arr(
         obj({
           name: str(),
-          from: opt(str({ description: "table.column, or the expression in words or SQL." })),
+          from: opt(str({ description: "table.column or expression in words or SQL" })),
           type: opt(str()),
           description: opt(str()),
         }),
-        { description: "Every output column, in order." },
+        { description: "All output columns in order" },
       ),
     ),
     joins: opt(
@@ -1194,7 +1239,7 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
         obj({
           left: str(),
           right: str(),
-          on: arr(obj({ left: str(), right: str() }), { description: "Column pairs, the left table's column first." }),
+          on: arr(obj({ left: str(), right: str() }), { description: "Column pairs, left table column first" }),
           type: opt(oneOf(["inner", "left"] as const)),
         }),
       ),
@@ -1210,10 +1255,10 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
         }),
       ),
     ),
-    standards: opt(arr(str(), { description: "Ids of the standards articles the work follows." })),
+    standards: opt(arr(str(), { description: "Standards article IDs followed" })),
     edgeCases: opt(arr(str())),
-    doneWhen: arr(str(), { description: "How the person will know it is done." }),
-    tests: arr(str(), { description: "The test and validation plan: queries or checks." }),
+    doneWhen: arr(str(), { description: "Criteria proving it is done" }),
+    tests: arr(str(), { description: "Test/validation queries or checks" }),
     assumptions: opt(arr(str())),
   }),
   standards_lookup: obj({
@@ -1463,6 +1508,98 @@ function resultText(result: unknown): string {
 // openCoopHarness
 // ---------------------------------------------------------------------------------------------
 
+
+const DIRECT_ARTIFACT_TOOLS = new Set(["bash", "sqlsc_mutate", "te_mutate", "pbi_report_mutate"]);
+const ARTIFACT_SNAPSHOT_LIMIT = 50_000;
+const ARTIFACT_SKIP_NAMES = new Set([".git", "node_modules", ".coop"]);
+type ArtifactSnapshot = Map<string, { size: number; mtimeMs: number }>;
+
+function artifactRelativePath(root: string, target: string): string | undefined {
+  const relative = path.relative(root, target);
+  if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)) return;
+  return relative.split(path.sep).join("/");
+}
+
+function unavailableArtifactEntry(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "EACCES" || code === "EPERM";
+}
+
+async function artifactSnapshot(root: string, scope: ResolvedScope): Promise<ArtifactSnapshot> {
+  if (scope.writeAuthority) await assertRootUnchanged(scope.writeAuthority);
+  const files: ArtifactSnapshot = new Map();
+  const dirs = [root];
+  let visited = 0;
+  while (dirs.length > 0) {
+    const dir = dirs.pop()!;
+    try {
+      for await (const entry of await fsp.opendir(dir)) {
+        if (++visited > ARTIFACT_SNAPSHOT_LIMIT) throw new Error("Artifact snapshot entry limit exceeded.");
+        if (ARTIFACT_SKIP_NAMES.has(entry.name.toLowerCase())) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) dirs.push(full);
+        if (entry.isFile()) {
+          try {
+            const stat = await fsp.lstat(full);
+            if (stat.isFile()) files.set(artifactRelativePath(root, full)!, { size: stat.size, mtimeMs: stat.mtimeMs });
+          } catch (error) {
+            if (!unavailableArtifactEntry(error)) throw error;
+          }
+        }
+      }
+    } catch (error) {
+      if (dir === root || !unavailableArtifactEntry(error)) throw error;
+    }
+  }
+  return files;
+}
+
+async function directArtifactChanges(
+  root: string,
+  scope: ResolvedScope,
+  before: ArtifactSnapshot,
+): Promise<Omit<ArtifactEvent, "sessionId" | "at">[]> {
+  const after = await artifactSnapshot(root, scope);
+  const events: Omit<ArtifactEvent, "sessionId" | "at">[] = [];
+  const realRoot = await fsp.realpath(root);
+  for (const [relative, metadata] of after) {
+    const prev = before.get(relative);
+    if (prev && prev.size === metadata.size && prev.mtimeMs === metadata.mtimeMs) continue;
+    try {
+      const candidate = path.join(root, relative);
+      const real = await fsp.realpath(candidate);
+      if (artifactRelativePath(realRoot, real) === undefined) continue;
+      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+      const file = await fsp.open(real, flags);
+      try {
+        const stat = await file.stat();
+        const { size, mtimeMs } = stat;
+        if (!stat.isFile() || size !== metadata.size || mtimeMs !== metadata.mtimeMs) {
+          throw new Error("Artifact changed during the snapshot.");
+        }
+        const hash = createHash("sha256");
+        let bytes = 0;
+        for await (const chunk of file.createReadStream({ autoClose: false })) {
+          hash.update(chunk);
+          bytes += chunk.length;
+        }
+        if (bytes !== size || (await file.stat()).mtimeMs !== mtimeMs) throw new Error("Artifact changed during hashing.");
+        events.push({
+          path: relative, kind: prev ? "overwrite" : "create", delivery: "direct", status: "applied",
+          hash: `sha256:${hash.digest("hex")}`, size,
+        });
+      } finally {
+        await file.close();
+      }
+    } catch {
+      // An unreadable or changing file must not hide the other changes from this call.
+      continue;
+    }
+  }
+  if (scope.writeAuthority) await assertRootUnchanged(scope.writeAuthority);
+  return events;
+}
+
 export interface OpenCoopHarnessOptions {
   sessionId: string;
   scope: ResolvedScope;
@@ -1492,6 +1629,8 @@ export interface OpenCoopHarnessOptions {
   codingTools?: boolean;
   /** Enable the overlay for a host that owns turn groups and reviews their change sets. */
   stageFileEdits?: boolean;
+  /** Opt in to recording project file changes. */
+  artifacts?: ArtifactLedger;
   /**
    * The checks `verifyChangeSet` runs on a staged change set. Default: the SQL names-and-joins check
    * (from the catalog and join map read at open). `extraVerifiers` are added after the defaults.
@@ -1853,11 +1992,28 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     new GuardedDurableEnv(makeRaw(cwd ?? opts.cwd), guard);
 
   const stagedEnv = opts.stageFileEdits ? envFor(opts.cwd) : undefined;
-  const staging = stagedEnv && openStaging(stagedEnv);
+  const requestedWriteRoot = scope.writeAuthority?.path ?? opts.cwd;
+  const writeRoot = await fsp.realpath(requestedWriteRoot).catch(() => requestedWriteRoot);
+  const artifacts = opts.artifacts;
+  // Ledger I/O must not reinterpret an already-staged or already-applied change as a tool failure.
+  const recordArtifact = artifacts && ((event: Omit<ArtifactEvent, "sessionId" | "at">) =>
+    artifacts.record({ ...event, sessionId: opts.sessionId, at: new Date().toISOString() }).catch(() => undefined));
+  const staging = stagedEnv && openStaging(stagedEnv, BACKGROUND_CONTEXT, recordArtifact && (
+    async (status, hop, setHash, kind) => {
+      const relative = artifactRelativePath(writeRoot, hop.path);
+      if (relative === undefined) return;
+      await recordArtifact({
+        path: relative, kind: hop.kind === "binary" ? kind ?? (hop.baseHash === null ? "create" : "overwrite") : hop.kind,
+        status, delivery: "staged", changeSetHash: setHash,
+        // afterHash is the bare lowercase SHA-256 hex digest of afterBytes.
+        hash: `sha256:${hop.afterHash}`, size: hop.afterBytes.byteLength,
+      });
+    }
+  ));
   const stagedTargets = new Map<string, string>();
   const discardStaging = () => {
     stagedTargets.clear();
-    staging?.discard();
+    return staging?.discard();
   };
 
   // --- tools ------------------------------------------------------------------------------
@@ -1947,6 +2103,28 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
         },
       }) as ToolRegistration,
     );
+  }
+
+  if (recordArtifact) {
+    for (const tool of durableTools) {
+      if (stagedTools.has(tool.name)) continue;
+      const execute = tool.execute;
+      tool.execute = async (args, api, ctx) => {
+        const decision = decisions.get(api.callId);
+        if (decision?.action !== "allow" ||
+            (!DIRECT_ARTIFACT_TOOLS.has(tool.name) &&
+              maxCapability(decision.effectiveCapability, "write_local") !== decision.effectiveCapability)) {
+          return execute(args, api, ctx);
+        }
+        const before = await artifactSnapshot(writeRoot, scope).catch(() => undefined);
+        const result = await execute(args, api, ctx);
+        if (before && !("kind" in result) && !result.isError) {
+          const events = await directArtifactChanges(writeRoot, scope, before).catch(() => []);
+          await Promise.all(events.map(recordArtifact));
+        }
+        return result;
+      };
+    }
   }
 
   // --- control plane: the one policy hook ---------------------------------------------------
@@ -2148,7 +2326,12 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
       if (decision.action !== "allow") {
         return { ok: false, stage: "preflight", failedHop: null, reason: decision.reason };
       }
-      return applyChangeSet(set, stagedEnv, approvedHash);
+      const result = await applyChangeSet(set, stagedEnv, approvedHash);
+      if (result.ok && recordArtifact) {
+        const byPath = new Map(set.hops.map((hop) => [hop.path, hop]));
+        await staging?.applied(set.hash, result.hops.map((hop) => byPath.get(hop.path)!));
+      }
+      return result;
     },
     root,
     async rootCwd() {
@@ -2308,9 +2491,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     },
     resume: () => harness.resume(),
     waitForIdle: () => harness.waitForIdle(context),
-    close: () => {
-      discardStaging();
-      return harness.close(context);
+    async close() {
+      const discarded = discardStaging();
+      try {
+        await harness.close(context);
+      } finally {
+        await discarded;
+        await artifacts?.flush();
+      }
     },
   };
 }

@@ -257,6 +257,14 @@ export class CoopDaemonServer {
           return sendJson(res, 200, result);
         }
 
+        const artifactsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/artifacts(?:\/(.*))?$/);
+        if (req.method === "GET" && artifactsMatch) {
+          const sessionId = segment(artifactsMatch[1]!);
+          const cursor = artifactsMatch[2];
+          const page = await opts.hub.listArtifacts(sessionId, cursor === undefined ? undefined : segment(cursor));
+          return sendJson(res, 200, page);
+        }
+
         const modelsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/models$/);
         if (req.method === "GET" && modelsMatch) {
           return sendJson(res, 200, await opts.hub.modelsInfo(segment(modelsMatch[1]!)));
@@ -267,6 +275,23 @@ export class CoopDaemonServer {
           const sessionId = segment(modelMatch[1]!);
           const body = await readJsonBody<unknown>(req, maxBody);
           return sendJson(res, 200, await opts.hub.changeModel(sessionId, body));
+        }
+
+        const reflectMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/reflect$/);
+        if (req.method === "POST" && reflectMatch) {
+          await readJsonBody<unknown>(req, maxBody);
+          return sendJson(res, 200, await opts.hub.reflectSession(segment(reflectMatch[1]!)));
+        }
+
+        const learningsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/learnings$/);
+        if (req.method === "GET" && learningsMatch) {
+          return sendJson(res, 200, await opts.hub.pendingLearnings(segment(learningsMatch[1]!)));
+        }
+
+        const learningMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/learnings\/([^/]+)$/);
+        if (req.method === "POST" && learningMatch) {
+          const body = await readJsonBody<unknown>(req, maxBody);
+          return sendJson(res, 200, await opts.hub.decideLearning(segment(learningMatch[1]!), segment(learningMatch[2]!), body));
         }
 
         const abortMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/abort$/);

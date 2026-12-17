@@ -129,14 +129,14 @@ export async function loadFixture(dir: string = FIXTURE_DIR): Promise<CodegenFix
 const CHECK_TYPES = new Set(["file", "view", "sql_clean", "tables", "outputs", "match", "no_match", "match_sequence", "measure"]);
 
 /** Reads and checks every `*.json` scenario in `dir` (sorted by file name). A malformed file, or none, throws. */
-export async function loadCodegenScenarios(dir: string = SCENARIO_DIR): Promise<CodegenScenario[]> {
+export async function loadCodegenScenarios(dir: string = SCENARIO_DIR, root: string = dir): Promise<CodegenScenario[]> {
   if (localPathProblem(dir)) throw new Error("Expected a local codegen scenarios directory.");
   const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".json")).sort();
   if (files.length === 0) throw new Error(`${dir}: no scenario (*.json) to run.`);
   const out: CodegenScenario[] = [];
   const seen = new Set<string>();
   for (const file of files) {
-    const s = JSON.parse(await readGuardedText(path.join(dir, file), [dir], STANDARDS_MAX_ARTICLE_BYTES)) as CodegenScenario;
+    const s = JSON.parse(await readGuardedText(path.join(dir, file), [root], STANDARDS_MAX_ARTICLE_BYTES)) as CodegenScenario;
     const bad = (why: string) => new Error(`${file}: ${why}`);
     if (typeof s.id !== "string" || `${s.id}.json` !== file) throw bad("id must equal the file name");
     if (seen.has(s.id)) throw bad("duplicate id");

@@ -1,5 +1,5 @@
 import type { AttachmentChip, ChangeSetPreview, PendingApproval } from "@coop/daemon";
-import type { AttachmentView, AuthState, HostStatus, RecentClient } from "../shared/bridge.ts";
+import type { ArtifactsPage, AttachmentView, AuthState, HostStatus, RecentClient } from "../shared/bridge.ts";
 import { shownName } from "../shared/hidden-chars.ts";
 import { changeSetCard, INCOMPLETE_REVIEW, REVIEW_COMMENT_MAX, reviewOutcome } from "./change-set-card.ts";
 import type { SteerRow } from "./composer.ts";
@@ -567,4 +567,70 @@ function recentButtons(recent: RecentClient[] | undefined): VNode[] {
     h("div", { class: "dim gap" }, "recent"),
     h("div", { class: "actions recent" }, ...recent.slice(0, 5).map((r, i) => button("open-recent", r.label, String(i + 1), "", String(i)))),
   ];
+}
+
+export interface ArtifactsViewState extends ArtifactsPage {
+  loading: boolean;
+  lastLoaded: number | null;
+  error?: { cursor: string | undefined; message: string };
+  revealNotice?: { index: number; message: string };
+}
+
+/** A 24-hour timestamp in the window's local time zone. */
+export function formatArtifactTime(at: string, now = new Date()): string {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return "unknown time";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const day = (value: Date) => `${String(value.getFullYear()).padStart(4, "0")}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const dateLabel = day(date);
+  return dateLabel === day(now) ? time : `${dateLabel} ${time}`;
+}
+
+export function renderArtifacts(page: ArtifactsViewState, sessionId: string, now = new Date()): VNode[] {
+  const groups = new Map<string, VNode[]>();
+  for (const [index, row] of page.artifacts.entries()) {
+    let rows = groups.get(row.sessionId);
+    if (!rows) {
+      rows = [];
+      groups.set(row.sessionId, rows);
+    }
+    const id = String(index);
+    rows.push(h("li", { class: "artifact-row" },
+      h("code", { class: "artifact-path", title: row.path }, row.path),
+      h("span", { class: "artifact-status", "data-status": row.status }, row.status),
+      h("time", { datetime: row.at }, formatArtifactTime(row.at, now)),
+      h("div", { class: "artifact-actions" },
+        button("artifacts-copy", "Copy path", "", "", id, {
+          "aria-label": `Copy path for ${row.path}`, "data-artifact-focus": `copy-${id}`,
+        }),
+        button("artifacts-reveal", "Show in folder", "", "", id, {
+          "aria-label": `Show ${row.path} in folder`, "data-artifact-focus": `reveal-${id}`,
+        }),
+      ),
+      page.revealNotice?.index === index && h("p", { class: "artifact-notice", role: "status" }, page.revealNotice.message),
+    ));
+  }
+  const heading = page.lastLoaded === null ? "Artifacts" :
+    `Artifacts — ${page.total} ${page.total === 1 ? "file" : "files"} coop wrote in this project`;
+  const controls = page.loading ? { "aria-disabled": "true" } : {};
+  return [h("div", { class: "artifacts" },
+    h("div", { class: "artifacts-header" },
+      h("h1", {}, heading),
+      button("artifacts-refresh", "Refresh", "", "", undefined, { ...controls, "data-artifact-focus": "refresh" }),
+    ),
+    h("p", { class: "artifact-help" }, "Proposed files await review. Applied files were written to the project. Discarded proposals were set aside."),
+    ...Array.from(groups, ([id, rows]) => h("div", { class: "artifact-group" },
+      h("h2", { title: id }, id === sessionId ? "this session" : `session ${id.slice(0, 8)}`),
+      h("ul", {}, ...rows),
+    )),
+    page.lastLoaded !== null && !page.error && !page.loading && page.artifacts.length === 0 &&
+      h("p", { class: "artifact-feedback" }, "No files yet. coop hasn't written anything in this project."),
+    page.error && h("div", { class: "artifact-feedback" },
+      h("p", { class: "artifact-notice", role: "status" }, page.error.message),
+      button("artifacts-retry", "Retry", "", "", undefined, { "data-artifact-focus": "retry" }),
+    ),
+    page.loading && h("p", { class: "artifact-feedback", role: "status" }, "Loading…"),
+    page.nextCursor && button("artifacts-more", "Load more", "", "artifact-more", undefined, { ...controls, "data-artifact-focus": "more" }),
+  )];
 }
