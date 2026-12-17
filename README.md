@@ -19,7 +19,7 @@ Starter monorepo for rebuilding `coop-agent` on `@earendil-works/pi-durable`, `@
 
 ```bash
 pnpm install
-pnpm typecheck
-pnpm build
-pnpm test
+pnpm check   # build, then typecheck, then the tests
 ```
+
+Build before typecheck and tests: the packages import each other through their built `dist/` output, so a test run after switching branches without a build exercises the previous branch's code.
