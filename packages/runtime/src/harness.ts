@@ -43,6 +43,7 @@ export interface CoopRuntimeOptions {
   sessionId: string;
   scope: ResolvedScope;
   clientAuthority?: VerifiedRoot;
+  repoKey?: string;
   rawEnv: ExecutionEnv;
   cwd: string;
   modelCandidates: ModelCandidate[];
@@ -98,6 +99,8 @@ export class CoopSessionRuntime {
     this.scope = opts.scope;
     this.learningFiles = {
       ...opts.scope.paths,
+      sessionId: opts.sessionId,
+      ...(opts.repoKey !== undefined ? { repoKey: opts.repoKey } : {}),
       ...(opts.scope.writeAuthority ? { repoAuthority: opts.scope.writeAuthority } : {}),
       ...(opts.clientAuthority ? { clientAuthority: opts.clientAuthority } : {}),
     };
@@ -265,6 +268,7 @@ export class CoopSessionRuntime {
     options.signal?.throwIfAborted();
     const result = await reflectSession({
       sessionId: this.sessionId,
+      ...(this.learningFiles.repoKey !== undefined ? { repoKey: this.learningFiles.repoKey } : {}),
       turns,
       rules: (await readLearningFile(this.learningFiles, ".coop/modeling-rules.md")) ?? "",
       memory: (await readLearningFile(this.learningFiles, "memory.md")) ?? "",

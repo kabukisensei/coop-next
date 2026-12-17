@@ -41,6 +41,7 @@ import {
   decideLearning,
   expandGuideCommand,
   LearningConflictError,
+  learningMatchesRepo,
   listPendingLearnings,
   renderCharter,
   type ChangeSet,
@@ -921,6 +922,7 @@ export class SessionHub {
       scope,
       rawEnv: NO_IN_PROCESS_ENV,
       clientAuthority: await verifyRepositoryRoot(scope.paths.clientDir),
+      repoKey,
       cwd: repoRoot,
       modelCandidates: [],
       // The legacy first form only on an explicit opt-in: without a handler, a first-form call is a
@@ -1294,11 +1296,16 @@ export class SessionHub {
     }
   }
 
-  /** The learnings waiting for a person's decision, for this session's client (any session's proposals). */
+  /** Pending client memory and learnings for the session's own repository. */
   async pendingLearnings(sessionId: string): Promise<{ learnings: LearningInfo[] }> {
     const s = this.requireSession(sessionId);
-    const pending = await listPendingLearnings(s.runtime.scope.paths.proposedLearningsPath);
-    return { learnings: pending.map(learningInfo) };
+    const files = s.runtime.learningFiles;
+    const pending = await listPendingLearnings(files.proposedLearningsPath);
+    const local = pending.filter((learning) => learningMatchesRepo(learning, files));
+    if (local.length === 0 && pending.length > 0) {
+      throw new DaemonHttpError(409, "The pending learnings belong to another repository.", "learning_conflict");
+    }
+    return { learnings: local.map(learningInfo) };
   }
 
   /**

@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { namesIgnoreCase } from "../packages/policy/src/guarded-env.ts";
 
 import {
   decideLearning,
@@ -238,7 +239,7 @@ test("reflection and approval refuse linked learning files and a swapped reposit
     const [rule, fact] = validateProposals([
       { target: "modeling-rules", text: "Vendor dimensions carry date keys.", evidence },
       { target: "memory", text: "Reviews happen on Mondays.", evidence },
-    ], base).learnings;
+    ], { ...base, sessionId: "s_link" }).learnings;
 
     fx.faux.setResponses([fauxAssistantMessage(fauxText("Ready.")), complete]);
     const stream = await openStream(d, "s_link");
@@ -303,7 +304,7 @@ test("daemon: concurrent approvals across sessions retain both rules and apply a
     const { learnings } = validateProposals([
       { target: "modeling-rules", text: "Vendor dimensions carry date keys.", evidence: "Build the vendor dimension" },
       { target: "modeling-rules", text: "Vendor facts carry date keys.", evidence: "Build the vendor dimension" },
-    ], base);
+    ], { ...base, repoKey: await namesIgnoreCase(fx.repoRoot) ? fx.repoRoot.toLowerCase() : fx.repoRoot });
     const [first, second] = learnings;
     await queueProposedLearnings(path.join(files, "proposed-learnings.jsonl"), learnings);
     const approve = (session: string, id: string) => call(d!, "POST", session + "/learnings/" + id, { decision: "approved" });
@@ -451,6 +452,49 @@ test("daemon: reflection runs once, blocks turns, and aborts on hub close", asyn
     assert.deepEqual(await listPendingLearnings(queue), []);
   } finally {
     provider.resolve(fauxAssistantMessage(fauxText('{"proposals":[]}')));
+    await cleanup(d, fx);
+  }
+});
+
+test("daemon: repo proposals stay in their checkout while memory stays client-scoped", async () => {
+  const fx = await makeFixture("coop-learning-repos-", 4000);
+  let d: Daemon | undefined;
+  try {
+    d = await startDaemon(fx);
+    const a = "/v1/sessions/s_repo_a";
+    const b = "/v1/sessions/s_repo_b";
+    const secondRoot = path.join(fx.tmp, "second-checkout");
+    await fs.cp(fx.repoRoot, secondRoot, { recursive: true });
+    await createSession(d, fx, "s_repo_a");
+    await createSession(d, { ...fx, repoRoot: secondRoot }, "s_repo_b");
+
+    const stream = await openStream(d, "s_repo_a");
+    const ruleQuote = "Actually, our SQL dimensions use a date key.";
+    const memoryQuote = "Remember that our reviews happen on Mondays.";
+    fx.faux.setResponses([
+      fauxAssistantMessage(fauxText("Ready.")),
+      fauxAssistantMessage(fauxText(JSON.stringify({ proposals: [{ target: "modeling-rules", text: "SQL dimensions use a date key.", evidence: ruleQuote }] }))),
+      fauxAssistantMessage(fauxText(JSON.stringify({ proposals: [{ target: "memory", text: "Reviews happen on Mondays.", evidence: memoryQuote }] }))),
+    ]);
+    const turn = await call(d, "POST", a + "/turns", { requestId: "t1", text: ruleQuote + " " + memoryQuote });
+    assert.equal(turn.status, 200);
+    await waitFor("turn ended", () => opsOf(stream, "turn_ended")[0]);
+    stream.close();
+    const rule = (await call(d, "POST", a + "/reflect", {})).json.proposals[0];
+    assert.equal((await call(d, "GET", b + "/learnings")).status, 409);
+    for (const decision of ["approved", "rejected"]) {
+      assert.equal((await call(d, "POST", b + "/learnings/" + rule.id, { decision })).status, 409);
+    }
+    const memory = (await call(d, "POST", a + "/reflect", {})).json.proposals[0];
+    const listing = await call(d, "GET", b + "/learnings");
+    assert.equal(listing.status, 200);
+    assert.deepEqual(listing.json.learnings.map((learning: { id: string }) => learning.id), [memory.id]);
+    assert.equal((await call(d, "POST", b + "/learnings/" + memory.id, { decision: "approved" })).status, 200);
+    assert.equal((await call(d, "POST", a + "/learnings/" + rule.id, { decision: "approved" })).status, 200);
+    assert.match(await fs.readFile(path.join(fx.repoRoot, ".coop", "modeling-rules.md"), "utf8"), /SQL dimensions use a date key/);
+    await assert.rejects(fs.lstat(path.join(secondRoot, ".coop", "modeling-rules.md")), { code: "ENOENT" });
+    assert.match(await fs.readFile(path.join(fx.clientBaseDir, "acme", "memory.md"), "utf8"), /Reviews happen on Mondays/);
+  } finally {
     await cleanup(d, fx);
   }
 });

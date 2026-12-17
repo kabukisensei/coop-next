@@ -23,6 +23,8 @@ export interface ProposedLearning {
   ts: string;
   sessionId: string;
   targetFile: LearningTarget;
+  /** Canonical repository key for repo-local learning. Client memory has no repo key. */
+  repoKey?: string;
   /** The line to add, or the new text of a replaced line, as it would be written (`- ...`). Empty for a removal. */
   proposedAddition: string;
   rationale: string;
@@ -183,7 +185,7 @@ export interface RejectedProposal {
  */
 export function validateProposals(
   raw: RawProposal[],
-  input: { sessionId: string; turns: ReflectionTurn[]; rules: string; memory: string; now?: string },
+  input: { sessionId: string; turns: ReflectionTurn[]; rules: string; memory: string; now?: string; repoKey?: string },
   source: "model" | "heuristic" = "model",
 ): { learnings: ProposedLearning[]; rejected: RejectedProposal[] } {
   const said = input.turns.filter((t) => t.role === "user").map((t) => fold(t.text));
@@ -229,6 +231,7 @@ export function validateProposals(
       ts,
       sessionId: input.sessionId,
       targetFile: target,
+      ...(target === ".coop/modeling-rules.md" && input.repoKey !== undefined ? { repoKey: input.repoKey } : {}),
       proposedAddition: line,
       rationale: rationale.slice(0, LEARNING_MAX_CHARS) || "Proposed from the person's correction.",
       status: "pending",
@@ -265,6 +268,7 @@ export async function reflectSession(input: {
   rules: string;
   memory: string;
   complete?: ReflectorComplete | undefined;
+  repoKey?: string;
 }): Promise<ReflectionResult> {
   const heuristic = (fallbackReason: string): ReflectionResult => ({
     ...validateProposals(heuristicProposals(input.turns), input, "heuristic"),
@@ -320,6 +324,15 @@ export interface LearningFiles {
   repoAuthority?: VerifiedRoot;
   clientAuthority?: VerifiedRoot;
   backupsDir?: string;
+  repoKey?: string;
+  sessionId?: string;
+}
+
+export function learningMatchesRepo(learning: ProposedLearning, files: LearningFiles): boolean {
+  if (learning.targetFile === "memory.md") return true;
+  if (learning.repoKey !== undefined) return learning.repoKey === files.repoKey;
+  // Older queue entries can be decided by their original, repo-bound session.
+  return files.repoKey === undefined || learning.sessionId === files.sessionId;
 }
 
 export function learningFilePath(files: LearningFiles, target: LearningTarget): string {
@@ -449,6 +462,7 @@ export async function decideLearning(
   const queue = await readQueue(files.proposedLearningsPath);
   const learning = queue.find((l) => l.id === id);
   if (!learning) throw new Error(`No proposed learning ${id}.`);
+  if (!learningMatchesRepo(learning, files)) throw new LearningConflictError("The learning belongs to another repository.");
   if (learning.status !== "pending") throw new LearningConflictError(`${id} was already ${learning.status}.`);
   let file: string | undefined;
   if (decision === "approved") {
