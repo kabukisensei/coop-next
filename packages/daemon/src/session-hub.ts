@@ -1038,6 +1038,7 @@ export class SessionHub {
       await s.follower?.stop().catch(() => undefined);
       await s.coop?.close().catch(() => undefined);
     }
+    await Promise.all([...this.artifactLedgers.values()].map((ledger) => ledger.flush()));
   }
 
   /** Harness events become frames: completed messages, the streamed answer, tool status. */

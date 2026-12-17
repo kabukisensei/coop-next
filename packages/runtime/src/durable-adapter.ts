@@ -836,6 +836,12 @@ export function openStaging(
   const files = new Map<string, StagedFile>();
   let tail = Promise.resolve();
   let generation = 0;
+  let discardedWrites = Promise.resolve();
+  const recordDiscard = (hop: Hop, setHash: string, kind: ArtifactKind | undefined) => {
+    // Enqueue the ledger write immediately so readers see it before taking the ledger tail.
+    const write = (async () => onArtifact?.("discarded", hop, setHash, kind))().catch(() => undefined);
+    discardedWrites = Promise.all([discardedWrites, write]).then(() => undefined);
+  };
   const currentHash = () => changeSetHash([...files.values()].map(({ hop }) => hop));
   return {
     run(name: string, args: ModelToolArguments, expectedPath?: string) {
@@ -897,8 +903,9 @@ export function openStaging(
       for (const [key, file] of files) {
         if (kept.has(key)) continue;
         files.delete(key);
-        if (oldHash !== undefined) void onArtifact?.("discarded", file.hop, oldHash, file.artifactKind);
+        if (oldHash !== undefined) recordDiscard(file.hop, oldHash, file.artifactKind);
       }
+      return discardedWrites;
     },
     applied(setHash: string, hops: Hop[]) {
       return Promise.all(hops.map((hop) => {
@@ -918,9 +925,10 @@ export function openStaging(
       generation++;
       if (onArtifact && files.size) {
         const oldHash = currentHash();
-        for (const { hop, artifactKind } of files.values()) void onArtifact("discarded", hop, oldHash, artifactKind);
+        for (const { hop, artifactKind } of files.values()) recordDiscard(hop, oldHash, artifactKind);
       }
       files.clear();
+      return discardedWrites;
     },
   };
 }
@@ -1986,7 +1994,7 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
   const stagedTargets = new Map<string, string>();
   const discardStaging = () => {
     stagedTargets.clear();
-    staging?.discard();
+    return staging?.discard();
   };
 
   // --- tools ------------------------------------------------------------------------------
@@ -2464,9 +2472,14 @@ export async function openCoopHarness(opts: OpenCoopHarnessOptions): Promise<Coo
     },
     resume: () => harness.resume(),
     waitForIdle: () => harness.waitForIdle(context),
-    close: () => {
-      discardStaging();
-      return harness.close(context);
+    async close() {
+      const discarded = discardStaging();
+      try {
+        await harness.close(context);
+      } finally {
+        await discarded;
+        await artifacts?.flush();
+      }
     },
   };
 }

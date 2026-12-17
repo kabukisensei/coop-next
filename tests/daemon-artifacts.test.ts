@@ -4,6 +4,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { resolveScope } from "../packages/config/src/index.ts";
+import { openCoopHarness } from "../packages/runtime/src/index.ts";
 import type { ArtifactsResponse, PendingApproval } from "../packages/daemon/src/index.ts";
 import { namesIgnoreCase } from "../packages/policy/src/guarded-env.ts";
 import { ArtifactLedger } from "../packages/runtime/src/artifacts.ts";
@@ -213,4 +215,33 @@ test("daemon pages a 5,000-row repository ledger and rejects invalid cursors", {
   const other = "artifact-other";
   await createSession(d, { ...fx, repoRoot: otherRoot }, other);
   assert.deepEqual(await listing(d, other), { artifacts: [], total: 0 });
+});
+
+test("harness close persists all ten staged discards before returning", async (t) => {
+  const fx = await makeFixture("coop-artifacts-close-", 100_000);
+  t.after(() => cleanup(undefined, fx));
+  const file = path.join(fx.tmp, "artifacts.jsonl");
+  const ledger = new ArtifactLedger(file);
+  const scope = resolveScope({
+    repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir,
+    project: { schema_version: 1, client_id: "acme", repositories: [] },
+  });
+  const coop = await openCoopHarness({
+    sessionId: "artifact-close", scope, cwd: fx.repoRoot, models: fx.models, model: fx.model,
+    storage: "memory", stageFileEdits: true, artifacts: ledger,
+  });
+  const paths = Array.from({ length: 10 }, (_, i) => `docs/draft-${i}.txt`);
+  try {
+    fx.faux.setResponses([
+      ...paths.map((path) => fauxAssistantMessage(fauxToolCall("write", { path, content: "draft" }), { stopReason: "toolUse" })),
+      fauxAssistantMessage(fauxText("Ready for review.")),
+    ]);
+    assert.equal((await coop.prompt("Draft ten files.")).status, "done");
+    assert.equal(coop.changeSet().hops.length, paths.length);
+    assert.equal((await ledger.list()).artifacts.filter(({ status }) => status === "proposed").length, paths.length);
+  } finally {
+    await coop.close();
+  }
+  const persisted = (await fs.readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(persisted.filter(({ status }) => status === "discarded").map(({ path }) => path).sort(), paths);
 });

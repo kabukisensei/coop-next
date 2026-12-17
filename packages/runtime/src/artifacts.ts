@@ -102,6 +102,10 @@ export class ArtifactLedger {
     return write;
   }
 
+  async flush(): Promise<void> {
+    await this.tail;
+  }
+
   /** Limits clamp to 1–500, with 200 as the default. */
   async list(options?: { limit?: number; before?: string }): Promise<{
     artifacts: ArtifactRecord[];
