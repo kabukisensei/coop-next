@@ -9,7 +9,7 @@ import { commandForKey, type KeyContext, type KeyInput } from "../apps/desktop/s
 import { PageKeys } from "../apps/desktop/src/renderer/page-keys.ts";
 import { Outbox } from "../apps/desktop/src/renderer/queue.ts";
 import { activeCard, initialViewState, reduce, type ViewState } from "../apps/desktop/src/renderer/state.ts";
-import { renderDraft, renderQueue, renderSteers, renderStream, sizeText } from "../apps/desktop/src/renderer/view.ts";
+import { queuedEditRows, renderDraft, renderQueue, renderSteers, renderStream, sizeText } from "../apps/desktop/src/renderer/view.ts";
 
 // A3: the composer's attachments and Steer, and the rules A1/A2 set for keys and cards, which must hold
 // with the new controls in play.
@@ -436,6 +436,22 @@ test("desktop views: a withdrawn steer says it was withdrawn by Stop, and offers
   const root = mountAll(renderSteers(new SteerBook().rows(state)));
   assert.ok(textOf(root).includes("withdrawn by Stop · Stopped before the steer reached the model; it was not sent."));
   assert.deepEqual(attrsOf(root, "data-action"), ["steer-dismiss"]);
+});
+
+test("desktop views: the queued-message editor is a textarea that keeps every line of the message", () => {
+  const text = "after the demo\nsay hi\n<b>not markup</b>";
+  const root = mountAll(renderQueue([{ id: "q1", requestId: "r", text, sending: false }], "q1"));
+  const editors = elements(root).filter((e) => e.attrs.get("class") === "qe");
+  assert.equal(editors.length, 1);
+  const editor = editors[0]!;
+  assert.equal(editor.tag, "textarea");
+  assert.equal(textOf(editor), text, "the whole text, line breaks included, is the editor's starting value");
+  assert.equal(editor.attrs.has("value"), false, "a textarea takes its value from its text, not a value attribute");
+  assert.equal(editor.attrs.get("rows"), "3");
+  assert.equal(editor.children.filter((c) => "tag" in c).length, 0, "markup in the message stays text");
+  assert.equal(queuedEditRows("one line"), 1);
+  assert.equal(queuedEditRows(""), 1);
+  assert.equal(queuedEditRows("a\nb\nc\nd\ne\nf\ng\nh"), 6, "the editor opens at most six rows tall");
 });
 
 test("desktop views: a queued row says how many attachments travel with it", () => {
