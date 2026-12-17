@@ -343,3 +343,41 @@ test("heuristic: the cue fallback drops credentials, multiline and oversized tur
   });
   assert.equal(many.learnings.length, 8);
 });
+
+test("reflection: filters credential and personal data shapes in every proposal field", () => {
+  const shapes = [
+    ["gh", "p_", "a".repeat(36)].join(""),
+    ["sk", "-proj-", "a".repeat(32)].join(""),
+    "abc8Q~" + "a".repeat(31),
+    "?sig=" + "a".repeat(20),
+    ["AI", "za", "a".repeat(35)].join(""),
+    ["xox", "b-", "a".repeat(12)].join(""),
+    "engineer@example.invalid",
+    '"password": "synthetic-value"',
+    "0".repeat(32),
+    "ｐａｓｓｗｏｒｄ＝synthetic-value",
+    ["AK", "\u200b", "IA", "A".repeat(16)].join(""),
+  ];
+  for (const [i, secret] of shapes.entries()) {
+    const evidence = "Build the vendor dimension";
+    const quote = `The draft holds ${secret} today.`;
+    const proposal = { target: "memory", text: "Review vendor dimensions on Mondays.", evidence };
+    const result = validateProposals([
+      { ...proposal, text: `Use ${secret} when reviewing.` },
+      { ...proposal, evidence: quote },
+      { ...proposal, rationale: `The draft holds ${secret} today.` },
+    ], { ...base, turns: [...base.turns, { role: "user", text: quote }] });
+    assert.deepEqual(result.rejected.map((p) => p.reason), Array(3).fill("holds something shaped like a credential or an ID"), "shape " + i);
+    assert.equal(result.learnings.length, 0);
+  }
+});
+
+test("reflection: evidence is capped before credential scanning", () => {
+  const evidence = "Use ordinary values " + "abcd ".repeat(200);
+  const { learnings, rejected } = validateProposals([{ target: "memory", text: "Store value descriptions.", evidence }], {
+    ...base,
+    turns: [{ role: "user", text: evidence }],
+  });
+  assert.equal(learnings.length, 0);
+  assert.match(rejected[0]!.reason, /evidence is longer than 1000/);
+});

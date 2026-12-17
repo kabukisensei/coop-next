@@ -4,6 +4,7 @@ import path from "node:path";
 import { GuardedReadError, readGuardedText, replaceFile, type VerifiedRoot } from "@coop/config";
 import { assertRootUnchanged, GuardedEnvError, isPathInside } from "@coop/policy";
 import { CLIENT_FILE_CHAR_LIMIT } from "./client-material.ts";
+import { SECRET_CONTENT_RULES } from "./secret-content-rules.ts";
 
 /**
  * Learning from corrections. After a session, a reflector model reads what the person said and
@@ -78,6 +79,7 @@ export const REFLECTION_MAX_TRANSCRIPT_CHARS = 60_000;
 export const REFLECTION_MAX_PROPOSALS = 8;
 /** Longest rule line. */
 export const LEARNING_MAX_CHARS = 400;
+const MAX_EVIDENCE_CHARS = 1_000;
 
 export const REFLECTOR_SYSTEM_PROMPT = [
   "You review one working session between a data engineer and a modeling agent, and propose changes to two files the agent reads at the start of every session:",
@@ -144,15 +146,19 @@ export function parseReflection(answer: string): RawProposal[] {
   throw new Error("The reflector's answer held no JSON object with a proposals list.");
 }
 
-const SECRET_SHAPES: readonly RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY/,
-  /\bbearer\s+[A-Za-z0-9._~+/-]{20}/i,
-  /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\./,
-  /\b(?:password|pwd|accountkey|client[_-]?secret|sharedaccesssignature|api[_-]?key)\s*[:=]\s*\S{4}/i,
-  /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i,
+const LEARNING_PRIVATE_DATA: readonly RegExp[] = [
+  // A learning has no use for a password assignment, even outside a full connection string.
+  /\b(?:password|pwd|api[_-]?key|accountkey|client[_-]?secret|sharedaccesssignature)["']?[ \t]{0,16}[:=][ \t]{0,16}(?![ \t])["']?[^\s"']{4}/i,
+  /\bbearer[ \t]{1,16}[A-Za-z0-9._~+/-]{20}/i,
+  /\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})\b/i,
+  /(?<![\w.+%-])[\w.+%-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){0,8}\.[a-z]{2,63}\b/i,
 ];
+
+function holdsPrivateData(value: string): boolean {
+  const text = value.normalize("NFKC").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/gu, "");
+  return SECRET_CONTENT_RULES.some((rule) => rule.pattern.test(text)) ||
+    LEARNING_PRIVATE_DATA.some((pattern) => pattern.test(text));
+}
 
 /** Lowercase, single spaces, straight quotes: how evidence is matched against the person's words. */
 function fold(text: string): string {
@@ -198,15 +204,20 @@ export function validateProposals(
       if (/[\r\n]/.test(p.text as string)) return reject("text must be one line");
       if (text.length > LEARNING_MAX_CHARS) return reject(`text is longer than ${LEARNING_MAX_CHARS} characters`);
     }
-    const evidence = typeof p.evidence === "string" ? p.evidence.trim() : "";
+    const quote = typeof p.evidence === "string" ? p.evidence : "";
+    if (quote.length > MAX_EVIDENCE_CHARS) return reject(`evidence is longer than ${MAX_EVIDENCE_CHARS} characters`);
+    const evidence = quote.trim();
+    const rationale = typeof p.rationale === "string" ? p.rationale.trim() : "";
+    if (rationale.length > MAX_EVIDENCE_CHARS) return reject(`rationale is longer than ${MAX_EVIDENCE_CHARS} characters`);
     if (fold(evidence).length < 3 || !said.some((s) => s.includes(fold(evidence)))) return reject("evidence is not the person's own words from this session");
-    if (SECRET_SHAPES.some((re) => re.test(text) || re.test(evidence))) return reject("holds something shaped like a credential or an ID");
+    if ([text, evidence, rationale].some(holdsPrivateData)) return reject("holds something shaped like a credential or an ID");
     const fileLines = linesOf(files[target]);
     let replaces: string | undefined;
     if (action !== "add") {
       const want = typeof p.replaces === "string" ? fold(ruleText(p.replaces)) : "";
       replaces = fileLines.find((l) => want !== "" && fold(ruleText(l)) === want);
       if (replaces === undefined) return reject("replaces is not a line in the file");
+      if (holdsPrivateData(replaces)) return reject("holds something shaped like a credential or an ID");
     }
     if (action !== "remove" && fileLines.some((l) => fold(ruleText(l)) === fold(text))) return reject("the file already says this");
     const key = `${target}|${action}|${fold(text)}|${replaces ?? ""}`;
@@ -219,7 +230,7 @@ export function validateProposals(
       sessionId: input.sessionId,
       targetFile: target,
       proposedAddition: line,
-      rationale: typeof p.rationale === "string" && p.rationale.trim() ? p.rationale.trim().slice(0, LEARNING_MAX_CHARS) : "Proposed from the person's correction.",
+      rationale: rationale.slice(0, LEARNING_MAX_CHARS) || "Proposed from the person's correction.",
       status: "pending",
       action,
       ...(replaces !== undefined ? { replaces } : {}),
