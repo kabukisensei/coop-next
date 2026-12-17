@@ -141,6 +141,49 @@ test("measureContext restores fetch after success", async (t) => {
   assert.strictEqual(globalThis.fetch, original);
 });
 
+test("measureContext rejects overlapping calls without replacing fetch and permits a later call", { timeout: 15_000 }, async () => {
+  const original = globalThis.fetch;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const first = measureContext({
+    openHarness: async (options) => {
+      entered.resolve();
+      await release.promise;
+      return openCoopHarness(options);
+    },
+  });
+
+  try {
+    await Promise.race([entered.promise, first]);
+    const interceptor = globalThis.fetch;
+    assert.notStrictEqual(interceptor, original);
+    const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch")!;
+    let fetchWrites = 0;
+    let currentFetch = interceptor;
+    Object.defineProperty(globalThis, "fetch", {
+      get: () => currentFetch,
+      set: (replacement: typeof fetch) => { fetchWrites++; currentFetch = replacement; },
+    });
+    try {
+      await assert.rejects(measureContext({
+        openHarness: async () => { throw new Error("Overlapping call reached openHarness."); },
+      }), { message: "A context measurement is already running in this process." });
+      assert.equal(fetchWrites, 0);
+      assert.strictEqual(globalThis.fetch, interceptor);
+    } finally {
+      Object.defineProperty(globalThis, "fetch", fetchDescriptor);
+    }
+  } finally {
+    release.resolve();
+    await first;
+  }
+
+  assert.strictEqual(globalThis.fetch, original);
+  const third = await measureContext();
+  assert.equal(third.sections.user.chars, "hi".length);
+  assert.strictEqual(globalThis.fetch, original);
+});
+
 test("measureContext restores fetch after a thrown error", async (t) => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
