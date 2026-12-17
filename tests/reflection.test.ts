@@ -627,7 +627,7 @@ test("reflection: fallback reasons do not expose provider messages", async () =>
 });
 
 test("decisions: a failure staging the queue does not apply the approved rule", async (t) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-learning-stage-"));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "coop-learning-stage-")));
   try {
     const repoDir = path.join(root, "repo", ".coop");
     const clientDir = path.join(root, "client");
