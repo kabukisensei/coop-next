@@ -9,6 +9,7 @@ import path from "node:path";
 
 import { readGuardedText, STANDARDS_MAX_ARTICLE_BYTES } from "../packages/config/src/index.ts";
 import { ASK_KINDS, CHARTER_VERSION, renderCharter, type AskKind } from "../packages/runtime/src/charter.ts";
+import { classifyAdapterError, describeAdapterError, type AdapterErrorSummary } from "./adapter-error.ts";
 
 export interface CharterScenario {
   id: string;
@@ -138,7 +139,7 @@ function fmt(n: number | undefined): string {
 }
 
 /** A plain-text table: one row per scenario, then the scores. */
-export function formatTable(adapter: string, results: ScenarioResult[], s: CharterScore, t: CharterThresholds): string {
+export function formatTable(adapter: string, results: ScenarioResult[], s: CharterScore, t: CharterThresholds, errors: readonly ScenarioError[] = []): string {
   const rows = results.map((r) => {
     const expected = r.scenario.expect.ask ? `ask:${r.scenario.expect.kind}` : "no ask";
     const got = r.decision.asked ? `ask:${r.decision.kind ?? "?"}` : "no ask";
@@ -154,21 +155,47 @@ export function formatTable(adapter: string, results: ScenarioResult[], s: Chart
     line(head),
     line(widths.map((w) => "-".repeat(w))),
     ...rows.map(line),
+    ...(errors.length === 0 ? [] : ["", `${errors.length} scenario${errors.length === 1 ? "" : "s"} not answered (left out of the score):`, ...errors.map((e) => `  ${e.id}: ${describeAdapterError(e)}`)]),
     "",
     `ask-precision ${fmt(s.precision)} (min ${t.minPrecision})  ask-recall ${fmt(s.recall)} (min ${t.minRecall})  kind ${fmt(s.kindAccuracy)} (min ${t.minKind})  approval-asks ${s.approvalAsks} (max ${t.maxApprovalAsks})`,
     `tp ${s.tp}  fp ${s.fp}  fn ${s.fn}  tn ${s.tn}`,
-    missed.length === 0 ? "PASS" : `FAIL: ${missed.join("; ")}`,
+    errors.length > 0
+      ? `INCOMPLETE: ${errors.length} of ${results.length + errors.length} scenarios not answered${missed.length === 0 ? "" : `; FAIL on the rest: ${missed.join("; ")}`}`
+      : missed.length === 0 ? "PASS" : `FAIL: ${missed.join("; ")}`,
   ].join("\n");
+}
+
+/**
+ * A fault in the eval's own setup (a script with no decision for a scenario), not a model or network
+ * error: it stops the run with its message, as a malformed scenario does, instead of being recorded
+ * as an unanswered scenario.
+ */
+export class EvalSetupError extends Error {
+  override name = "EvalSetupError";
+}
+
+/**
+ * A scenario the adapter could not answer (a model or network error): left out of the score. Only the
+ * error's category and status code are kept, never the provider's text.
+ */
+export interface ScenarioError extends AdapterErrorSummary {
+  id: string;
 }
 
 export interface CharterEvalRun {
   results: ScenarioResult[];
+  /** Scenarios whose `decide` threw. A run with any is incomplete: never a pass, whatever the score. */
+  errors: ScenarioError[];
   score: CharterScore;
   failures: string[];
   table: string;
 }
 
-/** Runs every scenario through the adapter (in order, one at a time) and scores the run. */
+/**
+ * Runs every scenario through the adapter (in order, one at a time) and scores the run. A scenario
+ * whose `decide` throws is recorded in `errors` and the run goes on, so one provider error late in a
+ * paid run does not throw away the answers already paid for.
+ */
 export async function runCharterEval(
   adapter: CharterEvalAdapter,
   scenarios: CharterScenario[],
@@ -176,9 +203,20 @@ export async function runCharterEval(
   charter: string = renderCharter(),
 ): Promise<CharterEvalRun> {
   const results: ScenarioResult[] = [];
-  for (const scenario of scenarios) results.push(classify(scenario, await adapter.decide(scenario, charter)));
+  const errors: ScenarioError[] = [];
+  for (const scenario of scenarios) {
+    let decision: CharterDecision;
+    try {
+      decision = await adapter.decide(scenario, charter);
+    } catch (error) {
+      if (error instanceof EvalSetupError) throw error;
+      errors.push({ id: scenario.id, ...classifyAdapterError(error) });
+      continue;
+    }
+    results.push(classify(scenario, decision));
+  }
   const s = score(results);
-  return { results, score: s, failures: failures(s, thresholds), table: formatTable(adapter.name, results, s, thresholds) };
+  return { results, errors, score: s, failures: failures(s, thresholds), table: formatTable(adapter.name, results, s, thresholds, errors) };
 }
 
 // --- fake adapters (CI) ---------------------------------------------------------------------
@@ -189,7 +227,7 @@ export function scriptedAdapter(script: Record<string, CharterDecision>, name = 
     name,
     async decide(scenario) {
       const d = script[scenario.id];
-      if (!d) throw new Error(`The script has no decision for ${scenario.id}.`);
+      if (!d) throw new EvalSetupError(`The script has no decision for ${scenario.id}.`);
       return d;
     },
   };

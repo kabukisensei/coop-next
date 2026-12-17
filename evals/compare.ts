@@ -5,7 +5,8 @@
  *
  * It prints the two scores, every scenario whose result changed (fixed or broken), and the scenarios
  * only one side ran. It exits 1 when the candidate breaks more scenarios than `--max-regressions`
- * (default 0) or scores lower overall, and 2 on a usage or file error.
+ * (default 0) or scores lower overall, and 2 on a usage or file error, or when either record is
+ * incomplete (its run left scenarios unanswered).
  *
  *   --max-regressions <n>   scenarios the candidate may break before the comparison fails (default 0)
  *   --allow-lower-score     do not fail only because the headline score dropped
@@ -46,6 +47,16 @@ export function parseEvalRecord(raw: unknown, label = "record"): EvalRecord {
   const adapter = typeof raw.adapter === "string" ? raw.adapter : "unknown adapter";
   const at = typeof raw.at === "string" ? raw.at : undefined;
   if (!Array.isArray(raw.scenarios)) throw new Error(`${label} has no scenarios list.`);
+  // A run whose adapter failed on some scenarios scored only the rest: comparing it would leave those
+  // scenarios out of the shared set and could pass a candidate that never answered them.
+  if (raw.errors !== undefined) {
+    if (!Array.isArray(raw.errors)) throw new Error(`${label} has an errors field that is not a list.`);
+    if (raw.errors.length > 0) {
+      const ids = raw.errors.map((e) => (isRecord(e) && typeof e.id === "string" ? JSON.stringify(e.id) : "?"));
+      const shown = ids.length > 5 ? `${ids.slice(0, 5).join(", ")} and ${ids.length - 5} more` : ids.join(", ");
+      throw new Error(`${label} is incomplete: ${raw.errors.length} scenario(s) were not answered (${shown}). Record a complete run to compare.`);
+    }
+  }
   const ids = new Set<string>();
   const each = (s: unknown, i: number): Record<string, unknown> & { id: string } => {
     if (!isRecord(s) || typeof s.id !== "string" || s.id === "") throw new Error(`${label}: scenario ${i + 1} has no id.`);
