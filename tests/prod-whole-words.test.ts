@@ -74,3 +74,36 @@ test("a destructive command on a products table is no longer a production change
   assert.equal(named.environment, "production");
   assert.equal(named.effectiveCapability, "prod_mutation");
 });
+
+test("word boundaries in a target or a text do not have to agree: camelCase and one-case names match both ways", () => {
+  const camel = scopeWith({}, ["AcmeProd"]);
+  for (const named of ["acmeprod", "ACMEPROD", "AcmeProd", "acme-prod", "use acme_prod_sales"]) {
+    assert.equal(matchesProductionTarget(named, camel), "AcmeProd", named);
+    assert.deepEqual(productionDestinationsIn([named], camel), ["AcmeProd"], named);
+  }
+  const flat = scopeWith({}, ["acmeprod"]);
+  for (const named of ["AcmeProd", "Acme-Prod", "acmeprod"]) {
+    assert.equal(matchesProductionTarget(named, flat), "acmeprod", named);
+  }
+  for (const fine of ["acmeproducts", "AcmeProducts", "acmeprods"]) {
+    assert.equal(matchesProductionTarget(fine, camel), undefined, fine);
+    assert.equal(matchesProductionTarget(fine, flat), undefined, fine);
+  }
+});
+
+test("matchesProductionTarget and productionDestinationsIn name the same winner whatever the configured order", () => {
+  for (const targets of [["east", "Acme-East"], ["Acme-East", "east"]]) {
+    const scope = scopeWith({}, targets);
+    for (const text of ["deploy Acme-East", "acmeeast", "AcmeEast now"]) {
+      assert.equal(matchesProductionTarget(text, scope), "Acme-East", `${targets.join(",")}: ${text}`);
+      assert.deepEqual(productionDestinationsIn([text], scope), ["Acme-East"], `${targets.join(",")}: ${text}`);
+    }
+  }
+  for (const targets of [["Acme-East", "Acme-West"], ["Acme-West", "Acme-East"]]) {
+    const scope = scopeWith({}, targets);
+    const text = "copy Acme-West to Acme-East";
+    const named = productionDestinationsIn([text], scope);
+    assert.deepEqual(named, ["Acme-West", "Acme-East"], "in order of first occurrence");
+    assert.equal(matchesProductionTarget(text, scope), named[0]);
+  }
+});
