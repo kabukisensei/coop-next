@@ -307,3 +307,41 @@ test("compare includes raw counts when a score drop rounds to the same value", (
   assert.equal(result.failures.length, 1);
   assert.match(result.table, /^FAIL: score dropped .*999\/1000 -> 998\/1000/m);
 });
+
+test("compare gates score drops on shared scenarios when the headlines diverge", async (t) => {
+  const codegen = (scenarios: Array<[string, boolean]>) =>
+    parseEvalRecord({ eval: "codegen", scenarios: scenarios.map(([id, passed]) => ({ id, passed })) });
+
+  await t.test("a headline drop alone passes", () => {
+    const baseline = codegen([["shared", true], ["baseline-only", true]]);
+    const candidate = codegen([["shared", true], ["candidate-only", false]]);
+    assert.ok(candidate.headline < baseline.headline);
+    assert.deepEqual(compareRecords(baseline, candidate).failures, []);
+  });
+
+  await t.test("a shared drop still fails when the headline improves", () => {
+    const baseline = codegen([["shared", true], ["baseline-only", false]]);
+    const candidate = codegen([["shared", false], ["candidate-only", true], ["candidate-only-2", true]]);
+    assert.ok(candidate.headline > baseline.headline);
+    const result = compareRecords(baseline, candidate, { maxRegressions: 1, allowLowerScore: false });
+    assert.deepEqual(result.failures, ["score dropped 1.00 -> 0.00"]);
+  });
+});
+
+test("compare CLI with max-regressions 1 allows one regression and refuses two", async (t) => {
+  const dir = await tmp();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const baseline = path.join(dir, "baseline.json");
+  const candidate = path.join(dir, "candidate.json");
+  const write = (file: string, a: boolean, b: boolean) => fs.writeFile(file, JSON.stringify({
+    eval: "codegen", scenarios: [{ id: "a", passed: a }, { id: "b", passed: b }],
+  }));
+  await write(baseline, true, true);
+  const args = [baseline, candidate, "--max-regressions", "1", "--allow-lower-score"];
+  await write(candidate, false, true);
+  assert.equal(await mainCompare(args, quiet), 0);
+  await write(candidate, false, false);
+  const out: string[] = [];
+  assert.equal(await mainCompare(args, (line) => out.push(line)), 1);
+  assert.match(out.join("\n"), /FAIL: 2 scenario\(s\) broke \(max 1\)/);
+});
