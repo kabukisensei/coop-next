@@ -317,3 +317,29 @@ test("daemon: concurrent approvals across sessions retain both rules and apply a
     await cleanup(d, fx);
   }
 });
+
+test("heuristic: the cue fallback drops credentials, multiline and oversized turns, and duplicates", async () => {
+  const safe = "Actually, our SQL facts always carry a date key.";
+  const messages = [
+    "Actually, use SQL password=synthetic-test-value.",
+    "Actually, use SQL for facts.\nThis must not be written.",
+    "Actually, use SQL " + "x".repeat(33_000),
+    "No, gold SQL views start with v_.",
+    safe,
+    safe,
+  ];
+  const result = await reflectSession({
+    ...base,
+    turns: messages.map((text) => ({ role: "user", text })),
+    rules: RULES + "- No, gold SQL views start with v_.\n",
+  });
+  assert.equal(result.source, "heuristic");
+  assert.deepEqual(result.learnings.map((item) => item.proposedAddition), ["- " + safe]);
+  assert.equal(result.rejected.length, 5);
+
+  const many = await reflectSession({
+    ...base,
+    turns: Array.from({ length: 12 }, (_, i) => ({ role: "user", text: `Actually, our SQL dimension number ${i} needs a date key.` })),
+  });
+  assert.equal(many.learnings.length, 8);
+});

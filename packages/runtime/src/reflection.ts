@@ -51,31 +51,20 @@ const CORRECTION_CUE =
 
 const MODELING_WORDS = /\b(prefix|naming|surrogate|grain|schema|view|vw_|dim_|fact_|dax|tmdl|sql)\b/i;
 
-/**
- * Cue-word heuristic: each person's message with a correction cue becomes a candidate learning.
- * The fallback when no reflector model can run. Never mutates .coop/modeling-rules.md directly.
- */
-export function extractCandidateLearnings(sessionId: string, turns: ReflectionTurn[]): ProposedLearning[] {
-  const results: ProposedLearning[] = [];
-  const now = new Date().toISOString();
-
-  for (const turn of turns) {
-    if (turn.role !== "user") continue;
-    if (!CORRECTION_CUE.test(turn.text)) continue;
-    results.push({
-      id: `learn_${crypto.randomUUID().slice(0, 8)}`,
-      ts: now,
-      sessionId,
-      targetFile: MODELING_WORDS.test(turn.text) ? ".coop/modeling-rules.md" : "memory.md",
-      proposedAddition: `- ${turn.text.trim()}`,
+/** Cue-word fallback for the reflector. Candidates pass the same checks as model output. */
+function heuristicProposals(turns: ReflectionTurn[]): RawProposal[] {
+  return turns
+    .filter((turn) => turn.role === "user" && CORRECTION_CUE.test(turn.text))
+    .map(({ text }) => ({
+      target: MODELING_WORDS.test(text) ? "modeling-rules" : "memory",
+      text,
       rationale: "Extracted from explicit user correction during session.",
-      status: "pending",
-      action: "add",
-      evidence: turn.text.trim(),
-      source: "heuristic",
-    });
-  }
-  return results;
+      evidence: text,
+    }));
+}
+
+export function extractCandidateLearnings(sessionId: string, turns: ReflectionTurn[]): ProposedLearning[] {
+  return validateProposals(heuristicProposals(turns), { sessionId, turns, rules: "", memory: "" }, "heuristic").learnings;
 }
 
 // --- the reflector model ----------------------------------------------------------------------
@@ -189,6 +178,7 @@ export interface RejectedProposal {
 export function validateProposals(
   raw: RawProposal[],
   input: { sessionId: string; turns: ReflectionTurn[]; rules: string; memory: string; now?: string },
+  source: "model" | "heuristic" = "model",
 ): { learnings: ProposedLearning[]; rejected: RejectedProposal[] } {
   const said = input.turns.filter((t) => t.role === "user").map((t) => fold(t.text));
   const files: Record<LearningTarget, string> = { ".coop/modeling-rules.md": input.rules, "memory.md": input.memory };
@@ -234,7 +224,7 @@ export function validateProposals(
       action,
       ...(replaces !== undefined ? { replaces } : {}),
       evidence,
-      source: "model",
+      source,
       diff: learningDiff(target, action, line, replaces),
     });
   });
@@ -266,8 +256,7 @@ export async function reflectSession(input: {
   complete?: ReflectorComplete | undefined;
 }): Promise<ReflectionResult> {
   const heuristic = (fallbackReason: string): ReflectionResult => ({
-    learnings: extractCandidateLearnings(input.sessionId, input.turns).map((l) => ({ ...l, diff: learningDiff(l.targetFile, "add", l.proposedAddition) })),
-    rejected: [],
+    ...validateProposals(heuristicProposals(input.turns), input, "heuristic"),
     source: "heuristic",
     fallbackReason,
   });
@@ -469,7 +458,9 @@ export async function decideLearning(
       if (action === "replace") lines[at] = learning.proposedAddition;
       else lines.splice(at, 1);
     }
-    await writeLearningFile(files, learning.targetFile, lines.join(eol) + eol, existing !== undefined);
+    const updated = lines.join(eol) + eol;
+    if (Buffer.byteLength(updated) > CLIENT_FILE_CHAR_LIMIT) throw new LearningConflictError("The change would exceed the learning file's size limit.");
+    await writeLearningFile(files, learning.targetFile, updated, existing !== undefined);
   }
   learning.status = decision;
   learning.decidedAt = now;
