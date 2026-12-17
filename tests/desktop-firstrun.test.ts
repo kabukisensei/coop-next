@@ -201,29 +201,31 @@ test("desktop keys: Ctrl+S signs in only while signed out; Esc cancels a sign-in
 
 // ---------------------------------------------------------------- sign-in in the window
 
-function ended(reason: string, message?: string): ViewState {
+function ended(reason: string, message?: string, signIn = false): ViewState {
   let state = reduce(initialViewState(), {
     type: "frame",
     frame: { type: "snapshot", snapshot: { sessionId: "s_1", clientId: "acme", seq: 0, workflow: {} as never, messages: [], busy: true, pendingApprovals: [], pendingQuestions: [] } } as StreamFrame,
   });
-  state = reduce(state, { type: "frame", frame: { type: "delta", seq: 1, op: { kind: "turn_ended", reason, ...(message ? { message } : {}) } } as StreamFrame });
+  state = reduce(state, { type: "frame", frame: { type: "delta", seq: 1, op: { kind: "turn_ended", reason, ...(message ? { message } : {}), ...(signIn ? { signIn: true } : {}) } } as StreamFrame });
   return state;
 }
 
 test("desktop sign-in in the window: the daemon's sign-in line becomes a Sign in action in the chat", () => {
-  assert.equal(isSignInEnd("model_error", SIGN_IN_MESSAGE), true);
-  assert.equal(isSignInEnd("model_error", "rate limited"), false);
-  assert.equal(isSignInEnd("run_failed", SIGN_IN_MESSAGE), false);
-  assert.equal(isSignInEnd("model_error", undefined), false);
+  assert.equal(isSignInEnd({ reason: "model_error", message: SIGN_IN_MESSAGE, signIn: true }), true);
+  assert.equal(isSignInEnd({ reason: "model_error", message: SIGN_IN_MESSAGE }), false, "the words alone are not the signal");
+  assert.equal(isSignInEnd({ reason: "model_error", message: "Please sign in again at https://example.test" }), false);
+  assert.equal(isSignInEnd({ reason: "run_failed", message: SIGN_IN_MESSAGE, signIn: true }), false);
+  assert.equal(isSignInEnd({ reason: "model_error", signIn: true }), false);
 
-  const state = ended("model_error", SIGN_IN_MESSAGE);
+  const state = ended("model_error", SIGN_IN_MESSAGE, true);
   const signedOut = renderStream(state, { state: "signedOut" });
   assert.deepEqual(actions(signedOut), ["sign-in"]);
   assert.match(textOf(signedOut), /\^S/);
   assert.deepEqual(actions(renderStream(state, { state: "signingIn" })), [], "no second Sign in while one runs");
   assert.match(textOf(renderStream(state, { state: "signedIn" })), /send your message again/);
-  // Another model error carries no Sign in.
+  // Another model error carries no Sign in, even when its line says "sign in".
   assert.deepEqual(actions(renderStream(ended("model_error", "The provider is overloaded."), { state: "signedOut" })), []);
+  assert.deepEqual(actions(renderStream(ended("model_error", "Sign in to continue."), { state: "signedOut" })), []);
 });
 
 test("desktop sign-in in the window: each state's top-bar view, and nothing in it but the state's own fields", () => {
@@ -272,7 +274,7 @@ test("desktop host: with --fake-auth, the fake model refuses until signed in, th
 
     assert.equal((await turn("r1", "hello")).status, 200);
     const first = await waitFor("the first turn's end", () => ops().find((op) => op.kind === "turn_ended"));
-    assert.deepEqual(first, { kind: "turn_ended", reason: "model_error", message: SIGN_IN_MESSAGE });
+    assert.deepEqual(first, { kind: "turn_ended", reason: "model_error", message: SIGN_IN_MESSAGE, signIn: true });
 
     await credentials.modify(AUTH_PROVIDER_ID, async () => ({ type: "oauth", access: "fake-a", refresh: "fake-r", expires: Date.now() + 60_000 }));
     assert.equal((await turn("r2", "hello again")).status, 200);
@@ -327,8 +329,8 @@ test("desktop sign-in: a stored sign-in that becomes unreadable after startup le
     assert.deepEqual(mirror.current?.auth, expected);
     const auth = mirror.current!.auth;
     assert.deepEqual(actions(renderAuth(auth)), ["sign-out"], "top bar: Sign out only");
-    assert.deepEqual(actions(renderStream(ended("model_error", SIGN_IN_MESSAGE), auth)), ["sign-out"], "chat sign-in line: Sign out, no Sign in");
-    assert.ok(!/\^S/.test(textOf(renderStream(ended("model_error", SIGN_IN_MESSAGE), auth))), "no ^S hint");
+    assert.deepEqual(actions(renderStream(ended("model_error", SIGN_IN_MESSAGE, true), auth)), ["sign-out"], "chat sign-in line: Sign out, no Sign in");
+    assert.ok(!/\^S/.test(textOf(renderStream(ended("model_error", SIGN_IN_MESSAGE, true), auth))), "no ^S hint");
     assert.equal(keyAuth(auth), "unreadable");
     assert.equal(commandForKey(key("s", { ctrlKey: true, repeat: false }), ctx({ auth: keyAuth(auth) })), null, "Ctrl+S does nothing");
     assert.equal(await fs.readFile(file, "utf8"), "another machine's sign-in", "the unreadable file was not overwritten");
@@ -337,7 +339,7 @@ test("desktop sign-in: a stored sign-in that becomes unreadable after startup le
     await controller.signOut();
     await assert.rejects(fs.access(file));
     assert.deepEqual(mirror.current?.auth, { state: "signedOut" });
-    assert.deepEqual(actions(renderStream(ended("model_error", SIGN_IN_MESSAGE), mirror.current!.auth)), ["sign-in"]);
+    assert.deepEqual(actions(renderStream(ended("model_error", SIGN_IN_MESSAGE, true), mirror.current!.auth)), ["sign-in"]);
     assert.deepEqual(commandForKey(key("s", { ctrlKey: true, repeat: false }), ctx({ auth: keyAuth(mirror.current!.auth) })), { type: "sign-in" });
     assert.deepEqual(seen.map((u) => u.revision), seen.map((_u, i) => i + 1), "every change reached the window, in revision order");
   } finally {

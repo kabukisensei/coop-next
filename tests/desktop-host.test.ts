@@ -438,7 +438,7 @@ test("desktop host: without --fake-model and with no stored sign-in, the turn en
     await waitFor("snapshot", () => stream.frames.some((f) => f.type === "snapshot"));
     await host!.request(validateDaemonRequest({ method: "POST", path: `/v1/sessions/${sid}/turns`, body: { requestId: "r", text: "hello" } }, sid));
     const ended = await waitFor("turn_ended", () => deltas(stream.frames).find((op) => op.kind === "turn_ended"));
-    assert.deepEqual(ended, { kind: "turn_ended", reason: "model_error", message: SIGN_IN_MESSAGE });
+    assert.deepEqual(ended, { kind: "turn_ended", reason: "model_error", message: SIGN_IN_MESSAGE, signIn: true });
     stream.stop();
   } finally {
     await cleanup(fx, host);

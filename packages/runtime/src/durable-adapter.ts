@@ -1770,7 +1770,7 @@ export interface CoopRunOutcome {
   withdrawn?: true;
   /**
    * For a `model_error` run, pi-durable's stored text for it: the provider's own error message (a rate limit, a context overflow, an unsupported parameter). It is
-   * outside text: a host shows it only escaped and bounded.
+   * outside text that can echo a credential back: a host sorts it into a category and never shows it.
    */
   detail?: string;
 }

@@ -94,6 +94,7 @@ import type {
 import { prepareAttachments, prepareAttachmentsAsync } from "./attachments.ts";
 import { DaemonHttpError } from "./errors.ts";
 import { secretContentRule } from "./secret-scan.ts";
+import { classifyModelError, modelErrorLine, type ModelErrorSummary } from "./model-error.ts";
 
 export { DaemonHttpError };
 
@@ -493,6 +494,10 @@ interface ActiveTurn {
   last?: CoopRunOutcome | undefined;
   /** One line for the person, sent with turn_ended (a model error with no stored sign-in, say). */
   message?: string | undefined;
+  /** `message` is the host's sign-in line: sent with turn_ended as `signIn: true`, for a Sign in action. */
+  signIn?: boolean | undefined;
+  /** A model error's category and status code, sent with turn_ended; never the provider's own text. */
+  error?: ModelErrorSummary | undefined;
   /** Withdraw handles of this turn's approval notes not settled yet (a note may still be queued). */
   notes: Set<() => Promise<boolean>>;
   /** One line for turn_ended about a question left open (withdrawn at the idle limit). */
@@ -717,21 +722,6 @@ interface ManagedSession {
  * manages durable pending approvals / ask_user questions, and streams
  * hello -> snapshot -> delta frames to TUI, Desktop, and CI clients.
  */
-/** Longest provider error text a turn_ended line quotes, in characters. */
-export const MODEL_ERROR_DETAIL_MAX = 300;
-
-/**
- * The turn_ended line for a model error with no sign-in problem to report: the provider's own message,
- * on one line, hidden characters written out and cut at MODEL_ERROR_DETAIL_MAX. A message that looks
- * like it holds a credential (a key echoed back in an error, say) is not quoted at all.
- */
-export function modelErrorLine(detail: string): string {
-  if (secretContentRule(detail)) {
-    return "The model service returned an error. Its text is not shown because it looked like it held a credential.";
-  }
-  return `The model service returned an error: ${displayText(detail.trim(), MODEL_ERROR_DETAIL_MAX)}`;
-}
-
 export class SessionHub {
   /** Open sessions by `sessionKey()`. */
   private readonly sessions = new Map<string, ManagedSession>();
@@ -1691,11 +1681,14 @@ export class SessionHub {
           turn.message = await Promise.resolve()
             .then(() => signInProblem())
             .catch(() => undefined);
+          if (turn.message !== undefined) turn.signIn = true;
         }
         if (outcome.reason === "model_error" && turn.message === undefined && outcome.detail !== undefined) {
-          // No sign-in problem to report: say what the model service said, so the person can tell a rate
-          // limit or a context overflow from a broken request instead of seeing a bare "model_error".
-          turn.message = modelErrorLine(outcome.detail);
+          // No sign-in problem to report: say what kind of error it was, so the person can tell a rate limit
+          // or a context overflow from a broken request. Only a category from a fixed list and a checked
+          // status code leave the daemon: the provider's text can echo a key or a local path back.
+          turn.error = classifyModelError(outcome.detail);
+          turn.message = modelErrorLine(turn.error);
         }
         await s.follower?.flush(); // every stored message is out before the turn ends
         turn.inflight -= 1;
@@ -1841,8 +1834,15 @@ export class SessionHub {
       : turn.last?.status === "done"
         ? "answered"
         : (turn.last?.reason ?? "failed");
-    const message = reason === "model_error" ? turn.message : turn.leftOpen;
-    this.emitDelta(s, { kind: "turn_ended", reason, ...(message ? { message } : {}) });
+    const modelError = reason === "model_error";
+    const message = modelError ? turn.message : turn.leftOpen;
+    this.emitDelta(s, {
+      kind: "turn_ended",
+      reason,
+      ...(message ? { message } : {}),
+      ...(modelError && turn.signIn && message ? { signIn: true as const } : {}),
+      ...(modelError && turn.error ? { error: turn.error } : {}),
+    });
   }
 
   /** Queues a PolicyKernel-paused tool call as a durable PendingApproval. */

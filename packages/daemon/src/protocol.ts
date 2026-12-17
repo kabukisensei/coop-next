@@ -1,3 +1,4 @@
+import type { ModelErrorSummary } from "./model-error.ts";
 import type { ArtifactRecord, Hunk, HunkLine } from "@coop/runtime";
 import type { PolicyDecision, WorkflowState } from "@coop/policy";
 import type { AskKind, AskOption, UserDecisionRequest, UserDecisionResponse } from "@coop/tools-coop";
@@ -213,6 +214,10 @@ export interface SessionModel {
  * - `turn_ended`: the turn started by `POST .../turns` is over (`reason`: `answered`, `aborted`, or why
  *   the run failed, e.g. `model_error`); the session accepts a new turn. `message`, when present, is one
  *   line for the person about what to do (e.g. sign in after a `model_error` with no stored login).
+ *   `signIn: true` marks that line as the host's sign-in line, the one a client offers Sign in beside;
+ *   a client reads that flag, never the words. `error`, after a `model_error` with no sign-in line, is
+ *   the error's category from a fixed list and, when the provider's text stated one, its HTTP status;
+ *   the provider's own text is never sent.
  *
  * Steer ops (added in slice 1c, additive): `steer_accepted` (a `mode: "steer"` request was accepted;
  * the steer is in `pendingSteers`), `steer_waiting` (it waits behind a pending approval: `message` is a
@@ -252,7 +257,7 @@ export type StreamFrame =
             status: "running" | "done" | "error";
             summary: string;
           }
-        | { kind: "turn_ended"; reason: string; message?: string }
+        | { kind: "turn_ended"; reason: string; message?: string; signIn?: true; error?: ModelErrorSummary }
         | { kind: "steer_accepted"; steer: PendingSteer }
         | { kind: "steer_waiting"; requestId: string; messageId: string; reason: "approval_pending"; message: string }
         | { kind: "steer_placed"; requestId: string; messageId: string }
