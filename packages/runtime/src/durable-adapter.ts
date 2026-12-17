@@ -1173,10 +1173,10 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     kind: oneOf(SPEC_KINDS),
     goal: str({ description: "One-sentence purpose" }),
     object: str({ description: "View/table/procedure built or changed, or measure home table" }),
-    file: str({ description: "Target repo file" }),
+    file: str({ description: "Target repo path" }),
     alsoTouches: opt(arr(str(), { description: "Other changed repo files (test query, model table file)" })),
-    grain: opt(str({ description: "Row grain for dimensions/facts" })),
-    keys: opt(arr(str(), { description: "Unique dimension business key columns" })),
+    grain: opt(str({ description: "One row per what (dim/fact)" })),
+    keys: opt(arr(str(), { description: "Business key columns (dim unique on)" })),
     sources: opt(arr(str(), { description: "Schema-qualified source tables" })),
     columns: opt(
       arr(
@@ -1212,7 +1212,7 @@ export const COOP_TOOL_PARAMETERS: Readonly<Record<string, object>> = {
     ),
     standards: opt(arr(str(), { description: "Standards article IDs followed" })),
     edgeCases: opt(arr(str())),
-    doneWhen: arr(str(), { description: "User's completion criteria" }),
+    doneWhen: arr(str(), { description: "Criteria proving it is done" }),
     tests: arr(str(), { description: "Test/validation queries or checks" }),
     assumptions: opt(arr(str())),
   }),
