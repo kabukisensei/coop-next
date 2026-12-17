@@ -38,7 +38,7 @@ test("reflection: proposals that rest on the person's words pass; the rest are d
   const { learnings, rejected } = validateProposals(
     [
       { target: "modeling-rules", action: "replace", replaces: "- Gold views start with v_.", text: "Gold views start with vw_, never v_.", evidence: "our gold views always start with vw_, never v_", rationale: "The person corrected the prefix." },
-      { target: "modeling-rules", action: "add", text: "A vendor key is company plus vendor account.", evidence: "the vendor key is   company plus account" },
+      { target: "modeling-rules", action: "add", text: "A vendor key is company plus vendor account.", evidence: "the vendor key is company plus account" },
       { target: "memory", action: "add", text: "The person prefers short answers.", evidence: "keep it short" },
       { target: "modeling-rules", action: "add", text: "Use workspace 00000000-0000-0000-0000-000000000000.", evidence: "Build the vendor dimension" },
       { target: "modeling-rules", action: "add", text: "Read silver tables by two-part name.", evidence: "Build the vendor dimension" },
@@ -387,19 +387,22 @@ test("daemon: POST reflect returns 409 during a turn and a pending tool approval
   const fx = await makeFixture("coop-reflection-busy-", 4000);
   let d: Daemon | undefined;
   const gate = Promise.withResolvers<void>();
-  let submitted = false;
+  let running = false;
   try {
-    d = await startDaemon(fx, { hub: { beforeSubmit: async () => { submitted = true; await gate.promise; } } });
+    d = await startDaemon(fx);
     const session = "/v1/sessions/s_busy";
     await createSession(d, fx, "s_busy");
     const stream = await openStream(d, "s_busy");
-    fx.faux.setResponses([fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "fixture=1" }), { stopReason: "toolUse" })]);
-    const turn = call(d, "POST", session + "/turns", { requestId: "t1", text: "Build the vendor dimension" });
-    await waitFor("turn admitted", () => submitted);
-    const busy = await call(d, "POST", session + "/reflect", {});
+    fx.faux.setResponses([async () => {
+      running = true;
+      await gate.promise;
+      return fauxAssistantMessage(fauxToolCall("write", { path: ".env", content: "fixture=1" }), { stopReason: "toolUse" });
+    }]);
+    const turn = await call(d, "POST", session + "/turns", { requestId: "t1", text: "Build the vendor dimension" });
+    assert.equal(turn.status, 200);
+    await waitFor("turn running", () => running);
+    assert.equal((await call(d, "POST", session + "/reflect", {})).status, 409);
     gate.resolve();
-    assert.equal(busy.status, 409);
-    assert.equal((await turn).status, 200);
     await waitFor("approval requested", () => opsOf(stream, "approval_requested")[0]);
     assert.equal((await call(d, "POST", session + "/reflect", {})).status, 409);
     stream.close();
@@ -497,4 +500,58 @@ test("daemon: repo proposals stay in their checkout while memory stays client-sc
   } finally {
     await cleanup(d, fx);
   }
+});
+
+test("reflection: rejects assistant-only and stitched evidence", () => {
+  const turns: ReflectionTurn[] = [
+    { role: "assistant", text: "Store vendor dates in approved memory." },
+    { role: "user", text: "Build the vendor" },
+    { role: "user", text: "dimension after review." },
+  ];
+  for (const evidence of [turns[0]!.text, "Build the vendor dimension after review."]) {
+    const { learnings, rejected } = validateProposals([{ target: "memory", text: "Account keys need review.", evidence }], { ...base, turns });
+    assert.equal(learnings.length, 0);
+    assert.match(rejected[0]!.reason, /own words/);
+  }
+});
+
+test("reflection: evidence needs three words, twelve characters and an exact quotation", () => {
+  const turns: ReflectionTurn[] = [{ role: "user", text: "Use a key for the vendor dimension." }];
+  const text = "Account keys need review.";
+  for (const evidence of ["", "the", "Use a key", "vendor dimension", "use a key for the vendor dimension", "the vendor  dimension"]) {
+    assert.equal(validateProposals([{ target: "memory", text, evidence }], { ...base, turns }).learnings.length, 0, JSON.stringify(evidence));
+  }
+  assert.equal(validateProposals([{ target: "memory", text, evidence: "for the vendor dimension" }], { ...base, turns }).learnings.length, 1);
+});
+
+test("reflection: rejects hidden and control characters in all three proposal fields", () => {
+  for (const hidden of ["\x1b", "\u202e", "\u200b", "\u2028", "\u2029", "\u034f", "\t"]) {
+    const flagged = "Build the vendor dimension" + hidden + " after review.";
+    const input = { ...base, turns: [...base.turns, { role: "user" as const, text: flagged }] };
+    const valid = { target: "memory", text: "Reviews happen on Mondays.", evidence: "Build the vendor dimension" };
+    for (const field of ["text", "evidence", "rationale"]) {
+      const { learnings, rejected } = validateProposals([{ ...valid, [field]: flagged }], input);
+      assert.equal(learnings.length, 0, field + " " + JSON.stringify(hidden));
+      assert.match(rejected[0]!.reason, /control|invisible/);
+    }
+  }
+});
+
+test("reflection: rejects a model rule beyond the 400-character limit", () => {
+  const text = "x".repeat(401);
+  const { learnings, rejected } = validateProposals([{ target: "memory", text, evidence: "Build the vendor dimension" }], base);
+  assert.equal(learnings.length, 0);
+  assert.match(rejected[0]!.reason, /longer than 400/);
+});
+
+test("reflection: caps a model response at eight proposals", () => {
+  const proposals = Array.from({ length: 10 }, (_, i) => ({ target: "memory", text: `Review vendor dimension number ${i}.`, evidence: "Build the vendor dimension" }));
+  assert.equal(validateProposals(proposals, base).learnings.length, 8);
+});
+
+test("reflection: deduplicates model proposals across a response", () => {
+  const original = { target: "memory", text: "Reviews happen on Mondays.", evidence: "Build the vendor dimension" };
+  const { learnings, rejected } = validateProposals([original, { ...original, text: "reviews happen on mondays." }], base);
+  assert.equal(learnings.length, 1);
+  assert.match(rejected[0]!.reason, /repeats another proposal/);
 });

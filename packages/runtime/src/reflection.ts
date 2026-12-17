@@ -82,6 +82,7 @@ export const REFLECTION_MAX_PROPOSALS = 8;
 /** Longest rule line. */
 export const LEARNING_MAX_CHARS = 400;
 const MAX_EVIDENCE_CHARS = 1_000;
+const LEARNING_HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\u{2800}\u{115F}\u{1160}\u{3164}\u{FFA0}]/u;
 
 export const REFLECTOR_SYSTEM_PROMPT = [
   "You review one working session between a data engineer and a modeling agent, and propose changes to two files the agent reads at the start of every session:",
@@ -89,7 +90,7 @@ export const REFLECTOR_SYSTEM_PROMPT = [
   "- `memory.md`: other durable facts about this client's work (who decides what, where things live, how the team likes work handed back).",
   "",
   "Propose a change only where the person corrected the agent or stated a rule, standard or fact that should hold in later sessions. Do not propose what the agent concluded on its own, one-off instructions for this task, or anything already in the files. Prefer changing an existing line over adding a near-duplicate, and propose removing a line the person said is wrong.",
-  "Every proposal quotes the person's own words it rests on, copied exactly from one of their messages. Never put credentials, keys, connection strings, IDs or personal data in a rule.",
+  "Every proposal quotes the person's own words it rests on, copied exactly from one of their messages. Quote at least three words and twelve characters on a single line. Never put credentials, keys, connection strings, IDs or personal data in a rule.",
   "",
   "Answer with one JSON object and nothing else:",
   '{"proposals":[{"target":"modeling-rules"|"memory","action":"add"|"replace"|"remove","text":"the new line, one line, no leading dash (omit for remove)","replaces":"the current line, copied exactly (replace and remove only)","evidence":"the person\'s exact words","rationale":"why, in one sentence"}]}',
@@ -162,7 +163,7 @@ function holdsPrivateData(value: string): boolean {
     LEARNING_PRIVATE_DATA.some((pattern) => pattern.test(text));
 }
 
-/** Lowercase, single spaces, straight quotes: how evidence is matched against the person's words. */
+/** Lowercase, single spaces, straight quotes: how rules are compared for duplicates. */
 function fold(text: string): string {
   return text.normalize("NFKC").replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
 }
@@ -188,7 +189,7 @@ export function validateProposals(
   input: { sessionId: string; turns: ReflectionTurn[]; rules: string; memory: string; now?: string; repoKey?: string },
   source: "model" | "heuristic" = "model",
 ): { learnings: ProposedLearning[]; rejected: RejectedProposal[] } {
-  const said = input.turns.filter((t) => t.role === "user").map((t) => fold(t.text));
+  const said = input.turns.filter((t) => t.role === "user").map((t) => t.text);
   const files: Record<LearningTarget, string> = { ".coop/modeling-rules.md": input.rules, "memory.md": input.memory };
   const learnings: ProposedLearning[] = [];
   const rejected: RejectedProposal[] = [];
@@ -200,19 +201,27 @@ export function validateProposals(
     if (!target) return reject("target must be modeling-rules or memory");
     const action = p.action ?? "add";
     if (action !== "add" && action !== "replace" && action !== "remove") return reject("action must be add, replace or remove");
-    const text = typeof p.text === "string" ? ruleText(p.text) : "";
+    const rawText = typeof p.text === "string" ? p.text : "";
+    const text = ruleText(rawText);
     if (action !== "remove") {
       if (!text) return reject("text is empty");
-      if (/[\r\n]/.test(p.text as string)) return reject("text must be one line");
+      if (/[\r\n]/.test(rawText)) return reject("text must be one line");
       if (text.length > LEARNING_MAX_CHARS) return reject(`text is longer than ${LEARNING_MAX_CHARS} characters`);
     }
     const quote = typeof p.evidence === "string" ? p.evidence : "";
     if (quote.length > MAX_EVIDENCE_CHARS) return reject(`evidence is longer than ${MAX_EVIDENCE_CHARS} characters`);
     const evidence = quote.trim();
-    const rationale = typeof p.rationale === "string" ? p.rationale.trim() : "";
-    if (rationale.length > MAX_EVIDENCE_CHARS) return reject(`rationale is longer than ${MAX_EVIDENCE_CHARS} characters`);
-    if (fold(evidence).length < 3 || !said.some((s) => s.includes(fold(evidence)))) return reject("evidence is not the person's own words from this session");
-    if ([text, evidence, rationale].some(holdsPrivateData)) return reject("holds something shaped like a credential or an ID");
+    const rawRationale = typeof p.rationale === "string" ? p.rationale : "";
+    if (rawRationale.length > MAX_EVIDENCE_CHARS) return reject(`rationale is longer than ${MAX_EVIDENCE_CHARS} characters`);
+    if (rawText.length > MAX_EVIDENCE_CHARS) return reject("text is too long");
+    if ([text, evidence, rawRationale].some(holdsPrivateData)) return reject("holds something shaped like a credential or an ID");
+    if ([rawText, quote, rawRationale].some((field) => LEARNING_HIDDEN.test(field))) {
+      return reject("holds a control, invisible or direction character");
+    }
+    const words = evidence.split(/\s+/u).filter((word) => /[\p{L}\p{N}]/u.test(word));
+    if (evidence.length < 12 || words.length < 3 || !said.some((turn) => turn.includes(evidence))) {
+      return reject("evidence is not the person's own words from this session");
+    }
     const fileLines = linesOf(files[target]);
     let replaces: string | undefined;
     if (action !== "add") {
@@ -220,6 +229,7 @@ export function validateProposals(
       replaces = fileLines.find((l) => want !== "" && fold(ruleText(l)) === want);
       if (replaces === undefined) return reject("replaces is not a line in the file");
       if (holdsPrivateData(replaces)) return reject("holds something shaped like a credential or an ID");
+      if (LEARNING_HIDDEN.test(replaces)) return reject("holds a control, invisible or direction character");
     }
     if (action !== "remove" && fileLines.some((l) => fold(ruleText(l)) === fold(text))) return reject("the file already says this");
     const key = `${target}|${action}|${fold(text)}|${replaces ?? ""}`;
@@ -233,7 +243,7 @@ export function validateProposals(
       targetFile: target,
       ...(target === ".coop/modeling-rules.md" && input.repoKey !== undefined ? { repoKey: input.repoKey } : {}),
       proposedAddition: line,
-      rationale: rationale.slice(0, LEARNING_MAX_CHARS) || "Proposed from the person's correction.",
+      rationale: rawRationale.trim().slice(0, LEARNING_MAX_CHARS) || "Proposed from the person's correction.",
       status: "pending",
       action,
       ...(replaces !== undefined ? { replaces } : {}),
@@ -472,6 +482,12 @@ export async function decideLearning(
     const eol = current.includes("\r\n") ? "\r\n" : "\n";
     const lines = current === "" ? [] : current.replace(/\r?\n$/, "").split(/\r?\n/);
     const action = learning.action ?? "add";
+    // A queue created by an older reflector may still contain an unchecked heuristic entry.
+    if (action !== "remove" && (!ruleText(learning.proposedAddition) ||
+        ruleText(learning.proposedAddition).length > LEARNING_MAX_CHARS ||
+        LEARNING_HIDDEN.test(learning.proposedAddition) || holdsPrivateData(learning.proposedAddition))) {
+      throw new LearningConflictError("The pending learning is no longer safe to apply; reject it and reflect again.");
+    }
     if (action === "add") {
       if (lines.length === 0) lines.push(learning.targetFile === "memory.md" ? "# Approved client memory" : "# Modeling rules", "");
       lines.push(learning.proposedAddition);
