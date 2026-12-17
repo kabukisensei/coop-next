@@ -1,8 +1,8 @@
 {
-  "_comment": "Bare-scope ceilings use the measured count times 1.05, rounded up to a multiple of 100. perTool uses the largest measured tool times 1.10, rounded up to a multiple of 100. All ceilings are in characters except toolCount, which counts tools.",
+  "_comment": "Bare-scope character ceilings use the measured character counts times 1.05, rounded up to a multiple of 100. perTool uses the largest measured tool times 1.10, rounded up to a multiple of 100. toolCount is the measured count exactly, so adding or removing a tool requires an explicit edit to this file.",
   "tools": 14400,
   "charter": 3300,
   "fixed": 18300,
-  "toolCount": 100,
+  "toolCount": 19,
   "perTool": 3700
 }

@@ -89,6 +89,27 @@ test("real provider measures registered tools, the charter and hi within the com
   assert.deepEqual(checkContextBudget(measured, await loadContextBudget()), []);
 });
 
+test("committed toolCount equals the measured bare-scope tool count", async () => {
+  const measured = await measureContext();
+  const budget = await loadContextBudget();
+  assert.equal(budget.toolCount, measured.sections.tools.count,
+    "Update toolCount in evals/context-budget.json on purpose when adding or removing a tool.");
+});
+
+test("--check reports 20 tools against a toolCount ceiling of 19", async () => {
+  const tools = Array.from({ length: 20 }, (_, index) => ({ ...small, name: `tool_${index}` }));
+  const request = { ...body, input: [{ ...declaration, tools }] };
+  const measured = {
+    ...analyzeRequest(request),
+    wireBytes: Buffer.byteLength(JSON.stringify(request)),
+    contentEncoding: null,
+  };
+  const errors: string[] = [];
+  const io = { out() {}, err: (line: string) => errors.push(line) };
+  assert.equal(await runMeasureCli(["--check"], io, async () => measured), 1);
+  assert.deepEqual(errors, ["Budget breach: toolCount measured 20, ceiling 19."]);
+});
+
 test("--check names the inflated tool and its breached ceiling and passes under budget", async () => {
   const measured = await measureContext();
   const budget = await loadContextBudget();
