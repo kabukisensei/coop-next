@@ -75,6 +75,24 @@ export function createTabularEditorBpaTool(
   };
 }
 
+/** The arguments `mode` needs that `args` leaves out or leaves blank, by name; empty when none is missing. */
+export function teMutateMissingArgs(args: {
+  mode: string;
+  scriptPath?: string | undefined;
+  targetServer?: string | undefined;
+  targetDatabase?: string | undefined;
+}): string[] {
+  const blank = (value: string | undefined) => value === undefined || value.trim() === "";
+  if (args.mode === "script") return blank(args.scriptPath) ? ["scriptPath"] : [];
+  if (args.mode === "deploy") {
+    return [
+      ...(blank(args.targetServer) ? ["targetServer"] : []),
+      ...(blank(args.targetDatabase) ? ["targetDatabase"] : []),
+    ];
+  }
+  return [];
+}
+
 /** Mutating Tabular Editor operations (C# script execution or semantic-model deploy). */
 export function createTabularEditorMutateTool(
   options: TabularEditorToolOptions = {},
@@ -102,11 +120,14 @@ export function createTabularEditorMutateTool(
               reason: `Tabular Editor deploy targeting production (${prodMatch}) requires typed permit.`,
             };
           }
+          const missing = teMutateMissingArgs(args);
           return {
             effectiveCapability: "destructive",
             environment: "nonprod",
             targetPaths: [args.modelPath],
-            reason: "Tabular Editor deploy requires explicit per-call confirmation.",
+            reason: missing.length > 0
+              ? `Tabular Editor deploy without ${missing.join(" and ")}: it will not run.`
+              : "Tabular Editor deploy requires explicit per-call confirmation.",
           };
         }
         return {
@@ -123,11 +144,17 @@ export function createTabularEditorMutateTool(
       const scriptPath = optCliArg(args.scriptPath, "scriptPath");
       const targetServer = optCliArg(args.targetServer, "targetServer");
       const targetDatabase = optCliArg(args.targetDatabase, "targetDatabase");
+      // Each mode needs its own arguments. Without them the CLI used to run as a bare `te <model>`, which
+      // changes nothing, and the tool reported success: an approved deploy could silently do nothing.
+      const missing = teMutateMissingArgs({ mode, scriptPath, targetServer, targetDatabase });
+      if (missing.length > 0) {
+        throw new Error(`te_mutate ${mode} needs ${missing.join(" and ")}; nothing was run.`);
+      }
       const cliArgs = [modelPath];
-      if (mode === "script" && scriptPath) {
-        cliArgs.push("-S", scriptPath, "-T", modelPath);
-      } else if (mode === "deploy" && targetServer && targetDatabase) {
-        cliArgs.push("-D", targetServer, targetDatabase, "-O", "-C", "-P", "-R", "-M", "-W");
+      if (mode === "script") {
+        cliArgs.push("-S", scriptPath!, "-T", modelPath);
+      } else {
+        cliArgs.push("-D", targetServer!, targetDatabase!, "-O", "-C", "-P", "-R", "-M", "-W");
       }
       const { stdout } = await runCli(ctx.env, bin, cliArgs, ctx.cwd);
       return { stdout };
