@@ -5,8 +5,8 @@
       "id": "microsoft-skills-for-fabric",
       "repo": "https://github.com/microsoft/skills-for-fabric.git",
       "ref": "main",
-      "commitSha": "8f482d7765591d86cdcdd295a55a1de1a4c74710",
-      "syncedAt": "2026-12-16T18:39:37.102Z"
+      "commitSha": "25648a4efe364a302bf07940c8792ea98aab4047",
+      "syncedAt": "2026-12-24T19:24:33.977Z"
     },
     "coop-standards": {
       "id": "coop-standards",
