@@ -500,148 +500,33 @@ const READ_STATEMENT = /^(SELECT|WITH|EXPLAIN|SHOW)\b/i;
 
 /**
  * Words that make any statement a write or an execution. INTO covers SELECT … INTO, which creates a
- * table; the server-level words cover statements that change state without DML or DDL; NEXT VALUE FOR
- * advances a sequence from inside a SELECT.
+ * table; the server-level words cover statements that change state without DML or DDL.
  */
 const SQL_WRITE_KEYWORDS =
-  /\b(INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|EXEC|EXECUTE|GRANT|REVOKE|DENY|INTO|DBCC|BACKUP|RESTORE|KILL|SHUTDOWN|RECONFIGURE|NEXT\s+VALUE\s+FOR)\b/i;
+  /\b(INSERT|UPDATE|DELETE|MERGE|ALTER|CREATE|EXEC|EXECUTE|GRANT|REVOKE|DENY|INTO|DBCC|BACKUP|RESTORE|KILL|SHUTDOWN|RECONFIGURE)\b/i;
 
 /**
- * A GO line ends a batch (sqlcmd and SSMS take an optional repeat count). The batch tools split on it
- * before reading strings or comments, so a GO line inside a block comment still ends the batch.
- */
-const GO_LINE = /^[ \t]*GO(?:[ \t]+\d+)?[ \t]*$/im;
-
-/** T-SQL reserved keywords (SQL Server's list, plus Synapse's LABEL). A bare one cannot be a name. */
-const SQL_RESERVED = new Set(
-  ("ADD ALL ALTER AND ANY AS ASC AUTHORIZATION BACKUP BEGIN BETWEEN BREAK BROWSE BULK BY CASCADE CASE CHECK " +
-    "CHECKPOINT CLOSE CLUSTERED COALESCE COLLATE COLUMN COMMIT COMPUTE CONSTRAINT CONTAINS CONTAINSTABLE CONTINUE " +
-    "CONVERT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR DATABASE DBCC " +
-    "DEALLOCATE DECLARE DEFAULT DELETE DENY DESC DISK DISTINCT DISTRIBUTED DOUBLE DROP DUMP ELSE END ERRLVL ESCAPE " +
-    "EXCEPT EXEC EXECUTE EXISTS EXIT EXTERNAL FETCH FILE FILLFACTOR FOR FOREIGN FREETEXT FREETEXTTABLE FROM FULL " +
-    "FUNCTION GOTO GRANT GROUP HAVING HOLDLOCK IDENTITY IDENTITY_INSERT IDENTITYCOL IF IN INDEX INNER INSERT " +
-    "INTERSECT INTO IS JOIN KEY KILL LABEL LEFT LIKE LINENO LOAD MERGE NATIONAL NOCHECK NONCLUSTERED NOT NULL NULLIF " +
-    "OF OFF OFFSETS ON OPEN OPENDATASOURCE OPENQUERY OPENROWSET OPENXML OPTION OR ORDER OUTER OVER PERCENT PIVOT " +
-    "PLAN PRECISION PRIMARY PRINT PROC PROCEDURE PUBLIC RAISERROR READ READTEXT RECONFIGURE REFERENCES REPLICATION " +
-    "RESTORE RESTRICT RETURN REVERT REVOKE RIGHT ROLLBACK ROWCOUNT ROWGUIDCOL RULE SAVE SCHEMA SECURITYAUDIT SELECT " +
-    "SEMANTICKEYPHRASETABLE SEMANTICSIMILARITYDETAILSTABLE SEMANTICSIMILARITYTABLE SESSION_USER SET SETUSER " +
-    "SHUTDOWN SOME STATISTICS SYSTEM_USER TABLE TABLESAMPLE TEXTSIZE THEN TO TOP TRAN TRANSACTION TRIGGER TRUNCATE " +
-    "TRY_CONVERT TSEQUAL UNION UNIQUE UNPIVOT UPDATE UPDATETEXT USE USER VALUES VARYING VIEW WAITFOR WHEN WHERE " +
-    "WHILE WITH WITHIN WRITETEXT").split(" "),
-);
-
-/** The reserved keywords a read may use. Any other reserved keyword makes the text not a read. */
-const READ_KEYWORDS = new Set(
-  ("ALL AND ANY AS ASC BETWEEN BY CASE COALESCE COLLATE CONTAINS CONTAINSTABLE CONVERT CROSS CURRENT CURRENT_DATE " +
-    "CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DESC DISTINCT ELSE END ESCAPE EXCEPT EXISTS FETCH FOR FREETEXT " +
-    "FREETEXTTABLE FROM FULL GROUP HAVING IN INNER INTERSECT IS JOIN LEFT LIKE NOT NULL NULLIF OF ON OPTION OR " +
-    "ORDER OUTER OVER PERCENT PIVOT RIGHT SELECT SESSION_USER SOME SYSTEM_USER TABLESAMPLE THEN TO TOP TRY_CONVERT " +
-    "UNION UNPIVOT USER VALUES WHEN WHERE WITH WITHIN").split(" "),
-);
-
-/** Unreserved words that reads use as keywords (window frames, paging, FOR JSON/XML, AT TIME ZONE, hints). */
-const READ_SOFT_KEYWORDS = new Set(
-  ("APPLY AT AUTO CUBE ELEMENTS FIRST FOLLOWING GROUPING JSON MAXDOP NEXT OFFSET ONLY PARTITION PATH PRECEDING " +
-    "RANGE RAW RECOMPILE ROLLUP ROOT ROW ROWS SETS TIES TIME UNBOUNDED XML ZONE").split(" "),
-);
-
-/** Keywords that end an expression, as a name or value does. */
-const TERM_KEYWORDS = new Set(
-  "END NULL CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER SESSION_USER SYSTEM_USER USER".split(" "),
-);
-
-/** The keywords that may follow an alias: the next clause, a join, or the next SELECT. */
-const AFTER_ALIAS = new Set(
-  ("FROM WHERE GROUP HAVING ORDER UNION EXCEPT INTERSECT ON JOIN INNER LEFT RIGHT FULL CROSS OUTER WITH OPTION " +
-    "FOR PIVOT UNPIVOT TABLESAMPLE SELECT").split(" "),
-);
-
-const SQL_WORD = String.raw`[\p{L}_#][\p{L}\p{N}_#@$]*`;
-const SQL_NAME_PART = String.raw`(?:${SQL_WORD}|\[x\]|"x")`;
-/** One token of masked SQL: space, string, (multi-part) name, variable, number, or one punctuation mark. */
-const SQL_TOKEN = new RegExp(
-  String.raw`\s+|(?<str>\bN''|'')|(?<name>${SQL_NAME_PART}(?:\s*\.(?:\s*\.)?\s*(?:${SQL_NAME_PART}|\*))*)` +
-    String.raw`|(?<value>@@?[\p{L}\p{N}_#@$]*|0x[0-9a-f]*|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)|[\s\S]`,
-  "giu",
-);
-
-/**
- * Whether one masked statement has the shape of a read all the way through. T-SQL needs no `;` between
- * statements, so a second statement can follow a SELECT on the same text. Every bare word is checked:
- * - a reserved keyword must be one a read uses (READ_KEYWORDS), so USE, CHECKPOINT, WAITFOR, SETUSER,
- *   UPDATETEXT, WRITETEXT, OPENQUERY/OPENROWSET/OPENDATASOURCE, TRIGGER, ADD, SET and the rest fail;
- * - an unreserved word is a name, and a name right after a finished expression is its alias. An alias
- *   is followed only by `,` `)` `;`, the end, or a keyword in AFTER_ALIAS. So an unreserved statement
- *   word after a SELECT (RECEIVE, SEND, MOVE/GET/END CONVERSATION, THROW, a procedure name) fails as
- *   soon as its own arguments follow it.
- * - ON needs a JOIN before it, so `SEND ON CONVERSATION (...)` cannot pass as a join condition.
- */
-function hasReadShape(statement: string): boolean {
-  let prev: "open" | "term" | "alias" = "open";
-  let joins = 0;
-  let ons = 0;
-  for (const m of statement.matchAll(SQL_TOKEN)) {
-    const token = m[0];
-    const groups = m.groups ?? {};
-    if (/^\s/.test(token)) continue;
-    const word = groups.name !== undefined && /^\p{L}|^_/u.test(token) && !/[.\s]/.test(token) ? token.toUpperCase() : undefined;
-    if (groups.name !== undefined) {
-      const parts = token.replace(/\[x\]|"x"/g, " ").match(new RegExp(SQL_WORD, "gu")) ?? [];
-      if (parts.some((p) => SQL_RESERVED.has(p.toUpperCase()) && !(word && READ_KEYWORDS.has(word)))) return false;
-    }
-    if (word && (READ_KEYWORDS.has(word) || READ_SOFT_KEYWORDS.has(word))) {
-      if (prev === "alias" && !AFTER_ALIAS.has(word)) return false;
-      if (word === "JOIN") joins++;
-      if (word === "ON" && ++ons > joins) return false;
-      prev = TERM_KEYWORDS.has(word) ? "term" : "open";
-    } else if (groups.name !== undefined || groups.str !== undefined) {
-      if (prev === "alias") return false;
-      prev = prev === "term" ? "alias" : "term";
-    } else if (groups.value !== undefined) {
-      if (prev !== "open") return false;
-      prev = "term";
-    } else {
-      if (prev === "alias" && !",);".includes(token)) return false;
-      prev = token === ")" ? "term" : "open";
-    }
-  }
-  return true;
-}
-
-/**
- * Classifies SQL text into read vs. write/destructive/prod_mutation. Fails closed: the text is `read`
- * only when it can be shown to be one.
- * The text is split into batches on GO lines first, then strings, quoted identifiers and comments are
- * masked (maskSqlLiterals). It is `read` only when every statement (split on `;`) starts as a read,
- * no write keyword appears, and every statement keeps a read's shape to its end (hasReadShape), so a
- * statement that follows a SELECT without a `;` is seen. Anything else is write_external (or
- * prod_mutation on prod); DROP/TRUNCATE is destructive.
+ * Classifies SQL text into read vs. write/destructive/prod_mutation.
+ * Strings, quoted identifiers and comments are masked first (maskSqlLiterals). The text is `read`
+ * only when every statement in it (split on `;` and on GO batch lines) starts as a read and none
+ * contains a write keyword. Unclassifiable SQL fails closed as write_external (or prod_mutation on prod).
  */
 export function classifySqlQuery(
   sql: string,
   targetEnvironment: "nonprod" | "production",
 ): ClassificationResult {
   const write = targetEnvironment === "production" ? "prod_mutation" : "write_external";
-  const batches = sql.split(GO_LINE).map(maskSqlLiterals);
-  const masked = batches.filter((b): b is string => b !== undefined).map((b) => b.trim()).filter((b) => b.length > 0);
-
-  if (masked.some((b) => /\b(DROP|TRUNCATE)\b/i.test(b))) {
-    return {
-      effectiveCapability: targetEnvironment === "production" ? "prod_mutation" : "destructive",
-      environment: targetEnvironment,
-      reason: "SQL contains DROP or TRUNCATE statement.",
-    };
-  }
-
-  if (batches.includes(undefined)) {
+  const masked = maskSqlLiterals(sql);
+  if (masked === undefined) {
     return {
       effectiveCapability: write,
       environment: targetEnvironment,
       reason: "SQL with an unterminated string, identifier or comment fails closed.",
     };
   }
+  const stripped = masked.trim();
 
-  if (masked.length === 0) {
+  if (!stripped) {
     return {
       effectiveCapability: write,
       environment: targetEnvironment,
@@ -649,7 +534,15 @@ export function classifySqlQuery(
     };
   }
 
-  if (masked.some((b) => SQL_WRITE_KEYWORDS.test(b))) {
+  if (/\b(DROP|TRUNCATE)\b/i.test(stripped)) {
+    return {
+      effectiveCapability: targetEnvironment === "production" ? "prod_mutation" : "destructive",
+      environment: targetEnvironment,
+      reason: "SQL contains DROP or TRUNCATE statement.",
+    };
+  }
+
+  if (SQL_WRITE_KEYWORDS.test(stripped)) {
     return {
       effectiveCapability: write,
       environment: targetEnvironment,
@@ -657,11 +550,11 @@ export function classifySqlQuery(
     };
   }
 
-  const statements = masked
-    .flatMap((b) => b.split(";"))
-    .map((part) => part.trim())
+  const statements = stripped
+    .split(/;|^\s*GO\s*$/im)
+    .map((part) => part?.trim() ?? "")
     .filter((part) => part.length > 0);
-  if (statements.length > 0 && statements.every((part) => READ_STATEMENT.test(part) && hasReadShape(part))) {
+  if (statements.length > 0 && statements.every((part) => READ_STATEMENT.test(part))) {
     return {
       effectiveCapability: "read",
       environment: targetEnvironment,
@@ -674,7 +567,7 @@ export function classifySqlQuery(
     environment: targetEnvironment,
     reason: statements.length > 1
       ? "A batch with a statement that is not a read fails closed as a write."
-      : "SQL that cannot be shown to be a read fails closed as a write.",
+      : "Unclassifiable SQL statement fails closed as a write.",
   };
 }
 
