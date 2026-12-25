@@ -134,6 +134,20 @@ async function queryRemoteSha(
   return parseLsRemoteSha(res.stdout);
 }
 
+/**
+ * Whether `targetDir` is a checkout of `commitSha` with its tracked files in place. A `.git` alone is
+ * not enough: a first sync interrupted after `clone --no-checkout` leaves HEAD set but nothing checked
+ * out (git status shows every file deleted), and another machine may still be on an older commit.
+ */
+async function checkoutIsAt(env: SyncEnv, targetDir: string, commitSha: string, cwd: string): Promise<boolean> {
+  const present = await fs.access(path.join(targetDir, ".git")).then(() => true, () => false);
+  if (!present) return false;
+  const head = await env.run("git", ["-C", targetDir, "rev-parse", "HEAD"], { cwd });
+  if (head.exitCode !== 0 || head.stdout.trim() !== commitSha) return false;
+  const status = await env.run("git", ["-C", targetDir, "status", "--porcelain", "--untracked-files=no"], { cwd });
+  return status.exitCode === 0 && status.stdout.trim() === "";
+}
+
 async function sparseCheckoutRepo(
   env: SyncEnv,
   src: SkillRepoSource,
@@ -305,12 +319,13 @@ export async function runCoopSync(opts: SyncRunOptions): Promise<SyncRunReport> 
     for (const check of skillChecks) {
       const src = sources.find((s) => s.id === check.id)!;
       if (!check.updateAvailable) {
-        // A fresh machine: the lockfile is current but nothing is checked out here yet. Check out the
-        // locked commit; the lockfile is unchanged.
+        // The lockfile is current but this machine's checkout is missing, half-made or on another
+        // commit. Check out the locked commit; the lockfile is unchanged.
         if (!opts.lockOnly && check.currentSha && check.currentSha === check.remoteSha) {
           const targetDir = upstreamCheckoutDir(machineDir, src.id);
-          const present = await fs.access(path.join(targetDir, ".git")).then(() => true, () => false);
-          if (!present) await sparseCheckoutRepo(opts.env, src, targetDir, check.currentSha, opts.cwd);
+          if (!(await checkoutIsAt(opts.env, targetDir, check.currentSha, opts.cwd))) {
+            await sparseCheckoutRepo(opts.env, src, targetDir, check.currentSha, opts.cwd);
+          }
         }
         continue;
       }
