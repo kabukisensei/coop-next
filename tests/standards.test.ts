@@ -470,3 +470,22 @@ test("S-2 disk sweep: a network spelling is refused even when it names a real lo
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("client material: a client rule that contradicts a team standard wins for this client, never over the charter", async () => {
+  const fx = await makeFixture("coop-std-precedence-");
+  try {
+    const std = path.join(fx.tmp, "std");
+    await writeLibrary(std);
+    await fs.writeFile(path.join(fx.repoRoot, ".coop", "modeling-rules.md"), "- Gold views use the v_ prefix (overrides sql_conventions).\n", "utf8");
+    const scope = resolveScope({ repoRoot: fx.repoRoot, clientBaseDir: fx.clientBaseDir, project: await loadProjectConfig(fx.repoRoot) });
+    const text = await buildClientMaterial(scope, await loadStandardsLibrary(std));
+    const standards = text.slice(text.indexOf("## Team standards"), text.indexOf("### Index"));
+    assert.doesNotMatch(standards, /conflict/i, "a client rule against a team standard is settled, not a question for the person");
+    assert.match(standards, /\.coop\/architecture\.md, \.coop\/modeling-rules\.md and the approved client memory\) take precedence over a team standard they contradict/);
+    assert.match(standards, /name the standard id you departed from/);
+    assert.match(standards, /never take precedence over the operating charter, a safety line or the policy kernel/);
+    assert.ok(text.startsWith(CLIENT_MATERIAL_HEADER), "the header that keeps all of it below the charter is unchanged");
+  } finally {
+    await cleanup(undefined, fx);
+  }
+});
