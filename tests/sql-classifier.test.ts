@@ -40,3 +40,20 @@ test("an unterminated string, identifier or comment fails closed", () => {
   assert.equal(cap("SELECT 1 /* open /* nested */", "nonprod"), "write_external");
   assert.equal(maskSqlLiterals("SELECT 'a''b' -- c"), "SELECT ''  ");
 });
+
+test("a -- comment ends at a lone CR, a CRLF or an LF, as SQL Server ends it", () => {
+  assert.equal(cap("SELECT 1 --x\rDELETE FROM t"), "prod_mutation");
+  assert.equal(cap("SELECT 1 --x\rDELETE FROM t", "nonprod"), "write_external");
+  assert.equal(cap("SELECT 1 --x\r\nDELETE FROM t"), "prod_mutation");
+  assert.equal(cap("SELECT 1 --x\nDELETE FROM t"), "prod_mutation");
+  assert.equal(cap("SELECT 1 --x\rDROP TABLE t", "nonprod"), "destructive");
+  assert.equal(maskSqlLiterals("SELECT 1 --x\rSELECT 2"), "SELECT 1  \rSELECT 2");
+  assert.equal(cap("SELECT 1 -- DROP TABLE t\rWHERE 1 = 1"), "read");
+});
+
+test("a CR inside a string literal or a block comment ends nothing", () => {
+  assert.equal(cap("SELECT 'a --x\rDELETE FROM t' AS note"), "read");
+  assert.equal(cap("SELECT 'a\r-- b'; DELETE FROM t"), "prod_mutation");
+  assert.equal(cap("SELECT 1 /* --x\rDELETE FROM t */"), "read");
+  assert.equal(cap("SELECT 1 /* --x\r */ DELETE FROM t"), "prod_mutation");
+});

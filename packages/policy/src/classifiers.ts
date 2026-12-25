@@ -442,7 +442,7 @@ export function isCommittableDocPath(relPath: string, scope: ResolvedScope): boo
 
 /**
  * `sql` with every string literal ('…', N'…'), quoted identifier ("…", […]) and comment (-- to the
- * end of the line, and block comments, nested as T-SQL nests them) replaced by a neutral placeholder, so the
+ * end of the line, a lone CR included, and block comments, nested as T-SQL nests them) replaced by a neutral placeholder, so the
  * keyword checks below see only the statement's own words. A comment marker inside a string or a
  * bracket no longer hides the rest of the line, and a keyword inside a string is not a statement.
  * `undefined` when a string, identifier or comment is left open: the caller fails closed.
@@ -454,10 +454,11 @@ export function maskSqlLiterals(sql: string): string | undefined {
     const ch = sql[i]!;
     const next = sql[i + 1];
     if (ch === "-" && next === "-") {
-      const end = sql.indexOf("\n", i);
+      // SQL Server ends a -- comment at a lone CR as well as at LF (#101).
+      const end = sql.slice(i).search(/[\r\n]/);
       out += " ";
       if (end === -1) break;
-      i = end;
+      i += end;
       continue;
     }
     if (ch === "/" && next === "*") {
