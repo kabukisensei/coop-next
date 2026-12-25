@@ -150,3 +150,104 @@ test("R2-5 upstreamCheckoutDir confines the checkout to a child of the upstreams
   }
   assert.equal(upstreamCheckoutDir(machine, "Demo_1.2-x"), path.join(machine, "upstreams", "Demo_1.2-x"));
 });
+
+test("runCoopSync checks out a locked repository on a fresh machine where the lockfile is already current", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-sync-git-"));
+  try {
+    const up = await makeUpstream(root);
+    const manifestPath = path.join(root, "upstreams.yml");
+    const lockfilePath = path.join(root, "upstreams.lock.json");
+    const machineDir = path.join(root, "fresh machine");
+    await writeManifest(manifestPath, up.url, ["/"]);
+    // The lockfile the repository ships already records the upstream's current commit.
+    const head = git(up.dir, "rev-parse", "HEAD").trim();
+    const lock = { schema_version: 1, skill_repos: { "coop-standards": { id: "coop-standards", repo: up.url, ref: "main", commitSha: head, syncedAt: "2026-01-01T00:00:00.000Z" } } };
+    await fs.writeFile(lockfilePath, `${JSON.stringify(lock, null, 2)}\n`, "utf8");
+
+    const report = await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+
+    const checkout = upstreamCheckoutDir(machineDir, "coop-standards");
+    assert.equal(await exists(path.join(checkout, "standards", "skills", "a", "SKILL.md")), true, "the checkout is made at the locked commit");
+    assert.equal(git(checkout, "rev-parse", "HEAD").trim(), head);
+    assert.deepEqual(report.updatedRepos, [], "nothing new upstream, so the lockfile is not rewritten");
+    assert.equal(report.lockfileWritten, false);
+    assert.equal(JSON.parse(await fs.readFile(lockfilePath, "utf8")).skill_repos["coop-standards"].syncedAt, "2026-01-01T00:00:00.000Z");
+
+    // --check still changes nothing on another fresh machine.
+    const other = path.join(root, "other machine");
+    await runCoopSync({ manifestPath, lockfilePath, machineDir: other, checkOnly: true, env: createNodeSyncEnv(), cwd: root });
+    assert.equal(await exists(upstreamCheckoutDir(other, "coop-standards")), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+async function writeLock(lockfilePath: string, url: string, commitSha: string): Promise<void> {
+  const lock = { schema_version: 1, skill_repos: { "coop-standards": { id: "coop-standards", repo: url, ref: "main", commitSha, syncedAt: "2026-01-01T00:00:00.000Z" } } };
+  await fs.writeFile(lockfilePath, `${JSON.stringify(lock, null, 2)}\n`, "utf8");
+}
+
+test("runCoopSync finishes a first checkout that stopped after the clone, when the lockfile is already current", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-sync-git-"));
+  try {
+    const up = await makeUpstream(root);
+    const manifestPath = path.join(root, "upstreams.yml");
+    const lockfilePath = path.join(root, "upstreams.lock.json");
+    const machineDir = path.join(root, "machine");
+    await writeManifest(manifestPath, up.url, ["/"]);
+    const head = git(up.dir, "rev-parse", "HEAD").trim();
+    await writeLock(lockfilePath, up.url, head);
+    // An earlier sync was interrupted right after the clone: .git exists, the working tree is empty.
+    const checkout = upstreamCheckoutDir(machineDir, "coop-standards");
+    await fs.mkdir(path.dirname(checkout), { recursive: true });
+    git(root, "clone", "-q", "--filter=blob:none", "--no-checkout", "--sparse", "--", up.url, checkout);
+    assert.equal(await exists(path.join(checkout, "standards", "skills", "a", "SKILL.md")), false);
+    const lockBefore = await fs.readFile(lockfilePath, "utf8");
+
+    const report = await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+
+    assert.equal(await exists(path.join(checkout, "standards", "skills", "a", "SKILL.md")), true, "the locked commit is fully checked out");
+    assert.equal(git(checkout, "rev-parse", "HEAD").trim(), head);
+    assert.equal(report.lockfileWritten, false);
+    assert.equal(await fs.readFile(lockfilePath, "utf8"), lockBefore);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runCoopSync moves a checkout on an older commit to the locked commit when the lockfile already matches upstream", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-sync-git-"));
+  try {
+    const up = await makeUpstream(root);
+    const manifestPath = path.join(root, "upstreams.yml");
+    const lockfilePath = path.join(root, "upstreams.lock.json");
+    const machineDir = path.join(root, "machine");
+    const checkout = upstreamCheckoutDir(machineDir, "coop-standards");
+    await writeManifest(manifestPath, up.url, ["/"]);
+    await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+    const oldHead = git(up.dir, "rev-parse", "HEAD").trim();
+    assert.equal(git(checkout, "rev-parse", "HEAD").trim(), oldHead);
+
+    // Upstream moves on, and a teammate's lockfile that records the new commit arrives here.
+    await writeFiles(up.dir, { "README.md": "readme v2\n" });
+    git(up.dir, "commit", "-q", "-am", "two");
+    const head = git(up.dir, "rev-parse", "HEAD").trim();
+    await writeLock(lockfilePath, up.url, head);
+    const lockBefore = await fs.readFile(lockfilePath, "utf8");
+
+    // --check and --lock-only still leave the checkout alone.
+    await runCoopSync({ manifestPath, lockfilePath, machineDir, checkOnly: true, env: createNodeSyncEnv(), cwd: root });
+    await runCoopSync({ manifestPath, lockfilePath, machineDir, lockOnly: true, env: createNodeSyncEnv(), cwd: root });
+    assert.equal(git(checkout, "rev-parse", "HEAD").trim(), oldHead);
+
+    const report = await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+
+    assert.equal(git(checkout, "rev-parse", "HEAD").trim(), head, "the checkout is on the locked commit");
+    const readme = (await fs.readFile(path.join(checkout, "README.md"), "utf8")).replace(/\r\n/g, "\n");
+    assert.equal(readme, "readme v2\n");
+    assert.equal(report.lockfileWritten, false);
+    assert.equal(await fs.readFile(lockfilePath, "utf8"), lockBefore);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

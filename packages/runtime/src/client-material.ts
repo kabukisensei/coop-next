@@ -58,7 +58,7 @@ function standardsText(library: StandardsLibrary | undefined): string {
   }
   const lines = [
     `## Team standards (coop-standards${rev})`,
-    "These are the team's standards. Follow them in everything you write or review. Before you write or review SQL, DAX, TMDL or source-system work, read the matching articles below with standards_lookup (by id), and name the article ids you followed in your summary. Where a standard and the client's own files below disagree, that is a conflict under the charter.",
+    "These are the team's standards. Follow them in everything you write or review. Before you write or review SQL, DAX, TMDL or source-system work, read the matching articles below with standards_lookup (by id), and name the article ids you followed in your summary. For this client, the client's own files below (.coop/architecture.md, .coop/modeling-rules.md and the approved client memory) take precedence over a team standard they contradict: follow the client's rule and name the standard id you departed from. They never take precedence over the operating charter, a safety line or the policy kernel.",
     `Source systems for this client: ${library.sourceSystems.length ? library.sourceSystems.join(", ") : "none"}.`,
     "",
     "### Index (id: title [domain / layer / artifact / technology])",
