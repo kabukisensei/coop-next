@@ -150,3 +150,34 @@ test("R2-5 upstreamCheckoutDir confines the checkout to a child of the upstreams
   }
   assert.equal(upstreamCheckoutDir(machine, "Demo_1.2-x"), path.join(machine, "upstreams", "Demo_1.2-x"));
 });
+
+test("runCoopSync checks out a locked repository on a fresh machine where the lockfile is already current", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "coop-sync-git-"));
+  try {
+    const up = await makeUpstream(root);
+    const manifestPath = path.join(root, "upstreams.yml");
+    const lockfilePath = path.join(root, "upstreams.lock.json");
+    const machineDir = path.join(root, "fresh machine");
+    await writeManifest(manifestPath, up.url, ["/"]);
+    // The lockfile the repository ships already records the upstream's current commit.
+    const head = git(up.dir, "rev-parse", "HEAD").trim();
+    const lock = { schema_version: 1, skill_repos: { "coop-standards": { id: "coop-standards", repo: up.url, ref: "main", commitSha: head, syncedAt: "2026-01-01T00:00:00.000Z" } } };
+    await fs.writeFile(lockfilePath, `${JSON.stringify(lock, null, 2)}\n`, "utf8");
+
+    const report = await runCoopSync({ manifestPath, lockfilePath, machineDir, env: createNodeSyncEnv(), cwd: root });
+
+    const checkout = upstreamCheckoutDir(machineDir, "coop-standards");
+    assert.equal(await exists(path.join(checkout, "standards", "skills", "a", "SKILL.md")), true, "the checkout is made at the locked commit");
+    assert.equal(git(checkout, "rev-parse", "HEAD").trim(), head);
+    assert.deepEqual(report.updatedRepos, [], "nothing new upstream, so the lockfile is not rewritten");
+    assert.equal(report.lockfileWritten, false);
+    assert.equal(JSON.parse(await fs.readFile(lockfilePath, "utf8")).skill_repos["coop-standards"].syncedAt, "2026-01-01T00:00:00.000Z");
+
+    // --check still changes nothing on another fresh machine.
+    const other = path.join(root, "other machine");
+    await runCoopSync({ manifestPath, lockfilePath, machineDir: other, checkOnly: true, env: createNodeSyncEnv(), cwd: root });
+    assert.equal(await exists(upstreamCheckoutDir(other, "coop-standards")), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

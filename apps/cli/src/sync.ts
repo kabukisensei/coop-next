@@ -303,8 +303,17 @@ export async function runCoopSync(opts: SyncRunOptions): Promise<SyncRunReport> 
   if (!opts.checkOnly) {
     const nowIso = new Date().toISOString();
     for (const check of skillChecks) {
-      if (!check.updateAvailable) continue;
       const src = sources.find((s) => s.id === check.id)!;
+      if (!check.updateAvailable) {
+        // A fresh machine: the lockfile is current but nothing is checked out here yet. Check out the
+        // locked commit; the lockfile is unchanged.
+        if (!opts.lockOnly && check.currentSha && check.currentSha === check.remoteSha) {
+          const targetDir = upstreamCheckoutDir(machineDir, src.id);
+          const present = await fs.access(path.join(targetDir, ".git")).then(() => true, () => false);
+          if (!present) await sparseCheckoutRepo(opts.env, src, targetDir, check.currentSha, opts.cwd);
+        }
+        continue;
+      }
 
       if (!opts.lockOnly) {
         const targetDir = upstreamCheckoutDir(machineDir, src.id);
